@@ -33,6 +33,21 @@ export function userEquitySats(pos, spot, nowSecs) {
   return userShare(pos, spot, accruedFiat(pos, nowSecs), Number(pos.totalCollateralSats));
 }
 
+/**
+ * The sats the user has in the contract since it was opened or last rolled. `userCollateralSats`
+ * is from the opening; a roll changes the price and the amounts, so from then on it is the user's
+ * share at the roll price. Null when the position does not say.
+ */
+export function marginSats(pos) {
+  const opened = Number(pos?.userCollateralSats) || null;
+  if (!(Number(pos?.rollCount) > 0)) return opened;
+  const spot = Number(pos.openSpotPrice ?? pos.openSpotUsd);
+  const total = Number(pos.totalCollateralSats);
+  const notional = Number(pos.notional ?? pos.notionalUsd);
+  if (!(spot > 0) || !(total > 2 * DUST) || !(notional > 0)) return opened;
+  return userShare(pos, spot, Number(pos.carriedInterestUsd || 0), total);
+}
+
 // Clocks differ a little between wallet and LP, and both round.
 const tolerance = (pos) => 10 + Math.ceil(Number(pos.totalCollateralSats) * 0.0005);
 

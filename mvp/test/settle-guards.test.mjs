@@ -8,7 +8,9 @@ import {
   accruedFiat,
   checkClosePayout,
   checkRollSplit,
+  carriedAfterRoll,
   checkSpotDrift,
+  marginSats,
   userEquitySats,
 } from "../web/src/settle-check.js";
 import { createProposals } from "../src/proposals.mjs";
@@ -137,4 +139,36 @@ test("proposals expire, are for one transaction, and are used once", () => {
   props.set("pos-2", { pos, arkTxid: "t9" }, 50_000);
   assert.equal(props.count(55_000), 2);
   assert.equal(props.count(70_000), 1, "an abandoned proposal does not block the LP's maintenance forever");
+});
+
+test("the margin follows the last roll, not the opening", () => {
+  // $100 opened at $50,000 with 200,000 sats each, rolled at $100,000
+  for (const side of ["short", "long"]) {
+    const pos = position({
+      side,
+      fundingRateBpsPerDay: side === "long" ? -3 : 3,
+      openSpotPrice: 50_000,
+      userCollateralSats: 200_000,
+      totalCollateralSats: 400_000,
+    });
+    assert.equal(marginSats(pos), 200_000, "as opened");
+    const now = T0 + DAY / 2;
+    const roll = lpRoll(pos, 100_000, now);
+    const rolled = {
+      ...pos,
+      rollCount: 1,
+      lastRolledAt: now,
+      openSpotPrice: 100_000,
+      totalCollateralSats: roll.newTotalSats,
+      carriedInterestUsd: carriedAfterRoll(pos, roll),
+    };
+    assert.ok(Math.abs(marginSats(rolled) - 100_000) < 100, `${side}: ${marginSats(rolled)}`);
+    // nothing gained or lost at the moment of the roll
+    assert.equal(userEquitySats(rolled, 100_000, now), marginSats(rolled));
+    // and what was paid out plus what stays is what the position was worth
+    assert.equal(roll.userPaidSats + marginSats(rolled), userEquitySats(pos, 100_000, now));
+  }
+  assert.equal(marginSats(position()), null, "unknown");
+  assert.equal(marginSats(undefined), null);
+  assert.equal(marginSats(position({ rollCount: 2, userCollateralSats: 5, openSpotPrice: 0 })), 5, "incomplete record");
 });
