@@ -9,6 +9,8 @@ import assert from "node:assert/strict";
 
 import { fetchBtcSpot } from "../src/crypto.mjs";
 
+import { PUBLIC_SPOT_FEEDS, parseFeedSpot } from "../web/src/autoroll.js";
+
 const realFetch = globalThis.fetch;
 
 // routes: map of url-substring -> price. Bodies are shaped per endpoint.
@@ -126,6 +128,17 @@ try {
     assert.equal(spot.price, 95_000, "fallback price when every source is down");
     assert.equal(spot.sources, 0);
     console.log("[PASS] fallback price when all sources are down");
+  }
+
+  // Web auto-roll guard feeds: DIA is present, USD-only, and parses its response
+  {
+    const dia = PUBLIC_SPOT_FEEDS.find((f) => f.name === "DIA");
+    assert.ok(dia, "DIA is in PUBLIC_SPOT_FEEDS");
+    assert.ok(dia.url("USD").includes("api.diadata.org"), "DIA serves USD");
+    assert.equal(dia.url("EUR"), null, "DIA has no EUR pair and is skipped for EUR");
+    assert.equal(parseFeedSpot(dia, { Symbol: "BTC", Price: 97_123.4 }, "USD"), 97_123.4);
+    assert.equal(parseFeedSpot(dia, { Symbol: "BTC" }, "USD"), 0, "missing Price is unusable");
+    console.log("[PASS] auto-roll guard PUBLIC_SPOT_FEEDS includes DIA (USD only)");
   }
 } finally {
   globalThis.fetch = realFetch;

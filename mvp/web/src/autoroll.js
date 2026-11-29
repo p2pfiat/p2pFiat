@@ -76,7 +76,9 @@ export function peerSpotTargets(offers, own = {}, max = GUARD_MAX_PEER_LPS) {
   return out;
 }
 
-/** Public BTC spot feeds that answer browser requests (CORS checked 2026-11-28). */
+/** Public BTC spot feeds that answer browser requests (CORS checked 2026-11-28;
+ *  DIA re-checked 2026-11-29: `Access-Control-Allow-Origin: *`). A feed whose
+ *  `url(cur)` returns null has no pair for that currency and is skipped. */
 export const PUBLIC_SPOT_FEEDS = [
   {
     name: "Coinbase",
@@ -92,6 +94,15 @@ export const PUBLIC_SPOT_FEEDS = [
       const entry = res[`XXBTZ${cur}`] || Object.values(res)[0];
       return Number(entry?.c?.[0]);
     },
+  },
+  {
+    // DIA quotes BTC in USD only (no EUR feed) — guard spots for USD only.
+    name: "DIA",
+    url: (cur) =>
+      String(cur || "USD").toUpperCase() === "USD"
+        ? "https://api.diadata.org/v1/assetQuotation/Bitcoin/0x0000000000000000000000000000000000000000"
+        : null,
+    parse: (j) => Number(j?.Price),
   },
 ];
 

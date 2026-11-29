@@ -1764,12 +1764,14 @@ async function fetchGuardSpot(cur, p) {
     return { name: t.lpName, spot: spotFromHealth(health, cur) };
   });
   const feedJobs = PUBLIC_SPOT_FEEDS.map(async (f) => {
-    const r = await fetch(f.url(cur), { signal: AbortSignal.timeout(GUARD_SOURCE_TIMEOUT_MS) });
+    const u = f.url(cur);
+    if (!u) return null; // feed has no pair for this currency (DIA is USD-only)
+    const r = await fetch(u, { signal: AbortSignal.timeout(GUARD_SOURCE_TIMEOUT_MS) });
     if (!r.ok) throw new Error(`${f.name} HTTP ${r.status}`);
     return { name: f.name, spot: parseFeedSpot(f, await r.json(), cur) };
   });
   const settled = await Promise.allSettled([...peerJobs, ...feedJobs]);
-  const independent = settled.filter((s) => s.status === "fulfilled").map((s) => s.value);
+  const independent = settled.filter((s) => s.status === "fulfilled" && s.value).map((s) => s.value);
 
   // No independent source: wait for the next retry rather than check the LP against itself.
   const guard = chooseGuardSpot({ independent });
