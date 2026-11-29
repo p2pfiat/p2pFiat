@@ -1,7 +1,7 @@
 /**
  * Spot-price sources (`fetchBtcSpot` in src/crypto.mjs): the median includes DIA's BTC/USD
- * feed — directly for USD, and for EUR cross-converted (usd × eur/usd) with the median
- * EUR/USD rate, but only when at least 3 EUR/USD FX feeds agree within 1%.
+ * feed — directly for USD, and for EUR converted (usd ÷ usd-per-eur) with the median of the
+ * exchanges' EUR/USD pairs, but only when at least 3 of them agree within 1%.
  * Runs fully offline by stubbing global fetch.
  */
 
