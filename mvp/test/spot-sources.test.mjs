@@ -1,6 +1,7 @@
 /**
  * Spot-price sources (`fetchBtcSpot` in src/crypto.mjs): the median includes DIA's BTC/USD
- * feed as a fourth source, and DIA is skipped for EUR (DIA has no public BTC/EUR feed).
+ * feed — directly for USD, and for EUR cross-converted (usd × eur/usd) with the median
+ * EUR/USD rate, but only when at least 3 EUR/USD FX feeds agree within 1%.
  * Runs fully offline by stubbing global fetch.
  */
 
@@ -10,19 +11,24 @@ import { fetchBtcSpot } from "../src/crypto.mjs";
 
 const realFetch = globalThis.fetch;
 
-function stubFetch(pricesByHost, calls) {
+// routes: map of url-substring -> price. Bodies are shaped per endpoint.
+function stubFetch(routes, calls) {
   globalThis.fetch = async (url) => {
-    calls.push(String(url));
-    const host = new URL(String(url)).host;
-    const price = pricesByHost[host];
-    if (price === undefined) throw new Error(`offline: ${host}`);
-    const body = host.includes("diadata.org")
-      ? { Symbol: "BTC", Price: price }
-      : host.includes("kraken.com")
-        ? { result: { XXBTZUSD: { c: [String(price)] } } }
-        : host.includes("coinbase.com")
-          ? { data: { amount: String(price) } }
-          : { last: String(price) };
+    const u = String(url);
+    calls.push(u);
+    const hit = Object.entries(routes).find(([frag]) => u.includes(frag));
+    if (!hit) throw new Error(`offline: ${u}`);
+    const price = hit[1];
+    let body;
+    if (u.includes("api.kraken.com")) {
+      body = { result: { PAIR: { c: [String(price)] } } };
+    } else if (u.includes("api.coinbase.com")) {
+      body = { data: { amount: String(price) } };
+    } else if (u.includes("www.bitstamp.net")) {
+      body = { last: String(price) };
+    } else {
+      body = { Symbol: "BTC", Price: price };
+    }
     return { json: async () => body };
   };
 }
@@ -32,7 +38,7 @@ try {
   {
     const calls = [];
     stubFetch(
-      { "api.kraken.com": 100_000, "api.coinbase.com": 101_000, "www.bitstamp.net": 102_000, "api.diadata.org": 103_000 },
+      { "pair=XBTUSD": 100_000, "prices/BTC-USD": 101_000, "ticker/btcusd": 102_000, "api.diadata.org": 103_000 },
       calls
     );
     const spot = await fetchBtcSpot("USD", 1);
@@ -44,29 +50,73 @@ try {
 
   // USD with DIA down: median of the three exchanges, still 3 sources
   {
-    const calls = [];
-    stubFetch(
-      { "api.kraken.com": 100_000, "api.coinbase.com": 101_000, "www.bitstamp.net": 102_000 },
-      calls
-    );
+    stubFetch({ "pair=XBTUSD": 100_000, "prices/BTC-USD": 101_000, "ticker/btcusd": 102_000 }, []);
     const spot = await fetchBtcSpot("USD", 1);
     assert.equal(spot.price, 101_000, "USD median without DIA");
     assert.equal(spot.sources, 3);
     console.log("[PASS] USD spot median tolerates DIA being down");
   }
 
-  // EUR: DIA is never queried (no BTC/EUR feed), median of the three exchanges
+  // EUR with 3 agreeing FX feeds: DIA's USD quote is cross-converted and joins the median.
+  // BTC-EUR: 90000/91000/92000, DIA USD 100000, EUR/USD 0.905/0.91/0.915 -> rate 0.91 -> DIA EUR 91000
+  // median(90000, 91000, 91000, 92000) = 91000, 4 sources.
   {
     const calls = [];
     stubFetch(
-      { "api.kraken.com": 90_000, "api.coinbase.com": 91_000, "www.bitstamp.net": 92_000 },
+      {
+        "pair=XBTEUR": 90_000,
+        "prices/BTC-EUR": 91_000,
+        "ticker/btceur": 92_000,
+        "api.diadata.org": 100_000,
+        "pair=ZEURZUSD": 0.905,
+        "prices/EUR-USD": 0.91,
+        "ticker/eurusd": 0.915,
+      },
       calls
     );
     const spot = await fetchBtcSpot("EUR", 1);
+    assert.equal(spot.price, 91_000, "EUR median includes cross-converted DIA");
+    assert.equal(spot.sources, 4, "DIA joined the EUR median via the FX cross rate");
+    assert.ok(calls.some((u) => u.includes("pair=ZEURZUSD")), "EUR/USD FX feeds were queried");
+    console.log("[PASS] EUR spot median includes DIA via median EUR/USD cross rate (3 FX feeds)");
+  }
+
+  // EUR with only 2 FX feeds: no reliable cross rate, DIA is skipped
+  {
+    stubFetch(
+      {
+        "pair=XBTEUR": 90_000,
+        "prices/BTC-EUR": 91_000,
+        "ticker/btceur": 92_000,
+        "api.diadata.org": 100_000,
+        "pair=ZEURZUSD": 0.905,
+        "prices/EUR-USD": 0.91,
+      },
+      []
+    );
+    const spot = await fetchBtcSpot("EUR", 1);
     assert.equal(spot.price, 91_000, "EUR median of three exchanges");
-    assert.equal(spot.sources, 3);
-    assert.ok(!calls.some((u) => u.includes("diadata.org")), "DIA is not queried for EUR");
-    console.log("[PASS] EUR spot median skips DIA (USD-only feed)");
+    assert.equal(spot.sources, 3, "DIA not converted with fewer than 3 FX feeds");
+    console.log("[PASS] EUR skips DIA when fewer than 3 EUR/USD feeds answer");
+  }
+
+  // EUR with an outlier FX feed (2.0): only 2 agree within 1% -> no cross rate -> DIA skipped
+  {
+    stubFetch(
+      {
+        "pair=XBTEUR": 90_000,
+        "prices/BTC-EUR": 91_000,
+        "ticker/btceur": 92_000,
+        "api.diadata.org": 100_000,
+        "pair=ZEURZUSD": 0.905,
+        "prices/EUR-USD": 0.91,
+        "ticker/eurusd": 2.0,
+      },
+      []
+    );
+    const spot = await fetchBtcSpot("EUR", 1);
+    assert.equal(spot.sources, 3, "outlier FX feed leaves fewer than 3 agreeing feeds");
+    console.log("[PASS] EUR cross rate rejects an outlier FX feed (needs 3 agreeing)");
   }
 
   // All exchanges down: fallback price, 0 sources

@@ -527,20 +527,61 @@ pub async fn fetch_live_spot_price(http: &reqwest::Client, currency: &str) -> Re
         }
     }
 
-    // 4. DIA (USD only — DIA quotations are USD-denominated, there is no public BTC/EUR feed)
-    if cur == "USD" {
-        if let Ok(resp) = http
-            .get("https://api.diadata.org/v1/assetQuotation/Bitcoin/0x0000000000000000000000000000000000000000")
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-        {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                if let Some(p) = val.pointer("/Price").and_then(|v| v.as_f64()) {
-                    if p.is_finite() && p > 0.0 {
-                        prices.push(p);
-                    }
+    // 4. DIA quotes BTC in USD only (no public BTC/EUR feed): use it directly for USD;
+    //    for EUR cross-convert it (usd × eur/usd) with the median EUR/USD rate, but only
+    //    when at least 3 EUR/USD FX feeds agree within 1%.
+    let mut dia_usd: Option<f64> = None;
+    if let Ok(resp) = http
+        .get("https://api.diadata.org/v1/assetQuotation/Bitcoin/0x0000000000000000000000000000000000000000")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        if let Ok(val) = resp.json::<serde_json::Value>().await {
+            if let Some(p) = val.pointer("/Price").and_then(|v| v.as_f64()) {
+                if p.is_finite() && p > 0.0 {
+                    dia_usd = Some(p);
                 }
+            }
+        }
+    }
+    if cur == "USD" {
+        if let Some(p) = dia_usd {
+            prices.push(p);
+        }
+    } else if let Some(dia) = dia_usd {
+        let fx_urls = [
+            "https://api.kraken.com/0/public/Ticker?pair=ZEURZUSD",
+            "https://api.coinbase.com/v2/prices/EUR-USD/spot",
+            "https://www.bitstamp.net/api/v2/ticker/eurusd/",
+        ];
+        let mut rates: Vec<f64> = Vec::new();
+        for url in fx_urls {
+            let Ok(resp) = http.get(url).timeout(Duration::from_secs(5)).send().await else {
+                continue;
+            };
+            let Ok(val) = resp.json::<serde_json::Value>().await else { continue };
+            let p = if url.contains("kraken") {
+                val.pointer("/result").and_then(|r| r.as_object()).and_then(|o| o.values().next()).and_then(|t| t.pointer("/c/0")).and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok())
+            } else if url.contains("coinbase") {
+                val.pointer("/data/amount").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok())
+            } else {
+                val.pointer("/last").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok())
+            };
+            if let Some(p) = p {
+                if p.is_finite() && p > 0.5 && p < 5.0 {
+                    rates.push(p);
+                }
+            }
+        }
+        if rates.len() >= 3 {
+            rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let m = rates[rates.len() / 2];
+            let kept: Vec<f64> = rates.iter().copied().filter(|r| ((r - m) / m).abs() <= 0.01).collect();
+            if kept.len() >= 3 {
+                let mut kept = kept;
+                kept.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                prices.push(dia * kept[kept.len() / 2]);
             }
         }
     }
