@@ -75,6 +75,7 @@ import {
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
+import { marginSats } from "./settle-check.js";
 import { pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
 import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
@@ -971,7 +972,7 @@ function tickInterest() {
 
     if (p.side === "long") {
       const valFiat = pSpot > 0 ? (estSats / 1e8) * pSpot : pNotional;
-      const initSats = Number(p.userCollateralSats || 0);
+      const initSats = Number(marginSats(p) || 0);
       const entryP = Number(p.openSpotPrice ?? p.openSpotUsd ?? pSpot) * fx;
       const liqP = Number(p.liquidationPrice || Math.round((p.openSpotPrice ?? p.openSpotUsd ?? pSpot) * 0.5)) * fx;
       longCount++;
@@ -1296,7 +1297,7 @@ function renderPositions() {
           </div>
           <div class="pos-meta">
             ID: <code>${p.positionId}</code>${p.rollCount ? ` · <span class="accent-green">Rolled ${p.rollCount}×</span>` : ""} · ${isLong ? "Funding" : "Yield"}: <span class="${yieldBps >= 0 ? "accent-green" : "accent-red"}">${fmtYield(yieldBps)}</span><br/>
-            Entry: ${pSym}${Number(p.openSpotPrice ?? p.openSpotUsd).toLocaleString()}${isLong ? ` · Liq: <strong>${pSym}${liqPrice.toLocaleString()}</strong>` : ""} · Your sats: ${Number(p.userCollateralSats || 0).toLocaleString()} sats<br/>
+            Entry: ${pSym}${Number(p.openSpotPrice ?? p.openSpotUsd).toLocaleString()}${isLong ? ` · Liq: <strong>${pSym}${liqPrice.toLocaleString()}</strong>` : ""}${marginSats(p) ? ` · Your margin: ${marginSats(p).toLocaleString()} sats` : ""}<br/>
             ${
               isOpen
                 ? (isLong
