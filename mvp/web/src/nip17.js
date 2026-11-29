@@ -284,6 +284,14 @@ export function unwrapGift(recipientKey, wrapEvent) {
   return { senderPubkey: seal.pubkey, rumor, content: rumor.content, wrapId: wrapEvent.id };
 }
 
+/** Stored gift wraps to ask of each relay on connect. */
+export const STORED_WRAPS_LIMIT = 50;
+/**
+ * A request older than this is not answered: its sender stopped waiting long ago (they wait at
+ * most a minute or so). The time inside the wrap is the real one; the wrap's own is randomized.
+ */
+export const MAX_REQUEST_AGE_SECS = 300;
+
 export class Nip17Peer {
   constructor(myKey, relays = DEFAULT_RELAYS, { onRequest } = {}) {
     this.myKey = myKey;
@@ -351,7 +359,9 @@ export class Nip17Peer {
     }
     // NIP-59 randomizes outer kind:1059 `created_at` up to 48 hours in the past (used by nostr-sdk).
     const since = Math.floor(Date.now() / 1000) - 172_800 - 600;
-    const filter = { kinds: [KIND_GIFT_WRAP], "#p": [this.myKey.pubHex], since };
+    // `limit` bounds only what is stored: relays kept thousands of old requests for a busy LP and
+    // replayed them all at every (re)connect. Live messages are not limited.
+    const filter = { kinds: [KIND_GIFT_WRAP], "#p": [this.myKey.pubHex], since, limit: STORED_WRAPS_LIMIT };
 
     return new Promise((resolve) => {
       let settled = false;
@@ -469,6 +479,8 @@ export class Nip17Peer {
     }
 
     if (msg?.type === "p2pfiat-rpc-req" && msg.reqId && msg.method && this.onRequest) {
+      const age = Date.now() / 1000 - Number(unwrapped.rumor?.created_at || 0);
+      if (!(age <= MAX_REQUEST_AGE_SECS)) return;
       let reply;
       try {
         const result = await this.onRequest(msg.method, msg.params || {}, unwrapped.senderPubkey);
