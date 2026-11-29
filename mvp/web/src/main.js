@@ -76,6 +76,7 @@ import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
 import { marginSats } from "./settle-check.js";
+import { positionsNeedingAttention, showToFiat, simpleViewHint } from "./simple-view.js";
 import { pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
 import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
@@ -339,6 +340,7 @@ function renderLongPriceLabels(defs) {
   }
   // the drawing keeps its proportions, so it may be narrower than its box
   const r = svg.getBoundingClientRect();
+  if (!(r.width > 0)) return; // folded: placed when it opens
   const unit = Math.min(r.width / 340, r.height / 88);
   const x0 = r.left - box.getBoundingClientRect().left + (r.width - 340 * unit) / 2;
   const { items, rows } = layoutLabels(
@@ -1217,6 +1219,7 @@ function tickInterest() {
     peggedActive + totalInterestActive + longEquityActive + spendingFiat + vaultFiat,
     activeCurrency
   );
+  updateWalletView();
 }
 
 function fmtTimeLeft(secs) {
@@ -1241,10 +1244,58 @@ let closedPositionsOpen = false; // renderPositions rewrites the list, so keep t
 let fiatPegsOpen = true;
 let longPositionsOpen = true;
 
+// Simple view: only the fiat balance and "To BTC / Sats". The choice lasts for this visit.
+const SS_ADVANCED = "p2pfiat_advanced";
+let advancedOpen = sessionStorage.getItem(SS_ADVANCED) === "1";
+
+function setAdvanced(open) {
+  advancedOpen = open;
+  sessionStorage.setItem(SS_ADVANCED, open ? "1" : "0");
+  document.querySelectorAll(".adv").forEach((el) => el.classList.toggle("hidden", !open));
+  const t = $("advanced-toggle");
+  t.classList.toggle("open", open);
+  t.setAttribute("aria-expanded", String(open));
+  updateWalletView();
+}
+
+/** Make `el` visible wherever it is: open Advanced and the folded parts around it. */
+function reveal(el) {
+  if (!el) return;
+  if (!advancedOpen && el.closest(".adv")) setAdvanced(true);
+  for (let d = el.closest("details"); d; d = d.parentElement?.closest("details")) d.open = true;
+}
+
+function updateWalletView() {
+  const positions = loadPositions();
+  const longs = Object.values(positions).filter((p) => p.status === "open" && p.side === "long").length;
+  $("btn-to-fiat").classList.toggle(
+    "hidden",
+    !showToFiat({ advanced: advancedOpen, spendingSats: lastAvailSats, vaultSats: lastVaultSats })
+  );
+  $("sum-spending").textContent = `${lastAvailSats.toLocaleString()} sats`;
+  $("sum-vault").textContent = `${lastVaultSats.toLocaleString()} sats`;
+  $("sum-long").textContent = longs > 0 ? `${longs} open` : "";
+  const hint = simpleViewHint({
+    spendingSats: lastAvailSats,
+    vaultSats: lastVaultSats,
+    longs,
+    attention: positionsNeedingAttention(positions, {
+      nowSecs: Math.floor(Date.now() / 1000),
+      blockedIds: [...autoRollStatus].filter(([, st]) => st.state === "blocked").map(([id]) => id),
+      stuckTxs: stuckTxs.filter((t) => !t.positionId).length,
+    }),
+    p2pOrder: !$("my-p2p-order-banner").classList.contains("hidden"),
+  });
+  const el = $("simple-hint");
+  el.classList.toggle("hidden", advancedOpen || !hint);
+  el.classList.toggle("warn", Boolean(hint?.warn));
+  el.textContent = hint?.text || "";
+}
+
 /** Open a group in the positions card and scroll to it (to the card when there is none). */
 function showPositionGroup(id) {
   const g = $(id);
-  if (g) g.open = true;
+  reveal(g || $("positions-card"));
   (g || $("positions-card"))?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
@@ -1772,9 +1823,10 @@ function updateSendUi() {
         $("btn-vault-down")?.click();
       } else if (act === "open-positions") {
         $("send-panel").classList.add("hidden");
-        const body = $("positions-body");
-        if (body?.classList.contains("hidden")) $("btn-to-sats")?.click();
-        else $("positions-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        if ($("positions-body")?.classList.contains("hidden")) {
+          document.querySelector('[data-collapse="positions-body"]')?.click();
+        }
+        showPositionGroup("pos-group-fiat");
       }
     };
   });
@@ -2532,6 +2584,7 @@ async function boot() {
     const slot = $(isVault ? "vault-drawer-slot" : isStable ? "stable-drawer-slot" : "spending-drawer-slot");
     if (slot) slot.appendChild(panel);
     panel.classList.remove("hidden");
+    reveal(panel);
     renderReceiveQr();
     // Boltz Lightning VHTLC is only shown on Bitcoin mainnet (handled above)
   }
@@ -2590,8 +2643,32 @@ async function boot() {
     }
   };
   $("btn-to-sats").onclick = () => {
-    if (toggleSection("positions-body")) showPositionGroup("pos-group-fiat");
+    const hasPegs = Object.values(loadPositions()).some((p) => p.status !== "closed" && p.side !== "long");
+    if (!advancedOpen) {
+      setAdvanced(true);
+      document.querySelectorAll("details.adv-tier").forEach((d) => (d.open = true));
+      if (hasPegs) setSectionOpen("positions-body", true); // where fiat is turned back into sats
+      return;
+    }
+    setSectionOpen("positions-body", true);
+    showPositionGroup("pos-group-fiat");
   };
+  $("advanced-toggle").onclick = () => setAdvanced(!advancedOpen);
+  $("simple-hint").onclick = () => {
+    const warn = $("simple-hint").classList.contains("warn");
+    setAdvanced(true);
+    if (warn) {
+      setSectionOpen("positions-body", true);
+      $("positions-card").scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+    if (lastAvailSats > 0) $("adv-spending").open = true;
+    if (lastVaultSats > 0) $("adv-vault").open = true;
+    if ($("sum-long").textContent) $("adv-long").open = true;
+  };
+  // the chart labels can only be measured when the chart is visible
+  $("adv-long").addEventListener("toggle", () => tickInterest());
+  setAdvanced(advancedOpen);
   if ($("long-manage-btn")) {
     $("long-manage-btn").onclick = () => {
       if ($("long-manage-btn").dataset.mode === "open-long") {
@@ -2624,6 +2701,7 @@ async function boot() {
     const bridgeSlot = $("bridge-drawer-slot");
     if (bridgeSlot) bridgeSlot.appendChild(panel);
     panel.classList.remove("hidden");
+    reveal(panel);
     updateVaultPanelUi();
   }
 
@@ -2810,6 +2888,7 @@ async function boot() {
     const slot = $(isVault ? "vault-drawer-slot" : isStable ? "stable-drawer-slot" : "spending-drawer-slot");
     if (slot) slot.appendChild(panel);
     panel.classList.remove("hidden");
+    reveal(panel);
     updateSendUi();
   }
 
@@ -3578,7 +3657,7 @@ async function boot() {
     } catch (lockErr) {
       banner?.classList.add("hidden");
       showToast(
-        `🎁 Received ${Number(res.amountSats).toLocaleString()} test sats! Auto-lock skipped (${lockErr?.message || "retry"}) — click ↑ To USD to lock $${targetUsd}.`,
+        `🎁 Received ${Number(res.amountSats).toLocaleString()} test sats! Auto-lock skipped (${lockErr?.message || "retry"}) — use ↓ To BTC / Sats, then ↑ To USD to lock $${targetUsd}.`,
         6500
       );
       await refresh();

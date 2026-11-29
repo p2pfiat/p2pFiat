@@ -279,6 +279,55 @@ body {
   gap: 8px;
   margin: 8px 0;
 }
+.arrow-pill.orange { background: var(--accent); border-color: var(--accent); color: #0b0f17; }
+.arrow-pill.orange:hover { color: #0b0f17; opacity: 0.9; }
+.simple-hint {
+  display: block;
+  width: 100%;
+  margin: 6px 0 0;
+  padding: 4px;
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-size: 0.76rem;
+  text-align: center;
+  cursor: pointer;
+}
+.simple-hint.warn { color: var(--accent); }
+.advanced-toggle {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 6px 2px;
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.advanced-toggle:hover { color: var(--accent); }
+.advanced-toggle .caret { display: inline-block; width: 14px; transition: transform 0.15s ease; }
+.advanced-toggle.open .caret { transform: rotate(90deg); }
+.adv-tier { margin-top: 6px; }
+.adv-tier > summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+.adv-tier > summary::-webkit-details-marker { display: none; }
+.adv-tier > summary > span:first-child::before { content: "▸ "; color: var(--muted); }
+.adv-tier[open] > summary > span:first-child::before { content: "▾ "; }
+.adv-tier[open] > summary { margin-bottom: 6px; }
+.adv-tier[open] > summary > .muted { display: none; } /* the part itself shows it */
 .drawer-slot > .card {
   margin-top: 10px;
   background: #0b1019;
@@ -779,7 +828,7 @@ details.pos-closed .pos-item { margin-top: 10px; opacity: 0.85; }
   .vault-bridge {
     gap: 8px;
   }
-  .vault-bridge .arrow-pill {
+  .vault-bridge .arrow-pill:not(.orange) {
     flex: 1;
     text-align: center;
   }
