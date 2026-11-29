@@ -1184,7 +1184,9 @@ function getRollReason(pos, nowSecs) {
   return formatRollReason(pos, liveOffers, nowSecs);
 }
 
-let closedPositionsOpen = false; // renderPositions rewrites the list, so keep this outside it
+let closedPositionsOpen = false; // renderPositions rewrites the list, so keep these outside it
+let fiatPegsOpen = false;
+let longPositionsOpen = false;
 
 function renderPositions() {
   const list = Object.values(loadPositions()).sort((a, b) => (b.openedAt || 0) - (a.openedAt || 0));
@@ -1291,12 +1293,25 @@ function renderPositions() {
           }
         </div>`;
   };
-  // Active positions on top; closed ones grouped in a collapsed section at the bottom.
+  // Active positions grouped into Fiat Pegs and 2x Long BTC (collapsible); closed at the bottom.
+  const fiatPegs = active.filter((p) => p.side !== "long");
+  const longs = active.filter((p) => p.side === "long");
+  const group = (id, title, items, open) =>
+    `<details class="pos-group" id="${id}"${open ? " open" : ""}><summary>${title} (${items.length})</summary>${
+      items.length ? items.map(card).join("") : `<div class="empty">None</div>`
+    }</details>`;
   container.innerHTML =
-    active.map(card).join("") +
+    group("pos-group-fiat", "🛡 Fiat Pegs", fiatPegs, fiatPegsOpen) +
+    group("pos-group-long", "🚀 2× Long BTC", longs, longPositionsOpen) +
     (closed.length
       ? `<details class="pos-closed"${closedPositionsOpen ? " open" : ""}><summary>Closed (${closed.length})</summary>${closed.map(card).join("")}</details>`
       : "");
+  container.querySelectorAll("details.pos-group").forEach((d) => {
+    d.addEventListener("toggle", () => {
+      if (d.id === "pos-group-fiat") fiatPegsOpen = d.open;
+      if (d.id === "pos-group-long") longPositionsOpen = d.open;
+    });
+  });
   container.querySelector("details.pos-closed")?.addEventListener("toggle", (e) => {
     closedPositionsOpen = e.target.open;
   });
@@ -2515,8 +2530,13 @@ async function boot() {
     }
   };
   $("btn-to-sats").onclick = () => {
-    const opened = toggleSection("positions-body");
-    if (opened) {
+    // "↓ To Sats": open the positions card and scroll to the Fiat Pegs group, opened.
+    setSectionOpen("positions-body", true);
+    const g = $("pos-group-fiat");
+    if (g) {
+      g.open = true;
+      g.scrollIntoView({ behavior: "smooth", block: "start" });
+    } else {
       $("positions-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   };
@@ -2533,8 +2553,15 @@ async function boot() {
         $("usd-input")?.focus();
         return;
       }
+      // Manage: open the positions card and scroll to the 2x Long BTC group, opened.
       setSectionOpen("positions-body", true);
-      $("positions-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      const g = $("pos-group-long");
+      if (g) {
+        g.open = true;
+        g.scrollIntoView({ behavior: "smooth", block: "start" });
+      } else {
+        $("positions-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
     };
   }
 
