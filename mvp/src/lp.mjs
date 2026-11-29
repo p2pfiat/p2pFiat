@@ -66,6 +66,7 @@ import {
   publishOfferToRelays,
 } from "./offerbook.mjs";
 import { Nip17Peer } from "./nip17.mjs";
+import { parsePendingTx, ownCheckpointIndex, signCheckpoint } from "../web/src/pending-recovery.js";
 import { fetchLatestNostracleAnnouncement } from "./nostracle-client.mjs";
 
 const ARK_URL = process.env.ARK_URL || "https://mutinynet.arkade.sh";
@@ -1204,6 +1205,41 @@ export async function createLpServer({
           userPayoutSats: pend.userPayoutSats,
           lpPayoutSats: pend.lpPayoutSats,
         },
+      });
+    }
+
+    if (method === "finalize/recover") {
+      // A user's lock with this LP was submitted but never finalized, and the signed
+      // checkpoints were lost. The user fetched the pending tx from Arkade and signed their
+      // checkpoint; the LP signs its own and finalizes. Only for a tx the LP already agreed to:
+      // one of its positions (or pending finalizes) must reference this ark txid.
+      const arkTxid = String(body.arkTxid || "").toLowerCase();
+      const data = store.read();
+      const pos = data.positions?.[body.positionId];
+      const known =
+        (pos && String(pos.vtxoTxid || "").toLowerCase() === arkTxid) ||
+        data.pendingFinalizes?.[arkTxid]?.positionId === body.positionId;
+      if (!known) throw new RpcError(404, "no LP position for this transaction");
+
+      const { checkpoints } = parsePendingTx({
+        arkTxid,
+        finalArkTxB64: body.finalArkTxB64,
+        checkpointsB64: body.checkpointsB64,
+      });
+      const mine = ownCheckpointIndex(checkpoints, hex.encode(lpArkScript.pkScript));
+      if (mine < 0) throw new RpcError(400, "the pending transaction has no LP checkpoint");
+      const signed = [...body.checkpointsB64];
+      signed[mine] = signCheckpoint(checkpoints[mine], {
+        privHex: lpKey.privHex,
+        leafScript: lpDefaultLeafScript,
+      });
+      await arkProvider.finalizeTx(arkTxid, signed);
+      console.log(`  LP recover     : finalized stuck tx ${arkTxid.slice(0, 14)}... for ${body.positionId}`);
+      return store.update((d) => {
+        if (d.pendingFinalizes?.[arkTxid]) return applyPendingFinalize(d, arkTxid);
+        const p = d.positions[body.positionId];
+        if (p && p.status === "submitted") p.status = "open";
+        return p;
       });
     }
 

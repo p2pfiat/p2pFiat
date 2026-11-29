@@ -59,6 +59,7 @@ import {
   LEGACY_POSITION_TEXT,
   parseDisputeLeaf,
 } from "./dispute-witness.js";
+import { parsePendingTx, ownCheckpointIndex, signCheckpoint } from "./pending-recovery.js";
 import {
   computeDisputeManifestHash,
   disputeLeafHashesHex,
@@ -1560,6 +1561,122 @@ export class BrowserP2pFiatWallet {
    * Arkade indexer (100% LP-independent). Promotes confirmed VTXOs to `"open"` and drops
    * unconfirmed pending entries older than 10 minutes.
    */
+  /**
+   * The wallet's coin locked by `arkTxid` (spent by a submitted tx), from the pending record or
+   * by scanning this wallet's spent coins. Returns the indexer coin or null.
+   */
+  async _findLockedCoin(pos) {
+    const arkTxid = String(pos?.vtxoTxid || "").toLowerCase();
+    if (pos?.inputOutpoint?.txid) {
+      const r = await this.indexerProvider.getVtxos({ outpoints: [pos.inputOutpoint] });
+      const v = (r?.vtxos || [])[0];
+      if (v?.isSpent) return v;
+    }
+    const r = await this.indexerProvider.getVtxos({
+      scripts: [hex.encode(this.userArkScript.pkScript)],
+      spentOnly: true,
+    });
+    return (r?.vtxos || []).find((v) => String(v.arkTxId || "").toLowerCase() === arkTxid) || null;
+  }
+
+  /**
+   * Once per session: positions shown as open whose contract coin does not exist on Arkade were
+   * never finalized (e.g. stored as open right after submitTx). Turn them back into pending
+   * locks, so they leave the balances and can be recovered.
+   */
+  async verifyOpenPositionsOnArkade() {
+    const map = loadPositions();
+    const open = Object.values(map).filter((p) => p?.status === "open" && p?.vtxoTxid);
+    let reverted = 0;
+    for (const p of open) {
+      try {
+        if (await this._outpointExists(p.vtxoTxid, Number(p.vtxoVout || 0))) continue;
+        const coin = await this._findLockedCoin(p);
+        if (!coin) continue; // not ours to judge (e.g. indexer lag): leave it
+        map[p.positionId] = {
+          ...p,
+          status: "pending",
+          awaitingFinalize: true,
+          inputOutpoint: { txid: coin.txid, vout: Number(coin.vout) },
+          pendingSince: p.pendingSince || Math.floor(Date.now() / 1000),
+        };
+        reverted++;
+      } catch {}
+    }
+    if (reverted > 0) savePositions(map);
+    return { reverted };
+  }
+
+  /**
+   * Finish a lock that Arkade has as submitted but never finalized: fetch the pending tx with a
+   * proof over our locked coin, sign our own checkpoint, and ask the LP to sign its checkpoint
+   * and finalize. Both parties already signed the ark tx itself when the lock was made.
+   */
+  async recoverStuckLock(positionId) {
+    const map = loadPositions();
+    const pos = map[positionId];
+    if (!pos?.vtxoTxid) throw new Error("Unknown position");
+    const arkTxid = String(pos.vtxoTxid).toLowerCase();
+    const markOpen = () => {
+      const m = loadPositions();
+      if (m[positionId]) {
+        m[positionId] = { ...m[positionId], status: "open" };
+        delete m[positionId].awaitingFinalize;
+        delete m[positionId].pendingSince;
+        savePositions(m);
+      }
+    };
+    if (await this._outpointExists(arkTxid, Number(pos.vtxoVout || 0))) {
+      markOpen();
+      return { status: "already-final" };
+    }
+    const coin = await this._findLockedCoin(pos);
+    if (!coin) throw new Error("No coin of this wallet is locked by this transaction; nothing to recover");
+
+    const forfeit = this.userArkScript.forfeit();
+    const ext = {
+      ...coin,
+      forfeitTapLeafScript: forfeit,
+      proofTapLeafScript: forfeit,
+      tapTree: this.userArkScript.encode(),
+    };
+    const intent = await this.wallet.makeGetPendingTxIntentSignature([ext]);
+    const pendings = await this.arkProvider.getPendingTxs(intent);
+    const pend = (pendings || []).find((p) => String(p.arkTxid).toLowerCase() === arkTxid);
+    if (!pend) {
+      throw new Error(`Arkade has no pending transaction ${arkTxid.slice(0, 12)}… for this coin (it may have expired)`);
+    }
+    const { checkpoints } = parsePendingTx({
+      arkTxid,
+      finalArkTxB64: pend.finalArkTx,
+      checkpointsB64: pend.signedCheckpointTxs,
+    });
+    const mine = ownCheckpointIndex(checkpoints, hex.encode(this.userArkScript.pkScript));
+    if (mine < 0) throw new Error("The pending transaction has no checkpoint for this wallet's coin");
+    const signed = [...pend.signedCheckpointTxs];
+    signed[mine] = signCheckpoint(checkpoints[mine], {
+      privHex: this.userKey.privHex,
+      leafScript: forfeit[1].slice(0, -1),
+    });
+
+    const target = {
+      url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
+      pubkey: pos.lpPubkey || pos.lpPubHex || null,
+      preferNip17: pos.lpTransport === "nostr-nip17",
+    };
+    await this.callLp(target, "finalize/recover", {
+      positionId,
+      arkTxid,
+      finalArkTxB64: pend.finalArkTx,
+      checkpointsB64: signed,
+    });
+    if (!(await this._outpointExists(arkTxid, Number(pos.vtxoVout || 0)))) {
+      throw new Error("The LP finalized, but the contract coin is not visible on Arkade yet; try again in a minute");
+    }
+    markOpen();
+    return { status: "recovered" };
+  }
+
   /** True when `txid:vout` exists as a coin on Arkade (finalized), spent or not. */
   async _outpointExists(txid, vout = 0) {
     if (!txid) return false;
