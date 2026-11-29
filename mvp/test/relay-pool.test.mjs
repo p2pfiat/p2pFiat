@@ -2,7 +2,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BACKUP_RELAYS, MIN_WORKING_RELAYS, createRelayPool } from "../web/src/relay-pool.js";
-import { DEFAULT_RELAYS, LocalOrderBook } from "../web/src/offerbook.js";
+import {
+  DEFAULT_RELAYS,
+  DROPPED_RELAYS,
+  LEGACY_RELAYS,
+  LocalOrderBook,
+  savedRelayList,
+} from "../web/src/offerbook.js";
+import { DEFAULT_RELAYS as LP_DEFAULT_RELAYS } from "../src/offerbook.mjs";
 import { Nip17Peer } from "../src/nip17.mjs";
 
 const conf = ["wss://a", "wss://b", "wss://c", "wss://d", "wss://e"];
@@ -59,13 +66,41 @@ test("a short own list is filled up, without duplicates", () => {
   assert.deepEqual(p.urls(), ["wss://x", "wss://a", "wss://y", "wss://z"]);
 });
 
-test("the shipped backups are distinct secure relays outside the defaults", () => {
+test("the shipped backups are distinct secure relays, enough of them beyond the defaults", () => {
   assert.equal(MIN_WORKING_RELAYS, 5);
   assert.equal(new Set(BACKUP_RELAYS).size, BACKUP_RELAYS.length);
   for (const u of BACKUP_RELAYS) {
     assert.match(u, /^wss:\/\/[a-z0-9.-]+$/);
-    assert.ok(!DEFAULT_RELAYS.includes(u), u);
   }
+  // A backup may also be a default (for people with their own list), but is never added twice.
+  const p = createRelayPool({ configured: DEFAULT_RELAYS });
+  for (const u of DEFAULT_RELAYS) p.report(u, false);
+  const { added } = p.topUp(0);
+  assert.equal(added.length, MIN_WORKING_RELAYS);
+  for (const u of added) assert.ok(!DEFAULT_RELAYS.includes(u), u);
+});
+
+test("the wallet and the LP have the same default relays, without dropped ones", () => {
+  assert.deepEqual(DEFAULT_RELAYS, LP_DEFAULT_RELAYS);
+  assert.equal(new Set(DEFAULT_RELAYS).size, 5);
+  for (const u of [...DROPPED_RELAYS, ...LEGACY_RELAYS]) assert.ok(!DEFAULT_RELAYS.includes(u), u);
+});
+
+test("a saved list with a dropped or retired relay is upgraded, keeping the user's own", () => {
+  assert.deepEqual(savedRelayList(null), DEFAULT_RELAYS);
+  assert.deepEqual(savedRelayList("not a url"), DEFAULT_RELAYS);
+  const oldDefaults =
+    "wss://relay.primal.net,wss://relay.snort.social,wss://relay.noswhere.com,wss://relay.satlantis.io,wss://relay.nostr.net";
+  assert.deepEqual(savedRelayList(oldDefaults), DEFAULT_RELAYS);
+  assert.deepEqual(savedRelayList("wss://relay.noswhere.com, wss://mine.example"), [
+    ...DEFAULT_RELAYS,
+    "wss://mine.example",
+  ]);
+  assert.deepEqual(savedRelayList("wss://nos.lol"), DEFAULT_RELAYS);
+  assert.deepEqual(savedRelayList("wss://mine.example,ws://localhost:7777"), [
+    "wss://mine.example",
+    "ws://localhost:7777",
+  ], "an own list is left alone");
 });
 
 // A stand-in for WebSocket: opens and answers EOSE, or fails, by URL.

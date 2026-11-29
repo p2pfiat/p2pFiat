@@ -31,8 +31,7 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
 
 import {
-  DEFAULT_RELAYS,
-  LEGACY_RELAYS,
+  savedRelayList,
   withLegacyReadRelays,
   computeEventId,
   buildQuorumForPreset,
@@ -389,20 +388,7 @@ export function setRelayTopUpEnabled(on) {
 }
 
 export function getSavedNostrRelays() {
-  const raw = localStorage.getItem(LS_RELAYS);
-  if (!raw) return [...DEFAULT_RELAYS];
-  const parsed = raw
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s.startsWith("wss://") || s.startsWith("ws://"));
-  if (parsed.length === 0) return [...DEFAULT_RELAYS];
-  // Auto-upgrade any saved list containing retired legacy relays (damus/nos.lol/oxtr/bitcoiner.social)
-  // to the verified DEFAULT_RELAYS while preserving any custom user-added relays.
-  const legacySet = new Set(LEGACY_RELAYS);
-  if (parsed.some((r) => legacySet.has(r))) {
-    return [...new Set([...DEFAULT_RELAYS, ...parsed.filter((r) => !legacySet.has(r))])];
-  }
-  return parsed;
+  return savedRelayList(localStorage.getItem(LS_RELAYS));
 }
 
 export function setNostrRelays(relaysOrStr) {
