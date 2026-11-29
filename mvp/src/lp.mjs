@@ -186,6 +186,30 @@ export function filterPositionsQuery(positions, query = {}) {
   return list;
 }
 
+// NIP-44 encrypts at most 65,535 bytes per layer. A NIP-17 reply is encrypted twice (the rumor
+// inside a seal inside the gift wrap); the inner layer grows by about a third through base64 and
+// JSON escaping. A 48 KB result already overflows the outer layer, so pages stay at ~30 KB.
+export const POSITIONS_PAGE_MAX_BYTES = 30_000;
+
+/**
+ * One page of `list` starting at `offset`, as many positions as fit in `maxBytes` of JSON
+ * (always at least one). Returns { positions, total, nextOffset } with nextOffset null at the end.
+ */
+export function pagePositions(list, { offset = 0, maxBytes = POSITIONS_PAGE_MAX_BYTES } = {}) {
+  const all = Array.isArray(list) ? list : [];
+  const start = Math.max(0, Math.floor(Number(offset) || 0));
+  const positions = [];
+  let bytes = 2;
+  let i = start;
+  for (; i < all.length; i++) {
+    const size = JSON.stringify(all[i]).length + 1;
+    if (positions.length > 0 && bytes + size > maxBytes) break;
+    positions.push(all[i]);
+    bytes += size;
+  }
+  return { positions, total: all.length, nextOffset: i < all.length ? i : null };
+}
+
 export async function createLpServer({
   port = 3456,
   enableHttp = true,
@@ -270,11 +294,27 @@ export async function createLpServer({
   let latestOfferEvents = {};
   let actualPort = enableHttp ? port : 0;
 
+  // A slow or failing Arkade/Esplora call must not stop the offers: publish with the last
+  // known balance and say so, instead of silently publishing nothing.
+  let lastKnownBal = null;
+  async function balanceForOffer() {
+    try {
+      lastKnownBal = await wallet.getBalance();
+      return lastKnownBal;
+    } catch (err) {
+      if (lastKnownBal) {
+        console.warn(`[LP offers] balance unavailable (${err?.message || err}); using last known balance`);
+        return lastKnownBal;
+      }
+      throw new Error(`balance unavailable: ${err?.message || err}`);
+    }
+  }
+
   async function buildAndPublishOffer() {
     const [spotUsd, spotEur, bal] = await Promise.all([
       fetchBtcSpot("USD"),
       fetchBtcSpot("EUR"),
-      wallet.getBalance(),
+      balanceForOffer(),
     ]);
     const spotsByCur = { USD: spotUsd.price, EUR: spotEur.price };
     const endpointUrl = enableHttp ? publicUrl || `http://127.0.0.1:${actualPort}` : "";
@@ -425,7 +465,13 @@ export async function createLpServer({
     }
 
     if (method === "positions") {
-      return { positions: filterPositionsQuery(Object.values(store.read().positions), body) };
+      // Over NIP-17 anyone can ask, so only one user's positions are returned. The local HTTP
+      // endpoint (127.0.0.1, the operator) may still list everything.
+      if (senderPubkey && !String(body?.userPubHex || "").trim()) {
+        throw new RpcError(400, "positions over NIP-17 requires userPubHex");
+      }
+      const list = filterPositionsQuery(Object.values(store.read().positions), body);
+      return pagePositions(list, { offset: body?.offset });
     }
 
     if (method === "quote") {
@@ -1100,8 +1146,21 @@ export async function createLpServer({
       error: err?.message || String(err),
       relayResult: { okRelays: [], failedRelays: [] },
     }));
+    let lastPublishError = initialPublish?.error || null;
     publishTimer = setInterval(() => {
-      buildAndPublishOffer().catch(() => {});
+      buildAndPublishOffer()
+        .then((r) => {
+          if (lastPublishError) {
+            console.log(`[LP offers] publishing again (${r?.events?.length || 0} offer(s) to ${r?.relayResult?.okRelays?.length || 0} relays)`);
+            lastPublishError = null;
+          }
+        })
+        .catch((err) => {
+          const msg = err?.message || String(err);
+          // log each new error once, not every 45 s
+          if (msg !== lastPublishError) console.warn(`[LP offers] publish failed: ${msg}`);
+          lastPublishError = msg;
+        });
     }, publishIntervalMs);
     publishTimer.unref?.();
   }
@@ -1262,6 +1321,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
     const ok = lp.initialPublish?.relayResult?.okRelays || [];
     const evCount = lp.initialPublish?.events?.length || 0;
     console.log(`  Nostr offers   : published ${evCount} offer(s) to ${ok.length}/${relays.length} relays (${ok.join(", ") || "none"})`);
+    if (lp.initialPublish?.error) {
+      console.log(`  Offer error    : ${lp.initialPublish.error} (retrying in the background)`);
+    }
     console.log(`  NIP-17 P2P RPC : listening on ${lp.nip17Connected}/${relays.length} relays`);
   }
 }

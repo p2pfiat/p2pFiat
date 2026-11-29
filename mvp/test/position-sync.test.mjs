@@ -4,7 +4,9 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { filterPositionsQuery } from "../src/lp.mjs";
+import { filterPositionsQuery, pagePositions, POSITIONS_PAGE_MAX_BYTES } from "../src/lp.mjs";
+import { wrapGift } from "../src/nip17.mjs";
+import { randomEvenKey } from "../src/crypto.mjs";
 import {
   mergeRecoveredLpPositions,
   buildPendingPosition,
@@ -170,4 +172,49 @@ test("buildPendingPosition & reconcilePendingPosition promote confirmed Arkade V
   const dropped = reconcilePendingPosition(pending, { vtxoExistsOnArkade: false, nowSecs: now + 601 });
   assert.equal(dropped.action, "drop");
   assert.equal(dropped.position, null);
+});
+
+test("positions replies are paged so each page fits one NIP-17 message", () => {
+  // 19 open positions of ~5 KB each (taptree, manifest, scripts): ~98 KB in one reply, which
+  // NIP-44 (max 65,535 bytes) cannot encrypt.
+  const big = Array.from({ length: 19 }, (_, i) => ({
+    positionId: `pos-big-${i}`,
+    userPubHex: USER_A,
+    status: "open",
+    openedAt: 1_800_000_000 + i,
+    contractTapTreeHex: "ab".repeat(2_400),
+    disputeManifest: { dispute_leaf_hashes_hex: Array.from({ length: 10 }, () => "cd".repeat(32)) },
+  }));
+  const lp = randomEvenKey();
+  const user = randomEvenKey();
+  assert.throws(
+    () => wrapGift(lp, user.pubHex, JSON.stringify({ ok: true, result: { positions: big } })),
+    /invalid plaintext length/,
+    "the unpaged reply is too large for NIP-44"
+  );
+
+  const list = filterPositionsQuery(big, { userPubHex: USER_A, status: "open" });
+  const seen = [];
+  let offset = 0;
+  for (let n = 0; n < 50; n++) {
+    const page = pagePositions(list, { offset });
+    assert.ok(JSON.stringify(page.positions).length <= POSITIONS_PAGE_MAX_BYTES);
+    assert.equal(page.total, 19);
+    // each page, wrapped as a real NIP-17 reply, can be encrypted
+    wrapGift(lp, user.pubHex, JSON.stringify({ type: "p2pfiat-rpc-res", reqId: "r", ok: true, result: page }));
+    seen.push(...page.positions.map((p) => p.positionId));
+    if (page.nextOffset === null) break;
+    assert.ok(page.nextOffset > offset);
+    offset = page.nextOffset;
+  }
+  assert.deepEqual(seen, list.map((p) => p.positionId), "all pages together return every position once");
+  assert.ok(seen.length === 19);
+
+  // a single position larger than a page is still returned (alone), never an endless loop
+  const huge = [{ positionId: "huge", blob: "x".repeat(POSITIONS_PAGE_MAX_BYTES + 10) }, { positionId: "next" }];
+  const p1 = pagePositions(huge, { offset: 0 });
+  assert.deepEqual(p1.positions.map((p) => p.positionId), ["huge"]);
+  assert.equal(p1.nextOffset, 1);
+  assert.deepEqual(pagePositions(huge, { offset: 1 }), { positions: [{ positionId: "next" }], total: 2, nextOffset: null });
+  assert.deepEqual(pagePositions([], {}), { positions: [], total: 0, nextOffset: null });
 });
