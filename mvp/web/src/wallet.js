@@ -68,6 +68,7 @@ import {
   contributionOf,
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
+import { LS_ACTIVITY, loadActivity, recordPositions, saveActivity } from "./activity.js";
 import { bountyForCollateral, positionBountySats, watchtowerCanProtect, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   computeDisputeManifestHash,
@@ -497,6 +498,9 @@ export function loadPositions() {
 
 export function savePositions(map, { skipNostrBackup = false } = {}) {
   localStorage.setItem(LS_POSITIONS, JSON.stringify(map));
+  // a roll overwrites the previous transaction and price in the position, so log them now
+  const activity = loadActivity();
+  if (recordPositions(activity, map)) saveActivity(activity);
   if (!skipNostrBackup) {
     if (_posBackupTimer) clearTimeout(_posBackupTimer);
     _posBackupTimer = setTimeout(() => {
@@ -656,6 +660,7 @@ export function importPrivKeyHex(privHex) {
 export async function restoreFromBackupKey(nsecOrHex) {
   logoutNip07Extension();
   localStorage.removeItem(LS_POSITIONS);
+  localStorage.removeItem(LS_ACTIVITY);
   const nostrAccount = importNostrAccount(nsecOrHex);
   const cloudSeed = await tryDecryptCloudWalletSeedWithNsec(nostrAccount, getNostrRelays());
   const effectiveSeed = cloudSeed || nostrAccount.privHex;
@@ -671,6 +676,7 @@ export async function restoreFromBackupKey(nsecOrHex) {
 export function createFreshNostrWallet() {
   logoutNip07Extension();
   localStorage.removeItem(LS_POSITIONS);
+  localStorage.removeItem(LS_ACTIVITY);
   const nostrAccount = resetNostrAccount();
   const derivedArkHex = deriveArkadePrivKeyHexFromNsec(nostrAccount.privHex);
   localStorage.setItem(LS_KEY, derivedArkHex);
