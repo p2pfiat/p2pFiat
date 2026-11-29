@@ -102,6 +102,7 @@ const LS_KEY = "p2pfiat_user_privkey_hex";
 const LS_POSITIONS = "p2pfiat_user_positions";
 const LS_LP_URL = "p2pfiat_lp_url";
 const LS_RELAYS = "p2pfiat_nostr_relays";
+const LS_RELAY_TOPUP = "p2pfiat_relay_topup";
 const LS_WT_PUBKEY = "p2pfiat_watchtower_pubkey";
 const LS_QUORUM_PRESET = "p2pfiat_quorum_preset";
 const LS_CUSTOM_NOSTRACLES = "p2pfiat_custom_nostracles";
@@ -368,7 +369,26 @@ export function setLpUrl(url) {
   localStorage.setItem(LS_LP_URL, clean);
 }
 
+// Backup relays that currently work (see relay-pool.js); used next to the saved ones, never saved.
+let activeBackupRelays = [];
+export function setActiveBackupRelays(urls) {
+  activeBackupRelays = [...urls];
+}
+
+/** The relays in use: the saved list plus working backups. */
 export function getNostrRelays() {
+  return [...new Set([...getSavedNostrRelays(), ...activeBackupRelays])];
+}
+
+export function isRelayTopUpEnabled() {
+  return localStorage.getItem(LS_RELAY_TOPUP) !== "0";
+}
+
+export function setRelayTopUpEnabled(on) {
+  localStorage.setItem(LS_RELAY_TOPUP, on ? "1" : "0");
+}
+
+export function getSavedNostrRelays() {
   const raw = localStorage.getItem(LS_RELAYS);
   if (!raw) return [...DEFAULT_RELAYS];
   const parsed = raw
@@ -987,14 +1007,17 @@ export class BrowserP2pFiatWallet {
   }
 
   getNip17Peer() {
-    const relays = getNostrRelays();
+    // Rebuilt only when the saved list changes: closing a peer loses replies still under way, so
+    // relays added later (backups, an LP's own relays) go through ensureRelays instead.
+    const saved = getSavedNostrRelays().join(",");
     if (
       !this.nip17Peer ||
-      this.nip17Peer.relays.join(",") !== relays.join(",") ||
+      this._nip17SavedRelays !== saved ||
       this.nip17Peer.myKey?.pubHex !== this.nostrKey?.pubHex
     ) {
       this.nip17Peer?.close();
-      this.nip17Peer = new Nip17Peer(this.nostrKey, relays, {
+      this._nip17SavedRelays = saved;
+      this.nip17Peer = new Nip17Peer(this.nostrKey, getNostrRelays(), {
         onRequest: (method, params, senderPubkey) =>
           this._handleP2pMakerRpc(method, params, senderPubkey),
       });
