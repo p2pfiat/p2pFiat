@@ -159,7 +159,8 @@ export function attachTapscriptSig(psbtTx, inputIdx, pubXOnly, leafHash, sig) {
 }
 
 /**
- * Fetch live BTC/<FIAT> median spot price (USD or EUR) from Kraken, Coinbase, and Bitstamp.
+ * Fetch live BTC/<FIAT> median spot price (USD or EUR) from Kraken, Coinbase, Bitstamp,
+ * and DIA (BTC/USD only — DIA has no public BTC/EUR feed, so EUR skips it).
  * Falls back to `fallbackPrice` if offline or fewer than 1 exchange responds.
  */
 export async function fetchBtcSpot(currency = "USD", fallbackPrice) {
@@ -192,6 +193,19 @@ export async function fetchBtcSpot(currency = "USD", fallbackPrice) {
       const j = await r.json();
       return Number(j.last);
     },
+    // DIA (USD only — its quotations are USD-denominated)
+    ...(cur === "USD"
+      ? [
+          async () => {
+            const r = await fetch(
+              "https://api.diadata.org/v1/assetQuotation/Bitcoin/0x0000000000000000000000000000000000000000",
+              { signal: AbortSignal.timeout(4000) }
+            );
+            const j = await r.json();
+            return Number(j.Price);
+          },
+        ]
+      : []),
   ];
   const results = await Promise.allSettled(fetchers.map((fn) => fn()));
   const prices = results

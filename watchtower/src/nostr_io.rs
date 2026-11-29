@@ -527,6 +527,24 @@ pub async fn fetch_live_spot_price(http: &reqwest::Client, currency: &str) -> Re
         }
     }
 
+    // 4. DIA (USD only — DIA quotations are USD-denominated, there is no public BTC/EUR feed)
+    if cur == "USD" {
+        if let Ok(resp) = http
+            .get("https://api.diadata.org/v1/assetQuotation/Bitcoin/0x0000000000000000000000000000000000000000")
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(p) = val.pointer("/Price").and_then(|v| v.as_f64()) {
+                    if p.is_finite() && p > 0.0 {
+                        prices.push(p);
+                    }
+                }
+            }
+        }
+    }
+
     ensure!(
         !prices.is_empty(),
         "failed to fetch live BTC/{cur} spot price from any exchange"
