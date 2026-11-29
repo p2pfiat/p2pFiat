@@ -122,10 +122,14 @@
         <div id="stable-drawer-slot" class="drawer-slot"></div>
 
         <div class="vault-bridge">
-          <button id="btn-to-fiat" class="arrow-pill vertical" title="Lock BTC into USD/EUR backed by BTC">↑ To USD</button>
-          <button id="btn-to-sats" class="arrow-pill vertical" title="Close position back to BTC sats">↓ To Sats</button>
+          <button id="btn-to-sats" class="arrow-pill vertical orange" title="Show your bitcoin and positions">↓ To BTC / Sats</button>
+          <button id="btn-to-fiat" class="arrow-pill vertical hidden" title="Lock BTC into USD/EUR backed by BTC">↑ To USD</button>
         </div>
+        <button id="simple-hint" class="simple-hint hidden" type="button"></button>
+        <button id="advanced-toggle" class="advanced-toggle" type="button" aria-expanded="false"><span class="caret">▸</span> Advanced</button>
 
+        <div id="advanced-balance" class="adv hidden">
+        <details class="adv-tier" id="adv-spending"><summary><span>⚡ Spending BTC</span><span id="sum-spending" class="muted"></span></summary>
         <div class="tier-box tier-spending">
           <div class="tier-info">
             <div class="tier-label">⚡ Spending BTC</div>
@@ -142,7 +146,9 @@
         </div>
 
         <div id="spending-drawer-slot" class="drawer-slot"></div>
+        </details>
 
+        <details class="adv-tier" id="adv-vault"><summary><span>🏦 Bitcoin Vault (L1)</span><span id="sum-vault" class="muted"></span></summary>
         <div class="vault-bridge">
           <button id="btn-vault-up" class="arrow-pill vertical" title="Move BTC from Vault (L1) to Spending">↑ To Spending</button>
           <button id="btn-vault-down" class="arrow-pill vertical" title="Save BTC from Spending to Vault (L1)">↓ To Vault</button>
@@ -166,7 +172,9 @@
         </div>
 
         <div id="vault-drawer-slot" class="drawer-slot"></div>
+        </details>
 
+        <details class="adv-tier" id="adv-long"><summary><span>🚀 2× Long BTC</span><span id="sum-long" class="muted"></span></summary>
         <div id="long-tier-box" class="tier-box tier-long" style="margin-top:8px;flex-direction:column;align-items:stretch;gap:10px">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
             <div class="tier-info">
@@ -225,6 +233,8 @@
               <span id="long-lbl-2x" class="accent-green">—</span>
             </div>
           </div>
+        </div>
+        </details>
         </div>
 
         <div id="incoming-banner" class="incoming-banner hidden" style="margin-top:10px;margin-bottom:0"></div>
@@ -343,7 +353,7 @@
         </div>
       </section>
 
-      <section id="lock-card" class="card">
+      <section id="lock-card" class="card adv hidden">
         <div class="card-head collapsible-head" data-collapse="lock-body" role="button" tabindex="0">
           <h2 id="lock-heading"><span class="caret">▸</span> Lock USD Value</h2>
           <span id="lp-status" class="pill muted-pill">LP: checking…</span>
@@ -445,7 +455,7 @@
         </div>
       </section>
 
-      <section id="positions-card" class="card">
+      <section id="positions-card" class="card adv hidden">
         <div class="card-head collapsible-head" data-collapse="positions-body" role="button" tabindex="0">
           <h2><span class="caret">▸</span> Your Positions</h2>
           <span id="pos-count" class="muted">0 open</span>
