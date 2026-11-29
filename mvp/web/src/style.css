@@ -310,24 +310,6 @@ body {
 .advanced-toggle:hover { color: var(--accent); }
 .advanced-toggle .caret { display: inline-block; width: 14px; transition: transform 0.15s ease; }
 .advanced-toggle.open .caret { transform: rotate(90deg); }
-.adv-tier { margin-top: 6px; }
-.adv-tier > summary {
-  display: flex;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--card-border);
-  border-radius: 10px;
-  font-size: 0.84rem;
-  font-weight: 600;
-  cursor: pointer;
-  list-style: none;
-}
-.adv-tier > summary::-webkit-details-marker { display: none; }
-.adv-tier > summary > span:first-child::before { content: "▸ "; color: var(--muted); }
-.adv-tier[open] > summary > span:first-child::before { content: "▾ "; }
-.adv-tier[open] > summary { margin-bottom: 6px; }
-.adv-tier[open] > summary > .muted { display: none; } /* the part itself shows it */
 .drawer-slot > .card {
   margin-top: 10px;
   background: #0b1019;
