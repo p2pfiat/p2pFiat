@@ -345,6 +345,19 @@ export class Nip17Peer {
     });
   }
 
+  /** Also listen on these relays, without touching the ones already connected. */
+  async ensureRelays(extraRelays = []) {
+    const toConnect = [];
+    for (const raw of extraRelays) {
+      const url = String(raw || "").trim();
+      if (!/^wss?:\/\//.test(url)) continue;
+      if (!this.relays.includes(url)) this.relays.push(url);
+      const ws = this.sockets.get(url);
+      if (!ws || ws.readyState === 2 || ws.readyState === 3) toConnect.push(url);
+    }
+    await Promise.all(toConnect.map((u) => this._connectSingle(u, 5000)));
+  }
+
   getConnectedRelays() {
     const out = [];
     for (const [url, ws] of this.sockets.entries()) {

@@ -34,7 +34,11 @@ import {
   BrowserP2pFiatWallet,
   getLpUrl,
   getNostrRelays,
+  getSavedNostrRelays,
   setNostrRelays,
+  setActiveBackupRelays,
+  isRelayTopUpEnabled,
+  setRelayTopUpEnabled,
   getWatchtowerPubkey,
   setWatchtowerPubkey,
   setDiscoveredWatchtowers,
@@ -71,6 +75,7 @@ import {
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
+import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
 import {
   buildActivityRows,
   loadActivity,
@@ -774,23 +779,55 @@ async function verifyOrderBookPof(force = false) {
   }
 }
 
+let relayTopUpTimer = null;
+
 function startOrderBookSubscription() {
   relaySub?.close();
-  const relays = getNostrRelays();
-  relaySub = orderBook.subscribeRelays(relays, {
+  clearInterval(relayTopUpTimer);
+  setActiveBackupRelays([]);
+  const relays = getSavedNostrRelays();
+  const pool = createRelayPool({ configured: relays });
+  let statuses = {};
+  const sub = orderBook.subscribeRelays(relays, {
     onUpdate: () => {
       renderOrderBook();
       verifyOrderBookPof(false);
       refresh();
     },
-    onStatus: (statuses) => {
-      const values = Object.values(statuses);
-      const live = values.filter((s) => s === "live" || s === "connected").length;
+    onStatus: (s) => {
+      statuses = s;
+      const values = Object.values(s);
+      const live = values.filter((v) => v === "live" || v === "connected").length;
+      const backups = Object.keys(s).filter((u) => !relays.includes(u));
       const pill = $("relay-status");
       pill.textContent = `Relays: ${live}/${values.length}`;
       pill.className = `pill ${live > 0 ? "ok" : "muted-pill"}`;
+      pill.title = backups.length
+        ? `Fewer than ${MIN_WORKING_RELAYS} of your relays work, so backup relays were added: ${backups.join(", ")}`
+        : "";
     },
   });
+  relaySub = sub;
+
+  const checkRelays = () => {
+    // offline says nothing about the relays
+    if (relaySub !== sub || navigator.onLine === false) return;
+    for (const [url, st] of Object.entries(statuses)) {
+      if (st === "live") pool.report(url, true);
+      else if (st === "error" || st === "closed") pool.report(url, false);
+    }
+    if (isRelayTopUpEnabled()) {
+      const { added, removed } = pool.topUp();
+      if (removed.length) sub.removeRelays(removed);
+      if (added.length) sub.addRelays(added);
+    }
+    const working = pool.workingBackups();
+    setActiveBackupRelays(working);
+    appWallet?.nip17Peer?.ensureRelays(working).catch(() => {});
+  };
+  // first check once slow relays have had time to answer
+  setTimeout(checkRelays, 8_000);
+  relayTopUpTimer = setInterval(checkRelays, 20_000);
 }
 
 function estimatePositionSats(pos, spotPrice, interestFiat) {
@@ -2297,7 +2334,8 @@ function applyCurrencyUi() {
 }
 
 async function boot() {
-  $("relays-input").value = getNostrRelays().join(", ");
+  $("relays-input").value = getSavedNostrRelays().join(", ");
+  $("relay-topup").checked = isRelayTopUpEnabled();
   $("wt-pubkey-input").value = getWatchtowerPubkey();
   function stopStableAutoReceive() {
     if (stableRecvPollTimer) {
@@ -3154,6 +3192,11 @@ async function boot() {
     } catch (e) {
       showToast(e.message, 4000);
     }
+  };
+
+  $("relay-topup").onchange = () => {
+    setRelayTopUpEnabled($("relay-topup").checked);
+    startOrderBookSubscription();
   };
 
   $("save-wt-btn").onclick = () => {
