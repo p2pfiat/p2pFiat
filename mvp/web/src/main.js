@@ -106,6 +106,15 @@ let spots = { USD: 0, EUR: 0 };
 let lastAvailSats = 0;
 let lastVaultSats = 0;
 let lastPeggedSats = 0;
+let balanceExtraOpen = false; // middle of the balance card hidden until "↓ To Sats" is clicked
+
+// "↑ To USD" only makes sense once the middle is revealed AND there is a
+// spending or vault balance to lock into USD backed by BTC.
+function updateToFiatVisibility() {
+  const b = $("btn-to-fiat");
+  if (!b) return;
+  b.classList.toggle("hidden", !(balanceExtraOpen && (lastAvailSats > 0 || lastVaultSats > 0)));
+}
 let lastPeggedFiat = 0;
 let lastArkAddr = "";
 let lastVaultAddr = "";
@@ -960,6 +969,15 @@ function tickInterest() {
       const el = $(id);
       if (el) el.style.display = show ? "" : "none";
     };
+    // X-axis label: text + horizontal position aligned with the chart (viewBox width 340).
+    const setXLabel = (id, text, x, cls) => {
+      const el = $(id);
+      if (!el) return;
+      el.textContent = text;
+      el.style.left = `${(Math.min(330, Math.max(30, x)) / 340) * 100}%`;
+      el.className = cls || "";
+      el.style.display = "";
+    };
     const manageBtn = $("long-manage-btn");
 
     // What the curve and the labels count: sats, or fiat value (see long-payoff.js)
@@ -1052,30 +1070,16 @@ function tickInterest() {
         guide.setAttribute("y2", String(yBottom));
         guide.setAttribute("stroke", strokeCol);
       }
-      if ($("long-lbl-liq")) $("long-lbl-liq").textContent = `Liq ${sym}${avgLiq.toLocaleString()}`;
-      const midLbl = $("long-lbl-mid");
-      const rightLbl = $("long-lbl-right");
-      if (midLbl && rightLbl) {
-        if (isUp) {
-          midLbl.textContent = `Entry ${sym}${avgEntry.toLocaleString()}`;
-          midLbl.className = "";
-          midLbl.style.color = "var(--accent)";
-          midLbl.style.fontWeight = "600";
-          rightLbl.textContent = `Now ${sym}${nowSpot.toLocaleString()} (${nowMult.toFixed(2)}× ${unit})`;
-          rightLbl.className = "accent-green";
-          rightLbl.style.color = "";
-          rightLbl.style.fontWeight = "700";
-        } else {
-          midLbl.textContent = `Now ${sym}${nowSpot.toLocaleString()} (${nowMult.toFixed(2)}× ${unit})`;
-          midLbl.className = "accent-red";
-          midLbl.style.color = "";
-          midLbl.style.fontWeight = "700";
-          rightLbl.textContent = `Entry ${sym}${avgEntry.toLocaleString()}`;
-          rightLbl.className = "";
-          rightLbl.style.color = "var(--accent)";
-          rightLbl.style.fontWeight = "600";
-        }
-      }
+      // X-axis: 4 labelled points — liq, entry, current price, 2× entry.
+      setXLabel("long-lbl-liq", `Liq ${sym}${avgLiq.toLocaleString()}`, priceToX(avgLiq), "accent-red");
+      setXLabel("long-lbl-entry", `Entry ${sym}${avgEntry.toLocaleString()}`, Number(entryX), "");
+      setXLabel(
+        "long-lbl-now",
+        `Now ${sym}${nowSpot.toLocaleString()} (${nowMult.toFixed(2)}× ${unit})`,
+        Number(nowX),
+        isUp ? "accent-green" : "accent-red"
+      );
+      setXLabel("long-lbl-2x", `2× entry ${sym}${(avgEntry * 2).toLocaleString()}`, priceToX(avgEntry * 2), "accent-green");
       renderLongChartAxis(scale, (longInitSatsTotal / 1e8) * avgEntry);
     } else {
       // Honest sats-multiplier preview curve when no 2x Long BTC position is open:
@@ -1140,24 +1144,17 @@ function tickInterest() {
       $("long-now-dot")?.setAttribute("cy", y1x);
       $("long-now-dot")?.setAttribute("fill", "#f7931a");
 
-      if ($("long-lbl-liq")) {
-        $("long-lbl-liq").textContent = hasSpot ? `Liq ${sym}${liqP.toLocaleString()}` : "Liq -50%";
-      }
-      const midLbl = $("long-lbl-mid");
-      if (midLbl) {
-        midLbl.textContent = hasSpot ? `Now ${sym}${refSpot.toLocaleString()} (1×)` : "Now (1×)";
-        midLbl.className = "";
-        midLbl.style.color = "var(--accent)";
-        midLbl.style.fontWeight = "700";
-      }
-      const rightLbl = $("long-lbl-right");
-      if (rightLbl) {
-        const top = isFiatChart ? "3× value" : "1.5× sats";
-        rightLbl.textContent = hasSpot ? `${top} @ ${sym}${p15x.toLocaleString()}` : `${top} (+100%)`;
-        rightLbl.className = "accent-green";
-        rightLbl.style.color = "";
-        rightLbl.style.fontWeight = "700";
-      }
+      // X-axis: liq, now, 2× entry (no open position, so entry == now and its label is hidden).
+      setXLabel("long-lbl-liq", hasSpot ? `Liq ${sym}${liqP.toLocaleString()}` : "Liq -50%", priceToX(liqP), "accent-red");
+      setVisible("long-lbl-entry", false);
+      setXLabel("long-lbl-now", hasSpot ? `Now ${sym}${refSpot.toLocaleString()} (1×)` : "Now (1×)", Number(xNow), "");
+      const top = isFiatChart ? "3× value" : "1.5× sats";
+      setXLabel(
+        "long-lbl-2x",
+        hasSpot ? `2× entry ${sym}${p15x.toLocaleString()} · ${top}` : `2× entry · ${top} (+100%)`,
+        Number(x15),
+        "accent-green"
+      );
       renderLongChartAxis(scale, 0); // no margin yet: multiples
     }
   }
@@ -2161,6 +2158,7 @@ async function refresh() {
     lastAvailSats = Number(bal.available || 0);
     noteAvailable(lastAvailSats);
     lastVaultSats = Number(vaultBal.total || 0);
+    updateToFiatVisibility();
     $("avail-sats").textContent = `${lastAvailSats.toLocaleString()} sats`;
     $("vault-sats").textContent = `${lastVaultSats.toLocaleString()} sats`;
     $("vault-sub").textContent =
@@ -2530,15 +2528,11 @@ async function boot() {
     }
   };
   $("btn-to-sats").onclick = () => {
-    // "↓ To Sats": open the positions card and scroll to the Fiat Pegs group, opened.
-    setSectionOpen("positions-body", true);
-    const g = $("pos-group-fiat");
-    if (g) {
-      g.open = true;
-      g.scrollIntoView({ behavior: "smooth", block: "start" });
-    } else {
-      $("positions-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
+    // "↓ To Sats": reveal the middle of the balance card (drawers, Spending, Vault,
+    // Long BTC) and show "↑ To USD" when there is a spending/vault balance to lock.
+    balanceExtraOpen = true;
+    $("balance-extra")?.classList.remove("hidden");
+    updateToFiatVisibility();
   };
   if ($("long-manage-btn")) {
     $("long-manage-btn").onclick = () => {
