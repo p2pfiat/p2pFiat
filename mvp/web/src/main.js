@@ -1122,8 +1122,9 @@ function renderPositions() {
   const nowMs = Date.now();
   const nowSecs = Math.floor(nowMs / 1000);
   const configuredWt = getWatchtowerPubkey();
-  container.innerHTML = list
-    .map((p) => {
+  const active = list.filter((p) => p.status !== "closed");
+  const closed = list.filter((p) => p.status === "closed");
+  const card = (p) => {
       const isOpen = p.status === "open";
       const isLong = p.side === "long";
       const pCur = (p.currency || "USD").toUpperCase();
@@ -1208,8 +1209,13 @@ function renderPositions() {
               : ""
           }
         </div>`;
-    })
-    .join("");
+  };
+  // Active positions on top; closed ones grouped in a collapsed section at the bottom.
+  container.innerHTML =
+    active.map(card).join("") +
+    (closed.length
+      ? `<details class="pos-closed"><summary>Closed (${closed.length})</summary>${closed.map(card).join("")}</details>`
+      : "");
   renderAutoRollStatus();
 
   container.querySelectorAll("[data-copy-text]").forEach((el) => {
