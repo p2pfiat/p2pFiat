@@ -3440,6 +3440,13 @@ async function boot() {
   $("wallet-main").classList.remove("hidden");
 
   appWallet = await BrowserP2pFiatWallet.create();
+  // manual rolls and closes are checked against the same independent price as auto-rolls
+  appWallet.setSpotGuard((p) =>
+    fetchGuardSpot((p.currency || "USD").toUpperCase(), p).then(
+      (guard) => guard.spot,
+      () => 0 // the wallet then refuses with its own message
+    )
+  );
   $("privkey-input").value = appWallet.userKey.privHex;
   renderNostrAccount();
   refreshNostrProfile();

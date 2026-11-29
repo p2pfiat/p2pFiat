@@ -67,6 +67,7 @@ import {
   contributionOf,
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
+import { SETTLE_MAX_DRIFT_PCT, checkClosePayout, checkRollSplit, checkSpotDrift } from "./settle-check.js";
 import { LS_ACTIVITY, loadActivity, recordPositions, saveActivity } from "./activity.js";
 import { bountyForCollateral, positionBountySats, watchtowerCanProtect, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
@@ -2144,7 +2145,20 @@ export class BrowserP2pFiatWallet {
     return pos;
   }
 
-  async rollPosition(positionId, { expectedSpot = 0, maxSpotDriftPct = 2.0, relays = [] } = {}) {
+  /** `fn(position)` returns an independent BTC price, used to check what an LP proposes. */
+  setSpotGuard(fn) {
+    this._spotGuard = fn;
+  }
+
+  async _independentSpot(pos, expectedSpot = 0) {
+    if (Number(expectedSpot) > 0) return Number(expectedSpot);
+    return Number((await this._spotGuard?.(pos)) || 0);
+  }
+
+  async rollPosition(
+    positionId,
+    { expectedSpot = 0, maxSpotDriftPct = SETTLE_MAX_DRIFT_PCT, relays = [] } = {}
+  ) {
     const map = loadPositions();
     const pos = map[positionId];
     if (!pos) throw new Error("Unknown position");
@@ -2158,19 +2172,13 @@ export class BrowserP2pFiatWallet {
       relays: Array.isArray(relays) ? relays : [],
     };
 
+    // before the proposal, which is only valid for a minute
+    const liveSpot = await this._independentSpot(pos, expectedSpot);
     const prop = await this.callLp(target, "roll/propose", {
       positionId,
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
     });
-    const proposedSpot = Number(prop.rollSpotUsd || 0);
-    if (expectedSpot > 0 && proposedSpot > 0) {
-      const driftPct = (Math.abs(proposedSpot - expectedSpot) / expectedSpot) * 100;
-      if (driftPct > maxSpotDriftPct) {
-        throw new Error(
-          `LP roll spot ${proposedSpot} deviates ${driftPct.toFixed(2)}% from live spot ${expectedSpot} — refusing to sign`
-        );
-      }
-    }
+    checkSpotDrift("roll", prop.rollSpotUsd, liveSpot, maxSpotDriftPct);
     const arkTx = Transaction.fromPSBT(base64.decode(prop.arkTxB64));
     const ck = Transaction.fromPSBT(base64.decode(prop.ckB64));
     const settleScript = hex.decode(pos.settleScriptHex);
@@ -2194,6 +2202,12 @@ export class BrowserP2pFiatWallet {
         throw new Error("LP roll proposal user surplus output mismatch! Refusing to sign.");
       }
     }
+    checkRollSplit(pos, {
+      spot: prop.rollSpotUsd,
+      newTotalSats: prop.newTotalCollateralSats,
+      userPaidSats: expectedSurplus,
+      nowSecs: Math.floor(Date.now() / 1000),
+    });
 
     const ckHash = tapscriptSighash(ck, 0, [contractPkScript], [BigInt(pos.totalCollateralSats)], settleScript);
     const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
@@ -2277,7 +2291,9 @@ export class BrowserP2pFiatWallet {
       preferNip17: pos.lpTransport === "nostr-nip17",
     };
 
+    const liveSpot = await this._independentSpot(pos);
     const prop = await this.callLp(target, "close/propose", { positionId });
+    checkSpotDrift("close", prop.closeSpotUsd, liveSpot);
     const arkTx = Transaction.fromPSBT(base64.decode(prop.arkTxB64));
     const ck = Transaction.fromPSBT(base64.decode(prop.ckB64));
     const settleScript = hex.decode(pos.settleScriptHex);
@@ -2287,6 +2303,11 @@ export class BrowserP2pFiatWallet {
     if (hex.encode(arkTx.getOutput(0).script) !== hex.encode(this.userArkScript.pkScript)) {
       throw new Error("LP close proposal output 0 does not pay User!");
     }
+    checkClosePayout(pos, {
+      spot: prop.closeSpotUsd,
+      payoutSats: arkTx.getOutput(0).amount,
+      nowSecs: Math.floor(Date.now() / 1000),
+    });
 
     const ckHash = tapscriptSighash(ck, 0, [contractPkScript], [BigInt(pos.totalCollateralSats)], settleScript);
     const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);

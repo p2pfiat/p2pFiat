@@ -1,0 +1,78 @@
+// What the wallet checks before it signs a roll or close proposed by an LP: the price against an
+// independent one, and the amounts against the position's own terms at that price.
+// Pure and DOM-free so it can be unit-tested in Node.
+
+export const SETTLE_MAX_DRIFT_PCT = 2.0;
+const DUST = 350;
+
+/** Sats worth `fiat` at `spot`, kept within the pool (as the LP computes it). */
+function fiatSats(fiat, spot, total) {
+  const raw = Math.round((Math.max(0.01, fiat) / spot) * 1e8);
+  return Math.min(Math.max(raw, DUST), total - DUST);
+}
+
+/** Interest accrued so far, in fiat (negative when the user pays funding). */
+export function accruedFiat(pos, nowSecs) {
+  const isLong = pos.side === "long";
+  const notional = Number(pos.notional ?? pos.notionalUsd);
+  const bps = Number(pos.fundingRateBpsPerDay ?? (isLong ? -3 : 3));
+  const elapsed = Math.max(0, nowSecs - Number(pos.lastRolledAt || pos.openedAt || nowSecs));
+  return Number(pos.carriedInterestUsd || 0) + notional * (bps / 10_000) * (elapsed / 86_400);
+}
+
+/** The user's share of `totalSats` at `spot` with `interest` fiat accrued. */
+function userShare(pos, spot, interest, totalSats) {
+  const notional = Number(pos.notional ?? pos.notionalUsd);
+  return pos.side === "long"
+    ? totalSats - fiatSats(notional - interest, spot, totalSats)
+    : fiatSats(notional + interest, spot, totalSats);
+}
+
+/** What the position pays the user at `spot` now. */
+export function userEquitySats(pos, spot, nowSecs) {
+  return userShare(pos, spot, accruedFiat(pos, nowSecs), Number(pos.totalCollateralSats));
+}
+
+// Clocks differ a little between wallet and LP, and both round.
+const tolerance = (pos) => 10 + Math.ceil(Number(pos.totalCollateralSats) * 0.0005);
+
+/** Throws unless the LP's price is within `maxPct` of an independent one. */
+export function checkSpotDrift(what, proposedSpot, independentSpot, maxPct = SETTLE_MAX_DRIFT_PCT) {
+  const spot = Number(proposedSpot);
+  const live = Number(independentSpot);
+  if (!(live > 0)) throw new Error(`No independent BTC price to check the ${what} with; try again later`);
+  if (!(spot > 0)) throw new Error(`LP ${what} proposal has no price — refusing to sign`);
+  const drift = (Math.abs(spot - live) / live) * 100;
+  if (drift > maxPct) {
+    throw new Error(`LP ${what} spot ${spot} deviates ${drift.toFixed(2)}% from live spot ${live} — refusing to sign`);
+  }
+}
+
+/** Throws unless a close pays the user what the position is worth at `spot`. */
+export function checkClosePayout(pos, { spot, payoutSats, nowSecs }) {
+  const due = userEquitySats(pos, Number(spot), nowSecs);
+  if (!(Number(payoutSats) >= due - tolerance(pos))) {
+    throw new Error(`LP close pays ${payoutSats} sats, the position is worth ${due} — refusing to sign`);
+  }
+}
+
+/**
+ * Throws unless a roll leaves the user with the same value at `spot`: sats paid out now plus the
+ * share of the new contract. Interest not paid out yet stays in the contract.
+ */
+export function checkRollSplit(pos, { spot, newTotalSats, userPaidSats, nowSecs }) {
+  const total = Number(pos.totalCollateralSats);
+  const newTotal = Number(newTotalSats);
+  const paid = Number(userPaidSats || 0);
+  const lpPaid = total - newTotal - paid;
+  if (!(newTotal > 2 * DUST) || paid < 0 || lpPaid < 0) {
+    throw new Error("LP roll amounts do not add up — refusing to sign");
+  }
+  const accrued = accruedFiat(pos, nowSecs);
+  const interestPaid = (pos.side === "long" ? lpPaid : paid) >= DUST;
+  const due = userShare(pos, Number(spot), accrued, total);
+  const kept = userShare(pos, Number(spot), interestPaid ? 0 : accrued, newTotal);
+  if (paid + kept < due - tolerance(pos)) {
+    throw new Error(`LP roll leaves ${paid + kept} sats of value, the position is worth ${due} — refusing to sign`);
+  }
+}
