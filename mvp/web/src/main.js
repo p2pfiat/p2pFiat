@@ -26,6 +26,7 @@ import {
   peerSpotTargets,
   PUBLIC_SPOT_FEEDS,
   NO_INDEPENDENT_SPOT_TEXT,
+  formatRollReason,
   spotFromHealth,
 } from "./autoroll.js";
 import {
@@ -54,6 +55,7 @@ import {
   buildQuorumForPreset,
   pubkeyHexToNpub,
   noLiveOfferText,
+  fetchLpStatusNote,
   setActiveNostraclePool,
   isQuorumPresetAvailable,
 } from "./offerbook.js";
@@ -128,6 +130,50 @@ const orderBook = new LocalOrderBook();
 let relaySub = null;
 let manualOfferKey = null;
 const syncedLpKeys = new Set();
+const lpStatusFeedCache = new Map();
+
+function fmtRelativeAge(createdAtSecs) {
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(createdAtSecs || 0));
+  if (diff < 60) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86_400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86_400)}d ago`;
+}
+
+async function refreshLpStatusFeed(selected) {
+  const el = $("lp-status-feed");
+  if (!el) return;
+  const pk = String(selected?.pubkey || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(pk)) {
+    el.classList.add("hidden");
+    return;
+  }
+  const cached = lpStatusFeedCache.get(pk);
+  const nowMs = Date.now();
+  let note = cached?.note ?? null;
+  if (!cached || nowMs - cached.fetchedAt > 60_000) {
+    const relays = selected?.relays?.length ? [...new Set([...getNostrRelays(), ...selected.relays])] : getNostrRelays();
+    note = await fetchLpStatusNote(pk, relays, 3000).catch(() => note);
+    lpStatusFeedCache.set(pk, { note, fetchedAt: nowMs });
+  }
+  const maxAgeSecs = 24 * 3600;
+  if (!note || Math.floor(nowMs / 1000) - note.createdAt > maxAgeSecs) {
+    el.classList.add("hidden");
+    return;
+  }
+  const isWarn = note.status === "maintenance" || note.status === "shutdown";
+  el.className = `lp-status-feed${isWarn ? " warn" : ""}`;
+  el.textContent = "";
+  const msgSpan = document.createElement("span");
+  msgSpan.textContent = `${note.content} (${fmtRelativeAge(note.createdAt)})`;
+  const link = document.createElement("a");
+  link.href = `https://primal.net/p/${pubkeyHexToNpub(pk)}`;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = "Nostr feed ↗";
+  el.appendChild(msgSpan);
+  el.appendChild(link);
+}
 
 function offerKeyOf(o) {
   return o?.offerKey || `${o?.pubkey || ""}:${o?.dTag || o?.pair || ""}`;
@@ -955,60 +1001,12 @@ function fmtTimeLeft(secs) {
 }
 
 function getRollReason(pos, nowSecs) {
-  const isLong = pos.side === "long";
-  const termSecs = Number(pos.termSecs || 86_400);
-  const startTs = Number(pos.lastRolledAt || pos.openedAt || nowSecs);
-  const secsLeft = startTs + termSecs - nowSecs;
-  const posYield = Number(pos.fundingRateBpsPerDay ?? (isLong ? -3 : 3));
-
-  // Compare with current LP offer (or best live offer) in the orderbook.
-  // Orderbook `fundingRateBpsPerDay` is quoted for Stable Short; for 2x Long the user pays `-rate`.
   const posCur = (pos.currency || "USD").toUpperCase();
   const liveOffers = orderBook.getOffers({
     pair: `BTC-${posCur}`,
     notionalFiat: Number(pos.notional ?? pos.notionalUsd ?? 0),
   });
-  const sameLp = liveOffers.find((o) => o.pubkey === (pos.lpPubkey || pos.lpPubHex));
-  const bestOffer = liveOffers[0];
-  const rawRef = sameLp ? sameLp.fundingRateBpsPerDay : bestOffer?.fundingRateBpsPerDay;
-  const refYield = Number.isFinite(rawRef) ? (isLong ? -Math.abs(rawRef) : rawRef) : NaN;
-  const fmtSignedApr = (bpsPerDay) => {
-    const apr = (bpsPerDay * 365) / 100;
-    return `${apr >= 0 ? "+" : ""}${apr.toFixed(1)}%`;
-  };
-
-  if (secsLeft <= 0) {
-    return {
-      urgent: true,
-      good: false,
-      text: isLong
-        ? "Term expired — Roll now to keep your 2× Long BTC active"
-        : `Term expired — Roll now to keep your ${posCur} peg active`,
-    };
-  }
-  if (secsLeft < 6 * 3600) {
-    return {
-      urgent: true,
-      good: false,
-      text: `Expiry approaching (${fmtTimeLeft(secsLeft)} left) — Roll to extend 24h`,
-    };
-  }
-  if (Number.isFinite(refYield) && refYield > posYield + 0.1) {
-    return {
-      urgent: false,
-      good: true,
-      text: isLong
-        ? `↓ Lower funding available (${fmtSignedApr(refYield)} vs ${fmtSignedApr(posYield)} APR) — Roll to save`
-        : `↑ Higher yield available (${fmtSignedApr(refYield)} vs ${fmtSignedApr(posYield)} APR) — Roll to upgrade`,
-    };
-  }
-  return {
-    urgent: false,
-    good: false,
-    text: isLong
-      ? `Expires in ${fmtTimeLeft(secsLeft)} · Roll resets margin & extends 24h`
-      : `Expires in ${fmtTimeLeft(secsLeft)} · Roll re-centers peg & extends 24h`,
-  };
+  return formatRollReason(pos, liveOffers, nowSecs);
 }
 
 function renderPositions() {
@@ -1911,6 +1909,9 @@ async function refresh() {
       }
     }
 
+    if (selected?.pubkey) {
+      refreshLpStatusFeed(selected).catch(() => {});
+    }
     renderPositions();
     tickInterest();
     autoSyncWatchtower();

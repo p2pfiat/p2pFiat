@@ -204,3 +204,85 @@ export function autoRollStatusLine(p, status, nowMs = Date.now(), guard = null) 
 /** Why Auto-Roll waits when no independent price source answered. */
 export const NO_INDEPENDENT_SPOT_TEXT =
   "no independent price (Coinbase, Kraken and other LPs did not answer) — not rolling on the LP's own quote";
+
+export function fmtTermLabel(secs) {
+  const s = Math.max(60, Math.round(Number(secs || 86_400)));
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m`;
+  if (s < 86_400) return `${Math.max(1, Math.round(s / 3600))}h`;
+  return `${Math.max(1, Math.round(s / 86_400))}d`;
+}
+
+export function fmtTimeLeftShort(secs) {
+  if (secs <= 0) return "Expired";
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  if (h >= 24) return `${Math.floor(h / 24)}d ${h % 24}h`;
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+/**
+ * Pure rollover hint for a position card:
+ * - Uses the position's actual `termSecs` (e.g. `1h` or `1d`) instead of hardcoded `24h`.
+ * - Scales the expiry warning threshold to `min(6h, 25% of termSecs)` (15m for a 1h position).
+ * - Compares yield against the same LP's matching `termSecs` offer first (preventing false
+ *   "higher yield available" hints when a 1h position sits alongside a 24h tier).
+ * - Always preserves remaining time (`Expires in ...`) even when a higher yield / lower funding hint is shown.
+ */
+export function formatRollReason(pos, liveOffers = [], nowSecs = Math.floor(Date.now() / 1000)) {
+  const isLong = pos.side === "long";
+  const termSecs = autoRollTermSecs(pos);
+  const termLabel = fmtTermLabel(termSecs);
+  const startTs = Number(pos.lastRolledAt || pos.openedAt || nowSecs);
+  const secsLeft = startTs + termSecs - nowSecs;
+  const posYield = Number(pos.fundingRateBpsPerDay ?? (isLong ? -3 : 3));
+  const posCur = (pos.currency || "USD").toUpperCase();
+
+  const lpPk = pos.lpPubkey || pos.lpPubHex;
+  const offers = Array.isArray(liveOffers) ? liveOffers : [];
+  const sameLpSameTerm = offers.find(
+    (o) => o && o.pubkey === lpPk && Number(o.termSecs || 86_400) === termSecs
+  );
+  const sameLp = sameLpSameTerm || offers.find((o) => o && o.pubkey === lpPk);
+  const bestSameTerm = offers.find((o) => o && Number(o.termSecs || 86_400) === termSecs);
+  const refOffer = sameLpSameTerm || bestSameTerm || sameLp || offers[0];
+  const rawRef = refOffer?.fundingRateBpsPerDay;
+  const refYield = Number.isFinite(rawRef) ? (isLong ? -Math.abs(rawRef) : rawRef) : NaN;
+  const fmtSignedApr = (bpsPerDay) => {
+    const apr = (bpsPerDay * 365) / 100;
+    return `${apr >= 0 ? "+" : ""}${apr.toFixed(1)}%`;
+  };
+
+  if (secsLeft <= 0) {
+    return {
+      urgent: true,
+      good: false,
+      text: isLong
+        ? `Term expired — Roll now to extend ${termLabel} & keep your 2× Long BTC active`
+        : `Term expired — Roll now to extend ${termLabel} & keep your ${posCur} peg active`,
+    };
+  }
+  const warnThreshold = Math.min(6 * 3600, Math.max(60, Math.round(termSecs * 0.25)));
+  if (secsLeft < warnThreshold) {
+    return {
+      urgent: true,
+      good: false,
+      text: `Expiry approaching (${fmtTimeLeftShort(secsLeft)} left) — Roll to extend ${termLabel}`,
+    };
+  }
+  if (Number.isFinite(refYield) && refYield > posYield + 0.1) {
+    return {
+      urgent: false,
+      good: true,
+      text: isLong
+        ? `Expires in ${fmtTimeLeftShort(secsLeft)} · ↓ Lower funding available (${fmtSignedApr(refYield)} vs ${fmtSignedApr(posYield)} APR) — Roll to save`
+        : `Expires in ${fmtTimeLeftShort(secsLeft)} · ↑ Higher yield available (${fmtSignedApr(refYield)} vs ${fmtSignedApr(posYield)} APR) — Roll to upgrade`,
+    };
+  }
+  return {
+    urgent: false,
+    good: false,
+    text: isLong
+      ? `Expires in ${fmtTimeLeftShort(secsLeft)} · Roll resets margin & extends ${termLabel}`
+      : `Expires in ${fmtTimeLeftShort(secsLeft)} · Roll re-centers peg & extends ${termLabel}`,
+  };
+}
