@@ -44,11 +44,11 @@
         <div style="margin-bottom:14px">
           <h2 style="margin:0 0 6px;font-size:1.15rem">Welcome to p2pFiat</h2>
           <p class="muted" style="margin:0;font-size:0.84rem;line-height:1.45">
-            Self-custody Stable USD/EUR &amp; Bitcoin on Arkade. Choose how you want to sign in — no keys are generated until you choose.
+            Self-custody USD/EUR backed by BTC &amp; Bitcoin on Arkade. Choose how you want to sign in — no keys are generated until you choose.
           </p>
           <div class="roll-hint good" style="margin-top:10px;font-size:0.8rem">
-            🎁 <strong>$10.00 free Mutinynet Stable USD to test!</strong><br/>
-            New logins automatically receive test sats &amp; lock $10.00 into a real self-custody Stable USD DLC earning live yield.
+            🎁 <strong>$10.00 free Mutinynet USD backed by BTC to test!</strong><br/>
+            New logins automatically receive test sats &amp; lock $10.00 into a real self-custody USD DLC backed by BTC earning live yield.
           </div>
         </div>
 
@@ -101,12 +101,12 @@
         <div class="balance-label">Total Balance (Self-Custody)</div>
         <div id="total-usd" class="balance-main">$0.00</div>
         <div id="faucet-pending-banner" class="roll-hint hidden" style="margin-bottom:12px;font-size:0.8rem">
-          ⏳ <strong>Pending $10.00 free Mutinynet Stable USD…</strong>
+          ⏳ <strong>Pending $10.00 free Mutinynet USD backed by BTC…</strong>
         </div>
 
         <div class="tier-box tier-stable">
           <div class="tier-info">
-            <div id="pegged-label" class="tier-label">🛡 Stable USD</div>
+            <div id="pegged-label" class="tier-label">🛡 USD backed by BTC</div>
             <span id="accrued-interest-total" class="interest-sub">+$0.00000 yield</span>
           </div>
           <div class="tier-right">
@@ -122,7 +122,7 @@
         <div id="stable-drawer-slot" class="drawer-slot"></div>
 
         <div class="vault-bridge">
-          <button id="btn-to-fiat" class="arrow-pill vertical" title="Lock BTC into Stable USD/EUR">↑ To USD</button>
+          <button id="btn-to-fiat" class="arrow-pill vertical" title="Lock BTC into USD/EUR backed by BTC">↑ To USD</button>
           <button id="btn-to-sats" class="arrow-pill vertical" title="Close position back to BTC sats">↓ To Sats</button>
         </div>
 
@@ -279,7 +279,7 @@
         <div id="send-avail-bar" class="roll-hint" style="margin-top:8px"></div>
         <label id="stable-relock-wrap" class="relock-check hidden">
           <input id="stable-relock-check" type="checkbox" checked />
-          <span>Automatically re-lock leftover change (≥ $1) back into Stable fiat</span>
+          <span>Automatically re-lock leftover change (≥ $1) back into BTC-backed fiat</span>
         </label>
         <div class="action-row" style="margin-top:12px">
           <button id="send-cancel-btn" class="btn secondary">Cancel</button>
@@ -345,7 +345,7 @@
         </div>
         <div id="lock-body" class="collapsible-body hidden">
         <div class="side-toggle" role="group" aria-label="Position Side">
-          <button id="side-short" class="side-btn active" data-side="short">🛡 Stable USD</button>
+          <button id="side-short" class="side-btn active" data-side="short">🛡 USD backed by BTC</button>
           <button id="side-long" class="side-btn" data-side="long">🚀 2× Long BTC</button>
         </div>
         <div class="preset-row">
@@ -375,11 +375,11 @@
             <button class="close-x" data-close-panel="p2p-order-form" aria-label="Close">✕</button>
           </div>
           <div class="side-toggle" role="group" aria-label="P2P Order Side" style="margin-bottom:8px">
-            <button id="p2p-side-short" class="side-btn active" data-p2p-side="short">🛡 Stable USD (1× Short BTC)</button>
+            <button id="p2p-side-short" class="side-btn active" data-p2p-side="short">🛡 USD backed by BTC (1× Short BTC)</button>
             <button id="p2p-side-long" class="side-btn" data-p2p-side="long">🚀 2× Long BTC (Leveraged)</button>
           </div>
           <div id="p2p-side-explain" class="muted" style="font-size:0.75rem;margin-bottom:8px">
-            <strong>Stable USD (Short BTC):</strong> Lock fixed fiat value &amp; earn yield. Matched with a 2× Long BTC peer.
+            <strong>USD backed by BTC (Short BTC):</strong> Lock fixed fiat value &amp; earn yield. Matched with a 2× Long BTC peer.
           </div>
           <div id="p2p-market-ref" class="muted" style="font-size:0.76rem;margin-bottom:8px;line-height:1.4">
             Loading best market price…
@@ -454,7 +454,13 @@
       <section class="card">
         <div class="card-head">
           <h2>Recent Activity</h2>
-          <span id="tx-count" class="muted">0 txs</span>
+          <span style="display:flex;gap:10px;align-items:center">
+            <label class="autoroll-toggle" title="Also list rolls that moved no sats. A roll that paid out yield is always listed.">
+              <input type="checkbox" id="show-rolls" />
+              <span id="show-rolls-label">Show rolls</span>
+            </label>
+            <span id="tx-count" class="muted">0 txs</span>
+          </span>
         </div>
         <div id="tx-list" class="positions-list">
           <div class="empty">No Arkade transactions yet.</div>
@@ -545,6 +551,10 @@
                 <input id="relays-input" type="text" />
                 <button id="save-relays-btn" class="btn small">Save</button>
               </div>
+              <label class="autoroll-toggle" style="margin-top:6px" title="Uses a fixed list of public backup relays. Relays cannot forge offers (they are signed), but they see your IP address.">
+                <input type="checkbox" id="relay-topup" checked />
+                <span>Add backup relays when fewer than 5 work</span>
+              </label>
             </div>
 
             <div class="field">

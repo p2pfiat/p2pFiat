@@ -67,6 +67,7 @@ import {
   publishOfferToRelays,
 } from "./offerbook.mjs";
 import { Nip17Peer } from "./nip17.mjs";
+import { createRelayPool } from "../web/src/relay-pool.js";
 import {
   parsePendingTx,
   ownCheckpointIndex,
@@ -301,12 +302,16 @@ export async function createLpServer({
     spreadBps: Number(process.env.LP_SPREAD_BPS || 1),
   }),
   oracleQuorum = parseNostracleQuorumEnv(),
-  relays = [],
+  relays: configuredRelays = [],
+  relayTopUp = false,
   publicUrl,
   publishIntervalMs = 45_000,
   logStartup = false,
   publishStatusNotes = false,
 } = {}) {
+  // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
+  const relays = [...configuredRelays];
+  const relayPool = createRelayPool({ configured: configuredRelays });
   const bootLog = (step, msg) => {
     if (logStartup) console.log(`[LP boot ${step}] ${msg}`);
   };
@@ -456,11 +461,26 @@ export async function createLpServer({
         }
       }
     }
+    if (relayTopUp) topUpRelays(okRelaySet);
     return {
       event: events[0] || null,
       events,
       relayResult: { okRelays: [...okRelaySet], failedRelays },
     };
+  }
+
+  // A relay works when it accepted an offer of this round. With fewer than five, backups join
+  // from the next round on; one that accepted offers is also listened on for NIP-17 requests.
+  function topUpRelays(okRelays) {
+    for (const u of relays) relayPool.report(u, okRelays.has(u));
+    const { added, removed } = relayPool.topUp();
+    const urls = relayPool.urls();
+    relays.splice(0, relays.length, ...urls);
+    nip17Peer?.ensureRelays(relayPool.workingBackups()).catch(() => {});
+    if (added.length) {
+      console.log(`  LP relays      : only ${relayPool.workingCount()} accept offers; trying backup ${added.join(", ")}`);
+    }
+    if (removed.length) console.log(`  LP relays      : dropped backup ${removed.join(", ")} (did not accept offers)`);
   }
 
   // -- Arkade two-step submit/finalize --------------------------------------------
@@ -553,7 +573,7 @@ export async function createLpServer({
       const MIN_LP_RESERVE_SATS = 20_000;
       const [spot, bal] = await Promise.all([fetchBtcSpot("USD"), getArkBalance()]);
       const effectiveSpot = spot.price * (1 - spreadBps / 10_000);
-      // Compute exact sats needed for $10 Stable USD + 500-sat volatility/spread buffer, clamped to [5k, 35k].
+      // Compute exact sats needed for $10 USD backed by BTC + 500-sat volatility/spread buffer, clamped to [5k, 35k].
       const rawNeeded = Math.ceil((FAUCET_USD / effectiveSpot) * 1e8) + 500;
       const faucetSats = Math.max(5_000, Math.min(35_000, rawNeeded));
       // Ensure LP has enough liquidity for both the faucet grant AND matching the user's $10 DLC open.
@@ -1641,6 +1661,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
     offerTiers,
     publicUrl,
     relays,
+    relayTopUp: relays.length > 0 && process.env.LP_RELAY_TOPUP !== "0",
     logStartup: true,
     publishStatusNotes,
   });

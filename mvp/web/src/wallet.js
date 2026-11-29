@@ -68,6 +68,8 @@ import {
   contributionOf,
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
+import { LS_ACTIVITY, loadActivity, recordPositions, saveActivity } from "./activity.js";
+import { bountyForCollateral, positionBountySats, watchtowerCanProtect, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   computeDisputeManifestHash,
   disputeLeafHashesHex,
@@ -100,6 +102,7 @@ const LS_KEY = "p2pfiat_user_privkey_hex";
 const LS_POSITIONS = "p2pfiat_user_positions";
 const LS_LP_URL = "p2pfiat_lp_url";
 const LS_RELAYS = "p2pfiat_nostr_relays";
+const LS_RELAY_TOPUP = "p2pfiat_relay_topup";
 const LS_WT_PUBKEY = "p2pfiat_watchtower_pubkey";
 const LS_QUORUM_PRESET = "p2pfiat_quorum_preset";
 const LS_CUSTOM_NOSTRACLES = "p2pfiat_custom_nostracles";
@@ -366,7 +369,26 @@ export function setLpUrl(url) {
   localStorage.setItem(LS_LP_URL, clean);
 }
 
+// Backup relays that currently work (see relay-pool.js); used next to the saved ones, never saved.
+let activeBackupRelays = [];
+export function setActiveBackupRelays(urls) {
+  activeBackupRelays = [...urls];
+}
+
+/** The relays in use: the saved list plus working backups. */
 export function getNostrRelays() {
+  return [...new Set([...getSavedNostrRelays(), ...activeBackupRelays])];
+}
+
+export function isRelayTopUpEnabled() {
+  return localStorage.getItem(LS_RELAY_TOPUP) !== "0";
+}
+
+export function setRelayTopUpEnabled(on) {
+  localStorage.setItem(LS_RELAY_TOPUP, on ? "1" : "0");
+}
+
+export function getSavedNostrRelays() {
   const raw = localStorage.getItem(LS_RELAYS);
   if (!raw) return [...DEFAULT_RELAYS];
   const parsed = raw
@@ -496,6 +518,9 @@ export function loadPositions() {
 
 export function savePositions(map, { skipNostrBackup = false } = {}) {
   localStorage.setItem(LS_POSITIONS, JSON.stringify(map));
+  // a roll overwrites the previous transaction and price in the position, so log them now
+  const activity = loadActivity();
+  if (recordPositions(activity, map)) saveActivity(activity);
   if (!skipNostrBackup) {
     if (_posBackupTimer) clearTimeout(_posBackupTimer);
     _posBackupTimer = setTimeout(() => {
@@ -655,6 +680,7 @@ export function importPrivKeyHex(privHex) {
 export async function restoreFromBackupKey(nsecOrHex) {
   logoutNip07Extension();
   localStorage.removeItem(LS_POSITIONS);
+  localStorage.removeItem(LS_ACTIVITY);
   const nostrAccount = importNostrAccount(nsecOrHex);
   const cloudSeed = await tryDecryptCloudWalletSeedWithNsec(nostrAccount, getNostrRelays());
   const effectiveSeed = cloudSeed || nostrAccount.privHex;
@@ -670,6 +696,7 @@ export async function restoreFromBackupKey(nsecOrHex) {
 export function createFreshNostrWallet() {
   logoutNip07Extension();
   localStorage.removeItem(LS_POSITIONS);
+  localStorage.removeItem(LS_ACTIVITY);
   const nostrAccount = resetNostrAccount();
   const derivedArkHex = deriveArkadePrivKeyHexFromNsec(nostrAccount.privHex);
   localStorage.setItem(LS_KEY, derivedArkHex);
@@ -980,14 +1007,17 @@ export class BrowserP2pFiatWallet {
   }
 
   getNip17Peer() {
-    const relays = getNostrRelays();
+    // Rebuilt only when the saved list changes: closing a peer loses replies still under way, so
+    // relays added later (backups, an LP's own relays) go through ensureRelays instead.
+    const saved = getSavedNostrRelays().join(",");
     if (
       !this.nip17Peer ||
-      this.nip17Peer.relays.join(",") !== relays.join(",") ||
+      this._nip17SavedRelays !== saved ||
       this.nip17Peer.myKey?.pubHex !== this.nostrKey?.pubHex
     ) {
       this.nip17Peer?.close();
-      this.nip17Peer = new Nip17Peer(this.nostrKey, relays, {
+      this._nip17SavedRelays = saved;
+      this.nip17Peer = new Nip17Peer(this.nostrKey, getNostrRelays(), {
         onRequest: (method, params, senderPubkey) =>
           this._handleP2pMakerRpc(method, params, senderPubkey),
       });
@@ -1113,7 +1143,7 @@ export class BrowserP2pFiatWallet {
     if (method === "quote") {
       const reqSide = String(params.side || ord.takerSide).toLowerCase() === "long" ? "long" : "short";
       if (reqSide !== ord.takerSide) {
-        throw new Error(`This P2P order matches ${ord.takerSide === "long" ? "2x Long BTC" : `Stable ${ord.currency}`} only`);
+        throw new Error(`This P2P order matches ${ord.takerSide === "long" ? "2x Long BTC" : `${ord.currency} backed by BTC`} only`);
       }
       const notional = ord.notional;
       const collatSats = Math.max(1_000, Math.round((notional / ord.spotPrice) * 1e8));
@@ -1284,7 +1314,7 @@ export class BrowserP2pFiatWallet {
         };
 
         const total = BigInt(quote.totalCollateralSats);
-        const bountyAmt = total >= 4_000n ? 1_000n : total >= 2_500n ? 600n : 0n;
+        const bountyAmt = bountyForCollateral(total);
         const distributable = total - bountyAmt;
         const primaryWt = params.watchtowerPubHex || getWatchtowerPubkey() || this.userKey.pubHex;
         const bountySpec = {
@@ -2385,6 +2415,12 @@ export class BrowserP2pFiatWallet {
    * Send a complete `WatchtowerPackage` directly to an `ark-watchtower` over NIP-17 Gift Wrap.
    */
   async registerWithWatchtower(positionId, watchtowerPubHex = getWatchtowerPubkey()) {
+    const stored = loadPositions()[positionId];
+    if (stored && !watchtowerCanProtect(stored)) {
+      throw new Error(
+        `Position too small for watchtower protection: bounty ${positionBountySats(stored)} sats is below the ${WATCHTOWER_MIN_BOUNTY_SATS}-sat minimum`
+      );
+    }
     const pkg = await this.exportWatchtowerPackage(positionId);
     const targetPub = watchtowerPubHex || pkg.bounty?.primary_pubkey;
     if (!targetPub) {

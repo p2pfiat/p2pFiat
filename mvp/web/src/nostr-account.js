@@ -117,6 +117,7 @@ export function clearAllWalletAuth() {
   localStorage.removeItem(LS_NOSTR_PRIVKEY);
   localStorage.removeItem("p2pfiat_user_privkey_hex");
   localStorage.removeItem("p2pfiat_user_positions");
+  localStorage.removeItem("p2pfiat_activity_log");
 }
 
 export function getAuthMode() {

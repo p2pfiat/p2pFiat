@@ -2,7 +2,7 @@
  * p2pFiat Web Wallet PWA — UI Controller (`mvp/web/src/main.js`)
  *
  * Orchestrates the mobile-first 3-tier self-custody interface:
- *   1. Stable USD / EUR (DLC positions, live yield ticker, auto-stabilize Receive, auto-liquidate Send)
+ *   1. USD/EUR backed by BTC (DLC positions, live yield ticker, auto-stabilize Receive, auto-liquidate Send)
  *   2. Spending BTC (Arkade VTXOs + Boltz Lightning VHTLC invoices via Unified BIP-21 QR)
  *   3. Bitcoin Vault (L1 P2TR, 0 timelock, bidirectional bridge to Spending)
  *
@@ -22,6 +22,7 @@ import {
   GUARD_SOURCE_TIMEOUT_MS,
   isAutoRollDue,
   lpRelaysFromOffers,
+  medianOf,
   parseFeedSpot,
   peerSpotTargets,
   PUBLIC_SPOT_FEEDS,
@@ -33,7 +34,11 @@ import {
   BrowserP2pFiatWallet,
   getLpUrl,
   getNostrRelays,
+  getSavedNostrRelays,
   setNostrRelays,
+  setActiveBackupRelays,
+  isRelayTopUpEnabled,
+  setRelayTopUpEnabled,
   getWatchtowerPubkey,
   setWatchtowerPubkey,
   setDiscoveredWatchtowers,
@@ -61,6 +66,8 @@ import {
   isQuorumPresetAvailable,
 } from "./offerbook.js";
 import {
+  mergeLastSeen,
+  oracleSeenState,
   scanNostracleReputation,
   fetchCuratedNostracleList,
   fetchCuratedWatchtowerList,
@@ -68,6 +75,17 @@ import {
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
+import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
+import {
+  buildActivityRows,
+  loadActivity,
+  needsPrice,
+  priceAt,
+  recordPositions,
+  saveActivity,
+  stampPrices,
+} from "./activity.js";
+import { positionBountySats, watchtowerCanProtect, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   fetchNostrProfile,
   publishNostrProfile,
@@ -81,7 +99,7 @@ const $ = (id) => document.getElementById(id);
 
 let appWallet = null;
 let activeCurrency = "USD";
-let activeSide = "short"; // "short" (Stable USD/EUR) | "long" (2x Long BTC)
+let activeSide = "short"; // "short" (USD/EUR backed by BTC) | "long" (2x Long BTC)
 let spots = { USD: 0, EUR: 0 };
 let lastAvailSats = 0;
 let lastVaultSats = 0;
@@ -485,11 +503,19 @@ async function refreshNostracleReputation() {
       }
     }
     const pool = getEffectiveNostraclePool();
-    nostracleRep = await scanNostracleReputation(
-      pool.map((o) => o.pubkey),
-      relays
-    );
+    // also the oracles of open positions, which may no longer be in the pool
+    const inPositions = Object.values(loadPositions())
+      .filter((p) => p.status === "open")
+      .flatMap((p) => p.oracleQuorum?.oracles || [])
+      .map((o) => String(o?.pubkey || "").toLowerCase())
+      .filter((pk) => /^[0-9a-f]{64}$/.test(pk));
+    const pubkeys = [...new Set([...pool.map((o) => o.pubkey), ...inPositions])];
+    nostracleRep = mergeLastSeen(nostracleRep, await scanNostracleReputation(pubkeys, relays, 8_000));
     renderNostracles();
+    if (appWallet) {
+      renderPositions();
+      tickInterest();
+    }
   } finally {
     nostracleScanBusy = false;
   }
@@ -663,7 +689,7 @@ function renderOrderBook() {
         ? `<span class="pill muted-pill">HTTP+NIP17</span>`
         : "";
       const takerSideLabel =
-        o.takerSide === "long" ? "🚀 2× Long BTC" : `🛡 Stable ${o.currency || activeCurrency}`;
+        o.takerSide === "long" ? "🚀 2× Long BTC" : `🛡 ${o.currency || activeCurrency} backed by BTC`;
       const entryPrice =
         activeSide === "long"
           ? Number(o.askPrice ?? o.askUsd)
@@ -721,7 +747,7 @@ function renderMyP2pOrderBanner() {
     el.innerHTML = "";
     return;
   }
-  const sideTxt = ord.makerSide === "long" ? "🚀 2× Long BTC" : `🛡 Stable ${ord.currency}`;
+  const sideTxt = ord.makerSide === "long" ? "🚀 2× Long BTC" : `🛡 ${ord.currency} backed by BTC`;
   el.innerHTML = `
     <span>🟢 <strong>Your P2P Order is Live:</strong> ${fmtFiat(ord.notional, ord.currency)} ${sideTxt} (${fmtYield(ord.makerFundingBps)} · keep tab open)</span>
     <button id="cancel-p2p-btn" class="btn small danger" style="flex:0 0 auto">Cancel</button>
@@ -753,23 +779,55 @@ async function verifyOrderBookPof(force = false) {
   }
 }
 
+let relayTopUpTimer = null;
+
 function startOrderBookSubscription() {
   relaySub?.close();
-  const relays = getNostrRelays();
-  relaySub = orderBook.subscribeRelays(relays, {
+  clearInterval(relayTopUpTimer);
+  setActiveBackupRelays([]);
+  const relays = getSavedNostrRelays();
+  const pool = createRelayPool({ configured: relays });
+  let statuses = {};
+  const sub = orderBook.subscribeRelays(relays, {
     onUpdate: () => {
       renderOrderBook();
       verifyOrderBookPof(false);
       refresh();
     },
-    onStatus: (statuses) => {
-      const values = Object.values(statuses);
-      const live = values.filter((s) => s === "live" || s === "connected").length;
+    onStatus: (s) => {
+      statuses = s;
+      const values = Object.values(s);
+      const live = values.filter((v) => v === "live" || v === "connected").length;
+      const backups = Object.keys(s).filter((u) => !relays.includes(u));
       const pill = $("relay-status");
       pill.textContent = `Relays: ${live}/${values.length}`;
       pill.className = `pill ${live > 0 ? "ok" : "muted-pill"}`;
+      pill.title = backups.length
+        ? `Fewer than ${MIN_WORKING_RELAYS} of your relays work, so backup relays were added: ${backups.join(", ")}`
+        : "";
     },
   });
+  relaySub = sub;
+
+  const checkRelays = () => {
+    // offline says nothing about the relays
+    if (relaySub !== sub || navigator.onLine === false) return;
+    for (const [url, st] of Object.entries(statuses)) {
+      if (st === "live") pool.report(url, true);
+      else if (st === "error" || st === "closed") pool.report(url, false);
+    }
+    if (isRelayTopUpEnabled()) {
+      const { added, removed } = pool.topUp();
+      if (removed.length) sub.removeRelays(removed);
+      if (added.length) sub.addRelays(added);
+    }
+    const working = pool.workingBackups();
+    setActiveBackupRelays(working);
+    appWallet?.nip17Peer?.ensureRelays(working).catch(() => {});
+  };
+  // first check once slow relays have had time to answer
+  setTimeout(checkRelays, 8_000);
+  relayTopUpTimer = setInterval(checkRelays, 20_000);
 }
 
 function estimatePositionSats(pos, spotPrice, interestFiat) {
@@ -1144,6 +1202,8 @@ function renderPositions() {
       const wtStatusHtml = configuredWt
         ? p.watchtowerRegistered
           ? `<span class="accent-green">🛡 Protected by Watchtower</span>`
+          : !watchtowerCanProtect(p)
+          ? `<span class="muted" title="The watchtower bounty of this position (${positionBountySats(p).toLocaleString()} sats) is below the watchtower minimum of ${WATCHTOWER_MIN_BOUNTY_SATS.toLocaleString()} sats. Nostracle dispute protection still applies.">⚠ Too small for watchtower protection</span>`
           : `<button class="link-btn" data-wt-nip17="${p.positionId}">🛡 Sync to Watchtower</button>`
         : `<button class="link-btn warn" data-setup-wt="1">⚠ No Watchtower — Set up in Settings →</button>`;
       return `
@@ -1170,6 +1230,7 @@ function renderPositions() {
                     : "")
                 : `Closed at ${pSym}${p.closeSpotUsd} → User: ${p.userPayoutSats} sats${p.accruedInterestUsd ? ` (incl. ${fmtInterestFiat(p.accruedInterestUsd, pCur)} ${isLong ? "funding" : "yield"})` : ""}`
             }
+            ${positionTxLinksHtml(p)}${isOpen ? positionOraclesHtml(p) : ""}
           </div>
           ${
             isOpen && rollHint
@@ -1512,7 +1573,7 @@ function updateSendUi() {
       sats > 0 && sp > 0 ? `≈ ${fmtFiat((sats / 1e8) * sp, activeCurrency)}` : "";
   }
 
-  // Live source-aware availability + one-click top-up hints from Vault / Spending / Stable USD
+  // Live source-aware availability + one-click top-up hints from Vault / Spending / USD backed by BTC
   const bar = $("send-avail-bar");
   if (!bar) return;
   const parts = [];
@@ -1529,7 +1590,7 @@ function updateSendUi() {
     }
     if (lastPeggedSats > 0) {
       parts.push(
-        `Stable ${activeCurrency}: ≈ ${lastPeggedSats.toLocaleString()} sats <button class="link-btn" data-send-action="open-positions">Release to sats →</button>`
+        `${activeCurrency} backed by BTC: ≈ ${lastPeggedSats.toLocaleString()} sats <button class="link-btn" data-send-action="open-positions">Release to sats →</button>`
       );
     }
     bar.innerHTML = parts.join("<br/>");
@@ -1539,13 +1600,13 @@ function updateSendUi() {
     const short = rawAmt > totalFiatAvail + 0.005;
     bar.className = short ? "roll-hint" : "roll-hint good";
     parts.push(
-      `🛡 Available: <strong>${fmtFiat(lastPeggedFiat, activeCurrency)}</strong> Stable ${activeCurrency}` +
+      `🛡 Available: <strong>${fmtFiat(lastPeggedFiat, activeCurrency)}</strong> ${activeCurrency} backed by BTC` +
         (spendingFiat > 0 ? ` + <strong>${fmtFiat(spendingFiat, activeCurrency)}</strong> Spending BTC` : "") +
         ` = <strong>${fmtFiat(totalFiatAvail, activeCurrency)}</strong>` +
         (short ? ` <span class="accent-red">(need ${fmtFiat(rawAmt - totalFiatAvail, activeCurrency)} more)</span>` : "")
     );
     parts.push(
-      `<span class="muted">Auto-liquidates soonest-expiring &amp; lowest-APR Stable positions first to fund this payment.</span>`
+      `<span class="muted">Auto-liquidates soonest-expiring &amp; lowest-APR BTC-backed positions first to fund this payment.</span>`
     );
     if (short && lastVaultSats > 0) {
       const vaultFiat = sp > 0 ? (lastVaultSats / 1e8) * sp : 0;
@@ -1568,7 +1629,7 @@ function updateSendUi() {
     }
     if ((short || lastVaultSats === 0) && lastPeggedSats > 0) {
       parts.push(
-        `Stable ${activeCurrency} has <strong>≈ ${lastPeggedSats.toLocaleString()} sats</strong> — <button class="link-btn" data-send-action="open-positions">Close position first</button>`
+        `${activeCurrency} backed by BTC has <strong>≈ ${lastPeggedSats.toLocaleString()} sats</strong> — <button class="link-btn" data-send-action="open-positions">Close position first</button>`
       );
     }
     bar.innerHTML = parts.join("<br/>");
@@ -1586,7 +1647,7 @@ function updateSendUi() {
     }
     if ((short || lastAvailSats === 0) && lastPeggedSats > 0) {
       parts.push(
-        `Stable ${activeCurrency} has <strong>≈ ${lastPeggedSats.toLocaleString()} sats</strong> — <button class="link-btn warn" data-send-action="open-positions">Release Stable ${activeCurrency} to sats →</button>`
+        `${activeCurrency} backed by BTC has <strong>≈ ${lastPeggedSats.toLocaleString()} sats</strong> — <button class="link-btn warn" data-send-action="open-positions">Release ${activeCurrency} backed by BTC to sats →</button>`
       );
     }
     bar.innerHTML = parts.join("<br/>");
@@ -1639,79 +1700,176 @@ async function loadLightningFeeHint() {
   }
 }
 
+const LS_SHOW_ROLLS = "p2pfiat_show_rolls";
+let lastHistory = [];
+
+function escapeHtml(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+/** Live spot per currency with the time it was read, for pricing transactions as they happen. */
+const spotQuotes = {};
+function noteSpot(cur, price) {
+  const v = Number(price);
+  if (!(v > 0)) return;
+  spots[cur] = v;
+  spotQuotes[cur] = { price: v, at: Date.now() };
+}
+
+/** Spot from the public feeds, only used to price a transaction (not shown as the spot). */
+async function fetchPublicQuote(cur) {
+  const settled = await Promise.allSettled(
+    PUBLIC_SPOT_FEEDS.map(async (f) => {
+      const r = await fetch(f.url(cur), { signal: AbortSignal.timeout(GUARD_SOURCE_TIMEOUT_MS) });
+      if (!r.ok) throw new Error(`${f.name} HTTP ${r.status}`);
+      return parseFeedSpot(f, await r.json(), cur);
+    })
+  );
+  const price = medianOf(settled.filter((x) => x.status === "fulfilled" && x.value > 0).map((x) => x.value));
+  if (price > 0) spotQuotes[cur] = { price, at: Date.now() };
+}
+
+/** Store the current price with transactions that just happened, then redraw. */
+async function priceRecentTxs() {
+  if (!needsPrice(loadActivity(), lastHistory)) return;
+  await Promise.all(
+    ["USD", "EUR"]
+      .filter((c) => !spotQuotes[c] || Date.now() - spotQuotes[c].at > 60_000)
+      .map((c) => fetchPublicQuote(c).catch(() => {}))
+  );
+  const log = loadActivity();
+  if (stampPrices(log, lastHistory, spotQuotes)) {
+    saveActivity(log);
+    renderHistory(lastHistory);
+  }
+}
+
+function isMainnetNet() {
+  const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
+  return net === "bitcoin" || net === "mainnet";
+}
+
+function txLinkHtml(txid, label, { l1 = false } = {}) {
+  if (!/^[0-9a-f]{64}$/i.test(String(txid || ""))) return "";
+  const base = l1
+    ? isMainnetNet() ? "https://mempool.space/tx/" : "https://mutinynet.com/tx/"
+    : isMainnetNet() ? "https://arkade.space/tx/" : "https://explorer.mutinynet.arkade.sh/tx/";
+  return `<a class="tx-link" href="${base}${txid}" target="_blank" rel="noopener noreferrer" title="${l1 ? "View on Bitcoin Explorer" : "View on Arkade Explorer"}">${label} ↗</a>`;
+}
+
+function fmtTxWhen(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString()
+    ? time
+    : `${d.toLocaleDateString([], { day: "numeric", month: "short" })} ${time}`;
+}
+
+function fmtAgo(secs) {
+  if (secs < 3600) return `${Math.max(1, Math.round(secs / 60))}m`;
+  if (secs < 86_400) return `${Math.round(secs / 3600)}h`;
+  return `${Math.round(secs / 86_400)}d`;
+}
+
+function activityLabel(entry, isRecv) {
+  const cur = entry?.currency || "USD";
+  const isLong = entry?.side === "long";
+  if (entry?.kind === "open") return { text: isLong ? "🚀 sats → 2× Long BTC" : `⇄ sats → ${cur}`, cls: "accent-green" };
+  if (entry?.kind === "roll") {
+    return { text: `↻ Rolled ${isLong ? "2× Long BTC" : cur}${entry.roll ? ` #${entry.roll}` : ""}`, cls: "accent-green" };
+  }
+  if (entry?.kind === "close") return { text: isLong ? "🚀 2× Long BTC → sats" : `⇄ ${cur} → sats`, cls: "accent-green" };
+  return isRecv ? { text: "↓ Received", cls: "accent-green" } : { text: "↑ Sent", cls: "" };
+}
+
 function renderHistory(txs) {
-  const list = Array.isArray(txs) ? txs.slice(0, 10) : [];
-  $("tx-count").textContent = `${list.length} recent`;
+  lastHistory = Array.isArray(txs) ? txs : [];
+  const showRolls = localStorage.getItem(LS_SHOW_ROLLS) === "1";
+  const { rows, rollCount } = buildActivityRows({ txs: lastHistory, log: loadActivity(), showRolls });
+  $("show-rolls").checked = showRolls;
+  $("show-rolls-label").textContent = rollCount > 0 ? `Show rolls (${rollCount})` : "Show rolls";
+  $("tx-count").textContent = `${rows.length} recent`;
   const box = $("tx-list");
-  if (list.length === 0) {
+  if (rows.length === 0) {
     box.innerHTML = `<div class="empty">No Arkade transactions yet.</div>`;
     return;
   }
-  // Map position txids to human-readable conversion labels (sats → USD / USD → sats)
-  const posByTx = new Map();
-  for (const p of Object.values(loadPositions())) {
-    const cur = (p.currency || "USD").toUpperCase();
-    const isLong = p.side === "long";
-    if (p.vtxoTxid) {
-      posByTx.set(p.vtxoTxid, {
-        label: isLong ? "🚀 sats → 2× Long BTC" : `⇄ sats → ${cur}`,
-        cls: "accent-green",
-      });
-    }
-    if (p.prevVtxoTxid) {
-      posByTx.set(p.prevVtxoTxid, {
-        label: isLong ? "↻ Rolled 2× Long BTC" : `↻ Rolled ${cur}`,
-        cls: "accent-green",
-      });
-    }
-    if (p.closeTxid) {
-      posByTx.set(p.closeTxid, {
-        label: isLong ? "🚀 2× Long BTC → sats" : `⇄ ${cur} → sats`,
-        cls: "accent-green",
-      });
-    }
-  }
-  const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
-  const isMainnet = net === "bitcoin" || net === "mainnet";
-  const arkExplorerBase = isMainnet ? "https://arkade.space/tx/" : "https://explorer.mutinynet.arkade.sh/tx/";
-  const l1ExplorerBase = isMainnet ? "https://mempool.space/tx/" : "https://mutinynet.com/tx/";
-  box.innerHTML = list
-    .map((tx) => {
-      const isRecv = String(tx.type || "").toUpperCase().includes("RECEIVED");
-      const amt = Number(tx.amount || 0);
-      const arkId = tx.key?.arkTxid || "";
-      const commitId = tx.key?.commitmentTxid || "";
-      const boardId = tx.key?.boardingTxid || "";
-      const id = arkId || commitId || boardId;
-      const isHexTxid = /^[0-9a-f]{64}$/i.test(id);
-      const explorerUrl = isHexTxid
-        ? arkId || commitId
-          ? `${arkExplorerBase}${encodeURIComponent(id)}`
-          : `${l1ExplorerBase}${encodeURIComponent(id)}`
-        : "";
-      const explorerTitle = arkId || commitId ? "View on Arkade Explorer" : "View on Bitcoin Explorer";
-      const posMeta = id ? posByTx.get(id) : null;
-      const label = posMeta ? posMeta.label : isRecv ? "↓ Received" : "↑ Sent";
-      const labelCls = posMeta ? posMeta.cls : isRecv ? "accent-green" : "";
-      const when = tx.createdAt ? new Date(tx.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
-      const txidHtml = id
-        ? explorerUrl
-          ? `<div class="muted"><a class="tx-link" href="${explorerUrl}" target="_blank" rel="noopener noreferrer" title="${explorerTitle}"><code>${id.slice(0, 10)}… ↗</code></a></div>`
-          : `<div class="muted"><code>${escapeHtml(id.slice(0, 10))}…</code></div>`
-        : "";
+  box.innerHTML = rows
+    .map(({ id, tx, entry, at }) => {
+      const isRecv = tx ? String(tx.type || "").toUpperCase().includes("RECEIVED") : Number(entry?.paidSats) > 0;
+      const amt = tx ? Number(tx.amount || 0) : Number(entry?.paidSats || 0);
+      const label = activityLabel(entry, isRecv);
+      const px = priceAt(entry, activeCurrency);
+      const priceText = px ? `${curSym(px.currency)}${px.price.toLocaleString()}` : "";
+      const priceTitle = `Value at the time of the transaction: 1 BTC = ${priceText}`;
+      const amountHtml =
+        tx || amt > 0
+          ? `<strong class="${isRecv ? "accent-green" : ""}">${isRecv ? "+" : "-"}${amt.toLocaleString()} sats</strong>` +
+            (px ? `<div class="muted" title="${priceTitle}">≈ ${fmtFiat((amt / 1e8) * px.price, px.currency)}</div>` : "")
+          : `<strong>${fmtFiat(Number(entry?.notional || 0), entry?.currency || "USD")}</strong>` +
+            (px ? `<div class="muted" title="${priceTitle}">at ${priceText}</div>` : "");
+      const onL1 = Boolean(tx && !tx.key?.arkTxid && !tx.key?.commitmentTxid);
+      const short = `<code>${escapeHtml(id.slice(0, 10))}…</code>`;
+      const txidHtml = id ? `<div class="muted">${txLinkHtml(id, short, { l1: onL1 }) || short}</div>` : "";
+      const when = fmtTxWhen(at);
+      const state = tx ? (tx.settled ? "settled" : "preconfirmed") : amt > 0 ? "yield paid out" : "no sats moved";
       return `
         <div class="tx-row">
           <div>
-            <strong class="${labelCls}">${label}</strong>
-            <span class="muted">${tx.settled ? "settled" : "preconfirmed"}${when ? ` · ${when}` : ""}</span>
+            <strong class="${label.cls}">${escapeHtml(label.text)}</strong>
+            <span class="muted">${state}${when ? ` · ${when}` : ""}</span>
           </div>
           <div style="text-align:right">
-            <strong class="${isRecv ? "accent-green" : ""}">${isRecv ? "+" : "-"}${amt.toLocaleString()} sats</strong>
+            ${amountHtml}
             ${txidHtml}
           </div>
         </div>`;
     })
     .join("");
+}
+
+/** The transactions behind a position: its contract coin, and its close or forced exit. */
+function positionTxLinksHtml(p) {
+  const rolls = Number(p.rollCount || 0);
+  const links = [
+    txLinkHtml(p.vtxoTxid, rolls > 0 ? "Latest roll" : "Lock"),
+    rolls > 0 ? txLinkHtml(p.prevVtxoTxid, rolls === 1 ? "Lock" : "Previous roll") : "",
+    txLinkHtml(p.closeTxid, "Close"),
+    txLinkHtml(p.disputeBroadcastTxid, "Forced exit", { l1: true }),
+  ].filter(Boolean);
+  return links.length ? `<br/>Transactions: ${links.join(" · ")}` : "";
+}
+
+/** The Nostracles this position committed to when it was opened, with their relay status. */
+function positionOraclesHtml(p) {
+  const oracles = (p.oracleQuorum?.oracles || []).filter((o) => /^[0-9a-f]{64}$/i.test(String(o?.pubkey || "")));
+  if (oracles.length === 0) return "";
+  const pool = getEffectiveNostraclePool();
+  const threshold = Number(p.oracleQuorum.threshold || 0);
+  const states = oracles.map((o) => oracleSeenState(nostracleRep[o.pubkey.toLowerCase()]));
+  const items = oracles.map((o, i) => {
+    const pk = o.pubkey.toLowerCase();
+    const npub = pubkeyHexToNpub(pk);
+    const name = escapeHtml(pool.find((x) => x.pubkey === pk)?.name || o.name || shortNpub(npub));
+    const { state, ageSecs } = states[i];
+    const dot =
+      state === "seen"
+        ? `<span class="accent-green">●</span>`
+        : state === "quiet"
+        ? `<span class="accent-red">○</span>`
+        : `<span class="muted">?</span>`;
+    const last = ageSecs !== null ? `last seen ${fmtAgo(ageSecs)} ago` : "not seen yet";
+    const seen = state === "unknown" ? `${last}; not every relay has answered` : last;
+    return `${dot} <a class="tx-link" href="https://primal.net/p/${npub}" target="_blank" rel="noopener noreferrer" title="${name}: ${seen}">${name} ↗</a>`;
+  });
+  // quiet only when every relay answered; an unknown oracle never counts as down
+  const possible = states.filter((x) => x.state !== "quiet").length;
+  const tooFew = possible < threshold;
+  return (
+    `<br/>Nostracles (${threshold || "?"} of ${oracles.length}): ${items.join(" · ")}` +
+    (tooFew ? `<br/><span class="accent-red">⚠ Only ${possible} active on the relays, ${threshold} needed for a forced exit</span>` : "")
+  );
 }
 
 let autoOnboardInFlight = false;
@@ -1778,7 +1936,7 @@ async function fetchGuardSpot(cur, p) {
     console.warn(`[auto-roll] ${p.positionId}: no independent ${cur} spot${lastErr?.message ? ` (${lastErr.message})` : ""}`);
     throw new Error(NO_INDEPENDENT_SPOT_TEXT);
   }
-  spots[cur] = guard.spot;
+  noteSpot(cur, guard.spot);
   autoRollGuard.set(p.positionId, guard);
   return guard;
 }
@@ -1915,7 +2073,10 @@ async function autoSyncWatchtower() {
   const wtPub = getWatchtowerPubkey();
   if (!wtPub) return;
   const pending = Object.values(loadPositions()).filter(
-    (p) => p.status === "open" && (!p.watchtowerRegistered || p.watchtowerPubkey !== wtPub)
+    (p) =>
+      p.status === "open" &&
+      watchtowerCanProtect(p) &&
+      (!p.watchtowerRegistered || p.watchtowerPubkey !== wtPub)
   );
   if (pending.length === 0) return;
   wtAutoSyncBusy = true;
@@ -1944,7 +2105,10 @@ async function refresh() {
       appWallet.getVaultBalance(),
       appWallet.getTransactionHistory(),
     ]);
+    const activity = loadActivity();
+    if (recordPositions(activity, loadPositions())) saveActivity(activity);
     renderHistory(history);
+    priceRecentTxs().catch(() => {});
     lastArkAddr = addrs.arkAddress;
     lastVaultAddr = addrs.vaultAddress;
     $("ark-addr").textContent = addrs.arkAddress;
@@ -2023,8 +2187,8 @@ async function refresh() {
       try {
         const health = await appWallet.fetchLpHealth(selected);
         if (health.oracleQuorum?.oracles?.length) renderNostracles(health.oracleQuorum);
-        if (health.spotUsd) spots.USD = Number(health.spotUsd);
-        if (health.spotEur) spots.EUR = Number(health.spotEur);
+        noteSpot("USD", health.spotUsd);
+        noteSpot("EUR", health.spotEur);
         const shownSpot = spots[activeCurrency] || spots.USD || 0;
         $("spot-pill").textContent = `BTC ${curSym()}${shownSpot.toLocaleString()}`;
         $("lp-status").textContent = `${health.lpName || selected.lpName}${selected.preferNip17 ? " (NIP-17)" : ""}: ${Number(health.arkBalance?.available || 0).toLocaleString()} sats`;
@@ -2085,7 +2249,7 @@ async function fetchQuoteUi() {
   try {
     const q = await appWallet.requestQuote(amt, selected, cur, side);
     const sp = Number(q.spotPrice ?? q.spotUsd);
-    spots[cur] = sp;
+    noteSpot(cur, sp);
     $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
     const funding = q.fundingRateBpsPerDay ?? (side === "long" ? -3 : 3);
     const liqLine =
@@ -2136,12 +2300,12 @@ function applyCurrencyUi() {
   document.querySelectorAll(".side-btn[data-side]").forEach((b) => {
     b.classList.toggle("active", b.getAttribute("data-side") === activeSide);
   });
-  if ($("side-short")) $("side-short").textContent = `🛡 Stable ${activeCurrency}`;
+  if ($("side-short")) $("side-short").textContent = `🛡 ${activeCurrency} backed by BTC`;
   $("lock-heading").innerHTML = `<span class="caret">▸</span> ${
     isLong ? `Open 2× Long BTC (${activeCurrency} Margin)` : `Lock ${activeCurrency} Value`
   }`;
   $("open-btn").textContent = isLong ? `Open 2× Long BTC` : `Lock ${activeCurrency} Now`;
-  if ($("pegged-label")) $("pegged-label").textContent = `🛡 Stable ${activeCurrency}`;
+  if ($("pegged-label")) $("pegged-label").textContent = `🛡 ${activeCurrency} backed by BTC`;
   if ($("btn-to-fiat")) $("btn-to-fiat").textContent = `↑ To ${activeCurrency}`;
   const longPresets = [2000, 5000, 10000, 25000];
   document.querySelectorAll(".chip[data-usd]").forEach((c, idx) => {
@@ -2170,7 +2334,8 @@ function applyCurrencyUi() {
 }
 
 async function boot() {
-  $("relays-input").value = getNostrRelays().join(", ");
+  $("relays-input").value = getSavedNostrRelays().join(", ");
+  $("relay-topup").checked = isRelayTopUpEnabled();
   $("wt-pubkey-input").value = getWatchtowerPubkey();
   function stopStableAutoReceive() {
     if (stableRecvPollTimer) {
@@ -2187,7 +2352,7 @@ async function boot() {
     const banner = $("stable-recv-banner");
     const cur = activeCurrency;
     const sym = curSym(cur);
-    banner.innerHTML = `🛡 <strong>Auto-Stabilize ON</strong> — incoming sats (≥ ${sym}1) will automatically lock into <strong>Stable ${cur}</strong> (keep this tab open).`;
+    banner.innerHTML = `🛡 <strong>Auto-Stabilize ON</strong> — incoming sats (≥ ${sym}1) will automatically lock into <strong>${cur} backed by BTC</strong> (keep this tab open).`;
     banner.classList.remove("hidden");
 
     stableRecvPollTimer = setInterval(async () => {
@@ -2207,14 +2372,14 @@ async function boot() {
           const deltaFiat = Number(((deltaSats / 1e8) * sp).toFixed(2));
           if (deltaFiat >= 1) {
             const selected = getSelectedLp();
-            banner.innerHTML = `⏳ Received <strong>+${deltaSats.toLocaleString()} sats</strong> — auto-locking <strong>${fmtFiat(deltaFiat, cur)} Stable ${cur}</strong> via ${selected.lpName}…`;
+            banner.innerHTML = `⏳ Received <strong>+${deltaSats.toLocaleString()} sats</strong> — auto-locking <strong>${fmtFiat(deltaFiat, cur)} backed by BTC</strong> via ${selected.lpName}…`;
             const pos = await walletTx.run(`Auto-Stabilize ${fmtFiat(deltaFiat, cur)}`, () =>
               appWallet.openPosition(deltaFiat, selected, selected.lpName, cur, "short")
             );
             stableRecvBaselineSats = Number((await appWallet.getBalance()).available || 0);
             lastSeenAvailSats = stableRecvBaselineSats;
-            banner.innerHTML = `✅ Received +${deltaSats.toLocaleString()} sats → Auto-locked <strong>${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} Stable ${cur}</strong>!`;
-            showToast(`🛡 Auto-stabilized +${deltaSats.toLocaleString()} sats into ${fmtFiat(deltaFiat, cur)} Stable ${cur}!`, 5500);
+            banner.innerHTML = `✅ Received +${deltaSats.toLocaleString()} sats → Auto-locked <strong>${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} backed by BTC</strong>!`;
+            showToast(`🛡 Auto-stabilized +${deltaSats.toLocaleString()} sats into ${fmtFiat(deltaFiat, cur)} backed by BTC!`, 5500);
             await refresh();
           }
         }
@@ -2241,12 +2406,12 @@ async function boot() {
     $("recv-heading").textContent = isVault
       ? "Receive to Bitcoin Vault (Onchain L1)"
       : isStable
-      ? `Receive Stable ${activeCurrency} (Auto-Stabilize)`
+      ? `Receive ${activeCurrency} backed by BTC (Auto-Stabilize)`
       : "Receive Bitcoin (Unified BIP-21 QR)";
     $("recv-qr-caption").textContent = isVault
       ? "Pure onchain Bitcoin L1 (0 timelock — never expires)"
       : isStable
-      ? `1 Unified QR: incoming Arkade or Lightning sats auto-lock into Stable ${activeCurrency}`
+      ? `1 Unified QR: incoming Arkade or Lightning sats auto-lock into ${activeCurrency} backed by BTC`
       : "1 Unified QR: works with Arkade, Lightning & Bitcoin L1 wallets";
     const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
     const isMainnet = net === "bitcoin" || net === "mainnet";
@@ -2520,7 +2685,7 @@ async function boot() {
     $("send-heading").textContent = isVault
       ? "Send from Bitcoin Vault (Onchain L1)"
       : isStable
-      ? `Send from Stable ${activeCurrency}`
+      ? `Send from ${activeCurrency} backed by BTC`
       : "Send from Spending";
     $("send-addr-label").innerHTML = isVault
       ? "Recipient Bitcoin L1 Address (<code>tb1…</code> or <code>bitcoin:…</code>)"
@@ -2617,9 +2782,9 @@ async function boot() {
         if (neededSats > curBal) {
           const deficit = neededSats - curBal;
           const toClose = pickPositionsToLiquidate(deficit);
-          if (toClose.length === 0) throw new Error("No open Stable positions to liquidate");
+          if (toClose.length === 0) throw new Error("No open BTC-backed positions to liquidate");
           for (let i = 0; i < toClose.length; i++) {
-            btn.textContent = `Closing Stable pos ${i + 1}/${toClose.length}…`;
+            btn.textContent = `Closing position ${i + 1}/${toClose.length}…`;
             const closed = await runOwnPayoutOp(
               () => appWallet.closePosition(toClose[i].pos.positionId),
               (r) => r?.userPayoutSats
@@ -2661,7 +2826,7 @@ async function boot() {
         );
       }
 
-      // Optionally re-lock leftover change from liquidated Stable positions back into Stable fiat
+      // Optionally re-lock leftover change from liquidated BTC-backed positions back into BTC-backed fiat
       if (sendSource === "stable" && liquidatedSats > 0 && $("stable-relock-check")?.checked) {
         const changeSats = Math.max(0, liquidatedSats - sats);
         const cur = activeCurrency;
@@ -2671,7 +2836,7 @@ async function boot() {
           btn.textContent = `Re-locking ${fmtFiat(changeFiat, cur)} change…`;
           const selected = getSelectedLp();
           await appWallet.openPosition(changeFiat, selected, selected.lpName, cur, "short").catch(() => {});
-          showToast(`Sent payment & re-locked ${fmtFiat(changeFiat, cur)} change into Stable ${cur}`, 5500);
+          showToast(`Sent payment & re-locked ${fmtFiat(changeFiat, cur)} change into ${cur} backed by BTC`, 5500);
         }
       }
 
@@ -2706,6 +2871,10 @@ async function boot() {
   };
   $("advanced-settings").ontoggle = () => {
     if ($("advanced-settings").open) refreshNostracleReputation();
+  };
+  $("show-rolls").onchange = () => {
+    localStorage.setItem(LS_SHOW_ROLLS, $("show-rolls").checked ? "1" : "0");
+    renderHistory(lastHistory);
   };
   $("refresh-btn").onclick = async () => {
     await verifyOrderBookPof(true);
@@ -2750,6 +2919,7 @@ async function boot() {
       activeCurrency = btn.getAttribute("data-cur") || "USD";
       manualOfferKey = null;
       applyCurrencyUi();
+      renderHistory(lastHistory);
       renderOrderBook();
       tickInterest();
       fetchQuoteUi();
@@ -2796,7 +2966,7 @@ async function boot() {
     const cur = activeCurrency;
     const sp = spots[cur] || spots.USD || 60000;
     const isLong = p2pSide === "long";
-    $("p2p-side-short").textContent = `🛡 Stable ${cur} (1× Short BTC)`;
+    $("p2p-side-short").textContent = `🛡 ${cur} backed by BTC (1× Short BTC)`;
     $("p2p-side-short").classList.toggle("active", !isLong);
     $("p2p-side-long").classList.toggle("active", isLong);
     const raw = Number($("p2p-amt-input")?.value || 0);
@@ -2807,13 +2977,13 @@ async function boot() {
       $("p2p-amt-input").min = "1000";
     } else {
       const approxSats = sp > 0 && raw > 0 ? ` (≈ ${Math.round((raw / sp) * 1e8).toLocaleString()} sats)` : "";
-      $("p2p-amt-label").textContent = `Stable Amount (${cur})${approxSats}`;
+      $("p2p-amt-label").textContent = `Amount (${cur})${approxSats}`;
       $("p2p-amt-input").step = "1";
       $("p2p-amt-input").min = "1";
     }
     $("p2p-side-explain").innerHTML = isLong
-      ? `<strong>🚀 2× Long BTC (Leveraged):</strong> Put up BTC sats as margin for 2× upside (liq. ~50% below entry). Matched with a Stable ${cur} peer.`
-      : `<strong>🛡 Stable ${cur} (1× Short BTC):</strong> Lock fixed ${cur} value &amp; earn yield regardless of BTC price. Matched with a 2× Long BTC peer.`;
+      ? `<strong>🚀 2× Long BTC (Leveraged):</strong> Put up BTC sats as margin for 2× upside (liq. ~50% below entry). Matched with a BTC-backed ${cur} peer.`
+      : `<strong>🛡 ${cur} backed by BTC (1× Short BTC):</strong> Lock fixed ${cur} value &amp; earn yield regardless of BTC price. Matched with a 2× Long BTC peer.`;
   }
 
   function applyP2pPreset(preset) {
@@ -2964,7 +3134,7 @@ async function boot() {
         onOrderFilled: async (pos) => {
           renderMyP2pOrderBanner();
           showToast(
-            `🎉 Your P2P order matched! Opened ${fmtFiat(pos.notional, pos.currency)} (${pos.side === "long" ? "2× Long BTC" : `Stable ${pos.currency}`})`,
+            `🎉 Your P2P order matched! Opened ${fmtFiat(pos.notional, pos.currency)} (${pos.side === "long" ? "2× Long BTC" : `${pos.currency} backed by BTC`})`,
             6000
           );
           await refresh();
@@ -3022,6 +3192,11 @@ async function boot() {
     } catch (e) {
       showToast(e.message, 4000);
     }
+  };
+
+  $("relay-topup").onchange = () => {
+    setRelayTopUpEnabled($("relay-topup").checked);
+    startOrderBookSubscription();
   };
 
   $("save-wt-btn").onclick = () => {
@@ -3238,13 +3413,13 @@ async function boot() {
     .catch(() => {});
   await refresh();
 
-  // Mutinynet instant $10 Stable USD onboarding:
+  // Mutinynet instant $10 USD backed by BTC onboarding:
   // 1. Request exact sats for $10 USD (+ small buffer) from LP-Home's testnet faucet.
-  // 2. Wait for the instant Arkade VTXO to appear, then automatically co-sign & lock $10.00 Stable USD!
+  // 2. Wait for the instant Arkade VTXO to appear, then automatically co-sign & lock $10.00 USD backed by BTC!
   const runMutinynetOnboarding = async (banner, faucetFlag) => {
     if (banner) {
       banner.innerHTML =
-        "⏳ <strong>Pending $10.00 free Mutinynet Stable USD…</strong> (1/2 receiving test sats from LP-Home)";
+        "⏳ <strong>Pending $10.00 free Mutinynet USD backed by BTC…</strong> (1/2 receiving test sats from LP-Home)";
       banner.classList.remove("hidden");
     }
     const res = await appWallet.requestMutinynetFaucet();
@@ -3264,7 +3439,7 @@ async function boot() {
 
     if (banner) {
       banner.innerHTML =
-        `⏳ <strong>Pending $${targetUsd.toFixed(2)} free Mutinynet Stable USD…</strong> (2/2 locking into self-custody DLC)`;
+        `⏳ <strong>Pending $${targetUsd.toFixed(2)} free Mutinynet USD backed by BTC…</strong> (2/2 locking into self-custody DLC)`;
     }
     try {
       const lpTarget = {
@@ -3277,7 +3452,7 @@ async function boot() {
         appWallet.openPosition(targetUsd, lpTarget, "LP-Home", "USD", "short")
       );
       banner?.classList.add("hidden");
-      showToast(`🎉 Welcome! Your $${targetUsd.toFixed(2)} self-custody Stable USD is live and earning yield!`, 6500);
+      showToast(`🎉 Welcome! Your $${targetUsd.toFixed(2)} self-custody USD backed by BTC is live and earning yield!`, 6500);
       await refresh();
     } catch (lockErr) {
       banner?.classList.add("hidden");
@@ -3367,6 +3542,11 @@ async function boot() {
   // Runs in background tabs too (browsers throttle timers to ~1/min, which is enough):
   // previously it only ran while the tab was visible, so a backgrounded wallet never rolled.
   setTimeout(checkAutoRolls, 12_000);
+  // Nostracle status on the position cards
+  setTimeout(refreshNostracleReputation, 3_000);
+  setInterval(() => {
+    if (document.visibilityState === "visible") refreshNostracleReputation();
+  }, 10 * 60_000);
   setInterval(checkAutoRolls, 60_000);
 
   // Battery-friendly 10s local interest ticker (pauses automatically when tab is hidden)
