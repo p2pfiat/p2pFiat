@@ -454,7 +454,13 @@
       <section class="card">
         <div class="card-head">
           <h2>Recent Activity</h2>
-          <span id="tx-count" class="muted">0 txs</span>
+          <span style="display:flex;gap:10px;align-items:center">
+            <label class="autoroll-toggle" title="Also list rolls that moved no sats. A roll that paid out yield is always listed.">
+              <input type="checkbox" id="show-rolls" />
+              <span id="show-rolls-label">Show rolls</span>
+            </label>
+            <span id="tx-count" class="muted">0 txs</span>
+          </span>
         </div>
         <div id="tx-list" class="positions-list">
           <div class="empty">No Arkade transactions yet.</div>
