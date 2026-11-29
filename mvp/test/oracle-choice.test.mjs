@@ -1,0 +1,91 @@
+/** Oracles of an offer (`web/src/oracle-choice.js`) and markup in foreign data (`web/src/markup.js`). */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  checkQuoteOracles,
+  normalizeQuorum,
+  pickAutoOffer,
+  reviewQuorum,
+  sameQuorum,
+} from "../web/src/oracle-choice.js";
+import { containsMarkup, stripMarkup } from "../web/src/markup.js";
+import { LocalOrderBook, verifyOfferEvent } from "../web/src/offerbook.js";
+import { createSignedOfferEvent } from "../src/offerbook.mjs";
+import { randomEvenKey } from "../src/crypto.mjs";
+
+const pk = (c) => c.repeat(64);
+const approved = [
+  { name: "Nostracle-1", pubkey: pk("a") },
+  { name: "Nostracle-2", pubkey: pk("b") },
+  { name: "Mine", pubkey: pk("c"), custom: true },
+];
+const quorum = (keys, threshold = 2, name) => ({ threshold, oracles: keys.map((k) => ({ name: name || "x", pubkey: pk(k) })) });
+
+test("a quorum must be a real k-of-n of different keys", () => {
+  assert.deepEqual(normalizeQuorum(quorum(["a", "b"])), { threshold: 2, pubkeys: [pk("a"), pk("b")] });
+  for (const bad of [null, {}, quorum(["a"]), quorum(["a", "a"]), quorum(["a", "b"], 1), quorum(["a", "b"], 3), quorum(["a", "b"], "x"), { threshold: 2, oracles: [{ pubkey: "zz" }, { pubkey: pk("b") }] }]) {
+    assert.equal(normalizeQuorum(bad), null, JSON.stringify(bad));
+  }
+  assert.ok(sameQuorum(quorum(["a", "b"]), quorum(["b", "a"], 2, "other name")));
+  assert.ok(!sameQuorum(quorum(["a", "b"]), quorum(["a", "c"])));
+  assert.ok(!sameQuorum(quorum(["a", "b", "c"], 2), quorum(["a", "b", "c"], 3)));
+  assert.ok(!sameQuorum(null, null));
+});
+
+test("names come from the approved list, never from the LP", () => {
+  const r = reviewQuorum(quorum(["a", "d"], 2, "Nostracle-1"), approved);
+  assert.deepEqual(r.oracles.map((o) => [o.name, o.approved]), [["Nostracle-1", true], ["", false]]);
+  assert.equal(r.allApproved, false);
+  assert.equal(reviewQuorum(quorum(["a", "c"]), approved).allApproved, true, "an oracle the user added counts");
+  assert.equal(reviewQuorum(undefined, approved).valid, false);
+});
+
+test("without a choice, the best offer with approved oracles is used", () => {
+  const offers = [{ id: 1, oracleQuorum: quorum(["d", "e"]) }, { id: 2, oracleQuorum: quorum(["a", "b"]) }, { id: 3, oracleQuorum: quorum(["a", "c"]) }];
+  assert.equal(pickAutoOffer(offers, approved).id, 2);
+  assert.equal(pickAutoOffer(offers.slice(0, 1), approved).id, 1, "shown, but locking is refused");
+  assert.equal(pickAutoOffer([], approved), null);
+});
+
+test("the quote must use the oracles of the offer that was taken", () => {
+  const ok = quorum(["a", "b"]);
+  const unknown = quorum(["d", "e"]);
+  checkQuoteOracles({ quoteQuorum: ok, offerQuorum: ok, approved });
+  checkQuoteOracles({ quoteQuorum: ok, approved }); // no offer (welcome lock): approved oracles only
+  const refuses = (args, why) => assert.throws(() => checkQuoteOracles({ approved, ...args }), why);
+  refuses({ quoteQuorum: unknown, offerQuorum: ok }, /other oracles than its offer/);
+  refuses({ quoteQuorum: unknown, offerQuorum: ok, accepted: true }, /other oracles than its offer/);
+  refuses({ quoteQuorum: ok, offerQuorum: quorum(["a", "c"]), accepted: true }, /other oracles/);
+  refuses({ quoteQuorum: unknown, offerQuorum: unknown }, /not on your list/);
+  checkQuoteOracles({ quoteQuorum: unknown, offerQuorum: unknown, accepted: true, approved });
+  refuses({ quoteQuorum: unknown, accepted: true }, /not on your list/);
+  refuses({ quoteQuorum: null, accepted: true }, /no valid set of oracles/);
+  refuses({ quoteQuorum: quorum(["a", "a"]), offerQuorum: quorum(["a", "a"]), accepted: true }, /no valid set/);
+});
+
+test("markup is found anywhere", () => {
+  assert.equal(containsMarkup({ a: [1, { b: "fine & 'ok'" }], c: null }), false);
+  for (const bad of ["<img src=x>", { a: { b: ['x" onclick'] } }, { "<b>": 1 }, ["`"]]) assert.equal(containsMarkup(bad), true);
+  let deep = "x";
+  for (let i = 0; i < 20; i++) deep = [deep];
+  assert.equal(containsMarkup(deep), true);
+  assert.equal(stripMarkup('<b>"hi"</b>'), "bhi/b");
+});
+
+test("an offer that carries markup is not shown", () => {
+  const key = randomEvenKey();
+  const offer = (extra = {}) =>
+    createSignedOfferEvent(key, {
+      lpName: "LP", pair: "BTC-USD", currency: "USD", spotPrice: 60_000, spotUsd: 60_000, bidPrice: 60_000, askPrice: 60_000,
+      spreadBps: 1, fundingRateBpsPerDay: 3, minNotionalUsd: 1, maxNotionalUsd: 100, availableLiquiditySats: 1_000, termSecs: 86_400,
+      endpointUrl: "", transports: ["nostr-nip17"], nip17Relays: [], ...extra,
+    });
+  assert.ok(verifyOfferEvent(offer()), "a normal offer is fine");
+  const book = new LocalOrderBook();
+  for (const bad of [{ lpName: "<img src=x onerror=alert(1)>" }, { endpointUrl: "https://x/<b>" }, { currency: 'USD"' }, { oracleQuorum: quorum(["a", "b"], 2, "<i>") }]) {
+    const ev = offer(bad);
+    assert.equal(verifyOfferEvent(ev), null, JSON.stringify(bad));
+    assert.equal(book.ingest(ev), false);
+  }
+  assert.equal(book.getLastSeenLp(), null);
+});

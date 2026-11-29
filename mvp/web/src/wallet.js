@@ -67,6 +67,8 @@ import {
   contributionOf,
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
+import { containsMarkup, stripMarkup } from "./markup.js";
+import { checkQuoteOracles } from "./oracle-choice.js";
 import {
   SETTLE_MAX_DRIFT_PCT,
   accruedFiat,
@@ -1122,6 +1124,7 @@ export class BrowserP2pFiatWallet {
   }
 
   async _handleP2pMakerRpc(method, params = {}, senderPubkey = "") {
+    if (containsMarkup(params)) throw new Error("request contains markup");
     const ord = this.activeP2pOrder;
     if (!ord || Math.floor(Date.now() / 1000) > ord.expiresAt) {
       throw new Error("No active P2P order");
@@ -1521,13 +1524,27 @@ export class BrowserP2pFiatWallet {
         preferNip17: Boolean(targetOrUrl.preferNip17),
         lpName: targetOrUrl.lpName || "",
         relays: Array.isArray(targetOrUrl.relays) ? targetOrUrl.relays : [],
+        offerQuorum: targetOrUrl.offer?.oracleQuorum || null,
+        acceptOracles: Boolean(targetOrUrl.acceptOracles),
         ...(Number.isFinite(termSecs) && termSecs > 0 ? { termSecs } : {}),
       };
     }
     return { url: getLpUrl(), pubkey: null, preferNip17: false, relays: [] };
   }
 
+  /** Call an LP. Its reply (or error) is shown in the page, so it must not contain markup. */
   async callLp(targetOrUrl, method, params = {}) {
+    let reply;
+    try {
+      reply = await this._callLp(targetOrUrl, method, params);
+    } catch (err) {
+      throw new Error(stripMarkup(err?.message || err));
+    }
+    if (containsMarkup(reply)) throw new Error(`LP reply to ${method} contains markup — ignored`);
+    return reply;
+  }
+
+  async _callLp(targetOrUrl, method, params = {}) {
     const t = this._normalizeTarget(targetOrUrl);
     const useNip17First = t.preferNip17 || (!t.url && Boolean(t.pubkey));
     if (useNip17First) {
@@ -1945,6 +1962,12 @@ export class BrowserP2pFiatWallet {
     });
     checkSpotDrift("open", q.spotPrice ?? q.spotUsd, liveSpot);
     checkQuote(q, { notional, side: posSide, currency: cur, termSecs: t.termSecs });
+    checkQuoteOracles({
+      quoteQuorum: q.oracleQuorum,
+      offerQuorum: t.offerQuorum,
+      accepted: t.acceptOracles,
+      approved: this._approvedOracles?.() || [],
+    });
     const vtxos = await this.wallet.getVtxos();
     // Pick and reserve together: a coin used by another transaction in progress is skipped.
     const userVtxo = this._coins.pick(vtxos, q.userCollateralSats);
@@ -2207,6 +2230,11 @@ export class BrowserP2pFiatWallet {
     return { contractScript: new VtxoScript(leaves), settleClosure, exitClosure, disputeClosure };
   }
 
+  /** `fn()` returns the oracles the user trusts: the p2pFiat list plus their own. */
+  setApprovedOracles(fn) {
+    this._approvedOracles = fn;
+  }
+
   /** `fn(position)` returns an independent BTC price, used to check what an LP proposes. */
   setSpotGuard(fn) {
     this._spotGuard = fn;
@@ -2427,15 +2455,28 @@ export class BrowserP2pFiatWallet {
     attachTapscriptSig(arkTx, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, arkHash));
     attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
 
-    const closed = await this.callLp(target, "close/finalize", {
-      positionId,
-      signedArkTxB64: base64.encode(arkTx.toPSBT()),
-      signedCkB64: base64.encode(ck.toPSBT()),
-    });
-    closed.lpUrl = pos.lpUrl || "";
-    closed.lpPubkey = target.pubkey;
-    closed.lpName = pos.lpName || "LP";
-    closed.lpTransport = pos.lpTransport || "http";
+    try {
+      await this.callLp(target, "close/finalize", {
+        positionId,
+        signedArkTxB64: base64.encode(arkTx.toPSBT()),
+        signedCkB64: base64.encode(ck.toPSBT()),
+      });
+    } catch (err) {
+      // the reply may be lost while the close went through
+      if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
+    }
+    // The record is built from what was checked and signed, not from the LP's reply
+    const closedAt = Math.floor(Date.now() / 1000);
+    const closed = {
+      ...pos,
+      status: "closed",
+      closedAt,
+      closeSpotUsd: Number(prop.closeSpotUsd),
+      accruedInterestUsd: accruedFiat(pos, closedAt),
+      closeTxid: arkTx.id,
+      userPayoutSats: Number(arkTx.getOutput(0).amount),
+      lpPayoutSats: Number(pos.totalCollateralSats) - Number(arkTx.getOutput(0).amount),
+    };
     map[positionId] = closed;
     savePositions(map);
     return closed;
