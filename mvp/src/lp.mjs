@@ -257,6 +257,34 @@ export function applyPendingFinalize(data, arkTxid) {
   return p || null;
 }
 
+/**
+ * Wrap a log function so messages matching `match` are printed once, then summarised every
+ * `intervalMs` ("…repeated N times") instead of on every repeat. Other messages pass through.
+ * Used for the Arkade SDK's "Esplora websocket unavailable" warning, which it repeats on every
+ * socket retry while HTTP polling works fine.
+ */
+export function throttleRepeatedLog(log, { match, intervalMs = 30 * 60_000, now = () => Date.now() } = {}) {
+  let first = true;
+  let suppressed = 0;
+  let lastAt = 0;
+  return (...args) => {
+    const text = args.map(String).join(" ");
+    if (!match.test(text)) return log(...args);
+    const t = now();
+    if (first) {
+      first = false;
+      lastAt = t;
+      return log(...args, "(further repeats are summarised)");
+    }
+    suppressed++;
+    if (t - lastAt >= intervalMs) {
+      log(`${text.split(";")[0]} - repeated ${suppressed} time(s) in the last ${Math.round((t - lastAt) / 60_000)} min (still on HTTP polling)`);
+      suppressed = 0;
+      lastAt = t;
+    }
+  };
+}
+
 export async function createLpServer({
   port = 3456,
   enableHttp = true,
@@ -1246,7 +1274,9 @@ export async function createLpServer({
         leafScript: lpDefaultLeafScript,
       });
       await arkProvider.finalizeTx(arkTxid, signed);
-      console.log(`  LP recover     : finalized stuck tx ${arkTxid.slice(0, 14)}... for ${body.positionId}`);
+      console.log(
+        `  LP recover     : finalized stuck tx ${arkTxid.slice(0, 14)}... ${body.positionId ? `for ${body.positionId}` : "(no position record; refund follows)"}`
+      );
       return store.update((d) => {
         if (d.pendingFinalizes?.[arkTxid]) return applyPendingFinalize(d, arkTxid);
         const p = body.positionId ? d.positions[body.positionId] : null;
@@ -1569,6 +1599,7 @@ export async function createLpServer({
 
 // Run standalone if invoked directly (`node src/lp.mjs`)
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
+  console.warn = throttleRepeatedLog(console.warn.bind(console), { match: /^Esplora websocket unavailable/ });
   // Never let transient upstream Esplora / network timeouts inside SDK background pollers
   // crash the 24/7 LP process (offchain Arkade RPCs only need the Arkade server + Nostr relays).
   process.on("unhandledRejection", (reason) => {
