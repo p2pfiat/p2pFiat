@@ -60,7 +60,13 @@ import {
   LEGACY_POSITION_TEXT,
   parseDisputeLeaf,
 } from "./dispute-witness.js";
-import { parsePendingTx, ownCheckpointIndex, signCheckpoint } from "./pending-recovery.js";
+import {
+  parsePendingTx,
+  ownCheckpointIndex,
+  signCheckpoint,
+  checkpointOwnerKey,
+  contributionOf,
+} from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
 import {
   computeDisputeManifestHash,
@@ -1684,6 +1690,148 @@ export class BrowserP2pFiatWallet {
     }
     markOpen();
     return { status: "recovered" };
+  }
+
+  /**
+   * Transactions that locked one of this wallet's coins but were never finalized: the coin is
+   * spent by an ark tx whose first output does not exist. Found from the coins themselves, so
+   * also locks the wallet never recorded. Returns [{ arkTxid, coin, positionId|null }].
+   */
+  async findStuckTransactions() {
+    const r = await this.indexerProvider.getVtxos({
+      scripts: [hex.encode(this.userArkScript.pkScript)],
+      spentOnly: true,
+    });
+    const byTx = new Map();
+    for (const v of r?.vtxos || []) {
+      const t = String(v.arkTxId || "").toLowerCase();
+      if (t && !byTx.has(t)) byTx.set(t, v);
+    }
+    const positions = Object.values(loadPositions());
+    const stuck = [];
+    for (const [arkTxid, coin] of byTx) {
+      try {
+        if (await this._outpointExists(arkTxid, 0)) continue;
+      } catch {
+        continue;
+      }
+      const pos = positions.find((p) => String(p.vtxoTxid || "").toLowerCase() === arkTxid);
+      stuck.push({ arkTxid, coin, positionId: pos?.positionId || null });
+    }
+    return stuck;
+  }
+
+  /**
+   * Finish a stuck transaction found by findStuckTransactions, with or without a position
+   * record: fetch it from Arkade, sign this wallet's checkpoint, and ask the counterparty LP
+   * (read from its checkpoint) to sign its own and finalize. If the result is a contract
+   * neither side has a record of, refund it right away (see refundOrphanContract).
+   */
+  async recoverStuckTx(arkTxid) {
+    const txid = String(arkTxid).toLowerCase();
+    const stuck = (await this.findStuckTransactions()).find((s) => s.arkTxid === txid);
+    if (!stuck) {
+      if (await this._outpointExists(txid, 0)) return { status: "already-final" };
+      throw new Error("No coin of this wallet is locked by this transaction");
+    }
+    const forfeit = this.userArkScript.forfeit();
+    const intent = await this.wallet.makeGetPendingTxIntentSignature([
+      { ...stuck.coin, forfeitTapLeafScript: forfeit, proofTapLeafScript: forfeit, tapTree: this.userArkScript.encode() },
+    ]);
+    const pend = ((await this.arkProvider.getPendingTxs(intent)) || []).find(
+      (p) => String(p.arkTxid).toLowerCase() === txid
+    );
+    if (!pend) throw new Error(`Arkade has no pending transaction ${txid.slice(0, 12)}… for this coin (it may have expired)`);
+    const { arkTx, checkpoints } = parsePendingTx({
+      arkTxid: txid,
+      finalArkTxB64: pend.finalArkTx,
+      checkpointsB64: pend.signedCheckpointTxs,
+    });
+    const mine = ownCheckpointIndex(checkpoints, hex.encode(this.userArkScript.pkScript));
+    if (mine < 0) throw new Error("The pending transaction has no checkpoint for this wallet's coin");
+    const lpPub = checkpoints.map((ck, i) => (i === mine ? null : checkpointOwnerKey(ck))).find(Boolean);
+    if (!lpPub) throw new Error("Could not tell which LP is the other party of this transaction");
+    const signed = [...pend.signedCheckpointTxs];
+    signed[mine] = signCheckpoint(checkpoints[mine], { privHex: this.userKey.privHex, leafScript: forfeit[1].slice(0, -1) });
+
+    const pos = stuck.positionId ? loadPositions()[stuck.positionId] : null;
+    const target = pos
+      ? {
+          url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
+          pubkey: pos.lpPubkey || pos.lpPubHex || lpPub,
+          preferNip17: pos.lpTransport === "nostr-nip17" || !pos.lpUrl,
+        }
+      : { url: "", pubkey: lpPub, preferNip17: true };
+    await this.callLp(target, "finalize/recover", {
+      positionId: stuck.positionId || undefined,
+      arkTxid: txid,
+      finalArkTxB64: pend.finalArkTx,
+      checkpointsB64: signed,
+    });
+    if (!(await this._outpointExists(txid, 0))) {
+      throw new Error("The LP finalized, but the transaction is not visible on Arkade yet; try again in a minute");
+    }
+
+    if (pos) {
+      const m = loadPositions();
+      if (m[pos.positionId] && m[pos.positionId].status !== "open") {
+        m[pos.positionId] = { ...m[pos.positionId], status: "open" };
+        delete m[pos.positionId].awaitingFinalize;
+        delete m[pos.positionId].pendingSince;
+        savePositions(m);
+      }
+      return { status: "recovered", positionId: pos.positionId };
+    }
+    // No record on this side: the first output is a contract nobody can manage. Refund it.
+    const refund = await this.refundOrphanContract({ contractTxid: txid, createTx: arkTx, checkpoints, target });
+    return { status: "recovered-and-refunded", ...refund };
+  }
+
+  /**
+   * Pay back a contract (output 0 of `contractTxid`) that neither side has a record of. Its tap
+   * tree comes from a position of this wallet with the same contract address (same keys and
+   * terms give the same address). The LP builds the refund through the cooperative settle leaf;
+   * the wallet checks it gets back at least what it put in before signing.
+   */
+  async refundOrphanContract({ contractTxid, createTx, checkpoints, target }) {
+    const contractPkHex = hex.encode(createTx.getOutput(0).script);
+    const twin = Object.values(loadPositions()).find(
+      (p) => String(p.contractPkScriptHex || "").toLowerCase() === contractPkHex && p.contractTapTreeHex
+    );
+    if (!twin) throw new Error("Recovered, but no position with the same contract address to rebuild it from; ask the LP to refund it");
+    const myShare = contributionOf({
+      arkTx: createTx,
+      checkpoints,
+      ownPkScriptHex: hex.encode(this.userArkScript.pkScript),
+    });
+    const prop = await this.callLp(target, "refund/propose", {
+      contractTxid,
+      contractVout: 0,
+      contractTapTreeHex: twin.contractTapTreeHex,
+      userPubHex: this.userKey.pubHex,
+    });
+    const arkTx = Transaction.fromPSBT(base64.decode(prop.arkTxB64));
+    const ck = Transaction.fromPSBT(base64.decode(prop.ckB64));
+    const out0 = arkTx.getOutput(0);
+    if (hex.encode(out0.script) !== hex.encode(this.userArkScript.pkScript)) {
+      throw new Error("LP refund proposal output 0 does not pay this wallet");
+    }
+    if (BigInt(out0.amount) < myShare) {
+      throw new Error(`LP refund pays ${out0.amount} sats, less than the ${myShare} sats this wallet put in`);
+    }
+    const settleScript = hex.decode(prop.settleScriptHex);
+    const settleLeafHash = tapLeafHash(settleScript);
+    const total = BigInt(createTx.getOutput(0).amount);
+    const ckHash = tapscriptSighash(ck, 0, [createTx.getOutput(0).script], [total], settleScript);
+    const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
+    attachTapscriptSig(arkTx, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, arkHash));
+    attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
+    const res = await this.callLp(target, "refund/finalize", {
+      contractTxid,
+      signedArkTxB64: base64.encode(arkTx.toPSBT()),
+      signedCkB64: base64.encode(ck.toPSBT()),
+    });
+    return { refundTxid: res.refundTxid, userRefundSats: Number(out0.amount) };
   }
 
   /** True when `txid:vout` exists as a coin on Arkade (finalized), spent or not. */

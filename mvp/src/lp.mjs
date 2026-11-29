@@ -30,6 +30,7 @@ import {
   InMemoryContractRepository,
   VtxoScript,
   CSVMultisigTapscript,
+  MultisigTapscript,
   buildOffchainTx,
   combineTapscriptSigs,
   Transaction,
@@ -66,7 +67,13 @@ import {
   publishOfferToRelays,
 } from "./offerbook.mjs";
 import { Nip17Peer } from "./nip17.mjs";
-import { parsePendingTx, ownCheckpointIndex, signCheckpoint } from "../web/src/pending-recovery.js";
+import {
+  parsePendingTx,
+  ownCheckpointIndex,
+  signCheckpoint,
+  hasValidSignatureFrom,
+  contributionOf,
+} from "../web/src/pending-recovery.js";
 import { fetchLatestNostracleAnnouncement } from "./nostracle-client.mjs";
 
 const ARK_URL = process.env.ARK_URL || "https://mutinynet.arkade.sh";
@@ -341,6 +348,7 @@ export async function createLpServer({
   const pendingOpen = new Map();
   const pendingRoll = new Map();
   const pendingClose = new Map();
+  const pendingRefund = new Map();
   let latestOfferEvents = {};
   let actualPort = enableHttp ? port : 0;
 
@@ -1218,14 +1226,18 @@ export async function createLpServer({
       const pos = data.positions?.[body.positionId];
       const known =
         (pos && String(pos.vtxoTxid || "").toLowerCase() === arkTxid) ||
-        data.pendingFinalizes?.[arkTxid]?.positionId === body.positionId;
-      if (!known) throw new RpcError(404, "no LP position for this transaction");
+        (body.positionId && data.pendingFinalizes?.[arkTxid]?.positionId === body.positionId);
 
-      const { checkpoints } = parsePendingTx({
+      const { arkTx: pendingArkTx, checkpoints } = parsePendingTx({
         arkTxid,
         finalArkTxB64: body.finalArkTxB64,
         checkpointsB64: body.checkpointsB64,
       });
+      // Without a record (a lock from before records were kept), the LP's own valid signature
+      // on the ark tx proves it agreed to exactly this transaction.
+      if (!known && !hasValidSignatureFrom(pendingArkTx, lpKey.pubXOnly)) {
+        throw new RpcError(404, "no LP position for this transaction and no LP signature on it");
+      }
       const mine = ownCheckpointIndex(checkpoints, hex.encode(lpArkScript.pkScript));
       if (mine < 0) throw new RpcError(400, "the pending transaction has no LP checkpoint");
       const signed = [...body.checkpointsB64];
@@ -1237,10 +1249,115 @@ export async function createLpServer({
       console.log(`  LP recover     : finalized stuck tx ${arkTxid.slice(0, 14)}... for ${body.positionId}`);
       return store.update((d) => {
         if (d.pendingFinalizes?.[arkTxid]) return applyPendingFinalize(d, arkTxid);
-        const p = d.positions[body.positionId];
+        const p = body.positionId ? d.positions[body.positionId] : null;
         if (p && p.status === "submitted") p.status = "open";
-        return p;
+        return p || { arkTxid, finalized: true, recorded: false };
       });
+    }
+
+    if (method === "refund/propose") {
+      // A contract this LP has no record of (a recovered lock from before records were kept):
+      // pay both parties back what they put in, through the cooperative settle leaf. The LP's
+      // share is computed from the ark tx that created the contract, so it gets exactly its
+      // contribution back; the user gets the rest.
+      const contractTxid = String(body.contractTxid || "").toLowerCase();
+      const contractVout = Number(body.contractVout || 0);
+      const userPub = hex.decode(String(body.userPubHex || ""));
+      if (userPub.length !== 32) throw new RpcError(400, "userPubHex must be a 32-byte x-only key");
+      const live = Object.values(store.read().positions || {}).find(
+        (p) => String(p.vtxoTxid || "").toLowerCase() === contractTxid && p.status === "open"
+      );
+      if (live) throw new RpcError(400, `contract belongs to open position ${live.positionId}; use close`);
+
+      const coinRes = await indexerProvider.getVtxos({ outpoints: [{ txid: contractTxid, vout: contractVout }] });
+      const coin = (coinRes?.vtxos || [])[0];
+      if (!coin) throw new RpcError(404, "contract coin not found on Arkade");
+      if (coin.isSpent) throw new RpcError(400, "contract coin is already spent");
+
+      const contractScript = VtxoScript.decode(hex.decode(String(body.contractTapTreeHex || "")));
+      if (hex.encode(contractScript.pkScript) !== String(coin.script || "").toLowerCase()) {
+        throw new RpcError(400, "contractTapTreeHex does not match the contract coin");
+      }
+      const settleScript = MultisigTapscript.encode({ pubkeys: [userPub, lpKey.pubXOnly, serverXOnly] }).script;
+      const settleScriptHex = hex.encode(settleScript);
+      let settleLeaf;
+      try {
+        settleLeaf = contractScript.findLeaf(settleScriptHex);
+      } catch {
+        throw new RpcError(400, "contract has no user/LP/server settle leaf");
+      }
+
+      // LP contribution from the creating ark tx and its checkpoints
+      const vt = await indexerProvider.getVirtualTxs([contractTxid]);
+      if (!vt?.txs?.length) throw new RpcError(404, "creating transaction not found");
+      const createTx = Transaction.fromPSBT(base64.decode(vt.txs[0]), { allowUnknown: true });
+      const ckTxids = [];
+      for (let i = 0; i < createTx.inputsLength; i++) ckTxids.push(hex.encode(createTx.getInput(i).txid));
+      const ckRes = await indexerProvider.getVirtualTxs(ckTxids);
+      const createCks = (ckRes?.txs || []).map((b) => Transaction.fromPSBT(base64.decode(b), { allowUnknown: true }));
+      const lpShare = contributionOf({ arkTx: createTx, checkpoints: createCks, ownPkScriptHex: hex.encode(lpArkScript.pkScript) });
+      const total = BigInt(coin.value);
+      if (lpShare <= 0n || lpShare >= total) throw new RpcError(400, `LP contribution ${lpShare} does not fit the contract`);
+      const userShare = total - lpShare;
+      if (userShare < BigInt(DUST)) throw new RpcError(400, "user share below dust");
+
+      const userArkScript = buildDefaultArkScript(userPub, serverXOnly, exitDelaySecs);
+      const { arkTx, checkpoints } = buildOffchainTx(
+        [
+          {
+            txid: contractTxid,
+            vout: contractVout,
+            value: Number(total),
+            tapLeafScript: settleLeaf,
+            tapTree: contractScript.encode(),
+          },
+        ],
+        [
+          { script: userArkScript.pkScript, amount: userShare },
+          { script: lpArkScript.pkScript, amount: lpShare },
+        ],
+        checkpointTapscript
+      );
+      const ck = checkpoints[0];
+      const settleLeafHash = tapLeafHash(settleScript);
+      const ckHash = tapscriptSighash(ck, 0, [contractScript.pkScript], [total], settleScript);
+      const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
+      attachTapscriptSig(arkTx, 0, lpKey.pubXOnly, settleLeafHash, schnorrSign(lpKey, arkHash));
+      const ckUnsignedB64 = base64.encode(ck.toPSBT());
+      pendingRefund.set(contractTxid, {
+        ckUnsignedB64,
+        lpCkSig: schnorrSign(lpKey, ckHash),
+        settleLeafHash,
+        userShare: Number(userShare),
+        lpShare: Number(lpShare),
+      });
+      return {
+        contractTxid,
+        userRefundSats: Number(userShare),
+        lpRefundSats: Number(lpShare),
+        settleScriptHex,
+        arkTxB64: base64.encode(arkTx.toPSBT()),
+        ckB64: ckUnsignedB64,
+      };
+    }
+
+    if (method === "refund/finalize") {
+      const contractTxid = String(body.contractTxid || "").toLowerCase();
+      const pend = pendingRefund.get(contractTxid);
+      if (!pend) throw new RpcError(404, "unknown pending refund");
+      const sub = await arkProvider.submitTx(body.signedArkTxB64, [pend.ckUnsignedB64]);
+      const serverCk = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
+      const userCkSigned = Transaction.fromPSBT(base64.decode(body.signedCkB64));
+      attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpCkSig);
+      const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
+      pendingRefund.delete(contractTxid);
+      await finalizeOrQueue(sub.arkTxid, [base64.encode(finalCk.toPSBT())], {
+        kind: "refund",
+        positionId: null,
+        patch: {},
+      });
+      console.log(`  LP refund      : ${contractTxid.slice(0, 14)}... -> user ${pend.userShare}, LP ${pend.lpShare} sats (${sub.arkTxid.slice(0, 14)}...)`);
+      return { refundTxid: sub.arkTxid, userRefundSats: pend.userShare, lpRefundSats: pend.lpShare };
     }
 
     throw new RpcError(404, `unknown method: ${method}`);

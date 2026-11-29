@@ -78,3 +78,71 @@ export function signCheckpoint(checkpoint, { privHex, leafScript }) {
   ck.updateInput(0, { tapScriptSig: [...existing, [{ pubKey, leafHash }, sig]] });
   return base64.encode(ck.toPSBT());
 }
+
+/**
+ * True when some input of `tx` carries a tapscript signature by `pubXOnly` that verifies
+ * against that input's sighash (all prevouts from the inputs' witnessUtxo). Proves the key's
+ * owner already signed exactly this transaction.
+ */
+export function hasValidSignatureFrom(tx, pubXOnly) {
+  const pk = hex.encode(pubXOnly);
+  const prevScripts = [];
+  const prevAmounts = [];
+  for (let i = 0; i < tx.inputsLength; i++) {
+    const w = tx.getInput(i).witnessUtxo;
+    if (!w) return false;
+    prevScripts.push(w.script);
+    prevAmounts.push(w.amount);
+  }
+  for (let i = 0; i < tx.inputsLength; i++) {
+    const inp = tx.getInput(i);
+    for (const [key, sig] of inp.tapScriptSig || []) {
+      if (hex.encode(key.pubKey) !== pk) continue;
+      const leafEntry = (inp.tapLeafScript || []).find(([, scriptWithVersion]) => {
+        const leaf = scriptWithVersion.slice(0, -1);
+        return hex.encode(tapLeafHashOf(leaf)) === hex.encode(key.leafHash);
+      });
+      if (!leafEntry) continue;
+      const leafScript = leafEntry[1].slice(0, -1);
+      const sighash = tx.preimageWitnessV1(i, prevScripts, btc.SigHash.DEFAULT, prevAmounts, -1, leafScript, 0xc0);
+      if (schnorr.verify(sig, sighash, pubXOnly)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The owner's x-only key of a checkpoint: the first 32-byte push of the leaf its input spends
+ * (`<owner> CHECKSIGVERIFY <server> CHECKSIG`). Null when it cannot be read.
+ */
+export function checkpointOwnerKey(checkpoint) {
+  const leaf = checkpoint.getInput(0)?.tapLeafScript?.[0]?.[1];
+  if (!leaf) return null;
+  try {
+    const ops = btc.Script.decode(leaf.slice(0, -1));
+    const push = ops.find((op) => op instanceof Uint8Array && op.length === 32);
+    return push ? hex.encode(push) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What one party put into a contract created by `arkTx`: the amounts of the coins it spent
+ * (the inputs of its checkpoints, found by `ownPkScriptHex`) minus the change the ark tx pays
+ * back to that script.
+ */
+export function contributionOf({ arkTx, checkpoints, ownPkScriptHex }) {
+  const own = String(ownPkScriptHex).toLowerCase();
+  let paidIn = 0n;
+  for (const ck of checkpoints) {
+    const w = ck.getInput(0)?.witnessUtxo;
+    if (w && hex.encode(w.script) === own) paidIn += BigInt(w.amount);
+  }
+  let paidBack = 0n;
+  for (let i = 0; i < arkTx.outputsLength; i++) {
+    const o = arkTx.getOutput(i);
+    if (o.script && hex.encode(o.script) === own) paidBack += BigInt(o.amount);
+  }
+  return paidIn - paidBack;
+}

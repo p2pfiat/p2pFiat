@@ -825,3 +825,8 @@ body.wallet-busy [data-recover] {
 .wallet-busy-pill[hidden] {
   display: none;
 }
+body.wallet-busy [data-recover-tx] {
+  opacity: 0.45;
+  pointer-events: none;
+  cursor: not-allowed;
+}
