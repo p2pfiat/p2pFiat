@@ -528,60 +528,68 @@ pub async fn fetch_live_spot_price(http: &reqwest::Client, currency: &str) -> Re
     }
 
     // 4. DIA quotes BTC in USD only (no public BTC/EUR feed): use it directly for USD;
-    //    for EUR cross-convert it (usd × eur/usd) with the median EUR/USD rate, but only
-    //    when at least 3 EUR/USD FX feeds agree within 1%.
-    let mut dia_usd: Option<f64> = None;
-    if let Ok(resp) = http
+    //    for EUR cross-convert it (usd ÷ usd-per-eur — the FX pairs quote USD per EUR,
+    //    ~1.09) with the median of the direct EUR/USD pairs, but only when at least
+    //    3 FX feeds agree within 1%. Fetched concurrently with the exchanges above.
+    const dia_fut = http
         .get("https://api.diadata.org/v1/assetQuotation/Bitcoin/0x0000000000000000000000000000000000000000")
         .timeout(Duration::from_secs(5))
-        .send()
-        .await
-    {
-        if let Ok(val) = resp.json::<serde_json::Value>().await {
-            if let Some(p) = val.pointer("/Price").and_then(|v| v.as_f64()) {
-                if p.is_finite() && p > 0.0 {
-                    dia_usd = Some(p);
-                }
-            }
+        .send();
+    const fx_futs: Vec<_> = if cur == "EUR" {
+        [
+            "https://api.kraken.com/0/public/Ticker?pair=ZEURZUSD",
+            "https://api.coinbase.com/v2/prices/EUR-USD/spot",
+            "https://www.bitstamp.net/api/v2/ticker/eurusd/",
+        ]
+        .into_iter()
+        .map(|url| http.get(url).timeout(Duration::from_secs(5)).send())
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let (dia_resp, fx_resps) = tokio::join!(dia_fut, async move {
+        let mut out = Vec::with_capacity(3);
+        for f in fx_futs {
+            out.push(f.await);
         }
-    }
+        out
+    });
+    let dia_usd: Option<f64> = match dia_resp {
+        Ok(resp) => match resp.json::<serde_json::Value>().await {
+            Ok(val) => val.pointer("/Price").and_then(|v| v.as_f64()).filter(|p| p.is_finite() && *p > 0.0),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
     if cur == "USD" {
         if let Some(p) = dia_usd {
             prices.push(p);
         }
     } else if let Some(dia) = dia_usd {
-        let fx_urls = [
-            "https://api.kraken.com/0/public/Ticker?pair=ZEURZUSD",
-            "https://api.coinbase.com/v2/prices/EUR-USD/spot",
-            "https://www.bitstamp.net/api/v2/ticker/eurusd/",
-        ];
         let mut rates: Vec<f64> = Vec::new();
-        for url in fx_urls {
-            let Ok(resp) = http.get(url).timeout(Duration::from_secs(5)).send().await else {
-                continue;
-            };
+        for (i, resp) in fx_resps.into_iter().enumerate() {
+            let Ok(resp) = resp else { continue };
             let Ok(val) = resp.json::<serde_json::Value>().await else { continue };
-            let p = if url.contains("kraken") {
+            let p = if i == 0 {
                 val.pointer("/result").and_then(|r| r.as_object()).and_then(|o| o.values().next()).and_then(|t| t.pointer("/c/0")).and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok())
-            } else if url.contains("coinbase") {
+            } else if i == 1 {
                 val.pointer("/data/amount").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok())
             } else {
                 val.pointer("/last").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok())
             };
             if let Some(p) = p {
                 if p.is_finite() && p > 0.5 && p < 5.0 {
-                    rates.push(p);
+                    rates.push(p); // USD per EUR
                 }
             }
         }
         if rates.len() >= 3 {
             rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let m = rates[rates.len() / 2];
-            let kept: Vec<f64> = rates.iter().copied().filter(|r| ((r - m) / m).abs() <= 0.01).collect();
+            let mut kept: Vec<f64> = rates.iter().copied().filter(|r| ((r - m) / m).abs() <= 0.01).collect();
             if kept.len() >= 3 {
-                let mut kept = kept;
                 kept.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                prices.push(dia * kept[kept.len() / 2]);
+                prices.push(dia / kept[kept.len() / 2]); // divide: FX quotes are USD per EUR
             }
         }
     }

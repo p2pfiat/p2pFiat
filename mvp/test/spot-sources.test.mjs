@@ -57,9 +57,8 @@ try {
     console.log("[PASS] USD spot median tolerates DIA being down");
   }
 
-  // EUR with 3 agreeing FX feeds: DIA's USD quote is cross-converted and joins the median.
-  // BTC-EUR: 90000/91000/92000, DIA USD 100000, EUR/USD 0.905/0.91/0.915 -> rate 0.91 -> DIA EUR 91000
-  // median(90000, 91000, 91000, 92000) = 91000, 4 sources.
+  // EUR with 3 agreeing FX feeds: DIA's USD quote is cross-converted (usd / usd-per-eur)
+  // and joins the median. The FX pairs quote USD per EUR (~1.09), so DIA EUR = 100000/1.09.
   {
     const calls = [];
     stubFetch(
@@ -68,17 +67,38 @@ try {
         "prices/BTC-EUR": 91_000,
         "ticker/btceur": 92_000,
         "api.diadata.org": 100_000,
-        "pair=ZEURZUSD": 0.905,
-        "prices/EUR-USD": 0.91,
-        "ticker/eurusd": 0.915,
+        "pair=ZEURZUSD": 1.085,
+        "prices/EUR-USD": 1.09,
+        "ticker/eurusd": 1.095,
       },
       calls
     );
     const spot = await fetchBtcSpot("EUR", 1);
-    assert.equal(spot.price, 91_000, "EUR median includes cross-converted DIA");
+    const expected = Math.round((91_000 + 100_000 / 1.09) / 2);
+    assert.equal(spot.price, expected, "EUR median includes DIA cross-converted by dividing by usd-per-eur");
     assert.equal(spot.sources, 4, "DIA joined the EUR median via the FX cross rate");
     assert.ok(calls.some((u) => u.includes("pair=ZEURZUSD")), "EUR/USD FX feeds were queried");
-    console.log("[PASS] EUR spot median includes DIA via median EUR/USD cross rate (3 FX feeds)");
+    console.log("[PASS] EUR spot median includes DIA via median USD-per-EUR rate (divide, 3 FX feeds)");
+  }
+
+  // One exchange + DIA only: the median cannot hide an inverted rate.
+  // kraken BTC-EUR 54849, DIA USD 100000, FX 1.085/1.09/1.095 -> rate 1.09 -> DIA EUR 100000/1.09.
+  // (Multiplying instead of dividing would give a different median.)
+  {
+    stubFetch(
+      {
+        "pair=XBTEUR": 54_849,
+        "api.diadata.org": 100_000,
+        "pair=ZEURZUSD": 1.085,
+        "prices/EUR-USD": 1.09,
+        "ticker/eurusd": 1.095,
+      },
+      []
+    );
+    const spot = await fetchBtcSpot("EUR", 1);
+    assert.equal(spot.sources, 2);
+    assert.equal(spot.price, Math.round((54_849 + 100_000 / 1.09) / 2), "single-exchange EUR price proves the division");
+    console.log("[PASS] EUR conversion divides by the FX rate (single-exchange case catches inversion)");
   }
 
   // EUR with only 2 FX feeds: no reliable cross rate, DIA is skipped
@@ -89,8 +109,8 @@ try {
         "prices/BTC-EUR": 91_000,
         "ticker/btceur": 92_000,
         "api.diadata.org": 100_000,
-        "pair=ZEURZUSD": 0.905,
-        "prices/EUR-USD": 0.91,
+        "pair=ZEURZUSD": 1.085,
+        "prices/EUR-USD": 1.09,
       },
       []
     );
@@ -108,8 +128,8 @@ try {
         "prices/BTC-EUR": 91_000,
         "ticker/btceur": 92_000,
         "api.diadata.org": 100_000,
-        "pair=ZEURZUSD": 0.905,
-        "prices/EUR-USD": 0.91,
+        "pair=ZEURZUSD": 1.085,
+        "prices/EUR-USD": 1.09,
         "ticker/eurusd": 2.0,
       },
       []
