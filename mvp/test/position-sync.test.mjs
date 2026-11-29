@@ -4,7 +4,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { filterPositionsQuery, pagePositions, POSITIONS_PAGE_MAX_BYTES } from "../src/lp.mjs";
+import { filterPositionsQuery, pagePositions, POSITIONS_PAGE_MAX_BYTES, sumSpendableVtxos } from "../src/lp.mjs";
 import { wrapGift } from "../src/nip17.mjs";
 import { randomEvenKey } from "../src/crypto.mjs";
 import {
@@ -172,6 +172,17 @@ test("buildPendingPosition & reconcilePendingPosition promote confirmed Arkade V
   const dropped = reconcilePendingPosition(pending, { vtxoExistsOnArkade: false, nowSecs: now + 601 });
   assert.equal(dropped.action, "drop");
   assert.equal(dropped.position, null);
+});
+
+test("sumSpendableVtxos counts settled and preconfirmed VTXOs while excluding spent/swept", () => {
+  const bal = sumSpendableVtxos([
+    { value: 25_000, virtualStatus: { state: "settled" } },
+    { value: 16_942, virtualStatus: { state: "preconfirmed" } },
+    { value: 50_000, isSpent: true, virtualStatus: { state: "settled" } },
+    { value: 10_000, virtualStatus: { state: "swept" } },
+    { value: 5_000, virtualStatus: { state: "spent" } },
+  ]);
+  assert.deepEqual(bal, { available: 41_942, settled: 25_000, preconfirmed: 16_942 });
 });
 
 test("positions replies are paged so each page fits one NIP-17 message", () => {
