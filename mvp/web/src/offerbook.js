@@ -765,6 +765,18 @@ export function verifyLpStatusNote(event, expectedPubkey = null) {
 }
 
 /**
+ * A maintenance/shutdown note is out of date once the LP has shown signs of life after it:
+ * a signed offer (or any later activity) newer than the note. `lpLastSeenSecs` is the newest
+ * created_at of the LP's offers (expired ones included, see LocalOrderBook.lastSeen).
+ */
+export function isStatusNoteSuperseded(note, lpLastSeenSecs) {
+  if (!note) return true;
+  const isWarn = note.status === "maintenance" || note.status === "shutdown";
+  if (!isWarn) return false;
+  return Number.isFinite(Number(lpLastSeenSecs)) && Number(lpLastSeenSecs) > Number(note.createdAt);
+}
+
+/**
  * Fetch the latest verified `kind: 1` `#p2pfiat-status` lifecycle note published by `lpPubkey`.
  */
 export async function fetchLpStatusNote(lpPubkey, relays = DEFAULT_RELAYS, timeoutMs = 3500) {

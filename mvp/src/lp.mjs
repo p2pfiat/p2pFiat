@@ -1665,12 +1665,29 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
       console.log(`  Offer error    : ${lp.initialPublish.error} (retrying in the background)`);
     }
     console.log(`  NIP-17 P2P RPC : listening on ${lp.nip17Connected}/${relays.length} relays`);
-    await lp
-      .publishStatusNote(
-        `🟢 ${lp.lpName} is online on Arkade · ${Number(bal.available || 0).toLocaleString()} sats liquidity · tiers: ${tierSummary} #p2pfiat`,
-        "online"
-      )
-      .catch(() => {});
+    // "Back online" note, so wallets stop showing the last maintenance note. Retried (every
+    // minute, up to 10 times) when no relay accepted it, and the outcome is always logged.
+    const announceOnline = async (attempt = 1) => {
+      let res = null;
+      let err = null;
+      try {
+        res = await lp.publishStatusNote(
+          `🟢 ${lp.lpName} is online on Arkade · ${Number(bal.available || 0).toLocaleString()} sats liquidity · tiers: ${tierSummary} #p2pfiat`,
+          "online"
+        );
+      } catch (e) {
+        err = e;
+      }
+      if (res?.skipped || (res?.okRelays?.length || 0) > 0) return;
+      const why = err?.message || (res?.failedRelays || []).map((f) => f?.reason || f).join("; ") || "no relay accepted it";
+      if (attempt >= 10) {
+        console.warn(`  LP status note : [online] not published after ${attempt} tries (${why})`);
+        return;
+      }
+      console.warn(`  LP status note : [online] not published (${why}); retrying in 60 s`);
+      setTimeout(() => announceOnline(attempt + 1).catch(() => {}), 60_000).unref?.();
+    };
+    await announceOnline();
     const customAnnouncement = String(process.env.LP_ANNOUNCEMENT || "").trim();
     if (customAnnouncement) {
       const tag = /maint|shut|down|restart|pause/i.test(customAnnouncement) ? "maintenance" : "announcement";
