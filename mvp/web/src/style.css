@@ -198,14 +198,13 @@ body {
   cursor: pointer;
 }
 .long-gauge-labels {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
+  position: relative;
+  height: 16px;
   font-size: 0.69rem;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
-  gap: 6px;
 }
+.long-gauge-labels span { position: absolute; white-space: nowrap; font-weight: 600; }
 .tier-info {
   display: flex;
   flex-direction: column;
@@ -562,6 +561,17 @@ input[type="number"], input[type="text"], input[type="password"], .select-input 
 .ob-row-top { display: flex; justify-content: space-between; align-items: center; font-size: 0.86rem; }
 .ob-row-meta { font-size: 0.76rem; color: var(--muted); }
 .pill.best { color: var(--accent); border-color: rgba(247, 147, 26, 0.5); }
+details.pos-group { margin-bottom: 10px; }
+details.pos-group summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 700;
+  padding: 6px 2px;
+  user-select: none;
+}
+details.pos-group .pos-item { margin-top: 10px; }
+
 details.pos-closed { margin-top: 14px; }
 details.pos-closed summary {
   cursor: pointer;

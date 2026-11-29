@@ -62,3 +62,22 @@ export function axisLabels({ mode, scale, marginFiat = 0, sym = "$" }) {
   }
   return out;
 }
+
+/**
+ * Lay out labels under the chart: each centred on its point, kept within `boxWidth`, and moved to
+ * a next row when it would overlap one already placed. `labels`: [{ id, centre, width }] in px.
+ * Returns { items: [{ id, left, row }], rows }.
+ */
+export function layoutLabels(labels, boxWidth, gap = 6) {
+  const rows = [];
+  const items = [];
+  for (const l of [...labels].sort((a, b) => a.centre - b.centre)) {
+    const left = Math.max(0, Math.min(boxWidth - l.width, l.centre - l.width / 2));
+    const free = (row) => row.every((o) => left >= o.right + gap || left + l.width + gap <= o.left);
+    let row = rows.findIndex(free);
+    if (row < 0) row = rows.push([]) - 1;
+    rows[row].push({ left, right: left + l.width });
+    items.push({ id: l.id, left: Math.round(left), row });
+  }
+  return { items, rows: rows.length };
+}
