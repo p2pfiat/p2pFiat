@@ -211,6 +211,25 @@ export function pagePositions(list, { offset = 0, maxBytes = POSITIONS_PAGE_MAX_
   return { positions, total: all.length, nextOffset: i < all.length ? i : null };
 }
 
+/**
+ * Sum spendable offchain Arkade VTXOs directly (without hitting L1 Esplora / mutinynet.com),
+ * so LP offers, health checks, and faucets stay 100% online even when Esplora flakes or rate-limits.
+ */
+export function sumSpendableVtxos(vtxos) {
+  let settled = 0;
+  let preconfirmed = 0;
+  for (const v of Array.isArray(vtxos) ? vtxos : []) {
+    if (v?.isSpent) continue;
+    const state = String(v?.virtualStatus?.state || "").toLowerCase();
+    if (state === "swept" || state === "spent") continue;
+    const val = Number(v?.value || 0);
+    if (!Number.isFinite(val) || val <= 0) continue;
+    if (state === "preconfirmed") preconfirmed += val;
+    else settled += val;
+  }
+  return { available: settled + preconfirmed, settled, preconfirmed };
+}
+
 export async function createLpServer({
   port = 3456,
   enableHttp = true,
@@ -277,8 +296,17 @@ export async function createLpServer({
       contractRepository: new InMemoryContractRepository(),
     },
   });
+  // Read offchain Arkade liquidity via wallet.getVtxos() (Arkade indexer only, never L1 Esplora)
+  // so a flaky/rate-limited mutinynet.com Esplora never blocks offers, health checks, or faucet.
+  let lastKnownBal = null;
+  async function getArkBalance() {
+    const vtxos = await wallet.getVtxos();
+    const bal = sumSpendableVtxos(vtxos);
+    lastKnownBal = bal;
+    return bal;
+  }
   if (logStartup) {
-    const bootBal = await wallet.getBalance().catch(() => ({ available: 0 }));
+    const bootBal = await getArkBalance().catch(() => ({ available: 0, settled: 0, preconfirmed: 0 }));
     const openCount = Object.values(store.read().positions || {}).filter((p) => p.status === "open").length;
     bootLog(
       "3/4",
@@ -296,13 +324,11 @@ export async function createLpServer({
   let latestOfferEvents = {};
   let actualPort = enableHttp ? port : 0;
 
-  // A slow or failing Arkade/Esplora call must not stop the offers: publish with the last
+  // A slow or failing Arkade call must not stop the offers: publish with the last
   // known balance and say so, instead of silently publishing nothing.
-  let lastKnownBal = null;
   async function balanceForOffer() {
     try {
-      lastKnownBal = await wallet.getBalance();
-      return lastKnownBal;
+      return await getArkBalance();
     } catch (err) {
       if (lastKnownBal) {
         console.warn(`[LP offers] balance unavailable (${err?.message || err}); using last known balance`);
@@ -400,7 +426,7 @@ export async function createLpServer({
       }
       const FAUCET_USD = 10;
       const MIN_LP_RESERVE_SATS = 20_000;
-      const [spot, bal] = await Promise.all([fetchBtcSpot("USD"), wallet.getBalance()]);
+      const [spot, bal] = await Promise.all([fetchBtcSpot("USD"), getArkBalance()]);
       const effectiveSpot = spot.price * (1 - spreadBps / 10_000);
       // Compute exact sats needed for $10 Stable USD + 500-sat volatility/spread buffer, clamped to [5k, 35k].
       const rawNeeded = Math.ceil((FAUCET_USD / effectiveSpot) * 1e8) + 500;
@@ -431,7 +457,7 @@ export async function createLpServer({
       const [spotUsd, spotEur, bal, arkAddress] = await Promise.all([
         fetchBtcSpot("USD"),
         fetchBtcSpot("EUR"),
-        wallet.getBalance(),
+        getArkBalance(),
         wallet.getAddress(),
       ]);
       return {
@@ -1267,6 +1293,7 @@ export async function createLpServer({
     initialPublish,
     publishOffer: buildAndPublishOffer,
     publishStatusNote,
+    getArkBalance,
     onboardLpBoardingUtxos,
     compactLpVtxos,
     handleRpc,
@@ -1332,7 +1359,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
   const tierSummary = offerTiers
     .map((t) => `${t.termSecs >= 86_400 ? `${Math.round(t.termSecs / 86_400)}d` : `${Math.round(t.termSecs / 3600)}h`}@${t.fundingRateBpsPerDay}bps/d`)
     .join(", ");
-  const bal = await lp.wallet.getBalance().catch(() => ({ available: 0 }));
+  const bal = await lp.getArkBalance().catch(() => ({ available: 0 }));
   const openCount = Object.values(lp.store.read().positions || {}).filter((p) => p.status === "open").length;
   console.log(
     `[LP boot 4/4] ONLINE & READY (${lp.lpName}, spread=${spreadBps}bps, tiers=[${tierSummary}])`
