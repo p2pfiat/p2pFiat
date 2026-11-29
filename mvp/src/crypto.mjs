@@ -158,13 +158,6 @@ export function attachTapscriptSig(psbtTx, inputIdx, pubXOnly, leafHash, sig) {
   psbtTx.updateInput(inputIdx, { tapScriptSig: existing });
 }
 
-/**
- * Fetch live BTC/<FIAT> median spot price (USD or EUR) from Kraken, Coinbase, Bitstamp,
- * and DIA. DIA quotes BTC in USD only: used directly for USD; for EUR it is
- * cross-converted (usd × eur/usd) with the median EUR/USD rate of the exchanges'
- * direct EUR/USD pairs, but only when at least 3 FX feeds agree within 1%.
- * Falls back to `fallbackPrice` if offline or fewer than 1 exchange responds.
- */
 function medianOf(sorted) {
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
@@ -180,10 +173,10 @@ async function fetchDiaUsd() {
 }
 
 /**
- * Median EUR-per-USD rate from the exchanges' direct EUR/USD pairs. Needs at least
- * 3 FX feeds agreeing within 1% (outliers dropped); otherwise null.
+ * Direct EUR/USD rates from the exchanges, as quoted: USD per EUR (~1.09), sorted.
+ * The exchange pairs quote USD per EUR, so a USD price converts to EUR by dividing.
  */
-async function fetchEurUsdRate() {
+async function fetchUsdPerEurRates() {
   const fetchers = [
     async () => {
       const r = await fetch("https://api.kraken.com/0/public/Ticker?pair=ZEURZUSD", {
@@ -207,10 +200,17 @@ async function fetchEurUsdRate() {
     },
   ];
   const results = await Promise.allSettled(fetchers.map((fn) => fn()));
-  const rates = results
+  return results
     .filter((r) => r.status === "fulfilled" && Number.isFinite(r.value) && r.value > 0.5 && r.value < 5)
     .map((r) => r.value)
     .sort((a, b) => a - b);
+}
+
+/**
+ * Median USD-per-EUR cross rate. Needs at least 3 FX feeds agreeing within 1%
+ * (outliers dropped, then at least 3 must survive); otherwise null.
+ */
+function usdPerEurRate(rates) {
   if (rates.length < 3) return null;
   const m = medianOf(rates);
   const kept = rates.filter((x) => Math.abs(x - m) / m <= 0.01);
@@ -218,6 +218,13 @@ async function fetchEurUsdRate() {
   return medianOf(kept);
 }
 
+/**
+ * Fetch live BTC/<FIAT> median spot price (USD or EUR) from Kraken, Coinbase, Bitstamp,
+ * and DIA. DIA quotes BTC in USD only: used directly for USD; for EUR it is
+ * cross-converted (usd ÷ usd-per-eur) with the median of the exchanges' direct
+ * EUR/USD pairs, but only when at least 3 FX feeds agree within 1%.
+ * Falls back to `fallbackPrice` if offline or fewer than 1 exchange responds.
+ */
 export async function fetchBtcSpot(currency = "USD", fallbackPrice) {
   const cur = String(currency || "USD").toUpperCase();
   const fb = fallbackPrice ?? (cur === "EUR" ? 88_000 : 95_000);
@@ -249,23 +256,27 @@ export async function fetchBtcSpot(currency = "USD", fallbackPrice) {
       return Number(j.last);
     },
   ];
-  const results = await Promise.allSettled(fetchers.map((fn) => fn()));
+  // All network requests run concurrently: exchanges, DIA, and (for EUR) the FX pairs.
+  const [results, dia, fxRates] = await Promise.all([
+    Promise.allSettled(fetchers.map((fn) => fn())),
+    fetchDiaUsd()
+      .then((v) => (Number.isFinite(v) && v > 1000 ? v : null))
+      .catch(() => null),
+    cur === "EUR" ? fetchUsdPerEurRates().catch(() => []) : Promise.resolve([]),
+  ]);
   const prices = results
     .filter((r) => r.status === "fulfilled" && Number.isFinite(r.value) && r.value > 1000)
     .map((r) => r.value)
     .sort((a, b) => a - b);
 
-  // DIA quotes BTC in USD only: use it directly for USD, cross-convert for EUR
-  // (usd × eur/usd) when at least 3 EUR/USD FX feeds agree.
-  const dia = await Promise.allSettled([fetchDiaUsd()]).then((rs) =>
-    rs[0].status === "fulfilled" && Number.isFinite(rs[0].value) && rs[0].value > 1000 ? rs[0].value : null
-  );
+  // DIA quotes BTC in USD only: use it directly for USD; for EUR cross-convert
+  // (usd ÷ usd-per-eur) when at least 3 EUR/USD FX feeds agree.
   if (dia !== null) {
     if (cur === "USD") {
       prices.push(dia);
     } else {
-      const rate = await fetchEurUsdRate();
-      if (rate !== null) prices.push(dia * rate);
+      const rate = usdPerEurRate(fxRates);
+      if (rate !== null) prices.push(dia / rate);
     }
     prices.sort((a, b) => a - b);
   }

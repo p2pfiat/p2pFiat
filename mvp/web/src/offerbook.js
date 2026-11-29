@@ -628,11 +628,12 @@ export class LocalOrderBook {
     const statuses = new Map();
     const sockets = new Map();
     const reconnectTimers = new Map();
+    const list = [...relays];
     let closed = false;
     const emitStatus = () => onStatus?.(Object.fromEntries(statuses));
 
     const connectRelay = (relayUrl) => {
-      if (closed) return;
+      if (closed || !list.includes(relayUrl)) return;
       const existing = sockets.get(relayUrl);
       if (existing && (existing.readyState === 0 || existing.readyState === 1)) return;
       statuses.set(relayUrl, "connecting");
@@ -641,7 +642,7 @@ export class LocalOrderBook {
         const ws = new WebSocket(relayUrl);
         sockets.set(relayUrl, ws);
         ws.onopen = () => {
-          if (closed) {
+          if (closed || !list.includes(relayUrl)) {
             try { ws.close(); } catch {}
             return;
           }
@@ -668,11 +669,13 @@ export class LocalOrderBook {
           } catch {}
         };
         ws.onerror = () => {
+          if (!list.includes(relayUrl)) return;
           statuses.set(relayUrl, "error");
           emitStatus();
         };
         ws.onclose = () => {
           if (sockets.get(relayUrl) === ws) sockets.delete(relayUrl);
+          if (!list.includes(relayUrl)) return;
           if (statuses.get(relayUrl) !== "error") statuses.set(relayUrl, "closed");
           emitStatus();
           if (!closed && !reconnectTimers.has(relayUrl)) {
@@ -689,11 +692,11 @@ export class LocalOrderBook {
       }
     };
 
-    for (const relayUrl of relays) connectRelay(relayUrl);
+    for (const relayUrl of list) connectRelay(relayUrl);
 
     const healthTimer = setInterval(() => {
       if (closed) return;
-      for (const relayUrl of relays) {
+      for (const relayUrl of list) {
         const ws = sockets.get(relayUrl);
         if (!ws || ws.readyState === 2 || ws.readyState === 3) connectRelay(relayUrl);
       }
@@ -701,7 +704,7 @@ export class LocalOrderBook {
 
     const onVisibility = () => {
       if (!closed && document.visibilityState === "visible") {
-        for (const relayUrl of relays) connectRelay(relayUrl);
+        for (const relayUrl of list) connectRelay(relayUrl);
       }
     };
     if (typeof document !== "undefined") {
@@ -709,6 +712,27 @@ export class LocalOrderBook {
     }
 
     return {
+      /** Subscribe to more relays without touching the ones already connected. */
+      addRelays: (urls) => {
+        for (const u of urls) {
+          if (!list.includes(u)) list.push(u);
+          connectRelay(u);
+        }
+      },
+      removeRelays: (urls) => {
+        for (const u of urls) {
+          const i = list.indexOf(u);
+          if (i < 0) continue;
+          list.splice(i, 1);
+          statuses.delete(u);
+          clearTimeout(reconnectTimers.get(u));
+          reconnectTimers.delete(u);
+          const ws = sockets.get(u);
+          sockets.delete(u);
+          try { ws?.close(); } catch {}
+        }
+        emitStatus();
+      },
       close: () => {
         closed = true;
         clearInterval(healthTimer);
