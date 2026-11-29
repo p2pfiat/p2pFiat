@@ -182,7 +182,11 @@
             </div>
           </div>
           <div class="long-gauge">
-            <svg id="long-payoff-svg" class="long-payoff-svg" viewBox="0 0 340 88" aria-label="2x Long BTC Sats Payoff Chart">
+            <div class="chart-cur-toggle">
+              <button id="long-chart-btc" class="chart-cur-btn active" data-chartcur="btc" title="Payout in sats, as a multiple of your margin">₿ BTC</button>
+              <button id="long-chart-fiat" class="chart-cur-btn" data-chartcur="fiat" title="Value of the payout in USD or EUR (follows the toggle at the top)">Fiat</button>
+            </div>
+            <svg id="long-payoff-svg" class="long-payoff-svg" viewBox="0 0 340 88" aria-label="2x Long BTC Payoff Chart">
               <defs>
                 <linearGradient id="longLossGrad" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stop-color="#ef4444" stop-opacity="0.32" />
