@@ -1532,13 +1532,23 @@ export class BrowserP2pFiatWallet {
   async syncPositionsFromLp(target = getLpUrl()) {
     const t = this._normalizeTarget(target);
     if (!t.url && !t.pubkey) return { recoveredCount: 0, recoveredIds: [] };
-    const res = await this.callLp(t, "positions", {
-      userPubHex: this.userKey.pubHex,
-      status: "open",
-    });
+    // The LP answers in pages that fit one NIP-17 message; follow nextOffset (older LPs send
+    // everything at once and no nextOffset).
+    const remote = [];
+    let offset = 0;
+    for (let page = 0; page < 50; page++) {
+      const res = await this.callLp(t, "positions", {
+        userPubHex: this.userKey.pubHex,
+        status: "open",
+        offset,
+      });
+      remote.push(...(res?.positions || []));
+      if (!Number.isInteger(res?.nextOffset) || res.nextOffset <= offset) break;
+      offset = res.nextOffset;
+    }
     const { merged, recoveredCount, recoveredIds } = mergeRecoveredLpPositions(
       loadPositions(),
-      res?.positions || [],
+      remote,
       { userPubHex: this.userKey.pubHex, target: t }
     );
     if (recoveredCount > 0) savePositions(merged);

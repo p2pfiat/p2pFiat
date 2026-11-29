@@ -410,7 +410,25 @@ export class Nip17Peer {
           error: err?.message || String(err),
         };
       }
-      await this.sendWrapped(unwrapped.senderPubkey, JSON.stringify(reply));
+      try {
+        await this.sendWrapped(unwrapped.senderPubkey, JSON.stringify(reply));
+      } catch (err) {
+        // e.g. a result above NIP-44's 65,535-byte limit: tell the caller instead of leaving it
+        // waiting (and instead of an unhandled rejection in the daemon).
+        const size = JSON.stringify(reply).length;
+        console.warn(`[NIP-17] reply to ${msg.method} not sent (${size} bytes): ${err?.message || err}`);
+        try {
+          await this.sendWrapped(
+            unwrapped.senderPubkey,
+            JSON.stringify({
+              type: "p2pfiat-rpc-res",
+              reqId: msg.reqId,
+              ok: false,
+              error: `reply too large to send over NIP-17 (${size} bytes); narrow the request (e.g. offset/limit/positionId)`,
+            })
+          );
+        } catch {}
+      }
     }
   }
 
