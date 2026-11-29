@@ -796,3 +796,32 @@ input[type="number"], input[type="text"], input[type="password"], .select-input 
 .lp-status-feed a:hover {
   text-decoration: underline;
 }
+
+/* One wallet transaction at a time (tx-queue.js): grey out the actions while one runs. */
+body.wallet-busy #open-btn,
+body.wallet-busy #send-submit-btn,
+body.wallet-busy [data-roll],
+body.wallet-busy [data-close],
+body.wallet-busy [data-recover] {
+  opacity: 0.45;
+  pointer-events: none;
+  cursor: not-allowed;
+}
+.wallet-busy-pill {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: #1e293b;
+  border: 1px solid #f59e0b;
+  color: #fde68a;
+  font-size: 0.85rem;
+  z-index: 1000;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+}
+.wallet-busy-pill[hidden] {
+  display: none;
+}

@@ -251,3 +251,13 @@ test("LP applies a submitted tx's position change only after Arkade finalized it
   assert.equal(c.positions["pos-y"].status, "closed");
   assert.equal(c.positions["pos-y"].closeTxid, "bb");
 });
+
+test("a pending lock is held by Arkade only when its own tx spent the coin", async () => {
+  const { spentByTx } = await import("../web/src/position-sync.js");
+  const tx = "7052eb0d9487c9565b742c272cc150a84bd92d4d952f3875e9a4e6c673f553ae";
+  assert.equal(spentByTx({ isSpent: true, arkTxId: tx.toUpperCase() }, tx), true);
+  // the coin went to another (concurrent) lock: this one was never submitted -> not held
+  assert.equal(spentByTx({ isSpent: true, arkTxId: "ab".repeat(32) }, tx), false);
+  assert.equal(spentByTx({ isSpent: true }, tx), false);
+  assert.equal(spentByTx({ isSpent: true, arkTxId: tx }, ""), false);
+});

@@ -128,3 +128,13 @@ export function reconcilePendingPosition(
   }
   return { action: "keep-pending", position: pendingPos };
 }
+
+/**
+ * True when the indexer reports `coin` as spent by the Ark tx `arkTxid`. A pending lock is
+ * only "held by Arkade" when its own tx spent the coin; a coin spent by another tx (e.g. a
+ * concurrent lock that won) means this lock was never submitted.
+ */
+export function spentByTx(coin, arkTxid) {
+  const want = String(arkTxid || "").toLowerCase();
+  return Boolean(want) && String(coin?.arkTxId || "").toLowerCase() === want;
+}
