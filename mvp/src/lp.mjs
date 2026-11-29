@@ -553,7 +553,7 @@ export async function createLpServer({
       const MIN_LP_RESERVE_SATS = 20_000;
       const [spot, bal] = await Promise.all([fetchBtcSpot("USD"), getArkBalance()]);
       const effectiveSpot = spot.price * (1 - spreadBps / 10_000);
-      // Compute exact sats needed for $10 Stable USD + 500-sat volatility/spread buffer, clamped to [5k, 35k].
+      // Compute exact sats needed for $10 USD backed by BTC + 500-sat volatility/spread buffer, clamped to [5k, 35k].
       const rawNeeded = Math.ceil((FAUCET_USD / effectiveSpot) * 1e8) + 500;
       const faucetSats = Math.max(5_000, Math.min(35_000, rawNeeded));
       // Ensure LP has enough liquidity for both the faucet grant AND matching the user's $10 DLC open.
