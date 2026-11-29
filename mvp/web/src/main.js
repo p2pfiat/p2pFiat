@@ -25,7 +25,7 @@ import {
   medianOf,
   parseFeedSpot,
   peerSpotTargets,
-  PUBLIC_SPOT_FEEDS,
+  spotFeedsFor,
   NO_INDEPENDENT_SPOT_TEXT,
   formatRollReason,
   spotFromHealth,
@@ -75,6 +75,7 @@ import {
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
+import { axisLabels, payoffScale } from "./long-payoff.js";
 import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
 import {
   buildActivityRows,
@@ -99,7 +100,7 @@ const $ = (id) => document.getElementById(id);
 
 let appWallet = null;
 let activeCurrency = "USD";
-let longChartMode = "btc"; // "btc" = y-axis in sats multiplier, "fiat" = y-axis in fiat value (activeCurrency)
+let longChartMode = "btc"; // "btc" = payout in sats, "fiat" = its value in activeCurrency
 let activeSide = "short"; // "short" (USD/EUR backed by BTC) | "long" (2x Long BTC)
 let spots = { USD: 0, EUR: 0 };
 let lastAvailSats = 0;
@@ -316,23 +317,21 @@ function fmtFiat(n, cur = activeCurrency) {
   return `${curSym(cur)}${Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-/**
- * Y-axis labels of the 2x Long BTC payoff chart. BTC mode: sats multiplier (0x/1x/1.5x/2x).
- * Fiat mode: the fiat value of that multiple of `unitSats`, valued at the current spot in
- * `activeCurrency` (follows the USD/EUR toggle at the top). X-axis (BTC price) is unchanged.
- */
-function updateLongChartYAxis(unitSats) {
-  const spot = spots[activeCurrency] || spots.USD || 0;
-  const labels = { "long-y-lbl-0x": 0, "long-y-lbl-1x": 1, "long-y-lbl-15x": 1.5, "long-y-lbl-2x": 2 };
-  for (const [id, m] of Object.entries(labels)) {
-    const el = $(id);
+/** Draw the y-axis labels of the 2x Long BTC payoff chart for the chosen view. */
+function renderLongChartAxis(scale, marginFiat) {
+  const shown = axisLabels({ mode: longChartMode, scale, marginFiat, sym: curSym() });
+  for (const key of ["0x", "1x", "15x", "2x"]) {
+    const el = $(`long-y-lbl-${key}`);
     if (!el) continue;
-    if (longChartMode === "fiat" && spot > 0) {
-      el.textContent = fmtFiat((m * unitSats * spot) / 1e8, activeCurrency);
-    } else {
-      el.textContent = `${m}×`;
-    }
+    const l = shown.find((x) => x.key === key);
+    el.style.display = l ? "" : "none";
+    if (!l) continue;
+    el.textContent = l.text;
+    el.setAttribute("y", (l.y + 3).toFixed(1));
   }
+  // the 2x cap is a cap in sats; there is none in fiat
+  const cap = $("long-cap-line");
+  if (cap) cap.style.display = longChartMode === "fiat" ? "none" : "";
 }
 
 function fmtYield(bpsPerDay) {
@@ -963,21 +962,9 @@ function tickInterest() {
     };
     const manageBtn = $("long-manage-btn");
 
-    // Exact inverse-DLC sats multiplier: M(P) = clamp(2 - P_entry / P, 0, 2)
-    // Y maps [0x, 2x] sats linearly onto [yBottom, yTop], so 1x is always at y = 44 and 1.5x at y = 27.
-    const multToY = (m) => yBottom - (Math.min(2, Math.max(0, m)) / 2) * (yBottom - yTop);
-    const buildCurvePoints = (pStart, pEnd, entryP, pToX, steps = 16) => {
-      const pts = [];
-      for (let i = 0; i <= steps; i++) {
-        const p = pStart + ((pEnd - pStart) * i) / steps;
-        const m = p > 0 ? Math.max(0, Math.min(2, 2 - entryP / p)) : 0;
-        pts.push(`${pToX(p).toFixed(1)},${multToY(m).toFixed(1)}`);
-      }
-      return pts;
-    };
-
-    const y1x = multToY(1).toFixed(1);
-    const y15x = multToY(1.5).toFixed(1);
+    // What the curve and the labels count: sats, or fiat value (see long-payoff.js)
+    const isFiatChart = longChartMode === "fiat";
+    const unit = isFiatChart ? "value" : "sats";
 
     if (longCount > 0) {
       if (manageBtn) {
@@ -1005,14 +992,17 @@ function tickInterest() {
       const priceToX = (p) => x0 + Math.min(1, Math.max(0, (p - avgLiq) / span)) * (x1 - x0);
       const entryX = priceToX(avgEntry).toFixed(1);
       const nowX = priceToX(nowSpot).toFixed(1);
-      const nowMult = nowSpot > 0 ? Math.max(0, Math.min(2, 2 - avgEntry / nowSpot)) : 1;
-      const nowY = multToY(nowMult).toFixed(1);
+      const scale = payoffScale({ mode: longChartMode, entry: avgEntry, maxPrice: maxP, yBottom, yTop });
+      const nowMult = nowSpot > 0 ? scale.multAt(nowSpot) : 1;
+      const nowY = scale.toY(nowMult).toFixed(1);
+      const y1x = scale.toY(1).toFixed(1);
+      const y15x = scale.toY(scale.multAt(avgEntry * 2.0)).toFixed(1);
       const isUp = nowSpot >= avgEntry;
       const strokeCol = isUp ? "#22c55e" : "#ef4444";
       const haloCol = isUp ? "rgba(34,197,94,0.28)" : "rgba(239,68,68,0.28)";
 
-      const lossPts = buildCurvePoints(avgLiq, avgEntry, avgEntry, priceToX, 14);
-      const gainPts = buildCurvePoints(avgEntry, maxP, avgEntry, priceToX, 18);
+      const lossPts = scale.points(avgLiq, avgEntry, priceToX, 14);
+      const gainPts = scale.points(avgEntry, maxP, priceToX, 18);
       $("long-loss-line")?.setAttribute("points", lossPts.join(" "));
       $("long-gain-line")?.setAttribute("points", gainPts.join(" "));
       $("long-loss-poly")?.setAttribute("points", `${lossPts.join(" ")} ${entryX},${yBottom} ${x0},${yBottom}`);
@@ -1021,7 +1011,7 @@ function tickInterest() {
       $("long-be-line")?.setAttribute("y1", y1x);
       $("long-be-line")?.setAttribute("y2", y1x);
 
-      const p15x = avgEntry * 2.0; // Price where sats payout reaches 1.5x (2 - 1/2 = 1.5)
+      const p15x = avgEntry * 2.0; // 1.5x the sats (2 - 1/2), worth 3x in fiat
       const x15 = priceToX(p15x).toFixed(1);
       $("long-15x-h")?.setAttribute("x2", x15);
       $("long-15x-h")?.setAttribute("y1", y15x);
@@ -1071,12 +1061,12 @@ function tickInterest() {
           midLbl.className = "";
           midLbl.style.color = "var(--accent)";
           midLbl.style.fontWeight = "600";
-          rightLbl.textContent = `Now ${sym}${nowSpot.toLocaleString()} (${nowMult.toFixed(2)}× sats)`;
+          rightLbl.textContent = `Now ${sym}${nowSpot.toLocaleString()} (${nowMult.toFixed(2)}× ${unit})`;
           rightLbl.className = "accent-green";
           rightLbl.style.color = "";
           rightLbl.style.fontWeight = "700";
         } else {
-          midLbl.textContent = `Now ${sym}${nowSpot.toLocaleString()} (${nowMult.toFixed(2)}× sats)`;
+          midLbl.textContent = `Now ${sym}${nowSpot.toLocaleString()} (${nowMult.toFixed(2)}× ${unit})`;
           midLbl.className = "accent-red";
           midLbl.style.color = "";
           midLbl.style.fontWeight = "700";
@@ -1086,7 +1076,7 @@ function tickInterest() {
           rightLbl.style.fontWeight = "600";
         }
       }
-      updateLongChartYAxis(longInitSatsTotal);
+      renderLongChartAxis(scale, (longInitSatsTotal / 1e8) * avgEntry);
     } else {
       // Honest sats-multiplier preview curve when no 2x Long BTC position is open:
       // M(P) = 2 - P_now / P  -> 0x at Liq (-50%), 1x at Now, 1.5x sats at 2x BTC (+100%), max <2x sats cap.
@@ -1098,7 +1088,9 @@ function tickInterest() {
       if ($("long-fiat")) $("long-fiat").textContent = `≈ ${fmtFiat(0, activeCurrency)}`;
       const lr = $("long-return");
       if (lr) {
-        lr.textContent = "Sats multiplier: 0× at -50% · 1.5× at +100% · cap 2×";
+        lr.textContent = isFiatChart
+          ? `${activeCurrency} value: 0× at -50% · 1× now · 3× at +100%`
+          : "Sats multiplier: 0× at -50% · 1.5× at +100% · cap 2×";
         lr.className = "interest-sub muted";
       }
       const refSpot = Math.round(activeSpot || 70_000);
@@ -1109,9 +1101,12 @@ function tickInterest() {
       const priceToX = (p) => x0 + Math.min(1, Math.max(0, (p - liqP) / span)) * (x1 - x0);
       const xNow = priceToX(refSpot).toFixed(1);
       const x15 = String(x1);
+      const scale = payoffScale({ mode: longChartMode, entry: refSpot, maxPrice: p15x, yBottom, yTop });
+      const y1x = scale.toY(1).toFixed(1);
+      const y15x = scale.toY(scale.multAt(p15x)).toFixed(1);
 
-      const lossPts = buildCurvePoints(liqP, refSpot, refSpot, priceToX, 14);
-      const gainPts = buildCurvePoints(refSpot, p15x, refSpot, priceToX, 18);
+      const lossPts = scale.points(liqP, refSpot, priceToX, 14);
+      const gainPts = scale.points(refSpot, p15x, priceToX, 18);
       $("long-loss-line")?.setAttribute("points", lossPts.join(" "));
       $("long-gain-line")?.setAttribute("points", gainPts.join(" "));
       $("long-loss-poly")?.setAttribute("points", `${lossPts.join(" ")} ${xNow},${yBottom} ${x0},${yBottom}`);
@@ -1157,13 +1152,13 @@ function tickInterest() {
       }
       const rightLbl = $("long-lbl-right");
       if (rightLbl) {
-        rightLbl.textContent = hasSpot ? `1.5× sats @ ${sym}${p15x.toLocaleString()}` : "1.5× sats (+100%)";
+        const top = isFiatChart ? "3× value" : "1.5× sats";
+        rightLbl.textContent = hasSpot ? `${top} @ ${sym}${p15x.toLocaleString()}` : `${top} (+100%)`;
         rightLbl.className = "accent-green";
         rightLbl.style.color = "";
         rightLbl.style.fontWeight = "700";
       }
-      // No position open: show fiat value per 0.01 BTC (1,000,000 sats) of margin.
-      updateLongChartYAxis(1_000_000);
+      renderLongChartAxis(scale, 0); // no margin yet: multiples
     }
   }
   $("total-usd").textContent = fmtFiat(
@@ -1188,6 +1183,8 @@ function getRollReason(pos, nowSecs) {
   });
   return formatRollReason(pos, liveOffers, nowSecs);
 }
+
+let closedPositionsOpen = false; // renderPositions rewrites the list, so keep this outside it
 
 function renderPositions() {
   const list = Object.values(loadPositions()).sort((a, b) => (b.openedAt || 0) - (a.openedAt || 0));
@@ -1298,8 +1295,11 @@ function renderPositions() {
   container.innerHTML =
     active.map(card).join("") +
     (closed.length
-      ? `<details class="pos-closed"><summary>Closed (${closed.length})</summary>${closed.map(card).join("")}</details>`
+      ? `<details class="pos-closed"${closedPositionsOpen ? " open" : ""}><summary>Closed (${closed.length})</summary>${closed.map(card).join("")}</details>`
       : "");
+  container.querySelector("details.pos-closed")?.addEventListener("toggle", (e) => {
+    closedPositionsOpen = e.target.open;
+  });
   renderAutoRollStatus();
 
   container.querySelectorAll("[data-copy-text]").forEach((el) => {
@@ -1748,7 +1748,7 @@ function noteSpot(cur, price) {
 /** Spot from the public feeds, only used to price a transaction (not shown as the spot). */
 async function fetchPublicQuote(cur) {
   const settled = await Promise.allSettled(
-    PUBLIC_SPOT_FEEDS.map(async (f) => {
+    spotFeedsFor(cur).map(async (f) => {
       const r = await fetch(f.url(cur), { signal: AbortSignal.timeout(GUARD_SOURCE_TIMEOUT_MS) });
       if (!r.ok) throw new Error(`${f.name} HTTP ${r.status}`);
       return parseFeedSpot(f, await r.json(), cur);
@@ -1950,15 +1950,13 @@ async function fetchGuardSpot(cur, p) {
     const health = await withTimeout(appWallet.fetchLpHealth(t), GUARD_SOURCE_TIMEOUT_MS, `${t.lpName} health`);
     return { name: t.lpName, spot: spotFromHealth(health, cur) };
   });
-  const feedJobs = PUBLIC_SPOT_FEEDS.map(async (f) => {
-    const u = f.url(cur);
-    if (!u) return null; // feed has no pair for this currency (DIA is USD-only)
-    const r = await fetch(u, { signal: AbortSignal.timeout(GUARD_SOURCE_TIMEOUT_MS) });
+  const feedJobs = spotFeedsFor(cur).map(async (f) => {
+    const r = await fetch(f.url(cur), { signal: AbortSignal.timeout(GUARD_SOURCE_TIMEOUT_MS) });
     if (!r.ok) throw new Error(`${f.name} HTTP ${r.status}`);
     return { name: f.name, spot: parseFeedSpot(f, await r.json(), cur) };
   });
   const settled = await Promise.allSettled([...peerJobs, ...feedJobs]);
-  const independent = settled.filter((s) => s.status === "fulfilled" && s.value).map((s) => s.value);
+  const independent = settled.filter((s) => s.status === "fulfilled").map((s) => s.value);
 
   // No independent source: wait for the next retry rather than check the LP against itself.
   const guard = chooseGuardSpot({ independent });
