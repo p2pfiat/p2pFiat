@@ -198,14 +198,13 @@ body {
   cursor: pointer;
 }
 .long-gauge-labels {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
+  position: relative;
+  height: 16px;
   font-size: 0.69rem;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
-  gap: 6px;
 }
+.long-gauge-labels span { position: absolute; white-space: nowrap; font-weight: 600; }
 .tier-info {
   display: flex;
   flex-direction: column;

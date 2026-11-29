@@ -76,7 +76,7 @@ import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
 import { pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
-import { axisLabels, payoffScale } from "./long-payoff.js";
+import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
 import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
 import {
   buildActivityRows,
@@ -107,15 +107,6 @@ let spots = { USD: 0, EUR: 0 };
 let lastAvailSats = 0;
 let lastVaultSats = 0;
 let lastPeggedSats = 0;
-let balanceExtraOpen = false; // middle of the balance card hidden until "↓ To Sats" is clicked
-
-// "↑ To USD" only makes sense once the middle is revealed AND there is a
-// spending or vault balance to lock into USD backed by BTC.
-function updateToFiatVisibility() {
-  const b = $("btn-to-fiat");
-  if (!b) return;
-  b.classList.toggle("hidden", !(balanceExtraOpen && (lastAvailSats > 0 || lastVaultSats > 0)));
-}
 let lastPeggedFiat = 0;
 let lastArkAddr = "";
 let lastVaultAddr = "";
@@ -326,6 +317,39 @@ function activePair() {
 
 function fmtFiat(n, cur = activeCurrency) {
   return `${curSym(cur)}${Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+/**
+ * Place the price labels under the 2x Long BTC chart at their points. `defs`: [{ id, text, x, cls,
+ * color }] with x in chart units; a label not listed is hidden. Labels that would overlap go to
+ * a next row.
+ */
+function renderLongPriceLabels(defs) {
+  const box = $("long-gauge-labels");
+  const svg = $("long-payoff-svg");
+  if (!box || !svg) return;
+  for (const el of box.children) {
+    const d = defs.find((x) => x.id === el.id);
+    el.style.display = d ? "" : "none";
+    if (!d) continue;
+    el.textContent = d.text;
+    el.className = d.cls || "";
+    el.style.color = d.color || "";
+  }
+  // the drawing keeps its proportions, so it may be narrower than its box
+  const r = svg.getBoundingClientRect();
+  const unit = Math.min(r.width / 340, r.height / 88);
+  const x0 = r.left - box.getBoundingClientRect().left + (r.width - 340 * unit) / 2;
+  const { items, rows } = layoutLabels(
+    defs.map((d) => ({ id: d.id, centre: x0 + d.x * unit, width: $(d.id).offsetWidth })),
+    box.clientWidth
+  );
+  const rowHeight = 16;
+  for (const it of items) {
+    $(it.id).style.left = `${it.left}px`;
+    $(it.id).style.top = `${it.row * rowHeight}px`;
+  }
+  box.style.height = `${rows * rowHeight}px`;
 }
 
 /** Draw the y-axis labels of the 2x Long BTC payoff chart for the chosen view. */
@@ -1010,15 +1034,6 @@ function tickInterest() {
       const el = $(id);
       if (el) el.style.display = show ? "" : "none";
     };
-    // X-axis label: text + horizontal position aligned with the chart (viewBox width 340).
-    const setXLabel = (id, text, x, cls) => {
-      const el = $(id);
-      if (!el) return;
-      el.textContent = text;
-      el.style.left = `${(Math.min(330, Math.max(30, x)) / 340) * 100}%`;
-      el.className = cls || "";
-      el.style.display = "";
-    };
     const manageBtn = $("long-manage-btn");
 
     // What the curve and the labels count: sats, or fiat value (see long-payoff.js)
@@ -1111,16 +1126,18 @@ function tickInterest() {
         guide.setAttribute("y2", String(yBottom));
         guide.setAttribute("stroke", strokeCol);
       }
-      // X-axis: 4 labelled points — liq, entry, current price, 2× entry.
-      setXLabel("long-lbl-liq", `Liq ${sym}${avgLiq.toLocaleString()}`, priceToX(avgLiq), "accent-red");
-      setXLabel("long-lbl-entry", `Entry ${sym}${avgEntry.toLocaleString()}`, Number(entryX), "");
-      setXLabel(
-        "long-lbl-now",
-        `Now ${sym}${nowSpot.toLocaleString()} (${nowMult.toFixed(2)}× ${unit})`,
-        Number(nowX),
-        isUp ? "accent-green" : "accent-red"
-      );
-      setXLabel("long-lbl-2x", `2× entry ${sym}${(avgEntry * 2).toLocaleString()}`, priceToX(avgEntry * 2), "accent-green");
+      const px = (v) => `${sym}${Math.round(v).toLocaleString()}`;
+      renderLongPriceLabels([
+        { id: "long-lbl-liq", text: `Liq ${px(avgLiq)}`, x: priceToX(avgLiq), cls: "accent-red" },
+        { id: "long-lbl-entry", text: `Entry ${px(avgEntry)}`, x: Number(entryX), color: "var(--accent)" },
+        {
+          id: "long-lbl-now",
+          text: `Now ${px(nowSpot)} (${nowMult.toFixed(2)}× ${unit})`,
+          x: Number(nowX),
+          cls: isUp ? "accent-green" : "accent-red",
+        },
+        { id: "long-lbl-2x", text: `2× entry ${px(avgEntry * 2)}`, x: priceToX(avgEntry * 2), cls: "accent-green" },
+      ]);
       renderLongChartAxis(scale, (longInitSatsTotal / 1e8) * avgEntry);
     } else {
       // Honest sats-multiplier preview curve when no 2x Long BTC position is open:
@@ -1185,17 +1202,13 @@ function tickInterest() {
       $("long-now-dot")?.setAttribute("cy", y1x);
       $("long-now-dot")?.setAttribute("fill", "#f7931a");
 
-      // X-axis: liq, now, 2× entry (no open position, so entry == now and its label is hidden).
-      setXLabel("long-lbl-liq", hasSpot ? `Liq ${sym}${liqP.toLocaleString()}` : "Liq -50%", priceToX(liqP), "accent-red");
-      setVisible("long-lbl-entry", false);
-      setXLabel("long-lbl-now", hasSpot ? `Now ${sym}${refSpot.toLocaleString()} (1×)` : "Now (1×)", Number(xNow), "");
       const top = isFiatChart ? "3× value" : "1.5× sats";
-      setXLabel(
-        "long-lbl-2x",
-        hasSpot ? `2× entry ${sym}${p15x.toLocaleString()} · ${top}` : `2× entry · ${top} (+100%)`,
-        Number(x15),
-        "accent-green"
-      );
+      const px = (v) => `${sym}${v.toLocaleString()}`;
+      renderLongPriceLabels([
+        { id: "long-lbl-liq", text: hasSpot ? `Liq ${px(liqP)}` : "Liq -50%", x: priceToX(liqP), cls: "accent-red" },
+        { id: "long-lbl-now", text: hasSpot ? `Now ${px(refSpot)} (1×)` : "Now (1×)", x: Number(xNow), color: "var(--accent)" },
+        { id: "long-lbl-2x", text: hasSpot ? `${top} @ ${px(p15x)}` : `${top} (+100%)`, x: Number(x15), cls: "accent-green" },
+      ]);
       renderLongChartAxis(scale, 0); // no margin yet: multiples
     }
   }
@@ -1223,8 +1236,16 @@ function getRollReason(pos, nowSecs) {
 }
 
 let closedPositionsOpen = false; // renderPositions rewrites the list, so keep these outside it
-let fiatPegsOpen = false;
-let longPositionsOpen = false;
+// Open by default: a position may need attention (a lock to recover, an expired term)
+let fiatPegsOpen = true;
+let longPositionsOpen = true;
+
+/** Open a group in the positions card and scroll to it (to the card when there is none). */
+function showPositionGroup(id) {
+  const g = $(id);
+  if (g) g.open = true;
+  (g || $("positions-card"))?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
 
 function renderPositions() {
   const list = Object.values(loadPositions()).sort((a, b) => (b.openedAt || 0) - (a.openedAt || 0));
@@ -1331,15 +1352,15 @@ function renderPositions() {
           }
         </div>`;
   };
-  // Active positions grouped into Fiat Pegs and 2x Long BTC (collapsible); closed at the bottom.
+  // Active positions grouped by kind (collapsible); closed ones at the bottom.
   const fiatPegs = active.filter((p) => p.side !== "long");
   const longs = active.filter((p) => p.side === "long");
   const group = (id, title, items, open) =>
-    `<details class="pos-group" id="${id}"${open ? " open" : ""}><summary>${title} (${items.length})</summary>${
-      items.length ? items.map(card).join("") : `<div class="empty">None</div>`
-    }</details>`;
+    items.length
+      ? `<details class="pos-group" id="${id}"${open ? " open" : ""}><summary>${title} (${items.length})</summary>${items.map(card).join("")}</details>`
+      : "";
   container.innerHTML =
-    group("pos-group-fiat", "🛡 Fiat Pegs", fiatPegs, fiatPegsOpen) +
+    group("pos-group-fiat", "🛡 USD/EUR backed by BTC", fiatPegs, fiatPegsOpen) +
     group("pos-group-long", "🚀 2× Long BTC", longs, longPositionsOpen) +
     (closed.length
       ? `<details class="pos-closed"${closedPositionsOpen ? " open" : ""}><summary>Closed (${closed.length})</summary>${closed.map(card).join("")}</details>`
@@ -2199,7 +2220,6 @@ async function refresh() {
     lastAvailSats = Number(bal.available || 0);
     noteAvailable(lastAvailSats);
     lastVaultSats = Number(vaultBal.total || 0);
-    updateToFiatVisibility();
     $("avail-sats").textContent = `${lastAvailSats.toLocaleString()} sats`;
     $("vault-sats").textContent = `${lastVaultSats.toLocaleString()} sats`;
     $("vault-sub").textContent =
@@ -2569,11 +2589,7 @@ async function boot() {
     }
   };
   $("btn-to-sats").onclick = () => {
-    // "↓ To Sats": reveal the middle of the balance card (drawers, Spending, Vault,
-    // Long BTC) and show "↑ To USD" when there is a spending/vault balance to lock.
-    balanceExtraOpen = true;
-    $("balance-extra")?.classList.remove("hidden");
-    updateToFiatVisibility();
+    if (toggleSection("positions-body")) showPositionGroup("pos-group-fiat");
   };
   if ($("long-manage-btn")) {
     $("long-manage-btn").onclick = () => {
@@ -2588,15 +2604,8 @@ async function boot() {
         $("usd-input")?.focus();
         return;
       }
-      // Manage: open the positions card and scroll to the 2x Long BTC group, opened.
       setSectionOpen("positions-body", true);
-      const g = $("pos-group-long");
-      if (g) {
-        g.open = true;
-        g.scrollIntoView({ behavior: "smooth", block: "start" });
-      } else {
-        $("positions-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
+      showPositionGroup("pos-group-long");
     };
   }
 

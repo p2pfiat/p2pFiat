@@ -1,7 +1,7 @@
 /** The 2x Long BTC payoff chart (`web/src/long-payoff.js`) and the guard feeds per currency. */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { axisLabels, compactFiat, fiatMultiple, payoffScale, satsMultiple } from "../web/src/long-payoff.js";
+import { axisLabels, compactFiat, fiatMultiple, layoutLabels, payoffScale, satsMultiple } from "../web/src/long-payoff.js";
 import { PUBLIC_SPOT_FEEDS, spotFeedsFor } from "../web/src/autoroll.js";
 
 const E = 59_943;
@@ -63,4 +63,39 @@ test("guard feeds without a pair for the currency are left out", () => {
   assert.deepEqual(spotFeedsFor("USD").map((f) => f.name), ["Coinbase", "Kraken", "DIA"]);
   assert.deepEqual(spotFeedsFor("EUR").map((f) => f.name), ["Coinbase", "Kraken"]);
   assert.equal(PUBLIC_SPOT_FEEDS.length, 3);
+});
+
+test("price labels sit at their points, inside the chart, without overlapping", () => {
+  const at = (r, id) => r.items.find((i) => i.id === id);
+  const wide = [
+    { id: "liq", centre: 30, width: 60 },
+    { id: "now", centre: 300, width: 100 },
+    { id: "2x", centre: 590, width: 90 },
+  ];
+  const w = layoutLabels(wide, 600);
+  assert.equal(w.rows, 1);
+  assert.equal(at(w, "now").left, 250, "centred on its point");
+  assert.equal(at(w, "liq").left, 0);
+  assert.equal(at(w, "2x").left, 510, "kept inside");
+
+  // a phone: entry and now close together
+  const narrow = [
+    { id: "2x", centre: 290, width: 92 },
+    { id: "now", centre: 125, width: 130 },
+    { id: "entry", centre: 105, width: 78 },
+    { id: "liq", centre: 27, width: 62 },
+  ];
+  const n = layoutLabels(narrow, 300);
+  assert.ok(n.rows >= 2);
+  const box = (id) => {
+    const l = narrow.find((x) => x.id === id);
+    const i = at(n, id);
+    return { l: i.left, r: i.left + l.width, row: i.row };
+  };
+  const ids = narrow.map((x) => x.id);
+  for (const a of ids) {
+    assert.ok(box(a).l >= 0 && box(a).r <= 300, a);
+    for (const b of ids) if (a < b && box(a).row === box(b).row) assert.ok(box(a).r <= box(b).l || box(b).r <= box(a).l, `${a}/${b}`);
+  }
+  assert.deepEqual(layoutLabels([], 300), { items: [], rows: 0 });
 });
