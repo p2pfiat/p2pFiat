@@ -56,6 +56,13 @@ export function checkClosePayout(pos, { spot, payoutSats, nowSecs }) {
   }
 }
 
+/** Interest still carried after a roll: none when it was part of a payout. */
+export function carriedAfterRoll(pos, { newTotalSats, userPaidSats, nowSecs }) {
+  const lpPaid = Number(pos.totalCollateralSats) - Number(newTotalSats) - Number(userPaidSats || 0);
+  const interestPaid = (pos.side === "long" ? lpPaid : Number(userPaidSats || 0)) >= DUST;
+  return interestPaid ? 0 : accruedFiat(pos, nowSecs);
+}
+
 /**
  * Throws unless a roll leaves the user with the same value at `spot`: sats paid out now plus the
  * share of the new contract. Interest not paid out yet stays in the contract.
@@ -69,9 +76,9 @@ export function checkRollSplit(pos, { spot, newTotalSats, userPaidSats, nowSecs 
     throw new Error("LP roll amounts do not add up — refusing to sign");
   }
   const accrued = accruedFiat(pos, nowSecs);
-  const interestPaid = (pos.side === "long" ? lpPaid : paid) >= DUST;
   const due = userShare(pos, Number(spot), accrued, total);
-  const kept = userShare(pos, Number(spot), interestPaid ? 0 : accrued, newTotal);
+  const carried = carriedAfterRoll(pos, { newTotalSats, userPaidSats, nowSecs });
+  const kept = userShare(pos, Number(spot), carried, newTotal);
   if (paid + kept < due - tolerance(pos)) {
     throw new Error(`LP roll leaves ${paid + kept} sats of value, the position is worth ${due} — refusing to sign`);
   }
