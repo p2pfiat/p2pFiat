@@ -144,6 +144,37 @@ export function createSignedOfferEvent(
 }
 
 /**
+ * Create & BIP-340 Schnorr-sign a public NIP-01 `kind: 1` LP lifecycle status note
+ * (startup, maintenance/shutdown, liquidity onboarding, operator announcements).
+ */
+export function createSignedStatusNote(
+  lpKey,
+  content,
+  { status = "online", extraTags = [], createdAt } = {}
+) {
+  const now = Number.isInteger(createdAt) ? createdAt : Math.floor(Date.now() / 1000);
+  const tags = [
+    ["t", "p2pfiat"],
+    ["t", "p2pfiat-status"],
+    ...(status ? [["status", String(status)]] : []),
+    ...extraTags,
+  ];
+  const evt = {
+    pubkey: lpKey.pubHex,
+    created_at: now,
+    kind: 1,
+    tags,
+    content: String(content || "").trim(),
+  };
+  evt.id = computeEventId(evt);
+  evt.sig = hex.encode(schnorrSign(lpKey, hex.decode(evt.id)));
+  if (!schnorr.verify(hex.decode(evt.sig), hex.decode(evt.id), hex.decode(evt.pubkey))) {
+    throw new Error("Self-check failed: invalid Schnorr signature on status note");
+  }
+  return evt;
+}
+
+/**
  * Cryptographically verify a `kind: 38384` LP offer event.
  * Returns normalized offer object or `null` if invalid/expired/tampered.
  */

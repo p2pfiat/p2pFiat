@@ -62,6 +62,7 @@ import {
   pubkeyHexToNpub,
   npubToPubkeyHex,
   createSignedOfferEvent,
+  createSignedStatusNote,
   publishOfferToRelays,
 } from "./offerbook.mjs";
 import { Nip17Peer } from "./nip17.mjs";
@@ -206,6 +207,7 @@ export async function createLpServer({
   publicUrl,
   publishIntervalMs = 45_000,
   logStartup = false,
+  publishStatusNotes = false,
 } = {}) {
   const bootLog = (step, msg) => {
     if (logStartup) console.log(`[LP boot ${step}] ${msg}`);
@@ -1106,6 +1108,20 @@ export async function createLpServer({
     publishTimer.unref?.();
   }
 
+  async function publishStatusNote(text, status = "online") {
+    if (!publishStatusNotes || relays.length === 0 || !text) {
+      return { okRelays: [], failedRelays: [], skipped: true };
+    }
+    const note = createSignedStatusNote(lpKey, text, { status });
+    const res = await publishOfferToRelays(note, relays, 4_000);
+    if (logStartup) {
+      console.log(
+        `  LP status note : [${status}] published to ${res.okRelays.length}/${relays.length} relays`
+      );
+    }
+    return { ...res, event: note };
+  }
+
   // Automatic L1 boarding -> Arkade onboarding: whenever confirmed sats arrive at the LP's
   // boarding address (e.g. funded via L1 Mutinynet/Bitcoin), onboard them into spendable Arkade VTXOs.
   let onboarding = false;
@@ -1119,7 +1135,13 @@ export async function createLpServer({
       console.log(`  LP onboard     : boarding ${confirmed.toLocaleString()} confirmed L1 sats into Arkade...`);
       const txid = await new Ramps(wallet).onboard(info.fees);
       console.log(`  LP onboard     : boarded ${confirmed.toLocaleString()} sats into Arkade (${txid || "ok"})`);
-      if (relays.length > 0) buildAndPublishOffer().catch(() => {});
+      if (relays.length > 0) {
+        buildAndPublishOffer().catch(() => {});
+        publishStatusNote(
+          `⚡ ${lpName} boarded +${confirmed.toLocaleString()} sats into Arkade liquidity #p2pfiat`,
+          "online"
+        ).catch(() => {});
+      }
     } catch (err) {
       console.warn(`  LP onboard     : skipped (${err?.message || err})`);
     } finally {
@@ -1185,6 +1207,7 @@ export async function createLpServer({
     nip17Connected,
     initialPublish,
     publishOffer: buildAndPublishOffer,
+    publishStatusNote,
     onboardLpBoardingUtxos,
     compactLpVtxos,
     handleRpc,
@@ -1232,6 +1255,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
       ? process.env.NOSTR_RELAYS.split(",").map((s) => s.trim()).filter(Boolean)
       : DEFAULT_RELAYS;
 
+  const publishStatusNotes = process.env.LP_STATUS_NOTES !== "0" && process.env.LP_STATUS_NOTES !== "false";
   const lp = await createLpServer({
     port,
     enableHttp,
@@ -1244,6 +1268,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
     publicUrl,
     relays,
     logStartup: true,
+    publishStatusNotes,
   });
   const tierSummary = offerTiers
     .map((t) => `${t.termSecs >= 86_400 ? `${Math.round(t.termSecs / 86_400)}d` : `${Math.round(t.termSecs / 3600)}h`}@${t.fundingRateBpsPerDay}bps/d`)
@@ -1263,5 +1288,33 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
     const evCount = lp.initialPublish?.events?.length || 0;
     console.log(`  Nostr offers   : published ${evCount} offer(s) to ${ok.length}/${relays.length} relays (${ok.join(", ") || "none"})`);
     console.log(`  NIP-17 P2P RPC : listening on ${lp.nip17Connected}/${relays.length} relays`);
+    await lp
+      .publishStatusNote(
+        `🟢 ${lp.lpName} is online on Arkade · ${Number(bal.available || 0).toLocaleString()} sats liquidity · tiers: ${tierSummary} #p2pfiat`,
+        "online"
+      )
+      .catch(() => {});
+    const customAnnouncement = String(process.env.LP_ANNOUNCEMENT || "").trim();
+    if (customAnnouncement) {
+      const tag = /maint|shut|down|restart|pause/i.test(customAnnouncement) ? "maintenance" : "announcement";
+      await lp.publishStatusNote(`${lp.lpName}: ${customAnnouncement} #p2pfiat`, tag).catch(() => {});
+    }
   }
+
+  let shuttingDown = false;
+  async function gracefulShutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[LP shutdown] Received ${signal} — announcing maintenance on Nostr...`);
+    await lp
+      .publishStatusNote(
+        `🟠 ${lp.lpName} shutting down for maintenance — open positions remain safe on Arkade. Back shortly! #p2pfiat`,
+        "maintenance"
+      )
+      .catch(() => {});
+    await lp.close().catch(() => {});
+    process.exit(0);
+  }
+  process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+  process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 }

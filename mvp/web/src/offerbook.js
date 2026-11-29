@@ -728,3 +728,97 @@ export class LocalOrderBook {
     };
   }
 }
+
+/**
+ * Cryptographically verify a public NIP-01 `kind: 1` LP status note tagged `#p2pfiat-status`.
+ */
+export function verifyLpStatusNote(event, expectedPubkey = null) {
+  try {
+    if (!event || typeof event !== "object" || event.kind !== 1) return null;
+    if (typeof event.pubkey !== "string" || !/^[0-9a-f]{64}$/.test(event.pubkey)) return null;
+    if (expectedPubkey && event.pubkey.toLowerCase() !== String(expectedPubkey).trim().toLowerCase()) {
+      return null;
+    }
+    if (typeof event.id !== "string" || !/^[0-9a-f]{64}$/.test(event.id)) return null;
+    if (typeof event.sig !== "string" || !/^[0-9a-f]{128}$/.test(event.sig)) return null;
+    if (!Number.isInteger(event.created_at) || !Array.isArray(event.tags) || typeof event.content !== "string") {
+      return null;
+    }
+    if (!event.tags.some((t) => Array.isArray(t) && t[0] === "t" && t[1] === "p2pfiat-status")) {
+      return null;
+    }
+    if (computeEventId(event) !== event.id) return null;
+    if (!schnorr.verify(hex.decode(event.sig), hex.decode(event.id), hex.decode(event.pubkey))) {
+      return null;
+    }
+    const statusTag = event.tags.find((t) => Array.isArray(t) && t[0] === "status")?.[1] || "online";
+    return {
+      id: event.id,
+      pubkey: event.pubkey,
+      createdAt: event.created_at,
+      content: event.content.trim(),
+      status: String(statusTag).toLowerCase(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fetch the latest verified `kind: 1` `#p2pfiat-status` lifecycle note published by `lpPubkey`.
+ */
+export async function fetchLpStatusNote(lpPubkey, relays = DEFAULT_RELAYS, timeoutMs = 3500) {
+  const pk = String(lpPubkey || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(pk)) return null;
+  const list = Array.isArray(relays) && relays.length > 0 ? relays : DEFAULT_RELAYS;
+  let latest = null;
+  await Promise.all(
+    list.map(
+      (relayUrl) =>
+        new Promise((resolve) => {
+          let ws;
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            try { ws?.close(); } catch {}
+            resolve();
+          };
+          const timer = setTimeout(finish, timeoutMs);
+          try {
+            ws = new WebSocket(relayUrl);
+            const subId = `lpst-${Math.random().toString(16).slice(2, 8)}`;
+            ws.onopen = () => {
+              ws.send(
+                JSON.stringify([
+                  "REQ",
+                  subId,
+                  { kinds: [1], authors: [pk], "#t": ["p2pfiat-status"], limit: 3 },
+                ])
+              );
+            };
+            ws.onmessage = (msg) => {
+              try {
+                const frame = JSON.parse(String(msg.data));
+                if (frame[0] === "EVENT" && frame[2]) {
+                  const note = verifyLpStatusNote(frame[2], pk);
+                  if (note && (!latest || note.createdAt > latest.createdAt)) {
+                    latest = note;
+                  }
+                } else if (frame[0] === "EOSE") {
+                  clearTimeout(timer);
+                  finish();
+                }
+              } catch {}
+            };
+            ws.onerror = () => { clearTimeout(timer); finish(); };
+            ws.onclose = () => { clearTimeout(timer); finish(); };
+          } catch {
+            clearTimeout(timer);
+            finish();
+          }
+        })
+    )
+  );
+  return latest;
+}

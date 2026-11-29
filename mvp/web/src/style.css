@@ -768,3 +768,31 @@ input[type="number"], input[type="text"], input[type="password"], .select-input 
   background: rgba(239, 68, 68, 0.08);
   border-color: rgba(239, 68, 68, 0.35);
 }
+.lp-status-feed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.76rem;
+  line-height: 1.35;
+  padding: 7px 11px;
+  margin: 0 0 10px;
+  border-radius: 10px;
+  color: var(--muted);
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+.lp-status-feed.warn {
+  color: var(--text);
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.lp-status-feed a {
+  color: var(--accent);
+  text-decoration: none;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.lp-status-feed a:hover {
+  text-decoration: underline;
+}
