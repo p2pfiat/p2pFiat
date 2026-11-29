@@ -1064,6 +1064,8 @@ function renderPositions() {
                   (Number(p.totalPaidInterestSats || 0) > 0
                     ? `<br/><span class="accent-green">Paid to Available BTC: +${Number(p.totalPaidInterestSats).toLocaleString()} sats</span>`
                     : "")
+                : p.status === "pending"
+                ? `<span class="accent-red">⏳ ${p.awaitingFinalize ? "Waiting for Arkade to finalize this lock — your coin is held by a submitted transaction; the LP keeps retrying" : "Waiting for Arkade confirmation"}. Not active yet and not counted in your balances.</span>`
                 : `Closed at ${pSym}${p.closeSpotUsd} → User: ${p.userPayoutSats} sats${p.accruedInterestUsd ? ` (incl. ${fmtInterestFiat(p.accruedInterestUsd, pCur)} ${isLong ? "funding" : "yield"})` : ""}`
             }
           </div>

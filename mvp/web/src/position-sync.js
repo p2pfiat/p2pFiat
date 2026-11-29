@@ -119,6 +119,7 @@ export function reconcilePendingPosition(
   if (vtxoExistsOnArkade) {
     const promoted = { ...pendingPos, status: "open" };
     delete promoted.pendingSince;
+    delete promoted.awaitingFinalize;
     return { action: "promote", position: promoted };
   }
   const ageSecs = nowSecs - Number(pendingPos.pendingSince || pendingPos.openedAt || nowSecs);

@@ -229,3 +229,25 @@ test("positions replies are paged so each page fits one NIP-17 message", () => {
   assert.deepEqual(pagePositions(huge, { offset: 1 }), { positions: [{ positionId: "next" }], total: 2, nextOffset: null });
   assert.deepEqual(pagePositions([], {}), { positions: [], total: 0, nextOffset: null });
 });
+
+test("LP applies a submitted tx's position change only after Arkade finalized it", async () => {
+  const { queuePendingFinalize, applyPendingFinalize } = await import("../src/lp.mjs");
+  // open: stored as "submitted" right after submitTx, with the signed checkpoints
+  const d = { positions: { "pos-x": { positionId: "pos-x", status: "submitted", vtxoTxid: "aa" } } };
+  queuePendingFinalize(d, "aa", { kind: "open", positionId: "pos-x", checkpoints: ["ck0", "ck1"], patch: { status: "open" } }, 100);
+  assert.equal(d.positions["pos-x"].status, "submitted", "not open before finalize");
+  assert.deepEqual(d.pendingFinalizes.aa.checkpoints, ["ck0", "ck1"], "checkpoints kept for retries");
+  // survives a restart: the store is plain JSON
+  const reloaded = JSON.parse(JSON.stringify(d));
+  assert.equal(applyPendingFinalize(reloaded, "aa").status, "open");
+  assert.equal(reloaded.pendingFinalizes.aa, undefined, "record dropped once final");
+  assert.equal(applyPendingFinalize(reloaded, "aa"), null, "applying twice is a no-op");
+
+  // close: the position stays open until the close tx is final
+  const c = { positions: { "pos-y": { positionId: "pos-y", status: "open" } } };
+  queuePendingFinalize(c, "bb", { kind: "close", positionId: "pos-y", checkpoints: ["ck"], patch: { status: "closed", closeTxid: "bb" } });
+  assert.equal(c.positions["pos-y"].status, "open");
+  applyPendingFinalize(c, "bb");
+  assert.equal(c.positions["pos-y"].status, "closed");
+  assert.equal(c.positions["pos-y"].closeTxid, "bb");
+});
