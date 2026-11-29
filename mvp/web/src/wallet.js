@@ -1560,6 +1560,13 @@ export class BrowserP2pFiatWallet {
    * Arkade indexer (100% LP-independent). Promotes confirmed VTXOs to `"open"` and drops
    * unconfirmed pending entries older than 10 minutes.
    */
+  /** True when `txid:vout` exists as a coin on Arkade (finalized), spent or not. */
+  async _outpointExists(txid, vout = 0) {
+    if (!txid) return false;
+    const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid, vout: Number(vout) }] });
+    return (r?.vtxos || []).length > 0;
+  }
+
   async reconcilePendingPositions() {
     const map = loadPositions();
     const pendingEntries = Object.values(map).filter((p) => p?.status === "pending" && p?.vtxoTxid);
@@ -1573,11 +1580,25 @@ export class BrowserP2pFiatWallet {
     await Promise.all(
       pendingEntries.map(async (p) => {
         let exists = false;
+        let inputLocked = false;
         try {
-          const res = await this.indexerProvider.getVirtualTxs([p.vtxoTxid]);
-          exists = Boolean(res?.txs?.length > 0);
+          // The contract coin itself, not just the tx: a submitted-but-unfinalized tx is known
+          // to the indexer but has no outputs.
+          exists = await this._outpointExists(p.vtxoTxid, Number(p.vtxoVout || 0));
+          if (!exists && p.inputOutpoint?.txid) {
+            const r = await this.indexerProvider.getVtxos({ outpoints: [p.inputOutpoint] });
+            inputLocked = Boolean((r?.vtxos || [])[0]?.isSpent);
+          }
         } catch {
           // Transient indexer error: leave pending untouched for next refresh
+          return;
+        }
+        if (!exists && inputLocked) {
+          // Our coin is held by a submitted tx that is not final yet: never drop this record.
+          if (!p.awaitingFinalize) {
+            map[p.positionId] = { ...p, awaitingFinalize: true };
+            changed = true;
+          }
           return;
         }
         const decision = reconcilePendingPosition(p, { vtxoExistsOnArkade: exists, nowSecs });
@@ -1699,6 +1720,9 @@ export class BrowserP2pFiatWallet {
       lpName,
       preSignedManifest,
     });
+    // The coin this lock spends: while it is unspent the tx was never submitted and the record
+    // may be dropped; once spent, a pending tx holds it and the record must stay.
+    pendingPos.inputOutpoint = { txid: userVtxo.txid, vout: Number(userVtxo.vout) };
     const preMap = loadPositions();
     preMap[pendingPos.positionId] = pendingPos;
     savePositions(preMap);
@@ -1713,10 +1737,10 @@ export class BrowserP2pFiatWallet {
         userRefundSigHex: preSignedRefundSigHex || undefined,
       });
     } catch (finErr) {
-      // 1. Trustless check: verify directly on the Arkade indexer if `arkTx.id` finalized.
+      // 1. Trustless check: is the contract coin (output 0) live on Arkade? A known but
+      //    unfinalized tx (submitted, never finalized) has no outputs and does not count.
       try {
-        const vtxs = await this.indexerProvider.getVirtualTxs([arkTx.id]);
-        if (vtxs?.txs?.length > 0) {
+        if (await this._outpointExists(arkTx.id, 0)) {
           pos = reconcilePendingPosition(pendingPos, { vtxoExistsOnArkade: true }).position;
         }
       } catch {}
@@ -1730,6 +1754,7 @@ export class BrowserP2pFiatWallet {
           const recovered = (check?.positions || []).find(
             (p) =>
               p?.positionId === prop.positionId &&
+              p?.status === "open" &&
               String(p?.userPubHex || "").toLowerCase() === this.userKey.pubHex.toLowerCase()
           );
           if (recovered) pos = recovered;

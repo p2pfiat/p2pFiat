@@ -230,6 +230,25 @@ export function sumSpendableVtxos(vtxos) {
   return { available: settled + preconfirmed, settled, preconfirmed };
 }
 
+/**
+ * Record a submitted Arkade tx whose finalize may still fail: its signed checkpoints and the
+ * position change to apply once it is final (`data` is the LP store document).
+ */
+export function queuePendingFinalize(data, arkTxid, { kind, positionId, checkpoints, patch }, nowSecs = Math.floor(Date.now() / 1000)) {
+  data.pendingFinalizes = data.pendingFinalizes || {};
+  data.pendingFinalizes[arkTxid] = { kind, positionId, checkpoints, patch, at: nowSecs, attempts: 0 };
+}
+
+/** The tx is final: apply its position change once and drop the record. Returns the position. */
+export function applyPendingFinalize(data, arkTxid) {
+  const rec = data.pendingFinalizes?.[arkTxid];
+  if (!rec) return null;
+  const p = data.positions?.[rec.positionId];
+  if (p) Object.assign(p, rec.patch);
+  delete data.pendingFinalizes[arkTxid];
+  return p || null;
+}
+
 export async function createLpServer({
   port = 3456,
   enableHttp = true,
@@ -405,6 +424,75 @@ export async function createLpServer({
       events,
       relayResult: { okRelays: [...okRelaySet], failedRelays },
     };
+  }
+
+  // -- Arkade two-step submit/finalize --------------------------------------------
+  // submitTx locks the inputs; only finalizeTx (with every signed checkpoint) creates the
+  // outputs. If finalize fails, both parties' coins stay locked in a pending tx. So the signed
+  // checkpoints are persisted right after submitTx, the position change is applied only once
+  // finalize succeeds, and a background loop keeps retrying (also after a restart).
+  async function finalizeOrQueue(arkTxid, checkpoints, { kind, positionId, patch }) {
+    store.update((d) => queuePendingFinalize(d, arkTxid, { kind, positionId, checkpoints, patch }));
+    let lastErr = null;
+    for (const waitMs of [0, 1_000, 3_000]) {
+      if (waitMs) await new Promise((r) => setTimeout(r, waitMs));
+      try {
+        await arkProvider.finalizeTx(arkTxid, checkpoints);
+        return applyFinalized(arkTxid);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    const msg = lastErr?.message || String(lastErr);
+    store.update((d) => {
+      const rec = d.pendingFinalizes?.[arkTxid];
+      if (rec) Object.assign(rec, { attempts: 3, lastError: msg });
+    });
+    console.warn(`  LP ${kind}: finalizeTx failed for ${arkTxid.slice(0, 14)}... (${msg}); retrying in the background`);
+    throw new RpcError(503, `Arkade finalize pending for ${arkTxid} (${msg}); the LP keeps retrying`);
+  }
+
+  /** Apply a finalized tx's position change and drop its pending record; returns the position. */
+  function applyFinalized(arkTxid) {
+    return store.update((d) => applyPendingFinalize(d, arkTxid));
+  }
+
+  let finalizeRetryBusy = false;
+  async function retryPendingFinalizes() {
+    if (finalizeRetryBusy) return;
+    finalizeRetryBusy = true;
+    try {
+      const pending = Object.entries(store.read().pendingFinalizes || {});
+      for (const [arkTxid, rec] of pending) {
+        try {
+          await arkProvider.finalizeTx(arkTxid, rec.checkpoints);
+          applyFinalized(arkTxid);
+          console.log(`  LP ${rec.kind}: finalized ${arkTxid.slice(0, 14)}... on retry (${rec.positionId})`);
+          continue;
+        } catch (err) {
+          // finalized meanwhile? then its first output exists on Arkade
+          try {
+            const r = await indexerProvider.getVtxos({ outpoints: [{ txid: arkTxid, vout: 0 }] });
+            if ((r?.vtxos || []).length > 0) {
+              applyFinalized(arkTxid);
+              console.log(`  LP ${rec.kind}: ${arkTxid.slice(0, 14)}... is final on Arkade (${rec.positionId})`);
+              continue;
+            }
+          } catch {}
+          const msg = err?.message || String(err);
+          store.update((d) => {
+            const r = d.pendingFinalizes?.[arkTxid];
+            if (!r) return;
+            if (r.lastError !== msg) {
+              console.warn(`  LP ${rec.kind}: finalize retry for ${arkTxid.slice(0, 14)}... failed: ${msg}`);
+            }
+            Object.assign(r, { attempts: Number(r.attempts || 0) + 1, lastError: msg });
+          });
+        }
+      }
+    } finally {
+      finalizeRetryBusy = false;
+    }
   }
 
   // Transport-agnostic LP RPC dispatcher (shared by HTTP and NIP-17 encrypted DMs)
@@ -771,7 +859,7 @@ export async function createLpServer({
 
       const position = {
         positionId: body.positionId,
-        status: "open",
+        status: "submitted",
         side: pend.quote.side || "short",
         leverage: pend.quote.leverage || (pend.quote.side === "long" ? 2 : 1),
         liquidationPrice: pend.quote.liquidationPrice || 0,
@@ -803,20 +891,19 @@ export async function createLpServer({
         disputeManifest: pend.disputeManifest,
         exitDelaySecs: Number(exitDelaySecs),
       };
-      // Persist immediately after submitTx succeeds so a transient finalizeTx error can never
-      // orphan a live Arkade contract VTXO from lp.json.
+      // Persist right after submitTx (as "submitted", with the signed checkpoints), so the
+      // position is never lost and never reported as open before Arkade has finalized it.
       store.update((d) => {
         d.positions[position.positionId] = position;
       });
       const ckPayloads = [base64.encode(finalCk0.toPSBT()), base64.encode(finalCk1.toPSBT())];
-      try {
-        await arkProvider.finalizeTx(sub.arkTxid, ckPayloads);
-      } catch (firstErr) {
-        console.warn(`  LP open retry  : finalizeTx failed (${firstErr?.message || firstErr}), retrying once...`);
-        await new Promise((r) => setTimeout(r, 1_000));
-        await arkProvider.finalizeTx(sub.arkTxid, ckPayloads);
-      }
       pendingOpen.delete(body.positionId);
+      const opened = await finalizeOrQueue(sub.arkTxid, ckPayloads, {
+        kind: "open",
+        positionId: position.positionId,
+        patch: { status: "open" },
+      });
+      Object.assign(position, opened || { status: "open" });
       console.log(
         `  LP open        : ${position.positionId} (${position.currency} ${position.notional}, ${position.totalCollateralSats} sats, vtxo ${sub.arkTxid.slice(0, 14)}…)`
       );
@@ -979,26 +1066,28 @@ export async function createLpServer({
       const userCkSigned = Transaction.fromPSBT(base64.decode(body.signedCkB64));
       attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpCkSig);
       const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
-      await arkProvider.finalizeTx(sub.arkTxid, [base64.encode(finalCk.toPSBT())]);
 
       pendingRoll.delete(body.positionId);
-      return store.update((d) => {
-        const p = d.positions[body.positionId];
-        p.prevVtxoTxid = p.vtxoTxid;
-        p.vtxoTxid = sub.arkTxid;
-        p.vtxoVout = 0;
-        p.openSpotUsd = pend.rollSpotUsd;
-        p.openSpotPrice = pend.rollSpotUsd;
-        p.totalCollateralSats = pend.newTotalCollateralSats;
-        p.termSecs = pend.termSecs;
-        p.fundingRateBpsPerDay = pend.newFundingRateBpsPerDay;
-        p.lastRolledAt = Math.floor(Date.now() / 1000);
-        p.rollCount = Number(p.rollCount || 0) + 1;
-        p.lastRollInterestUsd = pend.accruedInterestUsd;
-        p.carriedInterestUsd = pend.newCarriedInterestUsd;
-        p.lastRollUserSurplusSats = pend.userSurplusSats;
-        p.totalPaidInterestSats = Number(p.totalPaidInterestSats || 0) + Number(pend.userSurplusSats || 0);
-        return p;
+      const cur = store.read().positions[body.positionId];
+      return finalizeOrQueue(sub.arkTxid, [base64.encode(finalCk.toPSBT())], {
+        kind: "roll",
+        positionId: body.positionId,
+        patch: {
+          prevVtxoTxid: cur.vtxoTxid,
+          vtxoTxid: sub.arkTxid,
+          vtxoVout: 0,
+          openSpotUsd: pend.rollSpotUsd,
+          openSpotPrice: pend.rollSpotUsd,
+          totalCollateralSats: pend.newTotalCollateralSats,
+          termSecs: pend.termSecs,
+          fundingRateBpsPerDay: pend.newFundingRateBpsPerDay,
+          lastRolledAt: Math.floor(Date.now() / 1000),
+          rollCount: Number(cur.rollCount || 0) + 1,
+          lastRollInterestUsd: pend.accruedInterestUsd,
+          carriedInterestUsd: pend.newCarriedInterestUsd,
+          lastRollUserSurplusSats: pend.userSurplusSats,
+          totalPaidInterestSats: Number(cur.totalPaidInterestSats || 0) + Number(pend.userSurplusSats || 0),
+        },
       });
     }
 
@@ -1101,19 +1190,20 @@ export async function createLpServer({
       const userCkSigned = Transaction.fromPSBT(base64.decode(body.signedCkB64));
       attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpCkSig);
       const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
-      await arkProvider.finalizeTx(sub.arkTxid, [base64.encode(finalCk.toPSBT())]);
 
       pendingClose.delete(body.positionId);
-      return store.update((d) => {
-        const p = d.positions[body.positionId];
-        p.status = "closed";
-        p.closedAt = Math.floor(Date.now() / 1000);
-        p.closeSpotUsd = pend.closeSpotUsd;
-        p.accruedInterestUsd = pend.accruedInterestUsd;
-        p.closeTxid = sub.arkTxid;
-        p.userPayoutSats = pend.userPayoutSats;
-        p.lpPayoutSats = pend.lpPayoutSats;
-        return p;
+      return finalizeOrQueue(sub.arkTxid, [base64.encode(finalCk.toPSBT())], {
+        kind: "close",
+        positionId: body.positionId,
+        patch: {
+          status: "closed",
+          closedAt: Math.floor(Date.now() / 1000),
+          closeSpotUsd: pend.closeSpotUsd,
+          accruedInterestUsd: pend.accruedInterestUsd,
+          closeTxid: sub.arkTxid,
+          userPayoutSats: pend.userPayoutSats,
+          lpPayoutSats: pend.lpPayoutSats,
+        },
       });
     }
 
@@ -1271,6 +1361,18 @@ export async function createLpServer({
       settling = false;
     }
   }
+  // Keep finalizing txs whose finalize failed (also those left by a previous run).
+  const finalizeRetryTimer = setInterval(() => {
+    retryPendingFinalizes().catch(() => {});
+  }, 30_000);
+  finalizeRetryTimer.unref?.();
+  const bootFinalizeTimer = setTimeout(() => {
+    const n = Object.keys(store.read().pendingFinalizes || {}).length;
+    if (n > 0) console.log(`  LP finalize    : ${n} submitted tx(s) awaiting Arkade finalization; retrying`);
+    retryPendingFinalizes().catch(() => {});
+  }, 5_000);
+  bootFinalizeTimer.unref?.();
+
   const settleTimer = setInterval(() => {
     compactLpVtxos().catch(() => {});
   }, 30 * 60 * 1000);
@@ -1302,6 +1404,8 @@ export async function createLpServer({
       clearInterval(onboardTimer);
       clearTimeout(bootOnboardTimer);
       clearInterval(settleTimer);
+      clearInterval(finalizeRetryTimer);
+      clearTimeout(bootFinalizeTimer);
       clearTimeout(bootSettleTimer);
       nip17Peer?.close();
       await wallet.dispose?.();
