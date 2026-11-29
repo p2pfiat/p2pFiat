@@ -95,6 +95,7 @@ let sendIsMax = false;
 let stableRecvPollTimer = null;
 let stableRecvBaselineSats = 0;
 let stableRecvBusy = false;
+let openPositionsVerified = false;
 
 // Own payouts (close payouts, yield paid out on a roll) raise the available balance just like
 // an incoming payment, but Auto-Stabilize must not lock them. Every balance reading goes
@@ -1065,7 +1066,10 @@ function renderPositions() {
                     ? `<br/><span class="accent-green">Paid to Available BTC: +${Number(p.totalPaidInterestSats).toLocaleString()} sats</span>`
                     : "")
                 : p.status === "pending"
-                ? `<span class="accent-red">⏳ ${p.awaitingFinalize ? "Waiting for Arkade to finalize this lock — your coin is held by a submitted transaction; the LP keeps retrying" : "Waiting for Arkade confirmation"}. Not active yet and not counted in your balances.</span>`
+                ? `<span class="accent-red">⏳ ${p.awaitingFinalize ? "Waiting for Arkade to finalize this lock — your coin is held by a submitted transaction" : "Waiting for Arkade confirmation"}. Not active yet and not counted in your balances.</span>` +
+                  (p.awaitingFinalize
+                    ? `<br/><button class="btn small primary" data-recover="${p.positionId}">Recover lock</button> <span class="muted">signs your part again and asks the LP to finish it</span>`
+                    : "")
                 : `Closed at ${pSym}${p.closeSpotUsd} → User: ${p.userPayoutSats} sats${p.accruedInterestUsd ? ` (incl. ${fmtInterestFiat(p.accruedInterestUsd, pCur)} ${isLong ? "funding" : "yield"})` : ""}`
             }
           </div>
@@ -1188,6 +1192,26 @@ function renderPositions() {
       } finally {
         btn.disabled = false;
         btn.textContent = "⚡ Force Exit";
+      }
+    };
+  });
+
+  container.querySelectorAll("[data-recover]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute("data-recover");
+      btn.disabled = true;
+      btn.textContent = "Recovering…";
+      try {
+        const r = await appWallet.recoverStuckLock(id);
+        showToast(
+          r.status === "already-final" ? `✓ ${id} is already final on Arkade` : `✓ Recovered ${id}: the lock is now final on Arkade`,
+          6000
+        );
+        await refresh();
+      } catch (e) {
+        showToast(`Recover failed: ${e.message}`, 8000);
+        btn.disabled = false;
+        btn.textContent = "Recover lock";
       }
     };
   });
@@ -1859,6 +1883,16 @@ async function refresh() {
 
     // Reconcile any locally checkpointed pending positions directly against the Arkade indexer
     // (100% LP-independent: works even if the LP is offline after finalizing).
+    if (!openPositionsVerified) {
+      openPositionsVerified = true;
+      const v = await appWallet.verifyOpenPositionsOnArkade().catch(() => ({ reverted: 0 }));
+      if (v?.reverted > 0) {
+        showToast(
+          `⚠ ${v.reverted} position${v.reverted === 1 ? " was" : "s were"} never finalized on Arkade — see Your Positions to recover`,
+          9000
+        );
+      }
+    }
     const pendingRes = await appWallet.reconcilePendingPositions().catch(() => ({ promotedCount: 0 }));
     if (pendingRes?.promotedCount > 0) {
       showToast(
