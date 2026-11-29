@@ -1154,7 +1154,7 @@ function renderPositions() {
           </div>
           <div class="pos-meta">
             ID: <code>${p.positionId}</code>${p.rollCount ? ` · <span class="accent-green">Rolled ${p.rollCount}×</span>` : ""} · ${isLong ? "Funding" : "Yield"}: <span class="${yieldBps >= 0 ? "accent-green" : "accent-red"}">${fmtYield(yieldBps)}</span><br/>
-            Entry: ${pSym}${Number(p.openSpotPrice ?? p.openSpotUsd).toLocaleString()}${isLong ? ` · Liq: <strong>${pSym}${liqPrice.toLocaleString()}</strong>` : ""} · Collateral: ${p.totalCollateralSats.toLocaleString()} sats<br/>
+            Entry: ${pSym}${Number(p.openSpotPrice ?? p.openSpotUsd).toLocaleString()}${isLong ? ` · Liq: <strong>${pSym}${liqPrice.toLocaleString()}</strong>` : ""} · Your sats: ${Number(p.userCollateralSats || 0).toLocaleString()} sats<br/>
             ${
               isOpen
                 ? (isLong
