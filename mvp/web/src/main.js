@@ -56,6 +56,7 @@ import {
   pubkeyHexToNpub,
   noLiveOfferText,
   fetchLpStatusNote,
+  isStatusNoteSuperseded,
   setActiveNostraclePool,
   isQuorumPresetAvailable,
 } from "./offerbook.js";
@@ -246,6 +247,11 @@ async function refreshLpStatusFeed(selected) {
     el.classList.add("hidden");
     return;
   }
+  // A maintenance note goes away once the LP is live again after it: a newer signed offer.
+  if (isStatusNoteSuperseded(note, orderBook.lastSeen.get(pk)?.createdAt)) {
+    el.classList.add("hidden");
+    return;
+  }
   const isWarn = note.status === "maintenance" || note.status === "shutdown";
   el.className = `lp-status-feed${isWarn ? " warn" : ""}`;
   el.textContent = "";
@@ -258,6 +264,14 @@ async function refreshLpStatusFeed(selected) {
   link.textContent = "Nostr feed ↗";
   el.appendChild(msgSpan);
   el.appendChild(link);
+}
+
+/** The position's LP name, linked to its Nostr profile (status notes) when its key is known. */
+function lpLinkHtml(p) {
+  const name = String(p?.lpName || "").replace(/[<>&"]/g, "");
+  const pk = String(p?.lpPubkey || p?.lpPubHex || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(pk)) return name ? `<span class="muted">(${name})</span>` : "";
+  return `<a class="muted lp-link" href="https://primal.net/p/${pubkeyHexToNpub(pk)}" target="_blank" rel="noopener noreferrer" title="${name || "LP"} on Nostr: status and maintenance notes">(${name || "LP"} ↗)</a>`;
 }
 
 function offerKeyOf(o) {
@@ -1135,7 +1149,7 @@ function renderPositions() {
       return `
         <div class="pos-item">
           <div class="pos-top">
-            <strong>${isLong ? `🚀 2× Long BTC (${fmtFiat(pNotional, pCur)} margin)` : `${fmtFiat(pNotional, pCur)} ${pCur} Peg`} ${p.lpName ? `<span class="muted">(${p.lpName})</span>` : ""}</strong>
+            <strong>${isLong ? `🚀 2× Long BTC (${fmtFiat(pNotional, pCur)} margin)` : `${fmtFiat(pNotional, pCur)} ${pCur} Peg`} ${lpLinkHtml(p)}</strong>
             <span class="pill ${isOpen ? "ok" : "muted-pill"}">${p.status}</span>
           </div>
           <div class="pos-meta">

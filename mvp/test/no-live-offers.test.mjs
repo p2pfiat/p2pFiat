@@ -50,3 +50,16 @@ assert.equal(book.getOffers().length, 1);
 assert.equal(book.getLastSeenLp().createdAt, now - 10);
 
 console.log("[PASS] no live LP offers: clear status with last-seen LP; signatures still checked");
+
+// A maintenance note goes away once the LP published an offer after it.
+{
+  const { isStatusNoteSuperseded } = await import("../web/src/offerbook.js");
+  const maint = { status: "maintenance", createdAt: 1_000 };
+  assert.equal(isStatusNoteSuperseded(maint, 990), false, "offer from before the note: keep showing");
+  assert.equal(isStatusNoteSuperseded(maint, undefined), false, "LP not seen: keep showing");
+  assert.equal(isStatusNoteSuperseded(maint, 1_045), true, "offer after the note: LP is back, hide");
+  assert.equal(isStatusNoteSuperseded({ status: "shutdown", createdAt: 1_000 }, 2_000), true);
+  assert.equal(isStatusNoteSuperseded({ status: "online", createdAt: 1_000 }, 2_000), false, "online notes are not warnings");
+  assert.equal(isStatusNoteSuperseded(null, 2_000), true);
+  console.log("[PASS] maintenance note hidden once the LP published after it");
+}
