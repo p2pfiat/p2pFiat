@@ -67,6 +67,7 @@ import {
   contributionOf,
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
+import { chainHops, outlivesTerm, pickCoin, refreshPlan } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { checkQuoteOracles } from "./oracle-choice.js";
 import {
@@ -891,9 +892,34 @@ export class BrowserP2pFiatWallet {
     return new Ramps(this.wallet).onboard(this.info.fees, undefined, undefined, onEvent);
   }
 
-  /** Settle preconfirmed Arkade VTXOs into the next Arkade Round (compacts deep unroll chains to 1 hop). */
-  async settleVtxos(onEvent) {
-    return this.wallet.settle(undefined, onEvent);
+  /**
+   * Renew this wallet's coins through a batch when they expire soon or their exit chain is long.
+   * Returns the reason, or null when nothing was needed. Coins in use are not touched.
+   */
+  async refreshCoins() {
+    if (this._coins.size() > 0) return null;
+    const coins = await this.wallet.getVtxos();
+    const plan = refreshPlan(coins, { maxHops: await chainHops(this.indexerProvider, coins) });
+    if (!plan) return null;
+    const manager = await this.wallet.getVtxoManager();
+    await manager.renewVtxos(undefined, { thresholdSeconds: plan.thresholdSeconds });
+    return plan.reason;
+  }
+
+  /** When the contract coins of open positions expire on Arkade: { vtxoTxid: Date }. */
+  async contractExpiries() {
+    const open = Object.values(loadPositions()).filter((p) => p.status === "open" && p.vtxoTxid);
+    const out = {};
+    for (let i = 0; i < open.length; i += 20) {
+      const part = open.slice(i, i + 20);
+      const r = await this.indexerProvider.getVtxos({
+        outpoints: part.map((p) => ({ txid: p.vtxoTxid, vout: Number(p.vtxoVout || 0) })),
+      });
+      for (const v of r?.vtxos || []) {
+        if (v.expiresAt) out[v.txid] = v.expiresAt;
+      }
+    }
+    return out;
   }
 
   /**
@@ -1203,10 +1229,7 @@ export class BrowserP2pFiatWallet {
         : null;
 
       const myVtxos = await this.wallet.getVtxos();
-      const myVtxo = myVtxos
-        .filter((v) => !this._coins.isReserved(v))
-        .filter((v) => Number(v.value) >= quote.lpCollateralSats)
-        .sort((a, b) => Number(b.value) - Number(a.value))[0];
+      const myVtxo = pickCoin(myVtxos.filter((v) => !this._coins.isReserved(v)), quote.lpCollateralSats);
       if (!myVtxo) throw new Error("Maker lacks sufficient spendable Arkade VTXO");
       // held from this proposal until open/finalize (or until the reservation expires)
       this._coins.reserve(myVtxo);
@@ -1968,9 +1991,18 @@ export class BrowserP2pFiatWallet {
       accepted: t.acceptOracles,
       approved: this._approvedOracles?.() || [],
     });
-    const vtxos = await this.wallet.getVtxos();
     // Pick and reserve together: a coin used by another transaction in progress is skipped.
-    const userVtxo = this._coins.pick(vtxos, q.userCollateralSats);
+    let userVtxo = this._coins.pick(await this.wallet.getVtxos(), q.userCollateralSats);
+    if (userVtxo && !outlivesTerm(userVtxo, q.termSecs)) {
+      // The contract would expire on Arkade with this coin: renew first
+      this._coins.release(userVtxo);
+      await this.refreshCoins();
+      userVtxo = this._coins.pick(await this.wallet.getVtxos(), q.userCollateralSats);
+      if (userVtxo && !outlivesTerm(userVtxo, q.termSecs)) {
+        this._coins.release(userVtxo);
+        throw new Error("Your coins expire on Arkade too soon and could not be renewed yet; try again in a few minutes");
+      }
+    }
     if (!userVtxo) {
       throw new Error(
         `Need a spendable Arkade VTXO >= ${q.userCollateralSats} sats that no other transaction in progress is using`

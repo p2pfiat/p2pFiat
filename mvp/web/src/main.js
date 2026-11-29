@@ -1279,6 +1279,9 @@ function updateWalletView() {
     longs,
     attention: positionsNeedingAttention(positions, {
       nowSecs: Math.floor(Date.now() / 1000),
+      expiringIds: Object.values(positions)
+        .filter((p) => contractExpiry[p.vtxoTxid]?.getTime() - Date.now() < EXPIRY_WARN_MS)
+        .map((p) => p.positionId),
       blockedIds: [...autoRollStatus].filter(([, st]) => st.state === "blocked").map(([id]) => id),
       stuckTxs: stuckTxs.filter((t) => !t.positionId).length,
     }),
@@ -1362,7 +1365,7 @@ function renderPositions() {
                     : "")
                 : `Closed at ${pSym}${p.closeSpotUsd} → User: ${p.userPayoutSats} sats${p.accruedInterestUsd ? ` (incl. ${fmtInterestFiat(p.accruedInterestUsd, pCur)} ${isLong ? "funding" : "yield"})` : ""}`
             }
-            ${positionTxLinksHtml(p)}${isOpen ? positionOraclesHtml(p) : ""}
+            ${positionTxLinksHtml(p)}${isOpen ? positionOraclesHtml(p) + contractExpiryHtml(p) : ""}
           </div>
           ${
             isOpen && rollHint
@@ -1995,6 +1998,34 @@ function positionTxLinksHtml(p) {
   return links.length ? `<br/>Transactions: ${links.join(" · ")}` : "";
 }
 
+// When the contract coins expire on Arkade: { vtxoTxid: Date }. Read every 10 minutes, and sooner
+// (at most every 30 s) when an open position's coin is not in it yet.
+let contractExpiry = {};
+let contractExpiryAt = 0;
+async function refreshContractExpiry() {
+  if (!appWallet) return;
+  const missing = Object.values(loadPositions()).some((p) => p.status === "open" && p.vtxoTxid && !contractExpiry[p.vtxoTxid]);
+  if (Date.now() - contractExpiryAt < (missing ? 30_000 : 10 * 60_000)) return;
+  contractExpiryAt = Date.now();
+  try {
+    contractExpiry = await appWallet.contractExpiries();
+    renderPositions();
+    renderStuckTxs();
+  } catch {} // next time
+}
+
+const EXPIRY_WARN_MS = 2 * 86_400_000;
+
+function contractExpiryHtml(p) {
+  const at = contractExpiry[p.vtxoTxid];
+  if (!at) return "";
+  const left = at.getTime() - Date.now();
+  const when = `${fmtTxWhen(at.getTime())} (${left > 0 ? fmtTimeLeft(Math.floor(left / 1000)) : "expired"})`;
+  return left < EXPIRY_WARN_MS
+    ? `<br/><span class="accent-red">⚠ Arkade coin expires ${when}. A roll does not extend it: close and lock again to renew.</span>`
+    : `<br/><span title="After this the Arkade operator may sweep the contract coin">Arkade coin valid until ${when}</span>`;
+}
+
 /** The Nostracles this position committed to when it was opened, with their relay status. */
 function positionOraclesHtml(p) {
   const oracles = (p.oracleQuorum?.oracles || []).filter((o) => /^[0-9a-f]{64}$/i.test(String(o?.pubkey || "")));
@@ -2379,6 +2410,7 @@ async function refresh() {
     renderPositions();
     renderStuckTxs();
     tickInterest();
+    refreshContractExpiry();
     autoSyncWatchtower();
     $("open-btn").disabled = !lpOk;
   } catch (e) {
@@ -3701,32 +3733,22 @@ async function boot() {
   await verifyOrderBookPof(true);
   await fetchQuoteUi();
 
-  // Smart background VTXO compaction: ONLY settle preconfirmed VTXOs when the unroll chain
-  // actually gets deep (>= 12 hops) so normal 1-2 hop users NEVER pay unnecessary Arkade round fees (~40 sats).
-  const autoCompactVtxos = async () => {
+  // Renew coins through a batch before they expire or their exit chain gets long (free then).
+  const autoRefreshCoins = async () => {
+    if (walletTx.busy()) return;
     try {
-      const vtxos = await appWallet.wallet.getVtxos();
-      const preconf = (vtxos || []).filter((v) => v?.virtualStatus?.state === "preconfirmed");
-      if (preconf.length === 0) return;
-      let maxHops = 0;
-      for (const v of preconf.slice(0, 3)) {
-        try {
-          const resp = await appWallet.indexerProvider.getVtxoChain({ txid: v.txid, vout: v.vout });
-          const chain = resp?.txs?.length ? resp.txs : resp?.chain || [];
-          const hops = chain.filter((c) => !String(c.type).toLowerCase().includes("commitment") && c.type !== 1).length;
-          if (hops > maxHops) maxHops = hops;
-        } catch {}
-      }
-      if (maxHops >= 12) {
-        await appWallet.settleVtxos();
-        showToast(`⚡ Compacted deep VTXO chain (${maxHops} hops → 1 hop · ~40 sats Arkade round fee)`, 5500);
+      const reason = await walletTx.run("Renewing coins", () => appWallet.refreshCoins());
+      if (reason) {
+        showToast(`⚡ Coins renewed for 7 days (${reason})`, 5500);
         await refresh();
       }
-    } catch {}
+    } catch (e) {
+      console.warn("[coins] not renewed:", e?.message || e);
+    }
   };
-  setTimeout(autoCompactVtxos, 30_000);
+  setTimeout(autoRefreshCoins, 30_000);
   setInterval(() => {
-    if (document.visibilityState === "visible") autoCompactVtxos();
+    if (document.visibilityState === "visible") autoRefreshCoins();
   }, 30 * 60_000);
 
   // Opt-in client-side Auto-Rollover (runs at 50% term elapsed while wallet is open)

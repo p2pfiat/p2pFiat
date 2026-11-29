@@ -10,6 +10,8 @@
 //    arrive from other people and do not go through the app's queue).
 // Pure and DOM-free so it can be unit-tested in Node.
 
+import { byLifeThenValue, isLiveCoin } from "./vtxo-refresh.js";
+
 /** Run async jobs strictly one after another; `current()` names the running job. */
 export function createTxQueue() {
   let chain = Promise.resolve();
@@ -80,13 +82,14 @@ export function createCoinReservations({ ttlMs = COIN_RESERVATION_TTL_MS } = {})
       held.delete(typeof coinOrKey === "string" ? coinOrKey : coinKey(coinOrKey));
     },
     /**
-     * The largest unreserved coin worth at least `minValue`, reserved for the caller; null when
+     * The unreserved coin of at least `minValue` that lives longest (then the largest), reserved
+     * for the caller; null when
      * there is none. Pick and reserve happen together, so two callers never get the same coin.
      */
     pick(coins, minValue, now = Date.now()) {
       const coin = (coins || [])
-        .filter((c) => Number(c.value) >= Number(minValue) && !live(coinKey(c), now))
-        .sort((a, b) => Number(b.value) - Number(a.value))[0];
+        .filter((c) => isLiveCoin(c, now / 1000) && Number(c.value) >= Number(minValue) && !live(coinKey(c), now))
+        .sort(byLifeThenValue(now / 1000))[0];
       if (!coin) return null;
       held.set(coinKey(coin), now + ttlMs);
       return coin;

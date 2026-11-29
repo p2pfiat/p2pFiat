@@ -70,6 +70,7 @@ import {
 import { Nip17Peer } from "./nip17.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { createProposals } from "./proposals.mjs";
+import { chainHops, outlivesTerm, pickCoin, refreshPlan } from "../web/src/vtxo-refresh.js";
 import { manifestNotional, manifestSigValid } from "../web/src/contract-check.js";
 import {
   parsePendingTx,
@@ -252,12 +253,12 @@ export function sumSpendableVtxos(vtxos) {
   let settled = 0;
   let preconfirmed = 0;
   for (const v of Array.isArray(vtxos) ? vtxos : []) {
-    if (v?.isSpent) continue;
-    const state = String(v?.virtualStatus?.state || "").toLowerCase();
+    if (v?.isSpent || v?.isSwept || v?.isUnrolled) continue;
+    const state = String(v?.virtualStatus?.state || "").toLowerCase(); // older SDKs
     if (state === "swept" || state === "spent") continue;
     const val = Number(v?.value || 0);
     if (!Number.isFinite(val) || val <= 0) continue;
-    if (state === "preconfirmed") preconfirmed += val;
+    if (v?.isPreconfirmed || state === "preconfirmed") preconfirmed += val;
     else settled += val;
   }
   return { available: settled + preconfirmed, settled, preconfirmed };
@@ -403,6 +404,12 @@ export async function createLpServer({
   const lpDefaultLeafHash = tapLeafHash(lpDefaultLeafScript);
 
   const pendingOpen = new Map();
+  // An open that was proposed but never finished must not block the LP's upkeep forever
+  const opensInProgress = () => {
+    for (const [id, p] of pendingOpen) if (Date.now() - p.at > 5 * 60_000) pendingOpen.delete(id);
+    return pendingOpen.size;
+  };
+  let settling = false;
   const pendingRoll = createProposals({ what: "roll" });
   const pendingClose = createProposals({ what: "close" });
   const pendingRefund = new Map();
@@ -755,12 +762,23 @@ export async function createLpServer({
           )
         : null;
 
-      const lpVtxos = await wallet.getVtxos();
-      const lpVtxo = lpVtxos
-        .filter((v) => Number(v.value) >= quote.lpCollateralSats)
-        .sort((a, b) => Number(b.value) - Number(a.value))[0];
+      if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
+      const lpVtxo = pickCoin(await wallet.getVtxos(), quote.lpCollateralSats);
       if (!lpVtxo) {
         throw new RpcError(503, `LP lacks a VTXO >= ${quote.lpCollateralSats} sats`);
+      }
+      // The contract lives as long as its oldest coin: both must outlast the term
+      if (!outlivesTerm(lpVtxo, quote.termSecs)) {
+        compactLpVtxos().catch(() => {});
+        throw new RpcError(503, "LP is renewing its coins; try again in a few minutes");
+      }
+      const userCoin = (
+        await indexerProvider
+          .getVtxos({ outpoints: [{ txid: String(body.userInput.txid), vout: Number(body.userInput.vout) }] })
+          .catch(() => null)
+      )?.vtxos?.[0];
+      if (userCoin && !outlivesTerm(userCoin, quote.termSecs)) {
+        throw new RpcError(400, "your coin expires on Arkade too soon for this term; renew your coins first");
       }
 
       const userVtxoScript = VtxoScript.decode(hex.decode(body.userInput.tapTreeHex));
@@ -864,6 +882,7 @@ export async function createLpServer({
         : null;
 
       pendingOpen.set(positionId, {
+        at: Date.now(),
         quote,
         openedAt,
         userPubHex: body.userPubHex,
@@ -1552,7 +1571,7 @@ export async function createLpServer({
   // boarding address (e.g. funded via L1 Mutinynet/Bitcoin), onboard them into spendable Arkade VTXOs.
   let onboarding = false;
   async function onboardLpBoardingUtxos() {
-    if (onboarding || settling || pendingOpen.size > 0 || pendingRoll.count() > 0 || pendingClose.count() > 0) return;
+    if (onboarding || settling || opensInProgress() > 0 || pendingRoll.count() > 0 || pendingClose.count() > 0) return;
     onboarding = true;
     try {
       const bal = await wallet.getBalance();
@@ -1583,29 +1602,17 @@ export async function createLpServer({
   }, 10_000);
   bootOnboardTimer.unref?.();
 
-  // Smart periodic VTXO compaction: only settle preconfirmed LP VTXOs when chain depth >= 6 hops
-  // (avoids paying ~40 sat Arkade round fees on shallow 1-2 hop VTXOs while preventing deep chains).
-  let settling = false;
+  // Renew the LP's coins through a batch before they expire or their exit chain gets long.
   async function compactLpVtxos() {
-    if (settling || onboarding || pendingOpen.size > 0 || pendingRoll.count() > 0 || pendingClose.count() > 0) return;
+    if (settling || onboarding || opensInProgress() > 0 || pendingRoll.count() > 0 || pendingClose.count() > 0) return;
     settling = true;
     try {
-      const vtxos = await wallet.getVtxos();
-      const preconf = (vtxos || []).filter((v) => v?.virtualStatus?.state === "preconfirmed");
-      if (preconf.length === 0) return;
-      let maxHops = 0;
-      for (const v of preconf.slice(0, 3)) {
-        try {
-          const resp = await indexerProvider.getVtxoChain({ txid: v.txid, vout: v.vout });
-          const chain = resp?.txs?.length ? resp.txs : resp?.chain || [];
-          const hops = chain.filter((c) => !String(c.type).toLowerCase().includes("commitment") && c.type !== 1).length;
-          if (hops > maxHops) maxHops = hops;
-        } catch {}
-      }
-      if (maxHops >= 6) {
-        const txid = await wallet.settle();
-        console.log(`  LP VTXO round  : compacted ${maxHops}-hop preconfirmed VTXOs into 1-hop round (${txid || "ok"})`);
-      }
+      const coins = await wallet.getVtxos();
+      const plan = refreshPlan(coins, { maxHops: await chainHops(indexerProvider, coins) });
+      if (!plan) return;
+      const manager = await wallet.getVtxoManager();
+      const txid = await manager.renewVtxos(undefined, { thresholdSeconds: plan.thresholdSeconds });
+      console.log(`  LP VTXO round  : renewed coins (${plan.reason}) in batch ${txid || "ok"}`);
     } catch (err) {
       console.warn(`  LP VTXO round  : skipped (${err?.message || err})`);
     } finally {
