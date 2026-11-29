@@ -97,6 +97,64 @@ let stableRecvPollTimer = null;
 let stableRecvBaselineSats = 0;
 let stableRecvBusy = false;
 let openPositionsVerified = false;
+// Transactions that locked a coin of this wallet without a position record (found on Arkade).
+let stuckTxs = [];
+
+function renderStuckTxs() {
+  const list = $("positions-list");
+  if (!list) return;
+  let box = document.getElementById("stuck-tx-box");
+  const orphans = stuckTxs.filter((t) => !t.positionId);
+  if (orphans.length === 0) {
+    box?.remove();
+    return;
+  }
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "stuck-tx-box";
+    list.parentNode.insertBefore(box, list);
+  }
+  box.innerHTML = orphans
+    .map(
+      (t) => `
+      <div class="pos-item">
+        <div class="pos-top"><strong>⚠ Stuck transaction</strong><span class="pill muted-pill">not finalized</span></div>
+        <div class="pos-meta">
+          <code>${t.arkTxid.slice(0, 16)}…</code> was submitted to Arkade but never finalized.
+          <strong>${Number(t.coin.value).toLocaleString()} sats</strong> of this wallet are locked by it.
+          Recovering finishes it with the LP and pays the locked contract back to both sides.
+        </div>
+        <div class="action-row"><button class="btn primary small" data-recover-tx="${t.arkTxid}">Recover &amp; refund</button></div>
+      </div>`
+    )
+    .join("");
+  box.querySelectorAll("[data-recover-tx]").forEach((btn) => {
+    btn.onclick = async () => {
+      if (walletBusyGuard()) return;
+      const txid = btn.getAttribute("data-recover-tx");
+      btn.disabled = true;
+      btn.textContent = "Recovering…";
+      try {
+        const r = await walletTx.run(`Recovering ${txid.slice(0, 10)}…`, () => appWallet.recoverStuckTx(txid));
+        showToast(
+          r.status === "recovered-and-refunded"
+            ? `✓ Recovered: ${Number(r.userRefundSats).toLocaleString()} sats refunded to Spending, plus your change`
+            : r.status === "already-final"
+            ? "✓ That transaction is already final on Arkade"
+            : "✓ Recovered: the lock is now final on Arkade",
+          9000
+        );
+        stuckTxs = await appWallet.findStuckTransactions().catch(() => stuckTxs);
+        renderStuckTxs();
+        await refresh();
+      } catch (e) {
+        showToast(`Recover failed: ${e.message}`, 9000);
+        btn.disabled = false;
+        btn.textContent = "Recover & refund";
+      }
+    };
+  });
+}
 
 // One coin-spending wallet transaction at a time (locks, rolls, closes, sends, recoveries,
 // Auto-Stabilize, Auto-Roll, onboarding): two at once could pick the same coin. While one runs,
@@ -1919,6 +1977,11 @@ async function refresh() {
     if (!openPositionsVerified) {
       openPositionsVerified = true;
       const v = await appWallet.verifyOpenPositionsOnArkade().catch(() => ({ reverted: 0 }));
+      stuckTxs = await appWallet.findStuckTransactions().catch(() => []);
+      renderStuckTxs();
+      if (stuckTxs.some((t) => !t.positionId)) {
+        showToast("⚠ A transaction of this wallet was never finalized on Arkade — see Your Positions to recover", 9000);
+      }
       if (v?.reverted > 0) {
         showToast(
           `⚠ ${v.reverted} position${v.reverted === 1 ? " was" : "s were"} never finalized on Arkade — see Your Positions to recover`,
@@ -1982,6 +2045,7 @@ async function refresh() {
       refreshLpStatusFeed(selected).catch(() => {});
     }
     renderPositions();
+    renderStuckTxs();
     tickInterest();
     autoSyncWatchtower();
     $("open-btn").disabled = !lpOk;
