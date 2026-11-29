@@ -5,6 +5,7 @@
  * orderbook median price as a decentralized oracle input.
  */
 
+import { containsMarkup } from "./markup.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { hex, bech32 } from "@scure/base";
@@ -13,7 +14,7 @@ export const OFFER_KIND = 38384;
 export const DEFAULT_RELAYS = [
   "wss://relay.primal.net",
   "wss://relay.snort.social",
-  "wss://relay.noswhere.com",
+  "wss://relay.ditto.pub",
   "wss://relay.satlantis.io",
   "wss://relay.nostr.net",
 ];
@@ -25,6 +26,24 @@ export const LEGACY_RELAYS = [
   "wss://nostr.oxtr.dev",
   "wss://nostr.bitcoiner.social",
 ];
+
+// Former default that serves no events to a plain REQ (a search relay): not even read.
+export const DROPPED_RELAYS = ["wss://relay.noswhere.com"];
+
+/**
+ * The relays to use for a saved comma-separated list. A list with retired or dropped defaults is
+ * upgraded to `DEFAULT_RELAYS`, keeping the relays the user added.
+ */
+export function savedRelayList(raw) {
+  const parsed = String(raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.startsWith("wss://") || s.startsWith("ws://"));
+  if (parsed.length === 0) return [...DEFAULT_RELAYS];
+  const retired = new Set([...LEGACY_RELAYS, ...DROPPED_RELAYS]);
+  if (!parsed.some((r) => retired.has(r))) return parsed;
+  return [...new Set([...DEFAULT_RELAYS, ...parsed.filter((r) => !retired.has(r))])];
+}
 
 /** Return `relays` (or `DEFAULT_RELAYS`) unioned with retired `LEGACY_RELAYS` for read-fallback. */
 export function withLegacyReadRelays(relays) {
@@ -256,6 +275,7 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
     const content = JSON.parse(event.content);
     if (!content || typeof content !== "object") return null;
     if (content.lpPubkey !== event.pubkey) return null;
+    if (containsMarkup(content) || containsMarkup(event.tags)) return null;
     const spotVal = Number(content.spotPrice ?? content.spotUsd);
     if (!Number.isFinite(spotVal) || spotVal <= 0) return null;
     if (!Number.isFinite(content.availableLiquiditySats) || content.availableLiquiditySats < 0) return null;

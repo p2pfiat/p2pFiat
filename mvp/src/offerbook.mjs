@@ -15,7 +15,7 @@ export const OFFER_KIND = 38384;
 export const DEFAULT_RELAYS = [
   "wss://relay.primal.net",
   "wss://relay.snort.social",
-  "wss://relay.noswhere.com",
+  "wss://relay.ditto.pub",
   "wss://relay.satlantis.io",
   "wss://relay.nostr.net",
 ];
