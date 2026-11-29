@@ -1256,6 +1256,7 @@ function setAdvanced(open) {
   t.classList.toggle("open", open);
   t.setAttribute("aria-expanded", String(open));
   updateWalletView();
+  if (open && appWallet) tickInterest(); // the chart labels can only be measured when visible
 }
 
 /** Make `el` visible wherever it is: open Advanced and the folded parts around it. */
@@ -1272,9 +1273,6 @@ function updateWalletView() {
     "hidden",
     !showToFiat({ advanced: advancedOpen, spendingSats: lastAvailSats, vaultSats: lastVaultSats })
   );
-  $("sum-spending").textContent = `${lastAvailSats.toLocaleString()} sats`;
-  $("sum-vault").textContent = `${lastVaultSats.toLocaleString()} sats`;
-  $("sum-long").textContent = longs > 0 ? `${longs} open` : "";
   const hint = simpleViewHint({
     spendingSats: lastAvailSats,
     vaultSats: lastVaultSats,
@@ -2646,7 +2644,6 @@ async function boot() {
     const hasPegs = Object.values(loadPositions()).some((p) => p.status !== "closed" && p.side !== "long");
     if (!advancedOpen) {
       setAdvanced(true);
-      document.querySelectorAll("details.adv-tier").forEach((d) => (d.open = true));
       if (hasPegs) setSectionOpen("positions-body", true); // where fiat is turned back into sats
       return;
     }
@@ -2660,14 +2657,8 @@ async function boot() {
     if (warn) {
       setSectionOpen("positions-body", true);
       $("positions-card").scrollIntoView({ behavior: "smooth", block: "start" });
-      return;
     }
-    if (lastAvailSats > 0) $("adv-spending").open = true;
-    if (lastVaultSats > 0) $("adv-vault").open = true;
-    if ($("sum-long").textContent) $("adv-long").open = true;
   };
-  // the chart labels can only be measured when the chart is visible
-  $("adv-long").addEventListener("toggle", () => tickInterest());
   setAdvanced(advancedOpen);
   if ($("long-manage-btn")) {
     $("long-manage-btn").onclick = () => {
