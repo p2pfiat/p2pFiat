@@ -75,6 +75,7 @@ import {
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
+import { pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
 import { axisLabels, payoffScale } from "./long-payoff.js";
 import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
 import {
@@ -235,6 +236,7 @@ let vaultIsMax = false;
 const orderBook = new LocalOrderBook();
 let relaySub = null;
 let manualOfferKey = null;
+let manualOfferQuorum = null;
 const syncedLpKeys = new Set();
 const lpStatusFeedCache = new Map();
 
@@ -379,9 +381,11 @@ function getSelectedLp() {
   if (offers.length === 0) {
     return { url: getLpUrl(), lpName: "Fallback LP", pubkey: null, fromOrderbook: false };
   }
-  const chosen =
-    (manualOfferKey && offers.find((o) => offerKeyOf(o) === manualOfferKey)) || offers[0];
+  const picked = manualOfferKey ? offers.find((o) => offerKeyOf(o) === manualOfferKey) : null;
+  const chosen = picked || pickAutoOffer(offers, getEffectiveNostraclePool());
   return {
+    // picking an offer accepts the oracles shown at that moment, not what it says later
+    acceptOracles: Boolean(picked) && sameQuorum(manualOfferQuorum, picked.oracleQuorum),
     url: chosen.endpointUrl || "",
     lpName: chosen.lpName || chosen.pubkey.slice(0, 10),
     pubkey: chosen.pubkey,
@@ -392,6 +396,37 @@ function getSelectedLp() {
     fromOrderbook: true,
     offer: chosen,
   };
+}
+
+/** The oracles of an offer: ☑ on the user's list, ☐ not. */
+function offerOraclesHtml(quorum) {
+  const r = reviewQuorum(quorum, getEffectiveNostraclePool());
+  if (!r.valid) return `<span class="accent-red">⚠ No valid oracles</span>`;
+  const items = r.oracles.map((o) => {
+    const npub = pubkeyHexToNpub(o.pubkey);
+    const label = o.approved ? escapeHtml(o.name || shortNpub(npub)) : shortNpub(npub);
+    const why = o.own ? "you added this oracle" : o.approved ? "on the p2pFiat list" : "not on the p2pFiat list";
+    return `<span class="${o.approved ? "accent-green" : "accent-red"}" title="${why}">${o.approved ? "☑" : "☐"}</span> <a class="tx-link" data-oracle-link href="https://primal.net/p/${npub}" target="_blank" rel="noopener noreferrer" title="${why}: ${npub}">${label}</a>`;
+  });
+  return `Oracles ${r.threshold} of ${r.oracles.length}: ${items.join(" · ")}`;
+}
+
+/** Tell which oracles the selected offer uses, next to the quote. */
+function renderSelectedOracles(selected) {
+  const el = $("offer-oracles");
+  if (!el) return;
+  el.hidden = !selected.offer;
+  if (!selected.offer) return;
+  const r = reviewQuorum(selected.offer.oracleQuorum, getEffectiveNostraclePool());
+  el.innerHTML =
+    offerOraclesHtml(selected.offer.oracleQuorum) +
+    (r.valid && !r.allApproved
+      ? `<br/><span class="accent-red">${
+          selected.acceptOracles
+            ? "⚠ You picked an offer with oracles that are not on your list. In a dispute they decide the payout."
+            : "⚠ These oracles are not all on your list. Pick the offer under Compare Offers to accept them, or choose another."
+        }</span>`
+      : "");
 }
 
 function shortNpub(npub) {
@@ -532,6 +567,7 @@ async function refreshNostracleReputation() {
     nostracleRep = mergeLastSeen(nostracleRep, await scanNostracleReputation(pubkeys, relays, 8_000));
     renderNostracles();
     if (appWallet) {
+      renderOrderBook(); // the list of approved oracles may have changed
       renderPositions();
       tickInterest();
     }
@@ -658,6 +694,7 @@ function renderOrderBook() {
   const oracle = orderBook.getOrderbookPrice({ pair });
   const selected = getSelectedLp();
   renderNostracles(selected.offer?.oracleQuorum);
+  renderSelectedOracles(selected);
 
   if (oracle.medianMidUsd) {
     const pofTag = oracle.isSybilResistant
@@ -677,7 +714,7 @@ function renderOrderBook() {
   const obToggle = $("ob-toggle-btn");
   if (obToggle) {
     const isOpen = !$("orderbook-drawer")?.classList.contains("hidden");
-    const bestLabel = offers[0]?.lpName || selected.lpName;
+    const bestLabel = pickAutoOffer(offers, getEffectiveNostraclePool())?.lpName || selected.lpName;
     const countTxt = offers.length > 0 ? `${offers.length} offer${offers.length === 1 ? "" : "s"} · Best: ${bestLabel}` : "fallback LP";
     obToggle.textContent = isOpen ? `Hide Order Book (${countTxt}) ▴` : `Compare Offers (${countTxt}) ▾`;
   }
@@ -688,10 +725,11 @@ function renderOrderBook() {
     return;
   }
 
+  const best = pickAutoOffer(offers, getEffectiveNostraclePool());
   container.innerHTML = offers
-    .map((o, idx) => {
+    .map((o) => {
       const oKey = offerKeyOf(o);
-      const isBest = idx === 0 && o.canFill;
+      const isBest = o === best && o.canFill;
       const isSelected = selected.offerKey ? selected.offerKey === oKey : selected.pubkey === o.pubkey;
       const pofBadge = o.pofVerified
         ? o.verifiedLiquiditySats > 0
@@ -721,9 +759,9 @@ function renderOrderBook() {
         ? `Exact ${fmtFiat(o.exactNotional ?? o.minNotionalUsd, o.currency)} · Term <strong>${termTxt}</strong> · Match → <strong>${takerSideLabel}</strong> · ${fmtYield(-Number(o.fundingRateBpsPerDay || 0))}`
         : `Entry <strong>${sym}${entryPrice.toLocaleString()}</strong> · Term <strong>${termTxt}</strong> · <span class="${shownRate >= 0 ? "accent-green" : "accent-red"}">${rateLabel} ${fmtYield(shownRate)}</span> · ${o.pofVerified ? `Max VTXO ${Number(o.maxVtxoSats).toLocaleString()} sats` : `Claimed ${Number(o.availableLiquiditySats).toLocaleString()} sats`}`;
       return `
-        <div class="ob-row ${isSelected ? "selected" : ""}" data-offer-key="${oKey}">
+        <div class="ob-row ${isSelected ? "selected" : ""}" data-offer-key="${escapeHtml(oKey)}">
           <div class="ob-row-top">
-            <span><strong>${o.lpName || "LP"}</strong>${isMine ? ` <span class="muted">(You)</span>` : ""} <code>${o.pubkey.slice(0, 8)}…</code></span>
+            <span><strong>${escapeHtml(o.lpName || "LP")}</strong>${isMine ? ` <span class="muted">(You)</span>` : ""} <code>${o.pubkey.slice(0, 8)}…</code></span>
             <span class="ob-pills">
               ${transportPill}
               ${pofBadge}
@@ -732,12 +770,14 @@ function renderOrderBook() {
             </span>
           </div>
           <div class="ob-row-meta">${metaLine}</div>
+          <div class="ob-row-meta">${offerOraclesHtml(o.oracleQuorum)}</div>
         </div>`;
     })
     .join("");
 
   container.querySelectorAll("[data-offer-key]").forEach((row) => {
-    row.onclick = () => {
+    row.onclick = (e) => {
+      if (e.target.closest?.("[data-oracle-link]")) return; // opens the oracle's feed
       const oKey = row.getAttribute("data-offer-key");
       const clicked = offers.find((o) => offerKeyOf(o) === oKey);
       if (clicked?.makerType === "p2p" && appWallet?.nostrKey?.pubHex === clicked.pubkey) {
@@ -745,6 +785,7 @@ function renderOrderBook() {
         return;
       }
       manualOfferKey = oKey;
+      manualOfferQuorum = clicked?.oracleQuorum || null;
       if (clicked?.makerType === "p2p") {
         activeSide = clicked.takerSide === "long" ? "long" : "short";
         if (clicked.exactNotional) $("usd-input").value = clicked.exactNotional;
@@ -2310,7 +2351,7 @@ async function fetchQuoteUi() {
             }</span>`
         : `<span class="accent-red"><strong>${fmtSmallFiat(netTermFiat)}</strong> total cost over ${termLabel}</span>`;
     $("quote-box").innerHTML = `
-      LP: <strong>${q.lpName || selected.lpName}</strong> · Entry: <strong>${sym}${effEntry.toLocaleString()}</strong> · Term: <strong>${termLabel}</strong>${liqLine}<br/>
+      LP: <strong>${escapeHtml(q.lpName || selected.lpName)}</strong> · Entry: <strong>${sym}${effEntry.toLocaleString()}</strong> · Term: <strong>${termLabel}</strong>${liqLine}<br/>
       Entry fee: <strong>${fmtSmallFiat(entryFeeFiat)}</strong> (${spreadPct}%) · <span class="${funding >= 0 ? "accent-green" : "accent-red"}"><strong>${fmtYield(funding)}</strong></span><br/>
       ${termLabel} ${side === "long" ? "funding" : "yield"}: <strong class="${termYieldFiat >= 0 ? "accent-green" : "accent-red"}">${termYieldFiat >= 0 ? "+" : ""}${fmtSmallFiat(termYieldFiat)}</strong> · ${netHint}<br/>
       <span class="muted">Your margin: ${q.userCollateralSats.toLocaleString()} sats · LP matches: ${q.lpCollateralSats.toLocaleString()} sats</span>
@@ -2413,7 +2454,7 @@ async function boot() {
           }
         }
       } catch (e) {
-        banner.innerHTML = `⚠ Auto-Stabilize paused: ${e.message} (your sats are safe in Spending BTC).`;
+        banner.innerHTML = `⚠ Auto-Stabilize paused: ${escapeHtml(e.message)} (your sats are safe in Spending BTC).`;
       } finally {
         stableRecvBusy = false;
       }
@@ -3440,6 +3481,7 @@ async function boot() {
   $("wallet-main").classList.remove("hidden");
 
   appWallet = await BrowserP2pFiatWallet.create();
+  appWallet.setApprovedOracles(getEffectiveNostraclePool);
   // manual rolls and closes are checked against the same independent price as auto-rolls
   appWallet.setSpotGuard((p) =>
     fetchGuardSpot((p.currency || "USD").toUpperCase(), p).then(

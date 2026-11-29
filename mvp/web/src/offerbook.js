@@ -5,6 +5,7 @@
  * orderbook median price as a decentralized oracle input.
  */
 
+import { containsMarkup } from "./markup.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { hex, bech32 } from "@scure/base";
@@ -274,6 +275,7 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
     const content = JSON.parse(event.content);
     if (!content || typeof content !== "object") return null;
     if (content.lpPubkey !== event.pubkey) return null;
+    if (containsMarkup(content) || containsMarkup(event.tags)) return null;
     const spotVal = Number(content.spotPrice ?? content.spotUsd);
     if (!Number.isFinite(spotVal) || spotVal <= 0) return null;
     if (!Number.isFinite(content.availableLiquiditySats) || content.availableLiquiditySats < 0) return null;
