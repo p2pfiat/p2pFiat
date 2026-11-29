@@ -6,7 +6,7 @@ Core protocol implementation for trustless, BTC-collateralized synthetic USD/EUR
 
 | File | Purpose |
 |---|---|
-| [`src/lp.mjs`](src/lp.mjs) | Liquidity Provider daemon supporting USD, EUR, 1× Short (Stable Fiat), and 2× Long BTC. Runs over HTTP + NIP-17 or pure serverless NIP-17 (`LP_NO_HTTP=1`). Includes honest rollover yield accounting (`carriedInterestUsd` for sub-dust `< 330 sats` payouts). |
+| [`src/lp.mjs`](src/lp.mjs) | Liquidity Provider daemon supporting USD, EUR, 1× Short (BTC-backed Fiat), and 2× Long BTC. Runs over HTTP + NIP-17 or pure serverless NIP-17 (`LP_NO_HTTP=1`). Includes honest rollover yield accounting (`carriedInterestUsd` for sub-dust `< 330 sats` payouts). |
 | [`src/contract.mjs`](src/contract.mjs) | Arkade DLC Tapscript builder (Leaf 0: 3-of-3 collab, Leaf 1: CSV + 2-of-2 adaptor CET / refund + tiered Watchtower bounty, Leaf 2: BIP-342 `k-of-n` Nostracle On-Demand Dispute Leaf), VTXO unroll chain extractor, and keyless `ark-watchtower` package exporter. |
 | [`src/nip17.mjs`](src/nip17.mjs) | Zero-dependency NIP-44 v2 + NIP-59/17 Gift-Wrapped encrypted RPC peer with 5s auto-reconnect and 30s WebSocket health checks. |
 | [`src/offerbook.mjs`](src/offerbook.mjs) | Serverless Nostr `kind: 30078` order book publisher & scanner across 5 default relays (`relay.primal.net`, `relay.snort.social`, `relay.noswhere.com`, `relay.satlantis.io`, `relay.nostr.net`). See [`OFFERBOOK_PROTOCOL.md`](OFFERBOOK_PROTOCOL.md). |

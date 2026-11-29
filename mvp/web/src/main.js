@@ -2,7 +2,7 @@
  * p2pFiat Web Wallet PWA — UI Controller (`mvp/web/src/main.js`)
  *
  * Orchestrates the mobile-first 3-tier self-custody interface:
- *   1. Stable USD / EUR (DLC positions, live yield ticker, auto-stabilize Receive, auto-liquidate Send)
+ *   1. USD/EUR backed by BTC (DLC positions, live yield ticker, auto-stabilize Receive, auto-liquidate Send)
  *   2. Spending BTC (Arkade VTXOs + Boltz Lightning VHTLC invoices via Unified BIP-21 QR)
  *   3. Bitcoin Vault (L1 P2TR, 0 timelock, bidirectional bridge to Spending)
  *
@@ -94,7 +94,7 @@ const $ = (id) => document.getElementById(id);
 
 let appWallet = null;
 let activeCurrency = "USD";
-let activeSide = "short"; // "short" (Stable USD/EUR) | "long" (2x Long BTC)
+let activeSide = "short"; // "short" (USD/EUR backed by BTC) | "long" (2x Long BTC)
 let spots = { USD: 0, EUR: 0 };
 let lastAvailSats = 0;
 let lastVaultSats = 0;
@@ -684,7 +684,7 @@ function renderOrderBook() {
         ? `<span class="pill muted-pill">HTTP+NIP17</span>`
         : "";
       const takerSideLabel =
-        o.takerSide === "long" ? "🚀 2× Long BTC" : `🛡 Stable ${o.currency || activeCurrency}`;
+        o.takerSide === "long" ? "🚀 2× Long BTC" : `🛡 ${o.currency || activeCurrency} backed by BTC`;
       const entryPrice =
         activeSide === "long"
           ? Number(o.askPrice ?? o.askUsd)
@@ -742,7 +742,7 @@ function renderMyP2pOrderBanner() {
     el.innerHTML = "";
     return;
   }
-  const sideTxt = ord.makerSide === "long" ? "🚀 2× Long BTC" : `🛡 Stable ${ord.currency}`;
+  const sideTxt = ord.makerSide === "long" ? "🚀 2× Long BTC" : `🛡 ${ord.currency} backed by BTC`;
   el.innerHTML = `
     <span>🟢 <strong>Your P2P Order is Live:</strong> ${fmtFiat(ord.notional, ord.currency)} ${sideTxt} (${fmtYield(ord.makerFundingBps)} · keep tab open)</span>
     <button id="cancel-p2p-btn" class="btn small danger" style="flex:0 0 auto">Cancel</button>
@@ -1536,7 +1536,7 @@ function updateSendUi() {
       sats > 0 && sp > 0 ? `≈ ${fmtFiat((sats / 1e8) * sp, activeCurrency)}` : "";
   }
 
-  // Live source-aware availability + one-click top-up hints from Vault / Spending / Stable USD
+  // Live source-aware availability + one-click top-up hints from Vault / Spending / USD backed by BTC
   const bar = $("send-avail-bar");
   if (!bar) return;
   const parts = [];
@@ -1553,7 +1553,7 @@ function updateSendUi() {
     }
     if (lastPeggedSats > 0) {
       parts.push(
-        `Stable ${activeCurrency}: ≈ ${lastPeggedSats.toLocaleString()} sats <button class="link-btn" data-send-action="open-positions">Release to sats →</button>`
+        `${activeCurrency} backed by BTC: ≈ ${lastPeggedSats.toLocaleString()} sats <button class="link-btn" data-send-action="open-positions">Release to sats →</button>`
       );
     }
     bar.innerHTML = parts.join("<br/>");
@@ -1563,13 +1563,13 @@ function updateSendUi() {
     const short = rawAmt > totalFiatAvail + 0.005;
     bar.className = short ? "roll-hint" : "roll-hint good";
     parts.push(
-      `🛡 Available: <strong>${fmtFiat(lastPeggedFiat, activeCurrency)}</strong> Stable ${activeCurrency}` +
+      `🛡 Available: <strong>${fmtFiat(lastPeggedFiat, activeCurrency)}</strong> ${activeCurrency} backed by BTC` +
         (spendingFiat > 0 ? ` + <strong>${fmtFiat(spendingFiat, activeCurrency)}</strong> Spending BTC` : "") +
         ` = <strong>${fmtFiat(totalFiatAvail, activeCurrency)}</strong>` +
         (short ? ` <span class="accent-red">(need ${fmtFiat(rawAmt - totalFiatAvail, activeCurrency)} more)</span>` : "")
     );
     parts.push(
-      `<span class="muted">Auto-liquidates soonest-expiring &amp; lowest-APR Stable positions first to fund this payment.</span>`
+      `<span class="muted">Auto-liquidates soonest-expiring &amp; lowest-APR BTC-backed positions first to fund this payment.</span>`
     );
     if (short && lastVaultSats > 0) {
       const vaultFiat = sp > 0 ? (lastVaultSats / 1e8) * sp : 0;
@@ -1592,7 +1592,7 @@ function updateSendUi() {
     }
     if ((short || lastVaultSats === 0) && lastPeggedSats > 0) {
       parts.push(
-        `Stable ${activeCurrency} has <strong>≈ ${lastPeggedSats.toLocaleString()} sats</strong> — <button class="link-btn" data-send-action="open-positions">Close position first</button>`
+        `${activeCurrency} backed by BTC has <strong>≈ ${lastPeggedSats.toLocaleString()} sats</strong> — <button class="link-btn" data-send-action="open-positions">Close position first</button>`
       );
     }
     bar.innerHTML = parts.join("<br/>");
@@ -1610,7 +1610,7 @@ function updateSendUi() {
     }
     if ((short || lastAvailSats === 0) && lastPeggedSats > 0) {
       parts.push(
-        `Stable ${activeCurrency} has <strong>≈ ${lastPeggedSats.toLocaleString()} sats</strong> — <button class="link-btn warn" data-send-action="open-positions">Release Stable ${activeCurrency} to sats →</button>`
+        `${activeCurrency} backed by BTC has <strong>≈ ${lastPeggedSats.toLocaleString()} sats</strong> — <button class="link-btn warn" data-send-action="open-positions">Release ${activeCurrency} backed by BTC to sats →</button>`
       );
     }
     bar.innerHTML = parts.join("<br/>");
@@ -2263,12 +2263,12 @@ function applyCurrencyUi() {
   document.querySelectorAll(".side-btn[data-side]").forEach((b) => {
     b.classList.toggle("active", b.getAttribute("data-side") === activeSide);
   });
-  if ($("side-short")) $("side-short").textContent = `🛡 Stable ${activeCurrency}`;
+  if ($("side-short")) $("side-short").textContent = `🛡 ${activeCurrency} backed by BTC`;
   $("lock-heading").innerHTML = `<span class="caret">▸</span> ${
     isLong ? `Open 2× Long BTC (${activeCurrency} Margin)` : `Lock ${activeCurrency} Value`
   }`;
   $("open-btn").textContent = isLong ? `Open 2× Long BTC` : `Lock ${activeCurrency} Now`;
-  if ($("pegged-label")) $("pegged-label").textContent = `🛡 Stable ${activeCurrency}`;
+  if ($("pegged-label")) $("pegged-label").textContent = `🛡 ${activeCurrency} backed by BTC`;
   if ($("btn-to-fiat")) $("btn-to-fiat").textContent = `↑ To ${activeCurrency}`;
   const longPresets = [2000, 5000, 10000, 25000];
   document.querySelectorAll(".chip[data-usd]").forEach((c, idx) => {
@@ -2314,7 +2314,7 @@ async function boot() {
     const banner = $("stable-recv-banner");
     const cur = activeCurrency;
     const sym = curSym(cur);
-    banner.innerHTML = `🛡 <strong>Auto-Stabilize ON</strong> — incoming sats (≥ ${sym}1) will automatically lock into <strong>Stable ${cur}</strong> (keep this tab open).`;
+    banner.innerHTML = `🛡 <strong>Auto-Stabilize ON</strong> — incoming sats (≥ ${sym}1) will automatically lock into <strong>${cur} backed by BTC</strong> (keep this tab open).`;
     banner.classList.remove("hidden");
 
     stableRecvPollTimer = setInterval(async () => {
@@ -2334,14 +2334,14 @@ async function boot() {
           const deltaFiat = Number(((deltaSats / 1e8) * sp).toFixed(2));
           if (deltaFiat >= 1) {
             const selected = getSelectedLp();
-            banner.innerHTML = `⏳ Received <strong>+${deltaSats.toLocaleString()} sats</strong> — auto-locking <strong>${fmtFiat(deltaFiat, cur)} Stable ${cur}</strong> via ${selected.lpName}…`;
+            banner.innerHTML = `⏳ Received <strong>+${deltaSats.toLocaleString()} sats</strong> — auto-locking <strong>${fmtFiat(deltaFiat, cur)} backed by BTC</strong> via ${selected.lpName}…`;
             const pos = await walletTx.run(`Auto-Stabilize ${fmtFiat(deltaFiat, cur)}`, () =>
               appWallet.openPosition(deltaFiat, selected, selected.lpName, cur, "short")
             );
             stableRecvBaselineSats = Number((await appWallet.getBalance()).available || 0);
             lastSeenAvailSats = stableRecvBaselineSats;
-            banner.innerHTML = `✅ Received +${deltaSats.toLocaleString()} sats → Auto-locked <strong>${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} Stable ${cur}</strong>!`;
-            showToast(`🛡 Auto-stabilized +${deltaSats.toLocaleString()} sats into ${fmtFiat(deltaFiat, cur)} Stable ${cur}!`, 5500);
+            banner.innerHTML = `✅ Received +${deltaSats.toLocaleString()} sats → Auto-locked <strong>${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} backed by BTC</strong>!`;
+            showToast(`🛡 Auto-stabilized +${deltaSats.toLocaleString()} sats into ${fmtFiat(deltaFiat, cur)} backed by BTC!`, 5500);
             await refresh();
           }
         }
@@ -2368,12 +2368,12 @@ async function boot() {
     $("recv-heading").textContent = isVault
       ? "Receive to Bitcoin Vault (Onchain L1)"
       : isStable
-      ? `Receive Stable ${activeCurrency} (Auto-Stabilize)`
+      ? `Receive ${activeCurrency} backed by BTC (Auto-Stabilize)`
       : "Receive Bitcoin (Unified BIP-21 QR)";
     $("recv-qr-caption").textContent = isVault
       ? "Pure onchain Bitcoin L1 (0 timelock — never expires)"
       : isStable
-      ? `1 Unified QR: incoming Arkade or Lightning sats auto-lock into Stable ${activeCurrency}`
+      ? `1 Unified QR: incoming Arkade or Lightning sats auto-lock into ${activeCurrency} backed by BTC`
       : "1 Unified QR: works with Arkade, Lightning & Bitcoin L1 wallets";
     const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
     const isMainnet = net === "bitcoin" || net === "mainnet";
@@ -2647,7 +2647,7 @@ async function boot() {
     $("send-heading").textContent = isVault
       ? "Send from Bitcoin Vault (Onchain L1)"
       : isStable
-      ? `Send from Stable ${activeCurrency}`
+      ? `Send from ${activeCurrency} backed by BTC`
       : "Send from Spending";
     $("send-addr-label").innerHTML = isVault
       ? "Recipient Bitcoin L1 Address (<code>tb1…</code> or <code>bitcoin:…</code>)"
@@ -2744,9 +2744,9 @@ async function boot() {
         if (neededSats > curBal) {
           const deficit = neededSats - curBal;
           const toClose = pickPositionsToLiquidate(deficit);
-          if (toClose.length === 0) throw new Error("No open Stable positions to liquidate");
+          if (toClose.length === 0) throw new Error("No open BTC-backed positions to liquidate");
           for (let i = 0; i < toClose.length; i++) {
-            btn.textContent = `Closing Stable pos ${i + 1}/${toClose.length}…`;
+            btn.textContent = `Closing position ${i + 1}/${toClose.length}…`;
             const closed = await runOwnPayoutOp(
               () => appWallet.closePosition(toClose[i].pos.positionId),
               (r) => r?.userPayoutSats
@@ -2788,7 +2788,7 @@ async function boot() {
         );
       }
 
-      // Optionally re-lock leftover change from liquidated Stable positions back into Stable fiat
+      // Optionally re-lock leftover change from liquidated BTC-backed positions back into BTC-backed fiat
       if (sendSource === "stable" && liquidatedSats > 0 && $("stable-relock-check")?.checked) {
         const changeSats = Math.max(0, liquidatedSats - sats);
         const cur = activeCurrency;
@@ -2798,7 +2798,7 @@ async function boot() {
           btn.textContent = `Re-locking ${fmtFiat(changeFiat, cur)} change…`;
           const selected = getSelectedLp();
           await appWallet.openPosition(changeFiat, selected, selected.lpName, cur, "short").catch(() => {});
-          showToast(`Sent payment & re-locked ${fmtFiat(changeFiat, cur)} change into Stable ${cur}`, 5500);
+          showToast(`Sent payment & re-locked ${fmtFiat(changeFiat, cur)} change into ${cur} backed by BTC`, 5500);
         }
       }
 
@@ -2928,7 +2928,7 @@ async function boot() {
     const cur = activeCurrency;
     const sp = spots[cur] || spots.USD || 60000;
     const isLong = p2pSide === "long";
-    $("p2p-side-short").textContent = `🛡 Stable ${cur} (1× Short BTC)`;
+    $("p2p-side-short").textContent = `🛡 ${cur} backed by BTC (1× Short BTC)`;
     $("p2p-side-short").classList.toggle("active", !isLong);
     $("p2p-side-long").classList.toggle("active", isLong);
     const raw = Number($("p2p-amt-input")?.value || 0);
@@ -2939,13 +2939,13 @@ async function boot() {
       $("p2p-amt-input").min = "1000";
     } else {
       const approxSats = sp > 0 && raw > 0 ? ` (≈ ${Math.round((raw / sp) * 1e8).toLocaleString()} sats)` : "";
-      $("p2p-amt-label").textContent = `Stable Amount (${cur})${approxSats}`;
+      $("p2p-amt-label").textContent = `Amount (${cur})${approxSats}`;
       $("p2p-amt-input").step = "1";
       $("p2p-amt-input").min = "1";
     }
     $("p2p-side-explain").innerHTML = isLong
-      ? `<strong>🚀 2× Long BTC (Leveraged):</strong> Put up BTC sats as margin for 2× upside (liq. ~50% below entry). Matched with a Stable ${cur} peer.`
-      : `<strong>🛡 Stable ${cur} (1× Short BTC):</strong> Lock fixed ${cur} value &amp; earn yield regardless of BTC price. Matched with a 2× Long BTC peer.`;
+      ? `<strong>🚀 2× Long BTC (Leveraged):</strong> Put up BTC sats as margin for 2× upside (liq. ~50% below entry). Matched with a BTC-backed ${cur} peer.`
+      : `<strong>🛡 ${cur} backed by BTC (1× Short BTC):</strong> Lock fixed ${cur} value &amp; earn yield regardless of BTC price. Matched with a 2× Long BTC peer.`;
   }
 
   function applyP2pPreset(preset) {
@@ -3096,7 +3096,7 @@ async function boot() {
         onOrderFilled: async (pos) => {
           renderMyP2pOrderBanner();
           showToast(
-            `🎉 Your P2P order matched! Opened ${fmtFiat(pos.notional, pos.currency)} (${pos.side === "long" ? "2× Long BTC" : `Stable ${pos.currency}`})`,
+            `🎉 Your P2P order matched! Opened ${fmtFiat(pos.notional, pos.currency)} (${pos.side === "long" ? "2× Long BTC" : `${pos.currency} backed by BTC`})`,
             6000
           );
           await refresh();
@@ -3370,13 +3370,13 @@ async function boot() {
     .catch(() => {});
   await refresh();
 
-  // Mutinynet instant $10 Stable USD onboarding:
+  // Mutinynet instant $10 USD backed by BTC onboarding:
   // 1. Request exact sats for $10 USD (+ small buffer) from LP-Home's testnet faucet.
-  // 2. Wait for the instant Arkade VTXO to appear, then automatically co-sign & lock $10.00 Stable USD!
+  // 2. Wait for the instant Arkade VTXO to appear, then automatically co-sign & lock $10.00 USD backed by BTC!
   const runMutinynetOnboarding = async (banner, faucetFlag) => {
     if (banner) {
       banner.innerHTML =
-        "⏳ <strong>Pending $10.00 free Mutinynet Stable USD…</strong> (1/2 receiving test sats from LP-Home)";
+        "⏳ <strong>Pending $10.00 free Mutinynet USD backed by BTC…</strong> (1/2 receiving test sats from LP-Home)";
       banner.classList.remove("hidden");
     }
     const res = await appWallet.requestMutinynetFaucet();
@@ -3396,7 +3396,7 @@ async function boot() {
 
     if (banner) {
       banner.innerHTML =
-        `⏳ <strong>Pending $${targetUsd.toFixed(2)} free Mutinynet Stable USD…</strong> (2/2 locking into self-custody DLC)`;
+        `⏳ <strong>Pending $${targetUsd.toFixed(2)} free Mutinynet USD backed by BTC…</strong> (2/2 locking into self-custody DLC)`;
     }
     try {
       const lpTarget = {
@@ -3409,7 +3409,7 @@ async function boot() {
         appWallet.openPosition(targetUsd, lpTarget, "LP-Home", "USD", "short")
       );
       banner?.classList.add("hidden");
-      showToast(`🎉 Welcome! Your $${targetUsd.toFixed(2)} self-custody Stable USD is live and earning yield!`, 6500);
+      showToast(`🎉 Welcome! Your $${targetUsd.toFixed(2)} self-custody USD backed by BTC is live and earning yield!`, 6500);
       await refresh();
     } catch (lockErr) {
       banner?.classList.add("hidden");

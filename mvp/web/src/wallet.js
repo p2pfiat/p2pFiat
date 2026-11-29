@@ -1120,7 +1120,7 @@ export class BrowserP2pFiatWallet {
     if (method === "quote") {
       const reqSide = String(params.side || ord.takerSide).toLowerCase() === "long" ? "long" : "short";
       if (reqSide !== ord.takerSide) {
-        throw new Error(`This P2P order matches ${ord.takerSide === "long" ? "2x Long BTC" : `Stable ${ord.currency}`} only`);
+        throw new Error(`This P2P order matches ${ord.takerSide === "long" ? "2x Long BTC" : `${ord.currency} backed by BTC`} only`);
       }
       const notional = ord.notional;
       const collatSats = Math.max(1_000, Math.round((notional / ord.spotPrice) * 1e8));

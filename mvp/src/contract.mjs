@@ -355,7 +355,7 @@ export function buildLpExitSuite({
   for (const { label, mult } of multipliers) {
     const settleSpot = Math.max(1, Math.round(openSpotUsd * mult));
     const fiatAmt = computeUsdPayoutSats(notionalUsd, settleSpot, distributable, dust);
-    // "short" = Stable USD/EUR (user gets fixed fiat value); "long" = 2x Long BTC (user gets residual)
+    // "short" = USD/EUR backed by BTC (user gets fixed fiat value); "long" = 2x Long BTC (user gets residual)
     const userAmt = side === "long" ? distributable - fiatAmt : fiatAmt;
     const lpAmt = distributable - userAmt;
     if (bountyAmt === 0n) continue;
