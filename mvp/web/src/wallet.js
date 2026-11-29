@@ -52,6 +52,7 @@ import {
   mergeRecoveredLpPositions,
   buildPendingPosition,
   reconcilePendingPosition,
+  spentByTx,
 } from "./position-sync.js";
 import {
   buildDisputeWitnessSigs,
@@ -60,6 +61,7 @@ import {
   parseDisputeLeaf,
 } from "./dispute-witness.js";
 import { parsePendingTx, ownCheckpointIndex, signCheckpoint } from "./pending-recovery.js";
+import { createCoinReservations } from "./tx-queue.js";
 import {
   computeDisputeManifestHash,
   disputeLeafHashesHex,
@@ -734,6 +736,8 @@ export class BrowserP2pFiatWallet {
 
   constructor(deps) {
     Object.assign(this, deps);
+    // Coins picked for a transaction in progress; never picked twice (see tx-queue.js).
+    this._coins = createCoinReservations();
   }
 
   async getAddresses() {
@@ -1175,9 +1179,12 @@ export class BrowserP2pFiatWallet {
 
       const myVtxos = await this.wallet.getVtxos();
       const myVtxo = myVtxos
+        .filter((v) => !this._coins.isReserved(v))
         .filter((v) => Number(v.value) >= quote.lpCollateralSats)
         .sort((a, b) => Number(b.value) - Number(a.value))[0];
       if (!myVtxo) throw new Error("Maker lacks sufficient spendable Arkade VTXO");
+      // held from this proposal until open/finalize (or until the reservation expires)
+      this._coins.reserve(myVtxo);
 
       const takerVtxoScript = VtxoScript.decode(hex.decode(params.userInput.tapTreeHex));
       const takerTapLeaf = takerVtxoScript.findLeaf(params.userInput.leafScriptHex);
@@ -1332,6 +1339,7 @@ export class BrowserP2pFiatWallet {
       }
 
       this._p2pPendingOpens.set(positionId, {
+        reservedCoin: { txid: myVtxo.txid, vout: myVtxo.vout },
         quote,
         ord,
         openedAt,
@@ -1368,6 +1376,7 @@ export class BrowserP2pFiatWallet {
     if (method === "open/finalize") {
       const pend = this._p2pPendingOpens.get(params.positionId);
       if (!pend) throw new Error("Unknown pending P2P open");
+      if (pend.reservedCoin) this._coins.release(pend.reservedCoin);
 
       const sub = await this.arkProvider.submitTx(params.signedArkTxB64, [
         pend.takerCkUnsignedB64,
@@ -1570,13 +1579,13 @@ export class BrowserP2pFiatWallet {
     if (pos?.inputOutpoint?.txid) {
       const r = await this.indexerProvider.getVtxos({ outpoints: [pos.inputOutpoint] });
       const v = (r?.vtxos || [])[0];
-      if (v?.isSpent) return v;
+      if (v?.isSpent && spentByTx(v, arkTxid)) return v;
     }
     const r = await this.indexerProvider.getVtxos({
       scripts: [hex.encode(this.userArkScript.pkScript)],
       spentOnly: true,
     });
-    return (r?.vtxos || []).find((v) => String(v.arkTxId || "").toLowerCase() === arkTxid) || null;
+    return (r?.vtxos || []).find((v) => spentByTx(v, arkTxid)) || null;
   }
 
   /**
@@ -1704,7 +1713,10 @@ export class BrowserP2pFiatWallet {
           exists = await this._outpointExists(p.vtxoTxid, Number(p.vtxoVout || 0));
           if (!exists && p.inputOutpoint?.txid) {
             const r = await this.indexerProvider.getVtxos({ outpoints: [p.inputOutpoint] });
-            inputLocked = Boolean((r?.vtxos || [])[0]?.isSpent);
+            const coin = (r?.vtxos || [])[0];
+            // Locked by THIS tx only: a coin spent by another tx (e.g. a concurrent lock that
+            // won) means this one was never submitted, so it ages out normally.
+            inputLocked = Boolean(coin?.isSpent) && spentByTx(coin, p.vtxoTxid);
           }
         } catch {
           // Transient indexer error: leave pending untouched for next refresh
@@ -1747,17 +1759,28 @@ export class BrowserP2pFiatWallet {
   }
 
   async openPosition(notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short") {
+    const held = [];
+    try {
+      return await this._openPosition(held, notional, target, lpName, currency, side);
+    } finally {
+      for (const coin of held) this._coins.release(coin);
+    }
+  }
+
+  async _openPosition(held, notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short") {
     const cur = String(currency || "USD").toUpperCase();
     const posSide = side === "long" ? "long" : "short";
     const t = this._normalizeTarget(target);
     const q = await this.requestQuote(notional, t, cur, posSide);
     const vtxos = await this.wallet.getVtxos();
-    const userVtxo = vtxos
-      .filter((v) => Number(v.value) >= q.userCollateralSats)
-      .sort((a, b) => Number(b.value) - Number(a.value))[0];
+    // Pick and reserve together: a coin used by another transaction in progress is skipped.
+    const userVtxo = this._coins.pick(vtxos, q.userCollateralSats);
     if (!userVtxo) {
-      throw new Error(`Need a spendable Arkade VTXO >= ${q.userCollateralSats} sats`);
+      throw new Error(
+        `Need a spendable Arkade VTXO >= ${q.userCollateralSats} sats that no other transaction in progress is using`
+      );
     }
+    held.push(userVtxo);
 
     const defaultLeaf = this.userArkScript.forfeit();
     const defaultLeafScript = defaultLeaf[1].slice(0, -1);

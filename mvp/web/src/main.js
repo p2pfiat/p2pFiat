@@ -66,6 +66,7 @@ import {
 } from "./nostracle-client.js";
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
+import { createTxQueue } from "./tx-queue.js";
 import {
   fetchNostrProfile,
   publishNostrProfile,
@@ -96,6 +97,31 @@ let stableRecvPollTimer = null;
 let stableRecvBaselineSats = 0;
 let stableRecvBusy = false;
 let openPositionsVerified = false;
+
+// One coin-spending wallet transaction at a time (locks, rolls, closes, sends, recoveries,
+// Auto-Stabilize, Auto-Roll, onboarding): two at once could pick the same coin. While one runs,
+// the action buttons are greyed out and a pill says what is running.
+const walletTx = createTxQueue();
+function walletBusyGuard() {
+  if (!walletTx.busy()) return false;
+  showToast(`⏳ Wait until "${walletTx.current() || "the previous transaction"}" has finished`, 3500);
+  return true;
+}
+walletTx.onChange(({ running, waiting }) => {
+  const busy = running !== null || waiting > 0;
+  document.body.classList.toggle("wallet-busy", busy);
+  let pill = document.getElementById("wallet-busy-pill");
+  if (!pill) {
+    pill = document.createElement("div");
+    pill.id = "wallet-busy-pill";
+    pill.className = "wallet-busy-pill";
+    document.body.appendChild(pill);
+  }
+  pill.textContent = busy
+    ? `⏳ ${running || "Waiting"}…${waiting > 0 ? ` (+${waiting} waiting)` : ""} — other transactions wait until this one is done`
+    : "";
+  pill.hidden = !busy;
+});
 
 // Own payouts (close payouts, yield paid out on a roll) raise the available balance just like
 // an incoming payment, but Auto-Stabilize must not lock them. Every balance reading goes
@@ -1145,10 +1171,13 @@ function renderPositions() {
   container.querySelectorAll("[data-roll]").forEach((btn) => {
     btn.onclick = async () => {
       const id = btn.getAttribute("data-roll");
+      if (walletBusyGuard()) return;
       btn.disabled = true;
       btn.textContent = "Rolling…";
       try {
-        const rolled = await runOwnPayoutOp(() => appWallet.rollPosition(id), (r) => r?.lastRollUserSurplusSats);
+        const rolled = await walletTx.run(`Rolling ${id}`, () =>
+          runOwnPayoutOp(() => appWallet.rollPosition(id), (r) => r?.lastRollUserSurplusSats)
+        );
         const rCur = (rolled.currency || "USD").toUpperCase();
         const rSym = curSym(rCur);
         const paidSats = Number(rolled.lastRollUserSurplusSats || 0);
@@ -1199,10 +1228,11 @@ function renderPositions() {
   container.querySelectorAll("[data-recover]").forEach((btn) => {
     btn.onclick = async () => {
       const id = btn.getAttribute("data-recover");
+      if (walletBusyGuard()) return;
       btn.disabled = true;
       btn.textContent = "Recovering…";
       try {
-        const r = await appWallet.recoverStuckLock(id);
+        const r = await walletTx.run(`Recovering ${id}`, () => appWallet.recoverStuckLock(id));
         showToast(
           r.status === "already-final" ? `✓ ${id} is already final on Arkade` : `✓ Recovered ${id}: the lock is now final on Arkade`,
           6000
@@ -1219,10 +1249,13 @@ function renderPositions() {
   container.querySelectorAll("[data-close]").forEach((btn) => {
     btn.onclick = async () => {
       const id = btn.getAttribute("data-close");
+      if (walletBusyGuard()) return;
       btn.disabled = true;
       btn.textContent = "Closing…";
       try {
-        const closed = await runOwnPayoutOp(() => appWallet.closePosition(id), (r) => r?.userPayoutSats);
+        const closed = await walletTx.run(`Closing ${id}`, () =>
+          runOwnPayoutOp(() => appWallet.closePosition(id), (r) => r?.userPayoutSats)
+        );
         showToast(`Closed ${id}: received ${closed.userPayoutSats} sats at $${closed.closeSpotUsd}`);
         await refresh();
       } catch (e) {
@@ -1701,7 +1734,7 @@ function renderAutoRollStatus() {
 }
 
 async function checkAutoRolls() {
-  if (!appWallet || autoRollInFlight) return;
+  if (!appWallet || autoRollInFlight || walletTx.busy()) return;
   const nowMs = Date.now();
   const nowSecs = Math.floor(nowMs / 1000);
   const due = Object.values(loadPositions()).filter((p) => isAutoRollDue(p, nowSecs) && !hasLegacyDisputeLeaf(p));
@@ -1722,7 +1755,7 @@ async function checkAutoRolls() {
         renderAutoRollStatus();
         const liveSpot = guard.spot;
         const target = positionLpTarget(p);
-        const rolled = await runOwnPayoutOp(
+        const rolled = await walletTx.run(`Auto-Roll ${p.positionId}`, () => runOwnPayoutOp(
           () =>
             appWallet.rollPosition(p.positionId, {
               expectedSpot: liveSpot,
@@ -1730,7 +1763,7 @@ async function checkAutoRolls() {
               relays: target.relays,
             }),
           (r) => r?.lastRollUserSurplusSats
-        );
+        ));
         autoRollStatus.delete(p.positionId);
         autoRollLastAttempt.delete(p.positionId);
         const rSym = curSym((rolled.currency || pCur).toUpperCase());
@@ -2086,7 +2119,7 @@ async function boot() {
       }
       stableRecvBusy = true;
       try {
-        if (ownPayoutOpsInFlight > 0) return; // a close/roll is paying out to this wallet
+        if (ownPayoutOpsInFlight > 0 || walletTx.busy()) return; // another transaction runs
         const bal = await appWallet.getBalance();
         const curAvail = Number(bal.available || 0);
         noteAvailable(curAvail);
@@ -2097,7 +2130,9 @@ async function boot() {
           if (deltaFiat >= 1) {
             const selected = getSelectedLp();
             banner.innerHTML = `⏳ Received <strong>+${deltaSats.toLocaleString()} sats</strong> — auto-locking <strong>${fmtFiat(deltaFiat, cur)} Stable ${cur}</strong> via ${selected.lpName}…`;
-            const pos = await appWallet.openPosition(deltaFiat, selected, selected.lpName, cur, "short");
+            const pos = await walletTx.run(`Auto-Stabilize ${fmtFiat(deltaFiat, cur)}`, () =>
+              appWallet.openPosition(deltaFiat, selected, selected.lpName, cur, "short")
+            );
             stableRecvBaselineSats = Number((await appWallet.getBalance()).available || 0);
             lastSeenAvailSats = stableRecvBaselineSats;
             banner.innerHTML = `✅ Received +${deltaSats.toLocaleString()} sats → Auto-locked <strong>${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} Stable ${cur}</strong>!`;
@@ -2488,9 +2523,11 @@ async function boot() {
       showToast(`Enter an amount between 1 and ${maxBal.toLocaleString()} sats`, 4000);
       return;
     }
+    if (walletBusyGuard()) return;
     const btn = $("send-submit-btn");
     btn.disabled = true;
     try {
+      await walletTx.run("Sending", async () => {
       let liquidatedSats = 0;
       if (sendSource === "stable") {
         let neededSats = sats;
@@ -2566,6 +2603,7 @@ async function boot() {
       sendIsMax = false;
       $("send-panel").classList.add("hidden");
       await refresh();
+      });
     } catch (e) {
       showToast(`Send failed: ${e.message}`, 5000);
     } finally {
@@ -2873,13 +2911,16 @@ async function boot() {
   $("open-btn").onclick = async () => {
     const amt = getActiveTradeNotionalFiat();
     if (amt <= 0) return;
+    if (walletBusyGuard()) return;
     const selected = getSelectedLp();
     const cur = activeCurrency;
     const side = activeSide;
     $("open-btn").disabled = true;
     $("open-btn").textContent = "Signing & Opening…";
     try {
-      const pos = await appWallet.openPosition(amt, selected, selected.lpName, cur, side);
+      const pos = await walletTx.run(`Locking ${fmtFiat(amt, cur)}`, () =>
+        appWallet.openPosition(amt, selected, selected.lpName, cur, side)
+      );
       showToast(
         side === "long"
           ? `Opened 2× Long BTC (${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} margin) via ${pos.lpName}`
@@ -3154,7 +3195,9 @@ async function boot() {
         preferNip17: true,
         lpName: "LP-Home",
       };
-      await appWallet.openPosition(targetUsd, lpTarget, "LP-Home", "USD", "short");
+      await walletTx.run(`Locking $${targetUsd.toFixed(2)} welcome USD`, () =>
+        appWallet.openPosition(targetUsd, lpTarget, "LP-Home", "USD", "short")
+      );
       banner?.classList.add("hidden");
       showToast(`🎉 Welcome! Your $${targetUsd.toFixed(2)} self-custody Stable USD is live and earning yield!`, 6500);
       await refresh();
