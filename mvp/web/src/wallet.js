@@ -68,6 +68,7 @@ import {
   contributionOf,
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
+import { bountyForCollateral, positionBountySats, watchtowerCanProtect, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   computeDisputeManifestHash,
   disputeLeafHashesHex,
@@ -1284,7 +1285,7 @@ export class BrowserP2pFiatWallet {
         };
 
         const total = BigInt(quote.totalCollateralSats);
-        const bountyAmt = total >= 4_000n ? 1_000n : total >= 2_500n ? 600n : 0n;
+        const bountyAmt = bountyForCollateral(total);
         const distributable = total - bountyAmt;
         const primaryWt = params.watchtowerPubHex || getWatchtowerPubkey() || this.userKey.pubHex;
         const bountySpec = {
@@ -2385,6 +2386,12 @@ export class BrowserP2pFiatWallet {
    * Send a complete `WatchtowerPackage` directly to an `ark-watchtower` over NIP-17 Gift Wrap.
    */
   async registerWithWatchtower(positionId, watchtowerPubHex = getWatchtowerPubkey()) {
+    const stored = loadPositions()[positionId];
+    if (stored && !watchtowerCanProtect(stored)) {
+      throw new Error(
+        `Position too small for watchtower protection: bounty ${positionBountySats(stored)} sats is below the ${WATCHTOWER_MIN_BOUNTY_SATS}-sat minimum`
+      );
+    }
     const pkg = await this.exportWatchtowerPackage(positionId);
     const targetPub = watchtowerPubHex || pkg.bounty?.primary_pubkey;
     if (!targetPub) {

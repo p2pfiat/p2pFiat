@@ -68,6 +68,7 @@ import {
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
+import { positionBountySats, watchtowerCanProtect, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   fetchNostrProfile,
   publishNostrProfile,
@@ -1144,6 +1145,8 @@ function renderPositions() {
       const wtStatusHtml = configuredWt
         ? p.watchtowerRegistered
           ? `<span class="accent-green">🛡 Protected by Watchtower</span>`
+          : !watchtowerCanProtect(p)
+          ? `<span class="muted" title="The watchtower bounty of this position (${positionBountySats(p).toLocaleString()} sats) is below the watchtower minimum of ${WATCHTOWER_MIN_BOUNTY_SATS.toLocaleString()} sats. Nostracle dispute protection still applies.">⚠ Too small for watchtower protection</span>`
           : `<button class="link-btn" data-wt-nip17="${p.positionId}">🛡 Sync to Watchtower</button>`
         : `<button class="link-btn warn" data-setup-wt="1">⚠ No Watchtower — Set up in Settings →</button>`;
       return `
@@ -1915,7 +1918,10 @@ async function autoSyncWatchtower() {
   const wtPub = getWatchtowerPubkey();
   if (!wtPub) return;
   const pending = Object.values(loadPositions()).filter(
-    (p) => p.status === "open" && (!p.watchtowerRegistered || p.watchtowerPubkey !== wtPub)
+    (p) =>
+      p.status === "open" &&
+      watchtowerCanProtect(p) &&
+      (!p.watchtowerRegistered || p.watchtowerPubkey !== wtPub)
   );
   if (pending.length === 0) return;
   wtAutoSyncBusy = true;

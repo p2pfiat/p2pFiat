@@ -39,6 +39,7 @@ export {
   selectFallbackLeaf,
 } from "../web/src/dispute-manifest.js";
 import { disputeLeafHashesHex } from "../web/src/dispute-manifest.js";
+import { bountyForCollateral } from "../web/src/watchtower-bounty.js";
 
 /**
  * Compile a tiered Taproot watchtower bounty output script matching `ark-watchtower/src/bounty.rs`:
@@ -321,7 +322,7 @@ export function buildLpExitSuite({
   const total = BigInt(totalCollateralSats);
   const dust = 350n;
   // Reserve a Taproot bounty >= 1000 sats (matches default Watchtower min_bounty_sats) when collateral allows
-  const bountyAmt = total >= 4_000n ? 1_000n : total >= 2_500n ? 600n : 0n;
+  const bountyAmt = bountyForCollateral(total);
   const distributable = total - bountyAmt;
   const bountySpec = {
     amount_sats: Number(bountyAmt > 0n ? bountyAmt : 1_000n),
