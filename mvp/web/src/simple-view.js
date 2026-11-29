@@ -6,8 +6,11 @@ export function showToFiat({ advanced, spendingSats, vaultSats }) {
   return Boolean(advanced) && (Number(spendingSats) > 0 || Number(vaultSats) > 0);
 }
 
-/** Open positions that need the user: a lock to recover, an expired term, a blocked auto-roll. */
-export function positionsNeedingAttention(positions, { nowSecs, blockedIds = [], stuckTxs = 0 }) {
+/**
+ * Open positions that need the user: a lock to recover, an expired term, a blocked auto-roll, or
+ * a contract coin that is about to expire on Arkade.
+ */
+export function positionsNeedingAttention(positions, { nowSecs, blockedIds = [], expiringIds = [], stuckTxs = 0 }) {
   let n = Number(stuckTxs) || 0;
   for (const p of Object.values(positions || {})) {
     if (p?.status === "pending") {
@@ -17,7 +20,7 @@ export function positionsNeedingAttention(positions, { nowSecs, blockedIds = [],
     if (p?.status !== "open") continue;
     const start = Number(p.lastRolledAt || p.openedAt || nowSecs);
     const expired = nowSecs >= start + Math.max(60, Number(p.termSecs || 86_400));
-    if (expired || blockedIds.includes(p.positionId)) n++;
+    if (expired || blockedIds.includes(p.positionId) || expiringIds.includes(p.positionId)) n++;
   }
   return n;
 }
