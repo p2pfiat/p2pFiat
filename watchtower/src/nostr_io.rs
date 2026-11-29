@@ -457,7 +457,7 @@ pub fn verify_attestation(ev: &Event, ann: &OracleAnnouncement) -> Result<Oracle
     Ok(att)
 }
 
-/// Fetch live BTC/<currency> median spot price from Coinbase, Kraken, and Bitstamp.
+/// Fetch live BTC/<currency> median spot price from Coinbase, Kraken, Bitstamp and DIA.
 pub async fn fetch_live_spot_price(http: &reqwest::Client, currency: &str) -> Result<f64> {
     let cur = currency.trim().to_uppercase();
     let mut prices: Vec<f64> = Vec::new();
@@ -527,71 +527,97 @@ pub async fn fetch_live_spot_price(http: &reqwest::Client, currency: &str) -> Re
         }
     }
 
-    // 4. DIA quotes BTC in USD only (no public BTC/EUR feed): use it directly for USD;
-    //    for EUR cross-convert it (usd × eur/usd) with the median EUR/USD rate, but only
-    //    when at least 3 EUR/USD FX feeds agree within 1%.
-    let mut dia_usd: Option<f64> = None;
-    if let Ok(resp) = http
-        .get("https://api.diadata.org/v1/assetQuotation/Bitcoin/0x0000000000000000000000000000000000000000")
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-    {
-        if let Ok(val) = resp.json::<serde_json::Value>().await {
-            if let Some(p) = val.pointer("/Price").and_then(|v| v.as_f64()) {
-                if p.is_finite() && p > 0.0 {
-                    dia_usd = Some(p);
-                }
+    // 4. DIA quotes BTC in USD only (no public BTC/EUR feed): used directly for USD, and for EUR
+    //    converted with the exchanges' EUR/USD pairs (see `usd_per_eur_rate`).
+    const DIA: &str =
+        "https://api.diadata.org/v1/assetQuotation/Bitcoin/0x0000000000000000000000000000000000000000";
+    let dia_price = |v: serde_json::Value| v.pointer("/Price").and_then(|p| p.as_f64());
+    match cur.as_str() {
+        "USD" => prices.extend(fetch_number(http, DIA, dia_price).await),
+        "EUR" => {
+            let text = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok());
+            let (dia, kraken, coinbase, bitstamp) = tokio::join!(
+                fetch_number(http, DIA, dia_price),
+                fetch_number(http, "https://api.kraken.com/0/public/Ticker?pair=ZEURZUSD", |v| {
+                    text(v.pointer("/result/ZEURZUSD/c/0"))
+                }),
+                fetch_number(http, "https://api.coinbase.com/v2/prices/EUR-USD/spot", |v| {
+                    text(v.pointer("/data/amount"))
+                }),
+                fetch_number(http, "https://www.bitstamp.net/api/v2/ticker/eurusd/", |v| {
+                    text(v.pointer("/last"))
+                }),
+            );
+            let rates: Vec<f64> = [kraken, coinbase, bitstamp].into_iter().flatten().collect();
+            if let (Some(dia), Some(rate)) = (dia, usd_per_eur_rate(&rates)) {
+                prices.push(dia / rate);
             }
         }
-    }
-    if cur == "USD" {
-        if let Some(p) = dia_usd {
-            prices.push(p);
-        }
-    } else if let Some(dia) = dia_usd {
-        let fx_urls = [
-            "https://api.kraken.com/0/public/Ticker?pair=ZEURZUSD",
-            "https://api.coinbase.com/v2/prices/EUR-USD/spot",
-            "https://www.bitstamp.net/api/v2/ticker/eurusd/",
-        ];
-        let mut rates: Vec<f64> = Vec::new();
-        for url in fx_urls {
-            let Ok(resp) = http.get(url).timeout(Duration::from_secs(5)).send().await else {
-                continue;
-            };
-            let Ok(val) = resp.json::<serde_json::Value>().await else { continue };
-            let p = if url.contains("kraken") {
-                val.pointer("/result").and_then(|r| r.as_object()).and_then(|o| o.values().next()).and_then(|t| t.pointer("/c/0")).and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok())
-            } else if url.contains("coinbase") {
-                val.pointer("/data/amount").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok())
-            } else {
-                val.pointer("/last").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok())
-            };
-            if let Some(p) = p {
-                if p.is_finite() && p > 0.5 && p < 5.0 {
-                    rates.push(p);
-                }
-            }
-        }
-        if rates.len() >= 3 {
-            rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let m = rates[rates.len() / 2];
-            let kept: Vec<f64> = rates.iter().copied().filter(|r| ((r - m) / m).abs() <= 0.01).collect();
-            if kept.len() >= 3 {
-                let mut kept = kept;
-                kept.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                prices.push(dia * kept[kept.len() / 2]);
-            }
-        }
+        _ => {}
     }
 
     ensure!(
         !prices.is_empty(),
         "failed to fetch live BTC/{cur} spot price from any exchange"
     );
-    prices.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(prices[prices.len() / 2])
+    Ok(median(&mut prices))
+}
+
+/// GET `url` and read one positive number from its JSON; `None` when that fails.
+async fn fetch_number(
+    http: &reqwest::Client,
+    url: &str,
+    read: impl Fn(serde_json::Value) -> Option<f64>,
+) -> Option<f64> {
+    let resp = http.get(url).timeout(Duration::from_secs(5)).send().await.ok()?;
+    let v = resp.json::<serde_json::Value>().await.ok()?;
+    read(v).filter(|p| p.is_finite() && *p > 0.0)
+}
+
+/// Median; the average of the middle two for an even count, like the LP's `fetchBtcSpot`.
+fn median(xs: &mut [f64]) -> f64 {
+    xs.sort_by(|a, b| a.total_cmp(b));
+    let mid = xs.len() / 2;
+    if xs.len() % 2 == 1 {
+        xs[mid]
+    } else {
+        (xs[mid - 1] + xs[mid]) / 2.0
+    }
+}
+
+/// Median of the exchanges' EUR/USD quotes, which are **USD per EUR** (~1.09): a USD price
+/// becomes EUR by dividing. `None` unless at least 3 feeds agree within 1%.
+fn usd_per_eur_rate(rates: &[f64]) -> Option<f64> {
+    let mut rates: Vec<f64> = rates.iter().copied().filter(|r| *r > 0.5 && *r < 5.0).collect();
+    if rates.len() < 3 {
+        return None;
+    }
+    let m = median(&mut rates);
+    let mut kept: Vec<f64> = rates.into_iter().filter(|r| ((r - m) / m).abs() <= 0.01).collect();
+    (kept.len() >= 3).then(|| median(&mut kept))
+}
+
+#[cfg(test)]
+mod spot_tests {
+    use super::*;
+
+    #[test]
+    fn median_averages_the_middle_two() {
+        assert_eq!(median(&mut [3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(&mut [4.0, 1.0, 3.0, 2.0]), 2.5);
+        assert_eq!(median(&mut [7.0]), 7.0);
+    }
+
+    #[test]
+    fn usd_per_eur_needs_three_agreeing_feeds_and_divides() {
+        assert_eq!(usd_per_eur_rate(&[1.09, 1.094]), None, "two feeds");
+        assert_eq!(usd_per_eur_rate(&[1.09, 1.094, 2.0]), None, "two agreeing feeds");
+        assert_eq!(usd_per_eur_rate(&[1.09, 1.094, 109.0]), None, "out of range");
+        let rate = usd_per_eur_rate(&[1.094, 1.09305, 1.09309]).unwrap();
+        assert_eq!(rate, 1.09309);
+        // rates and prices of 2026-11-29: BTC/USD 59,947 next to BTC/EUR 54,849
+        assert!((59_947.0 / rate - 54_849.0).abs() < 54_849.0 * 0.001);
+    }
 }
 
 /// Request BIP-340 Schnorr signatures over NIP-17 RPC (`sign_dispute`) from `oracle_pubkeys`

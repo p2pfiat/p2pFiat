@@ -1,0 +1,140 @@
+/**
+ * Settlement guards: what the wallet refuses to sign (`web/src/settle-check.js`) and how long an
+ * LP's roll or close proposal can be finished (`src/proposals.mjs`).
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  accruedFiat,
+  checkClosePayout,
+  checkRollSplit,
+  checkSpotDrift,
+  userEquitySats,
+} from "../web/src/settle-check.js";
+import { createProposals } from "../src/proposals.mjs";
+import { computeFiatPayoutSats } from "../src/crypto.mjs";
+
+const T0 = 1_795_000_000;
+const DAY = 86_400;
+const E = 60_000;
+const position = (extra = {}) => ({
+  positionId: "pos-1",
+  status: "open",
+  side: "short",
+  notional: 100,
+  fundingRateBpsPerDay: 3,
+  openedAt: T0,
+  totalCollateralSats: 333_334,
+  vtxoTxid: "aa",
+  ...extra,
+});
+const long = (extra = {}) => position({ side: "long", fundingRateBpsPerDay: -3, ...extra });
+
+// the LP's own close formula (src/lp.mjs)
+function lpClose(pos, spot, now) {
+  const total = BigInt(pos.totalCollateralSats);
+  const acc = accruedFiat(pos, now);
+  return pos.side === "long"
+    ? Number(total - computeFiatPayoutSats(Math.max(0.01, 100 - acc), spot, total, 350n))
+    : Number(computeFiatPayoutSats(Math.max(0.01, 100 + acc), spot, total, 350n));
+}
+
+// the LP's own roll formula (src/lp.mjs)
+function lpRoll(pos, spot, now) {
+  const total = pos.totalCollateralSats;
+  const userEquity = lpClose(pos, spot, now);
+  const lpEquity = total - userEquity;
+  const target = Math.max(1_000, Math.round((100 / spot) * 1e8));
+  let userPaid = 0;
+  let lpPaid = 0;
+  if (userEquity >= target && lpEquity >= target) {
+    userPaid = userEquity - target >= 350 ? userEquity - target : 0;
+    lpPaid = lpEquity - target >= 350 ? lpEquity - target : 0;
+  }
+  return { spot, newTotalSats: total - userPaid - lpPaid, userPaidSats: userPaid, nowSecs: now };
+}
+
+test("an honest LP passes at every price, during and after the term", () => {
+  for (const pos of [position(), long(), position({ carriedInterestUsd: 0.4 }), long({ carriedInterestUsd: -0.4 }), position({ fundingRateBpsPerDay: 100 }), long({ fundingRateBpsPerDay: -100 })]) {
+    for (const spot of [20_000, 30_000, 48_000, 60_000, 72_000, 150_000]) {
+      for (const days of [0, 0.5, 5, 30]) {
+        const now = T0 + days * DAY;
+        checkClosePayout(pos, { spot, payoutSats: lpClose(pos, spot, now), nowSecs: now });
+        checkClosePayout(pos, { spot, payoutSats: lpClose(pos, spot, now), nowSecs: now + 30 }); // clock skew
+        checkRollSplit(pos, lpRoll(pos, spot, now));
+      }
+    }
+  }
+});
+
+test("equity follows the contract", () => {
+  assert.equal(userEquitySats(position(), 72_000, T0), 138_889);
+  assert.equal(userEquitySats(long(), 72_000, T0), 333_334 - 138_889);
+  assert.equal(userEquitySats(position(), 24_000, T0), 333_334 - 350, "never more than the pool");
+  assert.equal(userEquitySats(long(), 24_000, T0), 350);
+});
+
+test("the wallet refuses an underpaid close", () => {
+  const now = T0 + DAY;
+  for (const pos of [position(), long()]) {
+    const due = lpClose(pos, E, now);
+    assert.throws(() => checkClosePayout(pos, { spot: E, payoutSats: Math.floor(due * 0.99), nowSecs: now }), /refusing to sign/);
+    assert.throws(() => checkClosePayout(pos, { spot: E, payoutSats: 350, nowSecs: now }), /refusing to sign/);
+    assert.throws(() => checkClosePayout(pos, { spot: E, payoutSats: undefined, nowSecs: now }), /refusing to sign/);
+    assert.throws(() => checkClosePayout(pos, { spot: E, payoutSats: due, nowSecs: NaN }), /refusing to sign/);
+    checkClosePayout(pos, { spot: E, payoutSats: BigInt(due), nowSecs: now });
+  }
+});
+
+test("the wallet refuses a price away from the independent one, or none", () => {
+  checkSpotDrift("close", 60_900, E);
+  assert.throws(() => checkSpotDrift("close", 61_300, E), /deviates 2\.17% from live spot/);
+  assert.throws(() => checkSpotDrift("close", 58_700, E), /deviates/);
+  assert.throws(() => checkSpotDrift("close", 0, E), /no price/);
+  assert.throws(() => checkSpotDrift("close", undefined, E), /no price/);
+  assert.throws(() => checkSpotDrift("close", E, 0), /No independent BTC price/);
+  assert.throws(() => checkSpotDrift("close", E, NaN), /No independent BTC price/);
+});
+
+test("the wallet refuses a roll that takes value out", () => {
+  const now = T0 + DAY;
+  for (const pos of [position(), long()]) {
+    const ok = lpRoll(pos, 72_000, now);
+    // the LP pays itself more than its surplus
+    assert.throws(() => checkRollSplit(pos, { ...ok, newTotalSats: ok.newTotalSats - 150_000 }), /refusing to sign/);
+    assert.throws(() => checkRollSplit(pos, { ...ok, newTotalSats: 0 }), /do not add up/);
+    assert.throws(() => checkRollSplit(pos, { ...ok, newTotalSats: pos.totalCollateralSats + 1 }), /do not add up/);
+    assert.throws(() => checkRollSplit(pos, { ...ok, userPaidSats: -1 }), /do not add up/);
+  }
+  // a long's gain is kept from it
+  const ok = lpRoll(long(), 72_000, now);
+  assert.ok(ok.userPaidSats > 0);
+  assert.throws(() => checkRollSplit(long(), { ...ok, userPaidSats: 0 }), /refusing to sign/);
+});
+
+test("proposals expire, are for one transaction, and are used once", () => {
+  const props = createProposals({ what: "close", ttlMs: 60_000 });
+  const pos = position();
+  const set = (now = 0) => props.set("pos-1", { pos, arkTxid: "t1" }, now);
+  assert.throws(() => props.take("pos-1", { position: pos, txid: "t1", now: 0 }), /unknown pending close/);
+
+  set();
+  assert.equal(props.take("pos-1", { position: pos, txid: "t1", now: 60_000 }).arkTxid, "t1");
+  assert.throws(() => props.take("pos-1", { position: pos, txid: "t1", now: 60_000 }), /unknown/, "used once");
+
+  set();
+  assert.throws(() => props.take("pos-1", { position: pos, txid: "t1", now: 60_001 }), /expired/);
+  set();
+  assert.throws(() => props.take("pos-1", { position: pos, txid: "t2", now: 1 }), /not the proposed close/);
+  set();
+  assert.throws(() => props.take("pos-1", { position: { ...pos, status: "closed" }, txid: "t1", now: 1 }), /position changed/);
+  set();
+  assert.throws(() => props.take("pos-1", { position: { ...pos, vtxoTxid: "bb" }, txid: "t1", now: 1 }), /position changed/);
+  set();
+  assert.throws(() => props.take("pos-1", { position: undefined, txid: "t1", now: 1 }), /position changed/);
+
+  set(0);
+  props.set("pos-2", { pos, arkTxid: "t9" }, 50_000);
+  assert.equal(props.count(55_000), 2);
+  assert.equal(props.count(70_000), 1, "an abandoned proposal does not block the LP's maintenance forever");
+});

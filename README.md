@@ -19,7 +19,7 @@
 
 ```mermaid
 flowchart TD
-    User["📱 User Web Wallet (PWA)<br/>Stable USD/EUR · Spending BTC · Vault L1"]
+    User["📱 User Web Wallet (PWA)<br/>USD/EUR backed by BTC · Spending BTC · Vault L1"]
 
     User <-->|"Encrypted RPC & Order Book<br/>(Nostr NIP-17 + kind:30078)"| Nostr["🟣 Nostr Relays<br/>Serverless Control Plane"]
     User <-->|"Instant VTXOs & L1 Vault"| BTC["⚡ Arkade L2 + Boltz LN + Bitcoin L1<br/>Non-Custodial Settlement"]
@@ -43,21 +43,21 @@ flowchart TD
     Master["🔑 Single Backup Key (nsec1...)"]
 
     Master -->|"NIP-01 / NIP-17"| NostrKey["🟣 Nostr Identity (npub1...)<br/>Encrypted RPC & P2P Orders"]
-    Master -->|"HKDF: arkade-spending-key"| ArkKey["⚡ Arkade Spending Key<br/>Stable USD/EUR + Spending BTC"]
+    Master -->|"HKDF: arkade-spending-key"| ArkKey["⚡ Arkade Spending Key<br/>USD/EUR backed by BTC + Spending BTC"]
     Master -->|"HKDF: btc-l1-vault"| VaultKey["🏦 Bitcoin L1 Vault (P2TR)<br/>0 Timelock · Pure Onchain"]
 ```
 
 In the mobile-first Web Wallet, funds flow vertically between the 3 custody tiers:
 
-1. **🛡 Stable USD / EUR (Top):** Synthetic fiat backed 1:1 by BTC inside a 2-party Arkade DLC VTXO, accruing daily carry yield (`APR`). Supports instant `Receive` (auto-stabilize incoming sats) and `Send` (auto-liquidate soonest-expiring positions + optional change re-lock).
-2. **⚡ Spending BTC (Middle):** Instant, zero-fee Arkade VTXOs + Boltz Lightning VHTLC swaps. Connected to Stable via `↑ To USD/EUR` / `↓ To Sats`.
+1. **🛡 USD/EUR backed by BTC (Top):** Synthetic fiat backed 1:1 by BTC inside a 2-party Arkade DLC VTXO, accruing daily carry yield (`APR`). Supports instant `Receive` (auto-stabilize incoming sats) and `Send` (auto-liquidate soonest-expiring positions + optional change re-lock).
+2. **⚡ Spending BTC (Middle):** Instant, zero-fee Arkade VTXOs + Boltz Lightning VHTLC swaps. Connected to the fiat tier via `↑ To USD/EUR` / `↓ To Sats`.
 3. **🏦 Bitcoin Vault (Bottom):** Pure onchain Taproot (`tb1p…` / `bc1p…`) with **0 timelock** and zero Arkade ASP dependency. Connected to Spending via `↑ To Spending` / `↓ To Vault`.
 
 ---
 
 ### 3. Arkade DLC Taproot Script Tree (3 Spending Paths)
 
-Every locked position (`Stable USD/EUR` or `2× Long BTC`) is a 2-party custom Tapscript VTXO with an unspendable BIP-341 NUMS internal key:
+Every locked position (`USD/EUR backed by BTC` or `2× Long BTC`) is a 2-party custom Tapscript VTXO with an unspendable BIP-341 NUMS internal key:
 
 ```mermaid
 flowchart TD
@@ -68,7 +68,7 @@ flowchart TD
     Root --> L2["Leaf 2: On-Demand Dispute<br/>CSV + k-of-n Nostracle Quorum<br/>2-Party Signed Manifest · Mid-Term Exit"]
 ```
 
-> **Mainnet-hardened Leaf 2 security:** Every Leaf 2 dispute is bound to a **2-party BIP-340 signed Contract Manifest** (`p2pfiat/dispute-manifest/v1`) committing both payout scripts, outpoint, notional, and funding rate. Each Nostracle independently deserializes `raw_tx_hex`, verifies both signatures and payouts within a ±1% volatility band (plus bounded L1 miner fee + optional tiered NUMS P2TR Watchtower bounty), and recomputes the BIP-342 Tapscript sighash before signing. Both LP trades and browser-to-browser P2P matches support Leaf 2 `⚡ Force Exit` and autonomous `ark-watchtower` execution.
+> **Mainnet-hardened Leaf 2 security:** Every Leaf 2 dispute is bound to a **2-party BIP-340 signed Contract Manifest** (`p2pfiat/dispute-manifest/v2`, committing to the BIP-341 leaf hashes of every k-of-n subset dispute leaf so any k online Nostracles can sign; `v1` manifests are still accepted for contracts opened before the upgrade) committing both payout scripts, outpoint, notional, and funding rate. Each Nostracle independently deserializes `raw_tx_hex`, verifies both signatures and payouts within a ±1% volatility band (plus bounded L1 miner fee + optional tiered NUMS P2TR Watchtower bounty), and recomputes the BIP-342 Tapscript sighash before signing. Both LP trades and browser-to-browser P2P matches support Leaf 2 `⚡ Force Exit` and autonomous `ark-watchtower` execution.
 
 ---
 
@@ -101,7 +101,7 @@ sequenceDiagram
 ```mermaid
 flowchart TB
     subgraph Client["User Browser / Mobile PWA (mvp/web)"]
-        UI["3-Tier Wallet UI<br/>Stable USD/EUR · Spending BTC · Vault L1"]
+        UI["3-Tier Wallet UI<br/>USD/EUR backed by BTC · Spending BTC · Vault L1"]
         Key["1-String Backup Key (nsec1...)<br/>HKDF-SHA256 Domain Separation"]
         P2PMaker["Browser P2P Maker<br/>(Optional Peer Orders)"]
     end

@@ -39,6 +39,9 @@ export {
   selectFallbackLeaf,
 } from "../web/src/dispute-manifest.js";
 import { disputeLeafHashesHex } from "../web/src/dispute-manifest.js";
+import { bountyForCollateral } from "../web/src/watchtower-bounty.js";
+import { computeDisputeManifestHash as manifestHash } from "../web/src/dispute-manifest.js";
+import { payoutScriptHex } from "../web/src/contract-check.js";
 
 /**
  * Compile a tiered Taproot watchtower bounty output script matching `ark-watchtower/src/bounty.rs`:
@@ -173,6 +176,63 @@ export function buildDlcContractScript(
   }
   const vtxoScript = new VtxoScript(leaves);
   return { vtxoScript, settleClosure, exitClosure, disputeClosure };
+}
+
+/**
+ * The LP-signed dispute manifest of a contract coin. Every coin needs its own: the manifest names
+ * the coin, so after a roll the previous one is worthless.
+ */
+export function buildDisputeManifest({
+  contractId,
+  txid,
+  currency,
+  side,
+  totalSats,
+  notional,
+  openedAt,
+  fundingBps,
+  userPubHex,
+  lpKey,
+  contractScript,
+  disputeClosure,
+}) {
+  const fields = {
+    contract_id: contractId,
+    vtxo_outpoint: `${txid}:0`,
+    currency,
+    side,
+    total_collateral_sats: Number(totalSats),
+    notional_fiat: Number(notional),
+    opened_at: openedAt,
+    funding_rate_bps_per_day: Number(fundingBps),
+    user_pubkey_hex: userPubHex.toLowerCase(),
+    lp_pubkey_hex: lpKey.pubHex.toLowerCase(),
+    vtxo_pk_script_hex: hex.encode(contractScript.pkScript),
+    // v2: commit to every k-of-n subset leaf so any k online oracles can sign a
+    // dispute (p2pfiat/p2pFiat#20). dispute_script_hex stays as the primary leaf.
+    manifest_version: 2,
+    dispute_script_hex: disputeClosure.scriptHex,
+    dispute_leaf_hashes_hex: disputeClosure.leafHashesHex,
+    user_payout_script_hex: payoutScriptHex(userPubHex),
+    lp_payout_script_hex: payoutScriptHex(lpKey.pubXOnly),
+  };
+  return { ...fields, lp_manifest_sig_hex: hex.encode(schnorrSign(lpKey, manifestHash(fields))) };
+}
+
+/** The dispute leaves and their control blocks, for the watchtower package. */
+export function buildDisputeSpec(contractScript, disputeClosure, oracleQuorum) {
+  const control = (scriptHex) =>
+    hex.encode(btc.TaprootControlBlock.encode(contractScript.findLeaf(scriptHex)[0]));
+  return {
+    script_hex: disputeClosure.scriptHex,
+    control_block_hex: control(disputeClosure.scriptHex),
+    csv_sequence: disputeClosure.csvSequence,
+    oracle_quorum: oracleQuorum,
+    leaves: disputeClosure.allLeaves.map((l) => ({
+      script_hex: l.scriptHex,
+      control_block_hex: control(l.scriptHex),
+    })),
+  };
 }
 
 /** Build a standard DefaultVtxo script for receiving Arkade payouts. */
@@ -321,7 +381,7 @@ export function buildLpExitSuite({
   const total = BigInt(totalCollateralSats);
   const dust = 350n;
   // Reserve a Taproot bounty >= 1000 sats (matches default Watchtower min_bounty_sats) when collateral allows
-  const bountyAmt = total >= 4_000n ? 1_000n : total >= 2_500n ? 600n : 0n;
+  const bountyAmt = bountyForCollateral(total);
   const distributable = total - bountyAmt;
   const bountySpec = {
     amount_sats: Number(bountyAmt > 0n ? bountyAmt : 1_000n),
@@ -354,7 +414,7 @@ export function buildLpExitSuite({
   for (const { label, mult } of multipliers) {
     const settleSpot = Math.max(1, Math.round(openSpotUsd * mult));
     const fiatAmt = computeUsdPayoutSats(notionalUsd, settleSpot, distributable, dust);
-    // "short" = Stable USD/EUR (user gets fixed fiat value); "long" = 2x Long BTC (user gets residual)
+    // "short" = USD/EUR backed by BTC (user gets fixed fiat value); "long" = 2x Long BTC (user gets residual)
     const userAmt = side === "long" ? distributable - fiatAmt : fiatAmt;
     const lpAmt = distributable - userAmt;
     if (bountyAmt === 0n) continue;

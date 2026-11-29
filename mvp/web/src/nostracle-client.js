@@ -81,15 +81,18 @@ export async function scanNostracleReputation(pubkeys, relays, timeoutMs = 3500)
   if (!pubkeys.length || !relays?.length) return Object.fromEntries(stats);
 
   const nowSecs = Math.floor(Date.now() / 1000);
+  let relaysFailed = 0;
   await Promise.all(
     relays.map(
       (relayUrl) =>
         new Promise((resolve) => {
           let ws;
           let done = false;
+          let answered = false;
           const finish = () => {
             if (done) return;
             done = true;
+            if (!answered) relaysFailed++;
             clearTimeout(timer);
             try {
               ws?.close();
@@ -134,6 +137,7 @@ export async function scanNostracleReputation(pubkeys, relays, timeoutMs = 3500)
                     st.socialPosts++;
                   }
                 } else if (frame[0] === "EOSE") {
+                  answered = true;
                   finish();
                 }
               } catch {}
@@ -157,6 +161,8 @@ export async function scanNostracleReputation(pubkeys, relays, timeoutMs = 3500)
       online,
       ageDays: st.earliestTs ? Math.floor(ageSecs / 86_400) : null,
       lastSeenAgeSecs,
+      lastSeenAt: st.latestTs,
+      relaysFailed,
       announcements: st.announcements,
       attestations: st.attestations,
       socialPosts: st.socialPosts,
@@ -164,6 +170,30 @@ export async function scanNostracleReputation(pubkeys, relays, timeoutMs = 3500)
     };
   }
   return out;
+}
+
+/** Nostracles publish hourly, so one seen within this time is running. */
+export const ORACLE_SEEN_SECS = 3 * 3600;
+
+/**
+ * Status of an oracle for a position card: "seen" (active recently), "quiet" (every relay
+ * answered and none has recent activity) or "unknown" (not scanned, or a relay did not answer,
+ * so the missing activity may just be on that relay). Returns { state, ageSecs|null }.
+ */
+export function oracleSeenState(rep, nowSecs = Math.floor(Date.now() / 1000)) {
+  if (!rep) return { state: "unknown", ageSecs: null };
+  const ageSecs = rep.lastSeenAt ? Math.max(0, nowSecs - rep.lastSeenAt) : null;
+  if (ageSecs !== null && ageSecs <= ORACLE_SEEN_SECS) return { state: "seen", ageSecs };
+  return { state: rep.relaysFailed > 0 ? "unknown" : "quiet", ageSecs };
+}
+
+/** A new scan keeps what an earlier one saw later: a slow relay must not undo it. */
+export function mergeLastSeen(prev, next) {
+  for (const [pk, rep] of Object.entries(next)) {
+    const before = prev?.[pk]?.lastSeenAt || 0;
+    if (before > (rep.lastSeenAt || 0)) rep.lastSeenAt = before;
+  }
+  return next;
 }
 
 /**

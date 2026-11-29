@@ -53,7 +53,8 @@ import {
   buildDlcContractScript,
   buildDefaultArkScript,
   buildLpExitSuite,
-  computeDisputeManifestHash,
+  buildDisputeManifest,
+  buildDisputeSpec,
 } from "./contract.mjs";
 import * as btc from "@scure/btc-signer";
 import { JsonStore } from "./store.mjs";
@@ -67,6 +68,9 @@ import {
   publishOfferToRelays,
 } from "./offerbook.mjs";
 import { Nip17Peer } from "./nip17.mjs";
+import { createRelayPool } from "../web/src/relay-pool.js";
+import { createProposals } from "./proposals.mjs";
+import { manifestNotional, manifestSigValid } from "../web/src/contract-check.js";
 import {
   parsePendingTx,
   ownCheckpointIndex,
@@ -79,6 +83,9 @@ import { fetchLatestNostracleAnnouncement } from "./nostracle-client.mjs";
 const ARK_URL = process.env.ARK_URL || "https://mutinynet.arkade.sh";
 const ESPLORA_URL = process.env.ESPLORA_URL || "https://mutinynet.com/api";
 const DUST = 350n;
+// The LP prices nothing with fewer sources than this: fetchBtcSpot then returns a fallback price.
+const MIN_SPOT_SOURCES = 2;
+const hasPrice = (spot) => spot.sources >= MIN_SPOT_SOURCES;
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -111,6 +118,24 @@ class RpcError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+/**
+ * The manifest with the user's signature: the LP needs both signatures to force an exit itself.
+ * Wallets from before this was kept send none; a wrong one is refused.
+ */
+function withUserSig(manifest, sigHex) {
+  if (!manifest || !sigHex) return manifest;
+  if (!manifestSigValid(manifest, sigHex, manifest.user_pubkey_hex)) {
+    throw new RpcError(400, "user manifest signature is invalid");
+  }
+  return { ...manifest, user_manifest_sig_hex: String(sigHex).toLowerCase() };
+}
+
+async function requireSpot(currency) {
+  const spot = await fetchBtcSpot(currency);
+  if (!hasPrice(spot)) throw new RpcError(503, `no reliable BTC/${currency} price right now; try again later`);
+  return spot;
 }
 
 function parseNostracleQuorumEnv() {
@@ -301,12 +326,16 @@ export async function createLpServer({
     spreadBps: Number(process.env.LP_SPREAD_BPS || 1),
   }),
   oracleQuorum = parseNostracleQuorumEnv(),
-  relays = [],
+  relays: configuredRelays = [],
+  relayTopUp = false,
   publicUrl,
   publishIntervalMs = 45_000,
   logStartup = false,
   publishStatusNotes = false,
 } = {}) {
+  // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
+  const relays = [...configuredRelays];
+  const relayPool = createRelayPool({ configured: configuredRelays });
   const bootLog = (step, msg) => {
     if (logStartup) console.log(`[LP boot ${step}] ${msg}`);
   };
@@ -374,8 +403,8 @@ export async function createLpServer({
   const lpDefaultLeafHash = tapLeafHash(lpDefaultLeafScript);
 
   const pendingOpen = new Map();
-  const pendingRoll = new Map();
-  const pendingClose = new Map();
+  const pendingRoll = createProposals({ what: "roll" });
+  const pendingClose = createProposals({ what: "close" });
   const pendingRefund = new Map();
   let latestOfferEvents = {};
   let actualPort = enableHttp ? port : 0;
@@ -400,7 +429,11 @@ export async function createLpServer({
       fetchBtcSpot("EUR"),
       balanceForOffer(),
     ]);
-    const spotsByCur = { USD: spotUsd.price, EUR: spotEur.price };
+    const spotsByCur = {
+      ...(hasPrice(spotUsd) ? { USD: spotUsd.price } : {}),
+      ...(hasPrice(spotEur) ? { EUR: spotEur.price } : {}),
+    };
+    if (Object.keys(spotsByCur).length === 0) throw new Error("no reliable BTC price; not publishing offers");
     const endpointUrl = enableHttp ? publicUrl || `http://127.0.0.1:${actualPort}` : "";
     const transports = [];
     if (enableHttp) transports.push("http");
@@ -414,7 +447,8 @@ export async function createLpServer({
 
     for (const pair of pairs) {
       const currency = pair.includes("-") ? pair.split("-")[1].toUpperCase() : "USD";
-      const spotPrice = spotsByCur[currency] || spotUsd.price;
+      const spotPrice = spotsByCur[currency];
+      if (!spotPrice) continue;
       for (const tier of tiers) {
         const bidPrice = Math.round(spotPrice * (1 - tier.spreadBps / 10_000));
         const askPrice = Math.round(spotPrice * (1 + tier.spreadBps / 10_000));
@@ -456,11 +490,26 @@ export async function createLpServer({
         }
       }
     }
+    if (relayTopUp) topUpRelays(okRelaySet);
     return {
       event: events[0] || null,
       events,
       relayResult: { okRelays: [...okRelaySet], failedRelays },
     };
+  }
+
+  // A relay works when it accepted an offer of this round. With fewer than five, backups join
+  // from the next round on; one that accepted offers is also listened on for NIP-17 requests.
+  function topUpRelays(okRelays) {
+    for (const u of relays) relayPool.report(u, okRelays.has(u));
+    const { added, removed } = relayPool.topUp();
+    const urls = relayPool.urls();
+    relays.splice(0, relays.length, ...urls);
+    nip17Peer?.ensureRelays(relayPool.workingBackups()).catch(() => {});
+    if (added.length) {
+      console.log(`  LP relays      : only ${relayPool.workingCount()} accept offers; trying backup ${added.join(", ")}`);
+    }
+    if (removed.length) console.log(`  LP relays      : dropped backup ${removed.join(", ")} (did not accept offers)`);
   }
 
   // -- Arkade two-step submit/finalize --------------------------------------------
@@ -551,9 +600,9 @@ export async function createLpServer({
       }
       const FAUCET_USD = 10;
       const MIN_LP_RESERVE_SATS = 20_000;
-      const [spot, bal] = await Promise.all([fetchBtcSpot("USD"), getArkBalance()]);
+      const [spot, bal] = await Promise.all([requireSpot("USD"), getArkBalance()]);
       const effectiveSpot = spot.price * (1 - spreadBps / 10_000);
-      // Compute exact sats needed for $10 Stable USD + 500-sat volatility/spread buffer, clamped to [5k, 35k].
+      // Compute exact sats needed for $10 USD backed by BTC + 500-sat volatility/spread buffer, clamped to [5k, 35k].
       const rawNeeded = Math.ceil((FAUCET_USD / effectiveSpot) * 1e8) + 500;
       const faucetSats = Math.max(5_000, Math.min(35_000, rawNeeded));
       // Ensure LP has enough liquidity for both the faucet grant AND matching the user's $10 DLC open.
@@ -602,9 +651,13 @@ export async function createLpServer({
         arkUrl: ARK_URL,
         lpPubkey: lpKey.pubHex,
         lpArkAddress: arkAddress,
-        spotUsd: spotUsd.price,
-        spotEur: spotEur.price,
-        spots: { USD: spotUsd.price, EUR: spotEur.price },
+        // 0: no reliable price
+        spotUsd: hasPrice(spotUsd) ? spotUsd.price : 0,
+        spotEur: hasPrice(spotEur) ? spotEur.price : 0,
+        spots: {
+          USD: hasPrice(spotUsd) ? spotUsd.price : 0,
+          EUR: hasPrice(spotEur) ? spotEur.price : 0,
+        },
         spotSources: spotUsd.sources,
         arkBalance: { available: bal.available, settled: bal.settled, preconfirmed: bal.preconfirmed },
         openPositions: Object.values(store.read().positions).filter((p) => p.status === "open").length,
@@ -640,7 +693,7 @@ export async function createLpServer({
         throw new RpcError(400, "notional must be > 0");
       }
       const tier = findTierForTerm(termSecs);
-      const spot = await fetchBtcSpot(currency);
+      const spot = await requireSpot(currency);
       const effectiveSpot =
         side === "long"
           ? Math.round(spot.price * (1 + tier.spreadBps / 10_000))
@@ -763,37 +816,20 @@ export async function createLpServer({
       const useLeanDisputeMode = Boolean(disputeClosure);
       let disputeManifest = null;
       if (useLeanDisputeMode) {
-        const userPayoutScriptHex = hex.encode(
-          btc.p2tr(userPubXOnly, undefined, btc.TEST_NETWORK).script
-        );
-        const lpPayoutScriptHex = hex.encode(
-          btc.p2tr(lpKey.pubXOnly, undefined, btc.TEST_NETWORK).script
-        );
-        const manifestFields = {
-          contract_id: positionId,
-          vtxo_outpoint: `${arkTx.id}:0`,
+        disputeManifest = buildDisputeManifest({
+          contractId: positionId,
+          txid: arkTx.id,
           currency: cur,
           side: quote.side || "short",
-          total_collateral_sats: Number(quote.totalCollateralSats),
-          notional_fiat: Number(quote.notional ?? quote.notionalUsd),
-          opened_at: openedAt,
-          funding_rate_bps_per_day: Number(quote.fundingRateBpsPerDay),
-          user_pubkey_hex: body.userPubHex.toLowerCase(),
-          lp_pubkey_hex: lpKey.pubHex.toLowerCase(),
-          vtxo_pk_script_hex: hex.encode(contractScript.pkScript),
-          // v2: commit to every k-of-n subset leaf so any k online oracles can sign a
-          // dispute (p2pfiat/p2pFiat#20). dispute_script_hex stays as the primary leaf.
-          manifest_version: 2,
-          dispute_script_hex: disputeClosure.scriptHex,
-          dispute_leaf_hashes_hex: disputeClosure.leafHashesHex,
-          user_payout_script_hex: userPayoutScriptHex,
-          lp_payout_script_hex: lpPayoutScriptHex,
-        };
-        const mHash = computeDisputeManifestHash(manifestFields);
-        disputeManifest = {
-          ...manifestFields,
-          lp_manifest_sig_hex: hex.encode(schnorrSign(lpKey, mHash)),
-        };
+          totalSats: quote.totalCollateralSats,
+          notional: quote.notional ?? quote.notionalUsd,
+          openedAt,
+          fundingBps: quote.fundingRateBpsPerDay,
+          userPubHex: body.userPubHex,
+          lpKey,
+          contractScript,
+          disputeClosure,
+        });
       }
       const liveAnn =
         !useLeanDisputeMode && primaryOracle && relays.length > 0
@@ -823,20 +859,7 @@ export async function createLpServer({
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
             refundLockTime,
             includeAdaptorPayouts: !useLeanDisputeMode,
-            disputeSpec: useLeanDisputeMode
-              ? {
-                  script_hex: disputeClosure.scriptHex,
-                  control_block_hex: disputeControlBlockHex,
-                  csv_sequence: disputeClosure.csvSequence,
-                  oracle_quorum: posQuorum,
-                  leaves: disputeClosure.allLeaves.map((l) => ({
-                    script_hex: l.scriptHex,
-                    control_block_hex: hex.encode(
-                      btc.TaprootControlBlock.encode(contractScript.findLeaf(l.scriptHex)[0])
-                    ),
-                  })),
-                }
-              : null,
+            disputeSpec: useLeanDisputeMode ? buildDisputeSpec(contractScript, disputeClosure, posQuorum) : null,
           })
         : null;
 
@@ -881,6 +904,7 @@ export async function createLpServer({
     if (method === "open/finalize") {
       const pend = pendingOpen.get(body.positionId);
       if (!pend) throw new RpcError(404, "unknown pending positionId");
+      const disputeManifest = withUserSig(pend.disputeManifest, body.userManifestSigHex);
 
       const sub = await arkProvider.submitTx(body.signedArkTxB64, [
         pend.userCkUnsignedB64,
@@ -925,7 +949,7 @@ export async function createLpServer({
         disputeScriptHex: pend.disputeScriptHex,
         disputeControlBlockHex: pend.disputeControlBlockHex,
         disputeCsvSequence: pend.disputeCsvSequence,
-        disputeManifest: pend.disputeManifest,
+        disputeManifest,
         exitDelaySecs: Number(exitDelaySecs),
       };
       // Persist right after submitTx (as "submitted", with the signed checkpoints), so the
@@ -955,8 +979,8 @@ export async function createLpServer({
       const cur = (pos.currency || "USD").toUpperCase();
       const side = pos.side === "long" ? "long" : "short";
       const notional = Number(pos.notional ?? pos.notionalUsd);
-      const spot = await fetchBtcSpot(cur, pos.openSpotPrice ?? pos.openSpotUsd);
-      const rollSpotUsd = body.overrideSpotUsd ? Number(body.overrideSpotUsd) : spot.price;
+      const spot = await requireSpot(cur);
+      const rollSpotUsd = spot.price;
       const elapsedSecs = Math.max(0, Math.floor(Date.now() / 1000) - Number(pos.lastRolledAt || pos.openedAt || 0));
       const defaultSideFunding = side === "long" ? -fundingRateBpsPerDay : fundingRateBpsPerDay;
       const prevFundingBps = Number(pos.fundingRateBpsPerDay ?? defaultSideFunding);
@@ -995,8 +1019,10 @@ export async function createLpServer({
         lpSurplus = candidateLpSurplus >= DUST ? candidateLpSurplus : 0n;
         newTotal = total - userSurplus - lpSurplus;
       }
-      // If surplus is below Arkade dust (330 sats), carry the accrued yield forward so nothing is lost.
-      const newCarriedInterestUsd = userSurplus >= DUST ? 0 : accruedInterestUsd;
+      // Interest that was not paid out now (below Arkade dust) is carried forward. It is part of
+      // the user's surplus on a fiat position, and of the LP's surplus on a long.
+      const interestPaid = (side === "long" ? lpSurplus : userSurplus) >= DUST;
+      const newCarriedInterestUsd = interestPaid ? 0 : accruedInterestUsd;
 
       const contractScript = VtxoScript.decode(hex.decode(pos.contractTapTreeHex));
       const settleScript = hex.decode(pos.settleScriptHex);
@@ -1004,13 +1030,15 @@ export async function createLpServer({
       const settleLeafHash = tapLeafHash(settleScript);
       const userPubXOnly = hex.decode(pos.userPubHex);
       const userArkScript = buildDefaultArkScript(userPubXOnly, serverXOnly, exitDelaySecs);
-      const { exitClosure } = buildDlcContractScript(
+      const posQuorum = pos.oracleQuorum || oracleQuorum;
+      const { vtxoScript: rebuilt, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
         lpKey.pubXOnly,
         serverXOnly,
         exitDelaySecs,
-        pos.oracleQuorum || oracleQuorum
+        posQuorum
       );
+      const sameContract = hex.encode(rebuilt.pkScript) === hex.encode(contractScript.pkScript);
 
       const outputs = [{ script: contractScript.pkScript, amount: newTotal }];
       if (userSurplus >= DUST) outputs.push({ script: userArkScript.pkScript, amount: userSurplus });
@@ -1033,13 +1061,35 @@ export async function createLpServer({
       const ckHash = tapscriptSighash(ck, 0, [contractScript.pkScript], [total], settleScript);
       const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
 
-      attachTapscriptSig(arkTx, 0, lpKey.pubXOnly, settleLeafHash, schnorrSign(lpKey, arkHash));
+      // Both LP signatures stay here until the user returns the signed proposal in time
+      const lpArkSig = schnorrSign(lpKey, arkHash);
       const ckUnsignedB64 = base64.encode(ck.toPSBT());
       const lpCkSig = schnorrSign(lpKey, ckHash);
 
       const termSecs = Number(body.termSecs || pos.termSecs || tiers[0].termSecs);
       const rollTier = findTierForTerm(termSecs);
-      const primaryOracle = (pos.oracleQuorum || oracleQuorum)?.oracles?.[0];
+      const newFundingRateBpsPerDay =
+        side === "long" ? -rollTier.fundingRateBpsPerDay : rollTier.fundingRateBpsPerDay;
+      const rolledAt = Math.floor(Date.now() / 1000);
+      // The rolled coin is a new coin: without its own manifest no dispute can be signed for it
+      const disputeManifest =
+        disputeClosure && sameContract
+          ? buildDisputeManifest({
+              contractId: pos.positionId,
+              txid: arkTx.id,
+              currency: cur,
+              side,
+              totalSats: newTotal,
+              notional: manifestNotional(side, notional, newCarriedInterestUsd),
+              openedAt: rolledAt,
+              fundingBps: newFundingRateBpsPerDay,
+              userPubHex: pos.userPubHex,
+              lpKey,
+              contractScript,
+              disputeClosure,
+            })
+          : null;
+      const primaryOracle = posQuorum?.oracles?.[0];
       const oracleEventId = `btc${cur.toLowerCase()}-${Math.floor(Date.now() / 1000) + termSecs}`;
       const refundLockTime = Math.floor(Date.now() / 1000) + 7 * 86_400;
       const exitSuite = primaryOracle
@@ -1059,6 +1109,8 @@ export async function createLpServer({
             oracleEventId,
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
             refundLockTime,
+            includeAdaptorPayouts: !disputeManifest,
+            disputeSpec: disputeManifest ? buildDisputeSpec(contractScript, disputeClosure, posQuorum) : null,
           })
         : null;
 
@@ -1071,8 +1123,12 @@ export async function createLpServer({
         userSurplusSats: Number(userSurplus),
         lpSurplusSats: Number(lpSurplus),
         termSecs,
-        newFundingRateBpsPerDay: side === "long" ? -rollTier.fundingRateBpsPerDay : rollTier.fundingRateBpsPerDay,
+        newFundingRateBpsPerDay,
+        rolledAt,
+        disputeManifest,
+        arkTxid: arkTx.id,
         ckUnsignedB64,
+        lpArkSig,
         lpCkSig,
         settleLeafHash,
         exitSuite,
@@ -1091,20 +1147,25 @@ export async function createLpServer({
         arkTxB64: base64.encode(arkTx.toPSBT()),
         ckB64: ckUnsignedB64,
         exitSuite,
+        disputeManifest,
       };
     }
 
     if (method === "roll/finalize") {
-      const pend = pendingRoll.get(body.positionId);
-      if (!pend) throw new RpcError(404, "unknown pending roll");
+      const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
+      const pend = pendingRoll.take(body.positionId, {
+        position: store.read().positions[body.positionId],
+        txid: signedArkTx.id,
+      });
+      const disputeManifest = withUserSig(pend.disputeManifest, body.userManifestSigHex);
+      attachTapscriptSig(signedArkTx, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpArkSig);
 
-      const sub = await arkProvider.submitTx(body.signedArkTxB64, [pend.ckUnsignedB64]);
+      const sub = await arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [pend.ckUnsignedB64]);
       const serverCk = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
       const userCkSigned = Transaction.fromPSBT(base64.decode(body.signedCkB64));
       attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpCkSig);
       const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
 
-      pendingRoll.delete(body.positionId);
       const cur = store.read().positions[body.positionId];
       return finalizeOrQueue(sub.arkTxid, [base64.encode(finalCk.toPSBT())], {
         kind: "roll",
@@ -1118,7 +1179,8 @@ export async function createLpServer({
           totalCollateralSats: pend.newTotalCollateralSats,
           termSecs: pend.termSecs,
           fundingRateBpsPerDay: pend.newFundingRateBpsPerDay,
-          lastRolledAt: Math.floor(Date.now() / 1000),
+          lastRolledAt: pend.rolledAt,
+          disputeManifest,
           rollCount: Number(cur.rollCount || 0) + 1,
           lastRollInterestUsd: pend.accruedInterestUsd,
           carriedInterestUsd: pend.newCarriedInterestUsd,
@@ -1136,8 +1198,8 @@ export async function createLpServer({
       const cur = (pos.currency || "USD").toUpperCase();
       const side = pos.side === "long" ? "long" : "short";
       const notional = Number(pos.notional ?? pos.notionalUsd);
-      const spot = await fetchBtcSpot(cur, pos.openSpotPrice ?? pos.openSpotUsd);
-      const closeSpotUsd = body.overrideSpotUsd ? Number(body.overrideSpotUsd) : spot.price;
+      const spot = await requireSpot(cur);
+      const closeSpotUsd = spot.price;
       const elapsedSecs = Math.max(0, Math.floor(Date.now() / 1000) - Number(pos.lastRolledAt || pos.openedAt || 0));
       const defaultSideFunding = side === "long" ? -fundingRateBpsPerDay : fundingRateBpsPerDay;
       const fundingBps = Number(pos.fundingRateBpsPerDay ?? defaultSideFunding);
@@ -1192,7 +1254,8 @@ export async function createLpServer({
       const ckHash = tapscriptSighash(ck, 0, [contractScript.pkScript], [BigInt(pos.totalCollateralSats)], settleScript);
       const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
 
-      attachTapscriptSig(arkTx, 0, lpKey.pubXOnly, settleLeafHash, schnorrSign(lpKey, arkHash));
+      // Both LP signatures stay here until the user returns the signed proposal in time
+      const lpArkSig = schnorrSign(lpKey, arkHash);
       const ckUnsignedB64 = base64.encode(ck.toPSBT());
       const lpCkSig = schnorrSign(lpKey, ckHash);
 
@@ -1202,7 +1265,9 @@ export async function createLpServer({
         accruedInterestUsd,
         userPayoutSats: Number(userPayout),
         lpPayoutSats: Number(lpPayout),
+        arkTxid: arkTx.id,
         ckUnsignedB64,
+        lpArkSig,
         lpCkSig,
         settleLeafHash,
       });
@@ -1219,16 +1284,19 @@ export async function createLpServer({
     }
 
     if (method === "close/finalize") {
-      const pend = pendingClose.get(body.positionId);
-      if (!pend) throw new RpcError(404, "unknown pending close");
+      const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
+      const pend = pendingClose.take(body.positionId, {
+        position: store.read().positions[body.positionId],
+        txid: signedArkTx.id,
+      });
+      attachTapscriptSig(signedArkTx, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpArkSig);
 
-      const sub = await arkProvider.submitTx(body.signedArkTxB64, [pend.ckUnsignedB64]);
+      const sub = await arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [pend.ckUnsignedB64]);
       const serverCk = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
       const userCkSigned = Transaction.fromPSBT(base64.decode(body.signedCkB64));
       attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpCkSig);
       const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
 
-      pendingClose.delete(body.positionId);
       return finalizeOrQueue(sub.arkTxid, [base64.encode(finalCk.toPSBT())], {
         kind: "close",
         positionId: body.positionId,
@@ -1484,7 +1552,7 @@ export async function createLpServer({
   // boarding address (e.g. funded via L1 Mutinynet/Bitcoin), onboard them into spendable Arkade VTXOs.
   let onboarding = false;
   async function onboardLpBoardingUtxos() {
-    if (onboarding || settling || pendingOpen.size > 0 || pendingRoll.size > 0 || pendingClose.size > 0) return;
+    if (onboarding || settling || pendingOpen.size > 0 || pendingRoll.count() > 0 || pendingClose.count() > 0) return;
     onboarding = true;
     try {
       const bal = await wallet.getBalance();
@@ -1519,7 +1587,7 @@ export async function createLpServer({
   // (avoids paying ~40 sat Arkade round fees on shallow 1-2 hop VTXOs while preventing deep chains).
   let settling = false;
   async function compactLpVtxos() {
-    if (settling || onboarding || pendingOpen.size > 0 || pendingRoll.size > 0 || pendingClose.size > 0) return;
+    if (settling || onboarding || pendingOpen.size > 0 || pendingRoll.count() > 0 || pendingClose.count() > 0) return;
     settling = true;
     try {
       const vtxos = await wallet.getVtxos();
@@ -1641,6 +1709,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
     offerTiers,
     publicUrl,
     relays,
+    relayTopUp: relays.length > 0 && process.env.LP_RELAY_TOPUP !== "0",
     logStartup: true,
     publishStatusNotes,
   });

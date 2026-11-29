@@ -106,6 +106,11 @@ export const PUBLIC_SPOT_FEEDS = [
   },
 ];
 
+/** The public feeds that have a pair for this currency. */
+export function spotFeedsFor(cur) {
+  return PUBLIC_SPOT_FEEDS.filter((f) => f.url(cur));
+}
+
 /** Parse a feed response into a positive spot, or 0 when unusable. */
 export function parseFeedSpot(feed, json, currency = "USD") {
   try {
