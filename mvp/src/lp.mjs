@@ -53,7 +53,8 @@ import {
   buildDlcContractScript,
   buildDefaultArkScript,
   buildLpExitSuite,
-  computeDisputeManifestHash,
+  buildDisputeManifest,
+  buildDisputeSpec,
 } from "./contract.mjs";
 import * as btc from "@scure/btc-signer";
 import { JsonStore } from "./store.mjs";
@@ -69,6 +70,7 @@ import {
 import { Nip17Peer } from "./nip17.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { createProposals } from "./proposals.mjs";
+import { manifestNotional, manifestSigValid } from "../web/src/contract-check.js";
 import {
   parsePendingTx,
   ownCheckpointIndex,
@@ -116,6 +118,18 @@ class RpcError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+/**
+ * The manifest with the user's signature: the LP needs both signatures to force an exit itself.
+ * Wallets from before this was kept send none; a wrong one is refused.
+ */
+function withUserSig(manifest, sigHex) {
+  if (!manifest || !sigHex) return manifest;
+  if (!manifestSigValid(manifest, sigHex, manifest.user_pubkey_hex)) {
+    throw new RpcError(400, "user manifest signature is invalid");
+  }
+  return { ...manifest, user_manifest_sig_hex: String(sigHex).toLowerCase() };
 }
 
 async function requireSpot(currency) {
@@ -802,37 +816,20 @@ export async function createLpServer({
       const useLeanDisputeMode = Boolean(disputeClosure);
       let disputeManifest = null;
       if (useLeanDisputeMode) {
-        const userPayoutScriptHex = hex.encode(
-          btc.p2tr(userPubXOnly, undefined, btc.TEST_NETWORK).script
-        );
-        const lpPayoutScriptHex = hex.encode(
-          btc.p2tr(lpKey.pubXOnly, undefined, btc.TEST_NETWORK).script
-        );
-        const manifestFields = {
-          contract_id: positionId,
-          vtxo_outpoint: `${arkTx.id}:0`,
+        disputeManifest = buildDisputeManifest({
+          contractId: positionId,
+          txid: arkTx.id,
           currency: cur,
           side: quote.side || "short",
-          total_collateral_sats: Number(quote.totalCollateralSats),
-          notional_fiat: Number(quote.notional ?? quote.notionalUsd),
-          opened_at: openedAt,
-          funding_rate_bps_per_day: Number(quote.fundingRateBpsPerDay),
-          user_pubkey_hex: body.userPubHex.toLowerCase(),
-          lp_pubkey_hex: lpKey.pubHex.toLowerCase(),
-          vtxo_pk_script_hex: hex.encode(contractScript.pkScript),
-          // v2: commit to every k-of-n subset leaf so any k online oracles can sign a
-          // dispute (p2pfiat/p2pFiat#20). dispute_script_hex stays as the primary leaf.
-          manifest_version: 2,
-          dispute_script_hex: disputeClosure.scriptHex,
-          dispute_leaf_hashes_hex: disputeClosure.leafHashesHex,
-          user_payout_script_hex: userPayoutScriptHex,
-          lp_payout_script_hex: lpPayoutScriptHex,
-        };
-        const mHash = computeDisputeManifestHash(manifestFields);
-        disputeManifest = {
-          ...manifestFields,
-          lp_manifest_sig_hex: hex.encode(schnorrSign(lpKey, mHash)),
-        };
+          totalSats: quote.totalCollateralSats,
+          notional: quote.notional ?? quote.notionalUsd,
+          openedAt,
+          fundingBps: quote.fundingRateBpsPerDay,
+          userPubHex: body.userPubHex,
+          lpKey,
+          contractScript,
+          disputeClosure,
+        });
       }
       const liveAnn =
         !useLeanDisputeMode && primaryOracle && relays.length > 0
@@ -862,20 +859,7 @@ export async function createLpServer({
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
             refundLockTime,
             includeAdaptorPayouts: !useLeanDisputeMode,
-            disputeSpec: useLeanDisputeMode
-              ? {
-                  script_hex: disputeClosure.scriptHex,
-                  control_block_hex: disputeControlBlockHex,
-                  csv_sequence: disputeClosure.csvSequence,
-                  oracle_quorum: posQuorum,
-                  leaves: disputeClosure.allLeaves.map((l) => ({
-                    script_hex: l.scriptHex,
-                    control_block_hex: hex.encode(
-                      btc.TaprootControlBlock.encode(contractScript.findLeaf(l.scriptHex)[0])
-                    ),
-                  })),
-                }
-              : null,
+            disputeSpec: useLeanDisputeMode ? buildDisputeSpec(contractScript, disputeClosure, posQuorum) : null,
           })
         : null;
 
@@ -920,6 +904,7 @@ export async function createLpServer({
     if (method === "open/finalize") {
       const pend = pendingOpen.get(body.positionId);
       if (!pend) throw new RpcError(404, "unknown pending positionId");
+      const disputeManifest = withUserSig(pend.disputeManifest, body.userManifestSigHex);
 
       const sub = await arkProvider.submitTx(body.signedArkTxB64, [
         pend.userCkUnsignedB64,
@@ -964,7 +949,7 @@ export async function createLpServer({
         disputeScriptHex: pend.disputeScriptHex,
         disputeControlBlockHex: pend.disputeControlBlockHex,
         disputeCsvSequence: pend.disputeCsvSequence,
-        disputeManifest: pend.disputeManifest,
+        disputeManifest,
         exitDelaySecs: Number(exitDelaySecs),
       };
       // Persist right after submitTx (as "submitted", with the signed checkpoints), so the
@@ -1045,13 +1030,15 @@ export async function createLpServer({
       const settleLeafHash = tapLeafHash(settleScript);
       const userPubXOnly = hex.decode(pos.userPubHex);
       const userArkScript = buildDefaultArkScript(userPubXOnly, serverXOnly, exitDelaySecs);
-      const { exitClosure } = buildDlcContractScript(
+      const posQuorum = pos.oracleQuorum || oracleQuorum;
+      const { vtxoScript: rebuilt, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
         lpKey.pubXOnly,
         serverXOnly,
         exitDelaySecs,
-        pos.oracleQuorum || oracleQuorum
+        posQuorum
       );
+      const sameContract = hex.encode(rebuilt.pkScript) === hex.encode(contractScript.pkScript);
 
       const outputs = [{ script: contractScript.pkScript, amount: newTotal }];
       if (userSurplus >= DUST) outputs.push({ script: userArkScript.pkScript, amount: userSurplus });
@@ -1081,7 +1068,28 @@ export async function createLpServer({
 
       const termSecs = Number(body.termSecs || pos.termSecs || tiers[0].termSecs);
       const rollTier = findTierForTerm(termSecs);
-      const primaryOracle = (pos.oracleQuorum || oracleQuorum)?.oracles?.[0];
+      const newFundingRateBpsPerDay =
+        side === "long" ? -rollTier.fundingRateBpsPerDay : rollTier.fundingRateBpsPerDay;
+      const rolledAt = Math.floor(Date.now() / 1000);
+      // The rolled coin is a new coin: without its own manifest no dispute can be signed for it
+      const disputeManifest =
+        disputeClosure && sameContract
+          ? buildDisputeManifest({
+              contractId: pos.positionId,
+              txid: arkTx.id,
+              currency: cur,
+              side,
+              totalSats: newTotal,
+              notional: manifestNotional(side, notional, newCarriedInterestUsd),
+              openedAt: rolledAt,
+              fundingBps: newFundingRateBpsPerDay,
+              userPubHex: pos.userPubHex,
+              lpKey,
+              contractScript,
+              disputeClosure,
+            })
+          : null;
+      const primaryOracle = posQuorum?.oracles?.[0];
       const oracleEventId = `btc${cur.toLowerCase()}-${Math.floor(Date.now() / 1000) + termSecs}`;
       const refundLockTime = Math.floor(Date.now() / 1000) + 7 * 86_400;
       const exitSuite = primaryOracle
@@ -1101,6 +1109,8 @@ export async function createLpServer({
             oracleEventId,
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
             refundLockTime,
+            includeAdaptorPayouts: !disputeManifest,
+            disputeSpec: disputeManifest ? buildDisputeSpec(contractScript, disputeClosure, posQuorum) : null,
           })
         : null;
 
@@ -1113,7 +1123,9 @@ export async function createLpServer({
         userSurplusSats: Number(userSurplus),
         lpSurplusSats: Number(lpSurplus),
         termSecs,
-        newFundingRateBpsPerDay: side === "long" ? -rollTier.fundingRateBpsPerDay : rollTier.fundingRateBpsPerDay,
+        newFundingRateBpsPerDay,
+        rolledAt,
+        disputeManifest,
         arkTxid: arkTx.id,
         ckUnsignedB64,
         lpArkSig,
@@ -1135,6 +1147,7 @@ export async function createLpServer({
         arkTxB64: base64.encode(arkTx.toPSBT()),
         ckB64: ckUnsignedB64,
         exitSuite,
+        disputeManifest,
       };
     }
 
@@ -1144,6 +1157,7 @@ export async function createLpServer({
         position: store.read().positions[body.positionId],
         txid: signedArkTx.id,
       });
+      const disputeManifest = withUserSig(pend.disputeManifest, body.userManifestSigHex);
       attachTapscriptSig(signedArkTx, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpArkSig);
 
       const sub = await arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [pend.ckUnsignedB64]);
@@ -1165,7 +1179,8 @@ export async function createLpServer({
           totalCollateralSats: pend.newTotalCollateralSats,
           termSecs: pend.termSecs,
           fundingRateBpsPerDay: pend.newFundingRateBpsPerDay,
-          lastRolledAt: Math.floor(Date.now() / 1000),
+          lastRolledAt: pend.rolledAt,
+          disputeManifest,
           rollCount: Number(cur.rollCount || 0) + 1,
           lastRollInterestUsd: pend.accruedInterestUsd,
           carriedInterestUsd: pend.newCarriedInterestUsd,
