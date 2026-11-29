@@ -81,6 +81,7 @@ const $ = (id) => document.getElementById(id);
 
 let appWallet = null;
 let activeCurrency = "USD";
+let longChartMode = "btc"; // "btc" = y-axis in sats multiplier, "fiat" = y-axis in fiat value (activeCurrency)
 let activeSide = "short"; // "short" (Stable USD/EUR) | "long" (2x Long BTC)
 let spots = { USD: 0, EUR: 0 };
 let lastAvailSats = 0;
@@ -295,6 +296,25 @@ function activePair() {
 
 function fmtFiat(n, cur = activeCurrency) {
   return `${curSym(cur)}${Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+/**
+ * Y-axis labels of the 2x Long BTC payoff chart. BTC mode: sats multiplier (0x/1x/1.5x/2x).
+ * Fiat mode: the fiat value of that multiple of `unitSats`, valued at the current spot in
+ * `activeCurrency` (follows the USD/EUR toggle at the top). X-axis (BTC price) is unchanged.
+ */
+function updateLongChartYAxis(unitSats) {
+  const spot = spots[activeCurrency] || spots.USD || 0;
+  const labels = { "long-y-lbl-0x": 0, "long-y-lbl-1x": 1, "long-y-lbl-15x": 1.5, "long-y-lbl-2x": 2 };
+  for (const [id, m] of Object.entries(labels)) {
+    const el = $(id);
+    if (!el) continue;
+    if (longChartMode === "fiat" && spot > 0) {
+      el.textContent = fmtFiat((m * unitSats * spot) / 1e8, activeCurrency);
+    } else {
+      el.textContent = `${m}×`;
+    }
+  }
 }
 
 function fmtYield(bpsPerDay) {
@@ -1008,6 +1028,7 @@ function tickInterest() {
           rightLbl.style.fontWeight = "600";
         }
       }
+      updateLongChartYAxis(longInitSatsTotal);
     } else {
       // Honest sats-multiplier preview curve when no 2x Long BTC position is open:
       // M(P) = 2 - P_now / P  -> 0x at Liq (-50%), 1x at Now, 1.5x sats at 2x BTC (+100%), max <2x sats cap.
@@ -1083,6 +1104,8 @@ function tickInterest() {
         rightLbl.style.color = "";
         rightLbl.style.fontWeight = "700";
       }
+      // No position open: show fiat value per 0.01 BTC (1,000,000 sats) of margin.
+      updateLongChartYAxis(1_000_000);
     }
   }
   $("total-usd").textContent = fmtFiat(
@@ -2761,6 +2784,18 @@ async function boot() {
       renderOrderBook();
       tickInterest();
       fetchQuoteUi();
+    };
+  });
+
+  // BTC/Fiat toggle on the 2x Long BTC payoff chart (own class, so the currency
+  // toggle above does not pick these up). Re-render via tickInterest().
+  document.querySelectorAll("[data-chartcur]").forEach((btn) => {
+    btn.onclick = () => {
+      longChartMode = btn.getAttribute("data-chartcur") === "fiat" ? "fiat" : "btc";
+      document
+        .querySelectorAll("[data-chartcur]")
+        .forEach((b) => b.classList.toggle("active", b.getAttribute("data-chartcur") === longChartMode));
+      tickInterest();
     };
   });
 

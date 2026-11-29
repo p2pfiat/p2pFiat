@@ -182,6 +182,10 @@
             </div>
           </div>
           <div class="long-gauge">
+            <div class="chart-cur-toggle">
+              <button id="long-chart-btc" class="chart-cur-btn active" data-chartcur="btc" title="Y-axis: sats multiplier">₿ BTC</button>
+              <button id="long-chart-fiat" class="chart-cur-btn" data-chartcur="fiat" title="Y-axis: fiat value (follows the USD/EUR toggle above)">Fiat</button>
+            </div>
             <svg id="long-payoff-svg" class="long-payoff-svg" viewBox="0 0 340 88" aria-label="2x Long BTC Sats Payoff Chart">
               <defs>
                 <linearGradient id="longLossGrad" x1="0" y1="0" x2="0" y2="1">
