@@ -292,6 +292,8 @@ body {
   border: none;
   color: var(--muted);
   font-size: 0.76rem;
+  line-height: 1.6;
+  white-space: pre-line;
   text-align: center;
   cursor: pointer;
 }
