@@ -2292,6 +2292,7 @@ async function checkAutoRolls() {
               expectedSpot: liveSpot,
               maxSpotDriftPct: AUTO_ROLL_MAX_DRIFT_PCT,
               relays: target.relays,
+              auto: true,
             }),
           (r) => r?.lastRollUserSurplusSats
         ));

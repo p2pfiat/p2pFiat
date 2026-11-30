@@ -18,6 +18,8 @@ import {
   setAutoRollNewPositions,
 } from "../web/src/autoroll.js";
 
+import { checkRollRate, rollRateBase } from "../web/src/contract-check.js";
+
 const T0 = 1_800_000_000;
 const pos = (extra = {}) => ({ positionId: "p1", status: "open", autoRoll: true, openedAt: T0, termSecs: 86_400, ...extra });
 
@@ -174,4 +176,21 @@ test("new positions get Auto-Roll unless the user switched it off", () => {
   assert.equal(autoRollNewPositions(storage), false);
   setAutoRollNewPositions(true, storage);
   assert.equal(autoRollNewPositions(storage), true);
+});
+
+test("automatic rolls cannot step the rate down without end", () => {
+  let pos = { side: "short", fundingRateBpsPerDay: 3 };
+  const roll = (newRate, auto) => {
+    const base = rollRateBase(pos, auto);
+    checkRollRate(base, newRate);
+    pos = { ...pos, fundingRateBpsPerDay: newRate, agreedRateBps: auto ? base : newRate };
+  };
+  roll(-7, true); // 10 below the agreed rate
+  assert.throws(() => roll(-8, true), /changes the rate from 3 to -8/);
+  roll(3, true); // back up is always fine
+  roll(-7, true);
+  roll(-17, false); // a click agrees to a new rate
+  roll(-27, true);
+  assert.throws(() => roll(-28, true), /from -17 to -28/);
+  assert.equal(rollRateBase({ side: "long" }, true), -3);
 });

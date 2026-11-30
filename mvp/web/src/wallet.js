@@ -83,6 +83,7 @@ import {
   checkQuote,
   checkRefundTx,
   checkRollRate,
+  rollRateBase,
   manifestNotional,
   payoutScriptHex,
   MAX_CLOCK_SKEW_SECS,
@@ -2378,7 +2379,7 @@ export class BrowserP2pFiatWallet {
 
   async rollPosition(
     positionId,
-    { expectedSpot = 0, maxSpotDriftPct = SETTLE_MAX_DRIFT_PCT, relays = [] } = {}
+    { expectedSpot = 0, maxSpotDriftPct = SETTLE_MAX_DRIFT_PCT, relays = [], auto = false } = {}
   ) {
     const map = loadPositions();
     const pos = map[positionId];
@@ -2433,7 +2434,8 @@ export class BrowserP2pFiatWallet {
     const isLong = pos.side === "long";
     const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
     const newRate = isLong ? -Math.abs(Number(prop.fundingRateBpsPerDay)) : Number(prop.fundingRateBpsPerDay);
-    checkRollRate(pos.fundingRateBpsPerDay ?? (isLong ? -3 : 3), newRate);
+    const baseRate = rollRateBase(pos, auto);
+    checkRollRate(baseRate, newRate);
     const carried = carriedAfterRoll(pos, split);
     const leaves = this._disputeLeavesOf(pos);
     let disputeManifest = null;
@@ -2492,6 +2494,7 @@ export class BrowserP2pFiatWallet {
       totalCollateralSats: newTotalSats,
       termSecs,
       fundingRateBpsPerDay: newRate,
+      agreedRateBps: auto ? baseRate : newRate,
       lastRolledAt: Number(disputeManifest?.opened_at || nowSecs),
       rollCount: Number(pos.rollCount || 0) + 1,
       lastRollInterestUsd: accruedFiat(pos, nowSecs),
