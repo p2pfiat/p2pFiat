@@ -279,6 +279,8 @@ body {
   gap: 8px;
   margin: 8px 0;
 }
+/* "To BTC / Sats" and "To USD": equally wide */
+.fiat-bridge .arrow-pill { flex: 0 1 160px; text-align: center; }
 .arrow-pill.orange { background: var(--accent); border-color: var(--accent); color: #0b0f17; }
 .arrow-pill.orange:hover { color: #0b0f17; opacity: 0.9; }
 .simple-hint {
@@ -810,8 +812,8 @@ details.pos-closed .pos-item { margin-top: 10px; opacity: 0.85; }
   .vault-bridge {
     gap: 8px;
   }
-  .vault-bridge .arrow-pill:not(.orange) {
-    flex: 1;
+  .vault-bridge .arrow-pill {
+    flex: 1 1 0;
     text-align: center;
   }
   .p2p-form-grid {
@@ -840,7 +842,7 @@ details.pos-closed .pos-item { margin-top: 10px; opacity: 0.85; }
   font-size: 0.76rem;
   line-height: 1.35;
   padding: 7px 11px;
-  margin: 0 0 10px;
+  margin: 10px 0 0;
   border-radius: 10px;
   color: var(--muted);
   background: rgba(15, 23, 42, 0.55);
