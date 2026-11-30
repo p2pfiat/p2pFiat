@@ -1,0 +1,94 @@
+// The operator's commands to a running LP.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { askLp, serveAdmin, REQUEST_MAX_AGE_MS } from "../src/lp-admin-channel.mjs";
+import { manifestsIn, run } from "../src/lp-admin.mjs";
+
+const tmp = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), "lp-admin-")), "admin");
+const plan = {
+  positionId: "pos-1", coinTxid: "cb".repeat(32), side: "short", currency: "USD", notional: 10, collateralSats: 33_382, termEnd: 1_796_000_000,
+  expiresAt: 1_796_400_000, spot: 59_000, userSats: 16_900, lpSats: 16_482, steps: 10, costSats: 3_500, possible: true, why: "asked for by the operator",
+  alsoOnchain: [{ positionId: "pos-9", coinTxid: "c3".repeat(32), collateralSats: 17_197 }], feeAddress: "tb1lp", feeSats: 100,
+};
+
+function lp(commands = {}) {
+  const dir = tmp();
+  const calls = [];
+  const all = { list: async () => ({ positions: [plan], feeAddress: "tb1lp", feeSats: 100 }), plan: async () => plan, exit: async () => ({}), cancel: async () => ({ positionId: "pos-1" }), import: async () => ({ imported: [] }), status: async () => ({ exits: [], feeAddress: "tb1lp", feeSats: 1 }), ...commands };
+  const logged = Object.fromEntries(Object.entries(all).map(([k, f]) => [k, async (p) => (calls.push([k, p]), f(p))]));
+  const channel = serveAdmin(dir, logged, { pollMs: 20 });
+  const out = [];
+  return { dir, calls, out, close: channel.close, run: (argv, opts = {}) => run(argv, { dir, print: (t) => out.push(t), ...opts }) };
+}
+
+test("a request gets its reply, errors included, and leaves no files", async () => {
+  const x = lp({ plan: async () => { throw new Error("no open position"); } });
+  assert.deepEqual(await askLp(x.dir, "cancel", { id: "a" }), { positionId: "pos-1" });
+  await assert.rejects(askLp(x.dir, "plan", { id: "a" }), /no open position/);
+  await assert.rejects(askLp(x.dir, "toString"), /unknown command/);
+  assert.deepEqual(fs.readdirSync(x.dir), []);
+  x.close();
+});
+
+test("without a running LP the request is withdrawn, so it is not carried out later", async () => {
+  const dir = tmp();
+  await assert.rejects(askLp(dir, "exit"), /no running LP/);
+  fs.mkdirSync(dir, { recursive: true });
+  await assert.rejects(askLp(dir, "exit", {}, { timeoutMs: 100, pollMs: 20 }), /does not answer/);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("an old or broken request is not carried out", async () => {
+  const x = lp();
+  const put = (id, text) => fs.writeFileSync(path.join(x.dir, `${id}.request`), text);
+  put("a".repeat(24), JSON.stringify({ command: "exit", at: Date.now() - REQUEST_MAX_AGE_MS - 1_000 }));
+  put("b".repeat(24), "{broken");
+  put("c".repeat(23), JSON.stringify({ command: "exit", at: Date.now() }));
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(x.calls, []);
+  assert.match(fs.readFileSync(path.join(x.dir, `${"a".repeat(24)}.reply`), "utf8"), /too old/);
+  x.close();
+});
+
+test("exit shows everything and starts only after yes", async () => {
+  const x = lp();
+  await x.run(["exit", "cbcbcbcb"], { confirm: async () => false });
+  const text = x.out.join("\n");
+  assert.match(text, /also puts pos-9 onchain \(c3c3c3c3, 17,197 sats\)/);
+  assert.match(text, /not enough for the fees/);
+  assert.match(text, /Not started/);
+  assert.ok(!x.calls.some(([c]) => c === "exit"));
+  await x.run(["exit", "cbcbcbcb"], { confirm: async () => true });
+  assert.deepEqual(x.calls.at(-1), ["exit", { id: "pos-1", seen: plan.coinTxid }]);
+  x.close();
+});
+
+test("exit does not even ask when it is not possible", async () => {
+  const x = lp({ plan: async () => ({ ...plan, possible: false, why: "the term has not ended" }) });
+  await assert.rejects(x.run(["exit", "pos-1"], { confirm: async () => assert.fail("asked") }), /term has not ended/);
+  x.close();
+});
+
+test("signatures are read from a watchtower's list", async () => {
+  const m = { vtxo_outpoint: "aa:0", user_manifest_sig_hex: "bb" };
+  assert.deepEqual(manifestsIn([{ package: { dispute: { manifest: m } } }, { package: {} }, m, null]), [m, m]);
+  assert.deepEqual(manifestsIn({}), []);
+  const x = lp({ import: async ({ manifests }) => ({ imported: manifests.map(() => ({ positionId: "pos-1", coinTxid: plan.coinTxid })) }) });
+  await x.run(["import-signatures"], { stdin: async () => JSON.stringify([{ package: { dispute: { manifest: m } } }]) });
+  assert.match(x.out.join("\n"), /pos-1 cbcbcbcb: signature added\n1 added, from 1 contracts/);
+  x.close();
+});
+
+test("lists, status, cancel and help", async () => {
+  const x = lp();
+  await x.run(["exits"]);
+  await x.run(["status"]);
+  await x.run(["cancel", "pos-1"]);
+  assert.equal(await x.run(["nonsense"]), 1);
+  assert.equal(await x.run([]), 0);
+  assert.match(x.out.join("\n"), /cbcbcbcb {2}10 USD short .*can exit[\s\S]*No exits[\s\S]*exit cancelled[\s\S]*Usage/);
+  x.close();
+});
