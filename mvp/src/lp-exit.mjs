@@ -22,7 +22,7 @@ export const EXIT_BEFORE_EXPIRY_SECS = 36 * HOUR;
 export const EXIT_GRACE_SECS = 24 * HOUR;
 /** ...which it does with a fiat position when its own share has grown to this. */
 export const EXIT_SHARE = 0.55;
-/** The exit may cost at most this part of the LP's share. */
+/** The exit may cost at most this part of the LP's share, unless the operator accepts more. */
 export const EXIT_MAX_COST = 0.5;
 /** Rough size of one step: a tree or checkpoint transaction and the child that pays its fee. */
 export const EXIT_STEP_VBYTES = 350;
@@ -74,9 +74,9 @@ export function lpShareSats(pos, spot, nowSecs) {
 /**
  * Whether the LP should exit this position now: { exit, why }. `coin` is the contract coin as the
  * indexer reports it, `spot` the live price, `cost` the estimated fees, `asked` that the operator
- * asked for it: then no other reason is needed.
+ * asked for it: then no other reason is needed, `maxCost` the fees in sats the operator accepts.
  */
-export function exitDecision(pos, { coin, spot, cost, asked = false, nowSecs = Math.floor(Date.now() / 1000) }) {
+export function exitDecision(pos, { coin, spot, cost, asked = false, maxCost = 0, nowSecs = Math.floor(Date.now() / 1000) }) {
   const no = (why) => ({ exit: false, why });
   const m = pos.disputeManifest;
   if (pos.status !== "open") return no("not open");
@@ -94,7 +94,9 @@ export function exitDecision(pos, { coin, spot, cost, asked = false, nowSecs = M
   const overdue = nowSecs >= termEnd(pos) + EXIT_GRACE_SECS;
   const wantsOut = pos.side === "long" || share >= Number(pos.totalCollateralSats) * EXIT_SHARE;
   if (!asked && !coin.isUnrolled && !expiring && !(overdue && wantsOut)) return no("no reason");
-  if (!(cost <= share * EXIT_MAX_COST)) return no(`an exit costs about ${cost} sats of a ${share} sat share`);
+  if (!(cost <= Math.max(share * EXIT_MAX_COST, asked ? Number(maxCost) || 0 : 0))) {
+    return no(`an exit costs about ${cost} sats of a ${share} sat share`);
+  }
   if (coin.isUnrolled) return { exit: true, why: "the coin is already onchain" };
   if (asked) return { exit: true, why: "asked for by the operator" };
   return {
@@ -157,14 +159,14 @@ export function createForcedExits({
   }
 
   /** What an exit of `pos` would come down to now. */
-  async function plan(pos, { asked = true, spot } = {}) {
+  async function plan(pos, { asked = true, spot, maxCost = pos.forcedExit?.maxCost } = {}) {
     const coin = await coinOf(pos);
     const cur = String(pos.currency || "USD").toUpperCase();
     const price = spot ?? (await getSpot(cur).catch(() => 0));
     const txids = coin?.isUnrolled ? [] : await chainTxids(pos).catch(() => null);
     const rate = Math.max(1, Number(await onchainProvider.getFeeRate().catch(() => 1)) || 1);
     const cost = txids ? Math.ceil(txids.length * EXIT_STEP_VBYTES * rate) : NaN;
-    const decision = exitDecision(pos, { coin, spot: price, cost, asked, nowSecs: nowSecs() });
+    const decision = exitDecision(pos, { coin, spot: price, cost, asked, maxCost, nowSecs: nowSecs() });
     const user = price > 0 ? userEquitySats(pos, price, nowSecs()) : null;
     return {
       positionId: pos.positionId,
@@ -363,16 +365,16 @@ export function createForcedExits({
       }
       return { positions: out.sort((x, y) => (x.expiresAt || 0) - (y.expiresAt || 0)), ...(await fees()) };
     },
-    plan: async ({ id }) => ({ ...(await plan(find(id))), ...(await fees()) }),
+    plan: async ({ id, maxCost }) => ({ ...(await plan(find(id), { maxCost })), ...(await fees()) }),
     /** `seen` is the plan the operator confirmed: another coin since then needs another look. */
-    exit: async ({ id, seen }) => {
+    exit: async ({ id, seen, maxCost }) => {
       await whenIdle();
       const pos = find(id);
       if (seen && seen !== pos.vtxoTxid) throw new Error("the position has another coin now; look again");
       if (active(pos)) throw new Error(`this position is being exited already (${pos.forcedExit.stage})`);
-      const p = await plan(pos);
+      const p = await plan(pos, { maxCost });
       if (!p.possible) throw new Error(`not possible: ${p.why}`);
-      patch(pos.positionId, { forcedExit: { stage: "requested", at: nowSecs() } });
+      patch(pos.positionId, { forcedExit: { stage: "requested", at: nowSecs(), ...(Number(maxCost) > 0 ? { maxCost: Number(maxCost) } : {}) } });
       said.delete(pos.positionId);
       say(pos.positionId, "exit requested by the operator");
       setTimeout(() => tick().catch(() => {}), 0);
