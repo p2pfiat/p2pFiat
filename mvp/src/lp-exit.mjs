@@ -3,6 +3,9 @@
 // at the live price, and broadcasts it. Never before the term ends; for v3 contracts the oracles
 // enforce that.
 //
+// Only positions the operator names are exited (`LP_EXIT_POSITIONS`). Nothing starts by itself: for
+// the others the log says when an exit would make sense.
+//
 // One position at a time, and in small steps: every stage is stored, so a restart continues.
 //   unrolling -> waiting (for the contract's delay) -> signed -> closed
 import { Unroll, VtxoScript } from "@arkade-os/sdk";
@@ -28,6 +31,38 @@ export const EXIT_STEP_VBYTES = 350;
 /** Extra wait on top of the contract's delay, which counts in median block time. */
 const CSV_MARGIN_SECS = 600;
 
+/** The operator's list: position ids, or the first 8 or more characters of a contract coin's txid. */
+export function parseExitList(text) {
+  return String(text || "")
+    .split(/[\s,]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+/** True when the operator named this position. */
+export function isListed(pos, list) {
+  return (list || []).some(
+    (x) => x === pos.positionId || (/^[0-9a-f]{8,64}$/i.test(x) && String(pos.vtxoTxid).startsWith(x.toLowerCase()))
+  );
+}
+
+/**
+ * The manifest of `pos` with the user's signature, from manifests kept elsewhere (a watchtower's
+ * list), or null. Contracts from before the LP kept that signature need it. Only a manifest the LP
+ * signed itself, for exactly this coin, with a valid signature of the user.
+ */
+export function findSignedManifest(pos, manifests, lpPubHex) {
+  const low = (v) => String(v || "").toLowerCase();
+  for (const m of Array.isArray(manifests) ? manifests : []) {
+    if (!m || m.vtxo_outpoint !== `${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`) continue;
+    if (m.contract_id !== pos.positionId || Number(m.total_collateral_sats) !== Number(pos.totalCollateralSats)) continue;
+    if (low(m.lp_pubkey_hex) !== low(lpPubHex) || low(m.user_pubkey_hex) !== low(pos.userPubHex)) continue;
+    if (low(m.vtxo_pk_script_hex) !== low(pos.contractPkScriptHex)) continue;
+    if (manifestSigValid(m, m.lp_manifest_sig_hex, lpPubHex) && manifestSigValid(m, m.user_manifest_sig_hex, pos.userPubHex)) return m;
+  }
+  return null;
+}
+
 /** When the term of a position ends. */
 export function termEnd(pos) {
   const end = accrualEnd(pos.disputeManifest);
@@ -41,9 +76,10 @@ export function lpShareSats(pos, spot, nowSecs) {
 
 /**
  * Whether the LP should exit this position now: { exit, why }. `coin` is the contract coin as the
- * indexer reports it, `spot` the live price, `cost` the estimated fees.
+ * indexer reports it, `spot` the live price, `cost` the estimated fees, `listed` that the operator
+ * asked for it: then no other reason is needed.
  */
-export function exitDecision(pos, { coin, spot, cost, nowSecs = Math.floor(Date.now() / 1000) }) {
+export function exitDecision(pos, { coin, spot, cost, listed = false, nowSecs = Math.floor(Date.now() / 1000) }) {
   const no = (why) => ({ exit: false, why });
   const m = pos.disputeManifest;
   if (pos.status !== "open") return no("not open");
@@ -60,9 +96,10 @@ export function exitDecision(pos, { coin, spot, cost, nowSecs = Math.floor(Date.
   const expiring = left !== null && left < EXIT_BEFORE_EXPIRY_SECS;
   const overdue = nowSecs >= termEnd(pos) + EXIT_GRACE_SECS;
   const wantsOut = pos.side === "long" || share >= Number(pos.totalCollateralSats) * EXIT_SHARE;
-  if (!coin.isUnrolled && !expiring && !(overdue && wantsOut)) return no("no reason");
+  if (!listed && !coin.isUnrolled && !expiring && !(overdue && wantsOut)) return no("no reason");
   if (!(cost <= share * EXIT_MAX_COST)) return no(`an exit costs about ${cost} sats of a ${share} sat share`);
   if (coin.isUnrolled) return { exit: true, why: "the coin is already onchain" };
+  if (listed) return { exit: true, why: "asked for by the operator" };
   return {
     exit: true,
     why: expiring ? `the coin expires in ${Math.max(0, left / HOUR).toFixed(0)} h` : "the term ended over a day ago",
@@ -84,7 +121,8 @@ export function settledAmounts(tx, manifest) {
 /**
  * `esplora(path, body?)` reads the chain (throws on errors; { status } on it), `bumper` pays the
  * fees of the unroll steps, `requestSig(oraclePubHex, params)` asks an oracle,
- * `getSpot(currency)` is the live price. With `enabled` false it only says what it would do.
+ * `getSpot(currency)` is the live price, `list` the positions the operator named, `manifests()` the
+ * signed manifests from elsewhere (see `findSignedManifest`).
  */
 export function createForcedExits({
   store,
@@ -94,7 +132,9 @@ export function createForcedExits({
   esplora,
   requestSig,
   getSpot,
-  enabled = false,
+  list = [],
+  manifests = () => [],
+  lpPubHex = "",
   log = console,
   nowSecs = () => Math.floor(Date.now() / 1000),
   openUnroll = (outpoint) => Unroll.Session.create(outpoint, bumper, onchainProvider, indexerProvider),
@@ -256,22 +296,36 @@ export function createForcedExits({
       }
       if (running) return; // one at a time: they share the coins that pay the fees
       const spots = new Map();
-      for (const pos of open) {
-        if (nowSecs() < termEnd(pos)) continue;
+      for (let pos of open) {
+        if (nowSecs() < termEnd(pos)) {
+          if (isListed(pos, list)) say(pos.positionId, `waits for the end of its term (${new Date(termEnd(pos) * 1000).toISOString()})`);
+          continue;
+        }
+        const listed = isListed(pos, list);
         try {
+          if (listed && !pos.disputeManifest?.user_manifest_sig_hex) {
+            const found = findSignedManifest(pos, await manifests(), lpPubHex);
+            if (found) {
+              pos = patch(pos.positionId, { disputeManifest: found });
+              say(pos.positionId, "user's signature added");
+            }
+          }
           const coin = await coinOf(pos);
           const cur = String(pos.currency || "USD").toUpperCase();
           if (!spots.has(cur)) spots.set(cur, await getSpot(cur).catch(() => 0));
-          const pre = exitDecision(pos, { coin, spot: spots.get(cur), cost: 0, nowSecs: nowSecs() });
-          if (!pre.exit) continue;
+          const pre = exitDecision(pos, { coin, spot: spots.get(cur), cost: 0, listed, nowSecs: nowSecs() });
+          if (!pre.exit) {
+            if (listed) say(pos.positionId, `not exited: ${pre.why}`);
+            continue;
+          }
           const cost = await estimateCost(pos, coin);
-          const { exit, why } = exitDecision(pos, { coin, spot: spots.get(cur), cost, nowSecs: nowSecs() });
+          const { exit, why } = exitDecision(pos, { coin, spot: spots.get(cur), cost, listed, nowSecs: nowSecs() });
           if (!exit) {
             say(pos.positionId, `not exited: ${why}`);
             continue;
           }
-          if (!enabled) {
-            say(pos.positionId, `would be exited (${why}); set LP_FORCE_EXIT=1 to allow it`);
+          if (!listed) {
+            say(pos.positionId, `could be exited (${why}, about ${cost} sats in fees): add it to LP_EXIT_POSITIONS`);
             continue;
           }
           const funds = coin.isUnrolled ? cost : await bumper.getBalance();
