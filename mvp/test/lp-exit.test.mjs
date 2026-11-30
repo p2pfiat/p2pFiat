@@ -258,6 +258,21 @@ test("asking for an exit: the plan, the request, and no other reason needed", as
   await assert.rejects(exit({ id: "pos-1" }), /no open position/);
 });
 
+test("the operator can accept a higher fee", async () => {
+  const w = world({ ask: false, hops: 40 }); // 14,000 sats of a 20,000 share
+  const { exit, plan } = w.exits.commands;
+  await assert.rejects(exit({ id: "pos-1" }), /costs about 14000 sats/);
+  await assert.rejects(exit({ id: "pos-1", maxCost: 13_999 }), /costs about 14000 sats/);
+  assert.equal((await plan({ id: "pos-1", maxCost: 14_000 })).possible, true);
+  await exit({ id: "pos-1", maxCost: 14_000 });
+  await w.exits.tick();
+  assert.equal(w.pos().forcedExit.stage, "unrolling", "also accepted when it starts");
+  // nothing else is loosened by it
+  const early = world({ ask: false, pos: position({ endsAt: NOW + HOUR, openedAt: NOW - HOUR }) });
+  await assert.rejects(early.exits.commands.exit({ id: "pos-1", maxCost: 1e9 }), /term has not ended/);
+  assert.equal(exitDecision(position(), { coin: coin(100), spot: 60_000, cost: 14_000, maxCost: 1e9, nowSecs: NOW }).exit, false);
+});
+
 test("not before the term ends, and not twice", async () => {
   const early = world({ ask: false, pos: position({ endsAt: NOW + HOUR, openedAt: NOW - HOUR }) });
   await assert.rejects(early.exits.commands.exit({ id: "pos-1" }), /term has not ended/);

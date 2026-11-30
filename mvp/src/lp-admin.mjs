@@ -8,7 +8,9 @@ import { askLp } from "./lp-admin-channel.mjs";
 const USAGE = `Usage: node src/lp-admin.mjs <command>
 
   exits                 open positions: term end, expiry, and whether an exit is possible
-  exit <id>             force a position's exit; shows what happens and asks first
+  exit <id> [--max-fee <sats>]
+                        force a position's exit; shows what happens and asks first. With
+                        --max-fee it may cost more than half of the LP's share.
   status                requested, running and finished exits
   cancel <id>           cancel an exit whose first step is not onchain yet
   import-signatures     read a watchtower's list from standard input and keep the user
@@ -62,11 +64,20 @@ export async function run(argv, { dir, print = console.log, confirm, stdin = rea
     for (const p of r.positions) print(positionLine(p));
     print(`${r.positions.length} open; ${sats(r.feeSats)} for fees at ${r.feeAddress}`);
   } else if (command === "exit" && id) {
-    const p = await askLp(dir, "plan", { id });
+    let maxCost;
+    if (argv.length > 2) {
+      maxCost = argv[2] === "--max-fee" && argv.length === 4 && /^[1-9]\d{0,8}$/.test(argv[3]) ? Number(argv[3]) : NaN;
+      if (!(maxCost > 0)) throw new Error("use: exit <id> --max-fee <sats>");
+    }
+    const p = await askLp(dir, "plan", { id, maxCost });
     print(planText(p));
-    if (!p.possible) throw new Error(`not possible: ${p.why}`);
+    if (!p.possible) {
+      const tooDear = /^an exit costs/.test(p.why) && !maxCost;
+      throw new Error(`not possible: ${p.why}${tooDear ? "; to accept that, add --max-fee <sats>" : ""}`);
+    }
+    if (p.costSats > p.lpSats) print("  ! the fees are more than the LP's whole share");
     if (!(await confirm("This cannot be undone once the first step is onchain. Type yes to start: "))) return print("Not started.");
-    await askLp(dir, "exit", { id: p.positionId, seen: p.coinTxid });
+    await askLp(dir, "exit", { id: p.positionId, seen: p.coinTxid, maxCost });
     print("Requested. Follow it with: status");
   } else if (command === "status") {
     const r = await askLp(dir, "status");

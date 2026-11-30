@@ -63,12 +63,23 @@ test("exit shows everything and starts only after yes", async () => {
   assert.ok(!x.calls.some(([c]) => c === "exit"));
   await x.run(["exit", "cbcbcbcb"], { confirm: async () => true });
   assert.deepEqual(x.calls.at(-1), ["exit", { id: "pos-1", seen: plan.coinTxid }]);
+  await x.run(["exit", "cbcbcbcb", "--max-fee", "12000"], { confirm: async () => true });
+  assert.deepEqual(x.calls.at(-1), ["exit", { id: "pos-1", seen: plan.coinTxid, maxCost: 12_000 }]);
+  for (const bad of [["--max-fee"], ["--max-fee", "x"], ["--max-fee", "-1"], ["--fee", "5"], ["--max-fee", "5", "6"]]) {
+    await assert.rejects(x.run(["exit", "cbcbcbcb", ...bad], { confirm: async () => true }), /use: exit/);
+  }
   x.close();
 });
 
 test("exit does not even ask when it is not possible", async () => {
   const x = lp({ plan: async () => ({ ...plan, possible: false, why: "the term has not ended" }) });
   await assert.rejects(x.run(["exit", "pos-1"], { confirm: async () => assert.fail("asked") }), /term has not ended/);
+  x.close();
+});
+
+test("a refusal for the fees says how to accept them", async () => {
+  const x = lp({ plan: async () => ({ ...plan, possible: false, why: "an exit costs about 9153 sats of a 16343 sat share" }) });
+  await assert.rejects(x.run(["exit", "pos-1"], {}), /--max-fee/);
   x.close();
 });
 
