@@ -74,6 +74,7 @@ import { createRelayPool } from "../web/src/relay-pool.js";
 import { createProposals } from "./proposals.mjs";
 import { createForcedExits } from "./lp-exit.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
+import { buildOverview } from "./lp-overview.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { chainHops, outlivesTerm, pickCoin, refreshPlan } from "../web/src/vtxo-refresh.js";
 import { manifestNotional, manifestSigValid } from "../web/src/contract-check.js";
@@ -1960,7 +1961,25 @@ export async function createLpServer({
     forcedExits.tick().catch((err) => console.warn(`  LP exit        : ${err?.message || err}`));
   }, 3 * 60_000);
   exitTimer.unref?.();
-  const adminChannel = serveAdmin(path.join(dataDir, "admin"), forcedExits.commands);
+  const startedAt = Math.floor(Date.now() / 1000);
+  const adminChannel = serveAdmin(path.join(dataDir, "admin"), {
+    ...forcedExits.commands,
+    overview: async () => {
+      const [coins, balance, list] = await Promise.all([wallet.getVtxos(), getArkBalance(), forcedExits.commands.list()]);
+      for (const coin of coins) coin.steps = coin.isPreconfirmed ? await chainHops(indexerProvider, [coin]) : 1;
+      const data = store.read();
+      return buildOverview({
+        lp: { name: lpName, pubkey: lpKey.pubHex, network: info.network, startedAt, arkAddress: await wallet.getAddress() },
+        balance,
+        coins,
+        list,
+        positions: data.positions || {},
+        relays: { connected: nip17Peer?.getConnectedRelays?.() || [], all: relays },
+        tiers,
+        pending: { finalizes: Object.keys(data.pendingFinalizes || {}).length, renewals: renewals.size, opens: opensInProgress(), renewingCoins: settling },
+      });
+    },
+  });
 
   const settleTimer = setInterval(() => {
     compactLpVtxos().catch(() => {});
