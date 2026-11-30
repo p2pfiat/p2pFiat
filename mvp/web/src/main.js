@@ -1246,7 +1246,7 @@ let closedPositionsOpen = false; // renderPositions rewrites the list, so keep t
 let fiatPegsOpen = true;
 let longPositionsOpen = true;
 
-// Simple view: only the fiat balance and "To BTC / Sats". The choice lasts for this visit.
+// Simple view: only the fiat balance; the rest is under Advanced. The choice lasts for this visit.
 const SS_ADVANCED = "p2pfiat_advanced";
 let advancedOpen = sessionStorage.getItem(SS_ADVANCED) === "1";
 
@@ -2760,13 +2760,7 @@ async function boot() {
     }
   };
   $("btn-to-sats").onclick = () => {
-    const hasPegs = Object.values(loadPositions()).some((p) => p.status !== "closed" && p.side !== "long");
-    if (!advancedOpen) {
-      setAdvanced(true);
-      if (hasPegs) setSectionOpen("positions-body", true); // where fiat is turned back into sats
-      return;
-    }
-    setSectionOpen("positions-body", true);
+    setSectionOpen("positions-body", true); // where fiat is turned back into sats
     showPositionGroup("pos-group-fiat");
   };
   $("advanced-toggle").onclick = () => setAdvanced(!advancedOpen);

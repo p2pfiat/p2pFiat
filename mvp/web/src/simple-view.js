@@ -1,5 +1,5 @@
-// The simple view of the wallet: the fiat balance and one button. Everything else is under
-// "Advanced". Pure and DOM-free so it can be unit-tested in Node.
+// The simple view of the wallet: the fiat balance. Everything else is under "Advanced".
+// Pure and DOM-free so it can be unit-tested in Node.
 
 /** "↑ To USD" makes sense once the rest is shown and there is bitcoin to lock. */
 export function showToFiat({ advanced, spendingSats, vaultSats }) {
