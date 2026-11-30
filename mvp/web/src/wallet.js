@@ -2044,16 +2044,17 @@ export class BrowserP2pFiatWallet {
     });
   }
 
-  async openPosition(notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short") {
+  /** `opts.autoRoll` overrides the saved choice; `opts.fiatSendTag` marks the rest of a fiat send. */
+  async openPosition(notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short", opts = {}) {
     const held = [];
     try {
-      return await this._openPosition(held, notional, target, lpName, currency, side);
+      return await this._openPosition(held, notional, target, lpName, currency, side, opts);
     } finally {
       for (const coin of held) this._coins.release(coin);
     }
   }
 
-  async _openPosition(held, notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short") {
+  async _openPosition(held, notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short", opts = {}) {
     const cur = String(currency || "USD").toUpperCase();
     const posSide = side === "long" ? "long" : "short";
     const t = this._normalizeTarget(target);
@@ -2205,7 +2206,8 @@ export class BrowserP2pFiatWallet {
     // may be dropped; once spent, a pending tx holds it and the record must stay.
     pendingPos.inputOutpoint = { txid: userVtxo.txid, vout: Number(userVtxo.vout) };
     // a P2P maker answers no roll requests
-    pendingPos.autoRoll = autoRollNewPositions() && !String(q.quoteId).startsWith("p2pq-");
+    pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !String(q.quoteId).startsWith("p2pq-");
+    if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
     const preMap = loadPositions();
     preMap[pendingPos.positionId] = pendingPos;
     savePositions(preMap);
