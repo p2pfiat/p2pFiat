@@ -11,6 +11,7 @@ const USAGE = `Usage: node src/lp-admin.mjs <command>
   exit <id> [--max-fee <sats>]
                         force a position's exit; shows what happens and asks first. With
                         --max-fee it may cost more than half of the LP's share.
+  overview              everything a console shows, as JSON
   status                requested, running and finished exits
   cancel <id>           cancel an exit whose first step is not onchain yet
   import-signatures     read a watchtower's list from standard input and keep the user
@@ -63,6 +64,8 @@ export async function run(argv, { dir, print = console.log, confirm, stdin = rea
     const r = await askLp(dir, "list");
     for (const p of r.positions) print(positionLine(p));
     print(`${r.positions.length} open; ${sats(r.feeSats)} for fees at ${r.feeAddress}`);
+  } else if (command === "overview") {
+    print(JSON.stringify(await askLp(dir, "overview"), null, 2));
   } else if (command === "exit" && id) {
     let maxCost;
     if (argv.length > 2) {
