@@ -11,6 +11,7 @@
   "dependencies": {
     "@arkade-os/boltz-swap": "^0.3.67",
     "@arkade-os/sdk": "0.5.13",
+    "qr": "0.7.2",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {

@@ -81,6 +81,7 @@ import { marginSats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
 import { mayRetryRenew, renewDue } from "./renew.js";
+import { cameraErrorText, startQrScan } from "./qr-scan.js";
 import { positionsNeedingAttention, showToFiat, simpleViewHint } from "./simple-view.js";
 import { pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
@@ -2983,7 +2984,40 @@ async function boot() {
     return chosen;
   }
 
+  // Scanning a QR code into the recipient field; nothing is sent by it
+  let stopSendScan = null;
+  const scanBtn = $("send-scan-btn");
+  function useScannedText(text) {
+    const amount = $("send-sats-input");
+    const info = detectSendMode(text);
+    // an amount from an earlier code does not belong to this one
+    if (info.mode === "ln" || info.amountSats > 0 || amount.readOnly) {
+      amount.value = "";
+      amount.readOnly = false;
+      sendIsMax = false;
+    }
+    $("send-addr-input").value = text;
+    updateSendUi();
+    if (info.mode === "invalid") showToast("That QR code holds no address or invoice this wallet can pay", 4000);
+  }
+  scanBtn.classList.toggle("hidden", !navigator.mediaDevices?.getUserMedia);
+  scanBtn.onclick = () => {
+    if (stopSendScan) return stopSendScan();
+    $("send-scan").classList.remove("hidden");
+    scanBtn.textContent = "✕ Stop";
+    stopSendScan = startQrScan($("send-scan-video"), {
+      onText: useScannedText,
+      onError: (err) => showToast(cameraErrorText(err), 6000),
+      onStop: () => {
+        stopSendScan = null;
+        $("send-scan").classList.add("hidden");
+        scanBtn.textContent = "📷 Scan";
+      },
+    });
+  };
+
   function openSendPanel(source) {
+    stopSendScan?.();
     const panel = $("send-panel");
     if (!panel.classList.contains("hidden") && sendSource === source) {
       panel.classList.add("hidden");

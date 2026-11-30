@@ -273,7 +273,14 @@
         </div>
         <div class="field">
           <label id="send-addr-label">Recipient (<code>bitcoin:…</code> BIP-21, <code>lntbs…</code> Lightning, <code>tark1…</code> instant, or <code>tb1…</code> L1)</label>
-          <input id="send-addr-input" type="text" placeholder="bitcoin:…, lntbs…, tark1… or tb1…" autocomplete="off" />
+          <div class="copy-row">
+            <input id="send-addr-input" type="text" placeholder="bitcoin:…, lntbs…, tark1… or tb1…" autocomplete="off" />
+            <button id="send-scan-btn" class="btn secondary small" type="button" title="Scan a QR code with the camera">📷 Scan</button>
+          </div>
+          <div id="send-scan" class="qr-scan hidden">
+            <video id="send-scan-video" class="qr-scan-video" muted autoplay playsinline></video>
+            <span class="muted">Point the camera at a QR code</span>
+          </div>
         </div>
         <div class="field">
           <label><span id="send-amt-label">Amount (sats)</span> <span id="send-fiat-est" class="muted"></span></label>
