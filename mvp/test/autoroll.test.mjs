@@ -14,6 +14,8 @@ import {
   peerSpotTargets,
   PUBLIC_SPOT_FEEDS,
   spotFromHealth,
+  autoRollNewPositions,
+  setAutoRollNewPositions,
 } from "../web/src/autoroll.js";
 
 const T0 = 1_800_000_000;
@@ -162,4 +164,14 @@ test("no independent price blocks the roll with a clear reason", () => {
   const line = autoRollStatusLine(pos(), { state: "blocked", text: r.text, at: nowDue }, nowDue);
   assert.equal(line.tone, "warn");
   assert.match(line.text, /Auto-Roll blocked: no independent price .* · retry in 5m$/);
+});
+
+test("new positions get Auto-Roll unless the user switched it off", () => {
+  const mem = new Map();
+  const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+  assert.equal(autoRollNewPositions(storage), true);
+  setAutoRollNewPositions(false, storage);
+  assert.equal(autoRollNewPositions(storage), false);
+  setAutoRollNewPositions(true, storage);
+  assert.equal(autoRollNewPositions(storage), true);
 });

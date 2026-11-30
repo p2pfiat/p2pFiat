@@ -69,6 +69,7 @@ import {
 import { createCoinReservations } from "./tx-queue.js";
 import { chainHops, outlivesTerm, pickCoin, refreshPlan } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
+import { autoRollNewPositions } from "./autoroll.js";
 import { checkQuoteOracles } from "./oracle-choice.js";
 import {
   SETTLE_MAX_DRIFT_PCT,
@@ -2134,6 +2135,8 @@ export class BrowserP2pFiatWallet {
     // The coin this lock spends: while it is unspent the tx was never submitted and the record
     // may be dropped; once spent, a pending tx holds it and the record must stay.
     pendingPos.inputOutpoint = { txid: userVtxo.txid, vout: Number(userVtxo.vout) };
+    // a P2P maker answers no roll requests
+    pendingPos.autoRoll = autoRollNewPositions() && !String(q.quoteId).startsWith("p2pq-");
     const preMap = loadPositions();
     preMap[pendingPos.positionId] = pendingPos;
     savePositions(preMap);

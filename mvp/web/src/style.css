@@ -191,6 +191,11 @@ body {
   border-color: rgba(34, 197, 94, 0.45);
   background: rgba(34, 197, 94, 0.08);
 }
+.lock-autoroll {
+  display: flex;
+  width: fit-content;
+  margin: 8px auto 0;
+}
 .autoroll-toggle input {
   width: auto;
   margin: 0;
