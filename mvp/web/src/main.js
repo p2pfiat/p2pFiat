@@ -111,6 +111,8 @@ let activeSide = "short"; // "short" (USD/EUR backed by BTC) | "long" (2x Long B
 let spots = { USD: 0, EUR: 0 };
 let lastAvailSats = 0;
 let lastVaultSats = 0;
+let lastLongSats = 0; // estimated payout of the open longs, and its value in activeCurrency
+let lastLongFiat = 0;
 let lastPeggedSats = 0;
 let lastPeggedFiat = 0;
 let lastArkAddr = "";
@@ -1012,6 +1014,8 @@ function tickInterest() {
     }
   }
 
+  lastLongSats = longSatsTotal;
+  lastLongFiat = longEquityActive;
   lastPeggedSats = peggedSatsTotal;
   lastPeggedFiat = peggedActive + totalInterestActive;
   $("pegged-usd").textContent = fmtFiat(peggedActive, activeCurrency);
@@ -1247,7 +1251,8 @@ let closedPositionsOpen = false; // renderPositions rewrites the list, so keep t
 let fiatPegsOpen = true;
 let longPositionsOpen = true;
 
-// Simple view: only the fiat balance; the rest is under Advanced. The choice lasts for this visit.
+// Simple view: the fiat balance and a short summary; the rest is under Advanced. The choice lasts
+// for this visit.
 const SS_ADVANCED = "p2pfiat_advanced";
 let advancedOpen = sessionStorage.getItem(SS_ADVANCED) === "1";
 
@@ -1276,10 +1281,16 @@ function updateWalletView() {
     "hidden",
     !showToFiat({ advanced: advancedOpen, spendingSats: lastAvailSats, vaultSats: lastVaultSats })
   );
+  const spot = spots[activeCurrency] || 0;
+  const fiatOf = (sats) => (spot > 0 ? fmtFiat((sats / 1e8) * spot) : "");
   const hint = simpleViewHint({
     spendingSats: lastAvailSats,
+    spendingFiat: fiatOf(lastAvailSats),
     vaultSats: lastVaultSats,
+    vaultFiat: fiatOf(lastVaultSats),
     longs,
+    longSats: lastLongSats,
+    longFiat: spot > 0 ? fmtFiat(lastLongFiat) : "",
     attention: positionsNeedingAttention(positions, {
       nowSecs: Math.floor(Date.now() / 1000),
       expiringIds: Object.values(positions)
@@ -1291,7 +1302,7 @@ function updateWalletView() {
     p2pOrder: !$("my-p2p-order-banner").classList.contains("hidden"),
   });
   const el = $("simple-hint");
-  el.classList.toggle("hidden", advancedOpen || !hint);
+  el.classList.toggle("hidden", !hint); // stays where it is when Advanced opens
   el.classList.toggle("warn", Boolean(hint?.warn));
   el.textContent = hint?.text || "";
 }

@@ -26,15 +26,28 @@ export function positionsNeedingAttention(positions, { nowSecs, blockedIds = [],
 }
 
 /**
- * One line for the simple view, so that hidden money or trouble is never out of sight:
- * { text, warn }, or null when there is nothing to say.
+ * The summary under the fiat balance, one item per line, so that money or trouble elsewhere is
+ * never out of sight: { text, warn }, or null when there is nothing to say. The `...Fiat` values
+ * are formatted amounts ("$11.89"), empty while there is no price.
  */
-export function simpleViewHint({ spendingSats = 0, vaultSats = 0, longs = 0, attention = 0, p2pOrder = false }) {
+export function simpleViewHint({
+  spendingSats = 0,
+  spendingFiat = "",
+  vaultSats = 0,
+  vaultFiat = "",
+  longs = 0,
+  longSats = 0,
+  longFiat = "",
+  attention = 0,
+  p2pOrder = false,
+}) {
+  const amount = (name, sats, fiat) =>
+    `${name} ${Number(sats).toLocaleString("en-US")} sats${fiat ? ` ≈ ${fiat}` : ""}`;
   const parts = [];
   if (attention > 0) parts.push(`⚠ ${attention} position${attention === 1 ? " needs" : "s need"} attention`);
-  if (spendingSats > 0) parts.push(`Spending ${Number(spendingSats).toLocaleString("en-US")} sats`);
-  if (vaultSats > 0) parts.push(`Vault ${Number(vaultSats).toLocaleString("en-US")} sats`);
-  if (longs > 0) parts.push(`${longs} × 2× Long BTC`);
+  if (spendingSats > 0) parts.push(amount("Spending wallet", spendingSats, spendingFiat));
+  if (vaultSats > 0) parts.push(amount("Vault", vaultSats, vaultFiat));
+  if (longs > 0) parts.push(amount("2× Long BTC", longSats, longFiat));
   if (p2pOrder) parts.push("P2P order live");
-  return parts.length ? { text: parts.join(" · "), warn: attention > 0 } : null;
+  return parts.length ? { text: parts.join("\n"), warn: attention > 0 } : null;
 }
