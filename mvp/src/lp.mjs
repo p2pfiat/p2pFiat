@@ -17,7 +17,6 @@
  *   offer           (GET  /offer)
  */
 
-import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -73,7 +72,8 @@ import {
 import { Nip17Peer } from "./nip17.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { createProposals } from "./proposals.mjs";
-import { createForcedExits, parseExitList } from "./lp-exit.mjs";
+import { createForcedExits } from "./lp-exit.mjs";
+import { serveAdmin } from "./lp-admin-channel.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { chainHops, outlivesTerm, pickCoin, refreshPlan } from "../web/src/vtxo-refresh.js";
 import { manifestNotional, manifestSigValid } from "../web/src/contract-check.js";
@@ -364,7 +364,6 @@ export async function createLpServer({
   publishIntervalMs = 45_000,
   logStartup = false,
   publishStatusNotes = false,
-  exitPositions = parseExitList(process.env.LP_EXIT_POSITIONS),
 } = {}) {
   // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
   const relays = [...configuredRelays];
@@ -1930,7 +1929,7 @@ export async function createLpServer({
   }, 5_000);
   bootFinalizeTimer.unref?.();
 
-  // Forced exits, only of positions the operator names (see lp-exit.mjs).
+  // Forced exits, only when the operator asks for one (see lp-exit.mjs and lp-admin.mjs).
   const exitIdentity = SingleKey.fromHex(lpKey.privHex);
   const forcedExits = createForcedExits({
     store,
@@ -1955,21 +1954,13 @@ export async function createLpServer({
       return nip17Peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS);
     },
     getSpot: async (cur) => (await requireSpot(cur)).price,
-    list: exitPositions,
     lpPubHex: lpKey.pubHex,
-    // put there by the operator, for contracts from before the LP kept the user's signature
-    manifests: () => {
-      try {
-        return JSON.parse(fs.readFileSync(path.join(dataDir, "signed-manifests.json"), "utf8"));
-      } catch {
-        return [];
-      }
-    },
   });
   const exitTimer = setInterval(() => {
     forcedExits.tick().catch((err) => console.warn(`  LP exit        : ${err?.message || err}`));
   }, 3 * 60_000);
   exitTimer.unref?.();
+  const adminChannel = serveAdmin(path.join(dataDir, "admin"), forcedExits.commands);
 
   const settleTimer = setInterval(() => {
     compactLpVtxos().catch(() => {});
@@ -2005,6 +1996,7 @@ export async function createLpServer({
       clearInterval(settleTimer);
       clearInterval(finalizeRetryTimer);
       clearInterval(exitTimer);
+      adminChannel.close();
       clearTimeout(bootFinalizeTimer);
       clearTimeout(bootSettleTimer);
       nip17Peer?.close();

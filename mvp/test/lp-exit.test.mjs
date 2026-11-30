@@ -7,7 +7,7 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { Unroll } from "@arkade-os/sdk";
 import { keyFromHex, randomEvenKey, schnorrSign } from "../src/crypto.mjs";
 import { buildDlcContractScript, buildDisputeManifest } from "../src/contract.mjs";
-import { createForcedExits, exitDecision, findSignedManifest, isListed, parseExitList, settledAmounts, termEnd } from "../src/lp-exit.mjs";
+import { createForcedExits, exitDecision, findPosition, findSignedManifest, settledAmounts, termEnd } from "../src/lp-exit.mjs";
 import { accrualEnd, computeDisputeManifestHash, disputeLeavesFromTapTree, exitConsentHash, manifestAccrued } from "../web/src/dispute-manifest.js";
 import { checkManifest, payoutScriptHex } from "../web/src/contract-check.js";
 import { accruedFiat } from "../web/src/settle-check.js";
@@ -160,20 +160,19 @@ function oracles({ nowSecs, offline = [] }) {
 }
 
 /** A whole LP around one position: chain, indexer, oracles and clock. */
-function world({ pos = position(), hours = 20, hops = 3, funds = 50_000, list = ["pos-1"], manifests = [], offline = [], spot = 60_000, landsOnchain = true } = {}) {
+function world({ pos = position(), hours = 20, hops = 3, funds = 50_000, ask = true, offline = [], spot = 60_000, landsOnchain = true } = {}) {
+  if (ask) pos.forcedExit = { stage: "requested" };
   const w = { now: NOW, spot, log: [], sent: [], step: 0, coin: coin(hours), chain: {}, data: { positions: { [pos.positionId]: pos } }, offline };
   const store = { read: () => structuredClone(w.data), update: (f) => f(w.data) };
   w.oracles = oracles({ nowSecs: () => w.now, offline: w.offline });
   w.exits = createForcedExits({
     store,
-    list,
     lpPubHex: lpKey.pubHex,
-    manifests: () => manifests,
     nowSecs: () => w.now,
     log: { log: (t) => w.log.push(t) },
     indexerProvider: {
       getVtxos: async () => ({ vtxos: [w.coin] }),
-      getVtxoChain: async () => ({ chain: [...Array(hops).fill({ type: "INDEXER_CHAINED_TX_TYPE_TREE" }), { type: "INDEXER_CHAINED_TX_TYPE_COMMITMENT" }] }),
+      getVtxoChain: async () => ({ chain: [...Array.from({ length: hops }, (_, i) => ({ txid: String(i).repeat(64), type: "INDEXER_CHAINED_TX_TYPE_TREE" })), { type: "INDEXER_CHAINED_TX_TYPE_COMMITMENT" }] }),
     },
     onchainProvider: { getFeeRate: async () => 1 },
     bumper: { address: "tb1lp", getBalance: async () => funds },
@@ -237,34 +236,66 @@ test("a whole exit: unroll, wait, sign at the live price, broadcast, close", asy
   assert.equal(w.exits.isExiting(p), false);
 });
 
-test("a position that is not named is never exited, only mentioned once", async () => {
-  for (const list of [[], ["pos-2"], ["abcdef12"]]) {
-    const w = world({ list });
-    await w.run(30);
-    assert.equal(w.pos().forcedExit, undefined);
-    assert.equal(w.log.filter((l) => /could be exited/.test(l)).length, 1);
-  }
+test("nothing is exited unless the operator asks", async () => {
+  const w = world({ ask: false });
+  await w.run(60);
+  assert.equal(w.pos().forcedExit, undefined);
+  assert.deepEqual(w.log, []);
 });
 
-test("a named position is exited without another reason, but not before its term ends", async () => {
-  const w = world({ hours: 100, list: [txid.slice(0, 8)] }); // no expiry near, the LP holds half
+test("asking for an exit: the plan, the request, and no other reason needed", async () => {
+  const w = world({ ask: false, hours: 100 }); // no expiry near, the LP holds half
+  const { exit, plan } = w.exits.commands;
+  const p = await plan({ id: txid.slice(0, 8) });
+  assert.deepEqual([p.possible, p.steps, p.costSats, p.feeAddress, p.feeSats], [true, 3, 3 * 350, "tb1lp", 50_000]);
+  assert.equal(p.userSats + p.lpSats, 40_000);
+  await assert.rejects(exit({ id: "pos-1", seen: "cd".repeat(32) }), /another coin/);
+  assert.equal((await exit({ id: "pos-1", seen: txid })).stage, "requested");
   await w.run(120);
   assert.equal(w.pos().status, "closed");
-  const early = world({ hours: 100, pos: position({ endsAt: NOW + HOUR, openedAt: NOW - HOUR }) });
-  await early.run(30);
+  const done = (await w.exits.commands.status()).exits[0];
+  assert.deepEqual([done.stage, done.lpPayoutSats], ["closed", w.pos().lpPayoutSats]);
+  await assert.rejects(exit({ id: "pos-1" }), /no open position/);
+});
+
+test("not before the term ends, and not twice", async () => {
+  const early = world({ ask: false, pos: position({ endsAt: NOW + HOUR, openedAt: NOW - HOUR }) });
+  await assert.rejects(early.exits.commands.exit({ id: "pos-1" }), /term has not ended/);
   assert.equal(early.pos().forcedExit, undefined);
-  assert.match(early.log[0], /waits for the end of its term/);
-  await early.run(180);
-  assert.equal(early.pos().status, "closed");
+  const w = world();
+  await w.run(10);
+  await assert.rejects(w.exits.commands.exit({ id: "pos-1" }), /being exited already/);
+});
+
+test("cancelling works until the first step is onchain", async () => {
+  const w = world({ ask: false });
+  await assert.rejects(w.exits.commands.cancel({ id: "pos-1" }), /no exit was requested/);
+  await w.exits.commands.exit({ id: "pos-1" });
+  await w.exits.commands.cancel({ id: "pos-1" });
+  await w.run(60);
+  assert.equal(w.pos().forcedExit.stage, "cancelled");
+  assert.equal(w.step, 0);
+  await w.exits.commands.exit({ id: "pos-1" });
+  await w.run(15);
+  await assert.rejects(w.exits.commands.cancel({ id: "pos-1" }), /too late/);
+});
+
+test("the plan names other contracts that go onchain with it", async () => {
+  const w = world({ ask: false });
+  w.data.positions["pos-9"] = { ...position(), positionId: "pos-9", vtxoTxid: "1".repeat(64), totalCollateralSats: 17_197 };
+  w.data.positions["pos-8"] = { ...position(), positionId: "pos-8", vtxoTxid: "8".repeat(64) };
+  w.data.positions["pos-7"] = { ...position(), positionId: "pos-7", vtxoTxid: "2".repeat(64), status: "closed" };
+  const p = await w.exits.commands.plan({ id: "pos-1" });
+  assert.deepEqual(p.alsoOnchain, [{ positionId: "pos-9", coinTxid: "1".repeat(64), collateralSats: 17_197 }]);
+  assert.equal((await w.exits.commands.list()).positions.length, 3);
 });
 
 test("naming positions", () => {
-  assert.deepEqual(parseExitList(" pos-1, cbffb971\n"), ["pos-1", "cbffb971"]);
-  assert.deepEqual(parseExitList(undefined), []);
-  const pos = position();
-  assert.equal(isListed(pos, ["pos-1"]), true);
-  assert.equal(isListed(pos, [txid.slice(0, 8).toUpperCase()]), true);
-  for (const x of ["pos-", "pos-11", txid.slice(0, 7), "ab", "", "cd".repeat(8)]) assert.equal(isListed(pos, [x]), false, x);
+  const all = { a: position(), b: { ...position(), positionId: "pos-2", vtxoTxid: "ab".repeat(8) + "cd".repeat(24) } };
+  assert.equal(findPosition(all, "pos-1").positionId, "pos-1");
+  assert.equal(findPosition(all, ` ${txid.toUpperCase()} `).positionId, "pos-1");
+  assert.throws(() => findPosition(all, "abababab"), /more than one/);
+  for (const x of ["pos-", "pos-11", "ababab", "", undefined]) assert.throws(() => findPosition(all, x), /no open position/);
 });
 
 test("the user's signature can come from elsewhere, if it is the real one", async () => {
@@ -284,10 +315,11 @@ test("the user's signature can come from elsewhere, if it is the real one", asyn
   assert.equal(findSignedManifest(bare, [signed], user.pubHex), null, "signed by another LP");
   assert.equal(findSignedManifest(bare, "nonsense", lpKey.pubHex), null);
 
-  const without = world({ pos: structuredClone(bare) });
-  await without.run(10);
-  assert.match(without.log[0], /lacks a signature/);
-  const w = world({ pos: structuredClone(bare), manifests: [signed] });
+  const w = world({ ask: false, pos: structuredClone(bare) });
+  await assert.rejects(w.exits.commands.exit({ id: "pos-1" }), /lacks a signature/);
+  assert.deepEqual(await w.exits.commands.import({ manifests: Object.values(bad) }), { imported: [] });
+  assert.deepEqual(await w.exits.commands.import({ manifests: [signed] }), { imported: [{ positionId: "pos-1", coinTxid: txid }] });
+  await w.exits.commands.exit({ id: "pos-1" });
   await w.run(120);
   assert.equal(w.pos().status, "closed");
 });
@@ -295,11 +327,12 @@ test("the user's signature can come from elsewhere, if it is the real one", asyn
 test("it does not start without fee money, nor before the term ends", async () => {
   const poor = world({ funds: 100 });
   await poor.run(10);
-  assert.equal(poor.pos().forcedExit, undefined);
+  assert.equal(poor.pos().forcedExit.stage, "requested");
   assert.match(poor.log[0], /fund tb1lp/);
   const early = world({ pos: position({ endsAt: NOW + DAY, openedAt: NOW }) });
   await early.run(30);
-  assert.equal(early.pos().forcedExit, undefined);
+  assert.equal(early.pos().forcedExit.stage, "requested");
+  assert.match(early.log[0], /waits: the term has not ended/);
 });
 
 test("one oracle offline: the other two do it", async () => {

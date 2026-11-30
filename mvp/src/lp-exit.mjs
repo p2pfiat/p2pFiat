@@ -3,11 +3,9 @@
 // at the live price, and broadcasts it. Never before the term ends; for v3 contracts the oracles
 // enforce that.
 //
-// Only positions the operator names are exited (`LP_EXIT_POSITIONS`). Nothing starts by itself: for
-// the others the log says when an exit would make sense.
-//
-// One position at a time, and in small steps: every stage is stored, so a restart continues.
-//   unrolling -> waiting (for the contract's delay) -> signed -> closed
+// Only the operator starts one (src/lp-admin.mjs); nothing starts by itself. One position at a time,
+// in small steps: every stage is stored, so a restart continues.
+//   requested -> unrolling -> waiting (for the contract's delay) -> signed -> closed
 import { Unroll, VtxoScript } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
 import { hex } from "@scure/base";
@@ -31,19 +29,18 @@ export const EXIT_STEP_VBYTES = 350;
 /** Extra wait on top of the contract's delay, which counts in median block time. */
 const CSV_MARGIN_SECS = 600;
 
-/** The operator's list: position ids, or the first 8 or more characters of a contract coin's txid. */
-export function parseExitList(text) {
-  return String(text || "")
-    .split(/[\s,]+/)
-    .map((x) => x.trim())
-    .filter(Boolean);
-}
-
-/** True when the operator named this position. */
-export function isListed(pos, list) {
-  return (list || []).some(
-    (x) => x === pos.positionId || (/^[0-9a-f]{8,64}$/i.test(x) && String(pos.vtxoTxid).startsWith(x.toLowerCase()))
+/**
+ * The open position the operator means: its id, or the first 8 or more characters of its contract
+ * coin's txid. Throws when there is none or more than one.
+ */
+export function findPosition(positions, id) {
+  const x = String(id || "").trim();
+  const open = Object.values(positions || {}).filter((p) => p.status === "open");
+  const hits = open.filter(
+    (p) => p.positionId === x || (/^[0-9a-f]{8,64}$/i.test(x) && String(p.vtxoTxid).startsWith(x.toLowerCase()))
   );
+  if (hits.length !== 1) throw new Error(hits.length ? `"${x}" means more than one position` : `no open position "${x}"`);
+  return hits[0];
 }
 
 /**
@@ -76,10 +73,10 @@ export function lpShareSats(pos, spot, nowSecs) {
 
 /**
  * Whether the LP should exit this position now: { exit, why }. `coin` is the contract coin as the
- * indexer reports it, `spot` the live price, `cost` the estimated fees, `listed` that the operator
+ * indexer reports it, `spot` the live price, `cost` the estimated fees, `asked` that the operator
  * asked for it: then no other reason is needed.
  */
-export function exitDecision(pos, { coin, spot, cost, listed = false, nowSecs = Math.floor(Date.now() / 1000) }) {
+export function exitDecision(pos, { coin, spot, cost, asked = false, nowSecs = Math.floor(Date.now() / 1000) }) {
   const no = (why) => ({ exit: false, why });
   const m = pos.disputeManifest;
   if (pos.status !== "open") return no("not open");
@@ -96,10 +93,10 @@ export function exitDecision(pos, { coin, spot, cost, listed = false, nowSecs = 
   const expiring = left !== null && left < EXIT_BEFORE_EXPIRY_SECS;
   const overdue = nowSecs >= termEnd(pos) + EXIT_GRACE_SECS;
   const wantsOut = pos.side === "long" || share >= Number(pos.totalCollateralSats) * EXIT_SHARE;
-  if (!listed && !coin.isUnrolled && !expiring && !(overdue && wantsOut)) return no("no reason");
+  if (!asked && !coin.isUnrolled && !expiring && !(overdue && wantsOut)) return no("no reason");
   if (!(cost <= share * EXIT_MAX_COST)) return no(`an exit costs about ${cost} sats of a ${share} sat share`);
   if (coin.isUnrolled) return { exit: true, why: "the coin is already onchain" };
-  if (listed) return { exit: true, why: "asked for by the operator" };
+  if (asked) return { exit: true, why: "asked for by the operator" };
   return {
     exit: true,
     why: expiring ? `the coin expires in ${Math.max(0, left / HOUR).toFixed(0)} h` : "the term ended over a day ago",
@@ -121,8 +118,7 @@ export function settledAmounts(tx, manifest) {
 /**
  * `esplora(path, body?)` reads the chain (throws on errors; { status } on it), `bumper` pays the
  * fees of the unroll steps, `requestSig(oraclePubHex, params)` asks an oracle,
- * `getSpot(currency)` is the live price, `list` the positions the operator named, `manifests()` the
- * signed manifests from elsewhere (see `findSignedManifest`).
+ * `getSpot(currency)` is the live price.
  */
 export function createForcedExits({
   store,
@@ -132,8 +128,6 @@ export function createForcedExits({
   esplora,
   requestSig,
   getSpot,
-  list = [],
-  manifests = () => [],
   lpPubHex = "",
   log = console,
   nowSecs = () => Math.floor(Date.now() / 1000),
@@ -155,16 +149,47 @@ export function createForcedExits({
   const coinOf = async (pos) =>
     (await indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] }))?.vtxos?.[0];
 
-  async function stepsToExit(pos) {
+  /** Every transaction that must be onchain before the contract coin is. */
+  async function chainTxids(pos) {
     const r = await indexerProvider.getVtxoChain({ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) });
-    return (r?.txs?.length ? r.txs : r?.chain || []).filter((t) => !String(t.type).toLowerCase().includes("commitment")).length;
+    const list = r?.txs?.length ? r.txs : r?.chain || [];
+    return [...new Set(list.filter((t) => !String(t.type).toLowerCase().includes("commitment")).map((t) => t.txid))];
   }
 
-  const estimateCost = async (pos, coin) => {
-    if (coin?.isUnrolled) return 0;
+  /** What an exit of `pos` would come down to now. */
+  async function plan(pos, { asked = true, spot } = {}) {
+    const coin = await coinOf(pos);
+    const cur = String(pos.currency || "USD").toUpperCase();
+    const price = spot ?? (await getSpot(cur).catch(() => 0));
+    const txids = coin?.isUnrolled ? [] : await chainTxids(pos).catch(() => null);
     const rate = Math.max(1, Number(await onchainProvider.getFeeRate().catch(() => 1)) || 1);
-    return Math.ceil((await stepsToExit(pos)) * EXIT_STEP_VBYTES * rate);
-  };
+    const cost = txids ? Math.ceil(txids.length * EXIT_STEP_VBYTES * rate) : NaN;
+    const decision = exitDecision(pos, { coin, spot: price, cost, asked, nowSecs: nowSecs() });
+    const user = price > 0 ? userEquitySats(pos, price, nowSecs()) : null;
+    return {
+      positionId: pos.positionId,
+      coinTxid: pos.vtxoTxid,
+      side: pos.side === "long" ? "long" : "short",
+      currency: cur,
+      notional: Number(pos.notional ?? pos.notionalUsd),
+      collateralSats: Number(pos.totalCollateralSats),
+      termEnd: termEnd(pos),
+      expiresAt: coin ? Math.round(nowSecs() + (secsLeft(coin, nowSecs()) ?? 0)) : null,
+      hasUserSignature: Boolean(pos.disputeManifest?.user_manifest_sig_hex),
+      spot: price || null,
+      userSats: user,
+      lpSats: user === null ? null : Number(pos.totalCollateralSats) - user,
+      steps: txids ? txids.length : null,
+      costSats: Number.isFinite(cost) ? cost : null,
+      possible: decision.exit,
+      why: decision.why,
+      // open contracts whose own coin is on the way: they go onchain too
+      alsoOnchain: Object.values(store.read().positions || {})
+        .filter((p) => p.status === "open" && p.positionId !== pos.positionId && (txids || []).includes(p.vtxoTxid))
+        .map((p) => ({ positionId: p.positionId, coinTxid: p.vtxoTxid, collateralSats: Number(p.totalCollateralSats) })),
+      stage: pos.forcedExit?.stage || null,
+    };
+  }
 
   /** The contract coin was spent onchain: by this exit, the user's, or a watchtower's. */
   async function closeIfSpent(pos) {
@@ -295,46 +320,20 @@ export function createForcedExits({
         }
       }
       if (running) return; // one at a time: they share the coins that pay the fees
-      const spots = new Map();
-      for (let pos of open) {
-        if (nowSecs() < termEnd(pos)) {
-          if (isListed(pos, list)) say(pos.positionId, `waits for the end of its term (${new Date(termEnd(pos) * 1000).toISOString()})`);
-          continue;
-        }
-        const listed = isListed(pos, list);
+      for (const pos of open.filter((p) => p.forcedExit?.stage === "requested")) {
         try {
-          if (listed && !pos.disputeManifest?.user_manifest_sig_hex) {
-            const found = findSignedManifest(pos, await manifests(), lpPubHex);
-            if (found) {
-              pos = patch(pos.positionId, { disputeManifest: found });
-              say(pos.positionId, "user's signature added");
-            }
-          }
-          const coin = await coinOf(pos);
-          const cur = String(pos.currency || "USD").toUpperCase();
-          if (!spots.has(cur)) spots.set(cur, await getSpot(cur).catch(() => 0));
-          const pre = exitDecision(pos, { coin, spot: spots.get(cur), cost: 0, listed, nowSecs: nowSecs() });
-          if (!pre.exit) {
-            if (listed) say(pos.positionId, `not exited: ${pre.why}`);
+          const p = await plan(pos);
+          if (!p.possible) {
+            say(pos.positionId, `waits: ${p.why}`);
             continue;
           }
-          const cost = await estimateCost(pos, coin);
-          const { exit, why } = exitDecision(pos, { coin, spot: spots.get(cur), cost, listed, nowSecs: nowSecs() });
-          if (!exit) {
-            say(pos.positionId, `not exited: ${why}`);
+          const funds = p.costSats > 0 ? await bumper.getBalance() : 0;
+          if (funds < p.costSats) {
+            say(pos.positionId, `waits for fees: needs about ${p.costSats} sats onchain, has ${funds}; fund ${bumper.address}`);
             continue;
           }
-          if (!listed) {
-            say(pos.positionId, `could be exited (${why}, about ${cost} sats in fees): add it to LP_EXIT_POSITIONS`);
-            continue;
-          }
-          const funds = coin.isUnrolled ? cost : await bumper.getBalance();
-          if (funds < cost) {
-            say(pos.positionId, `needs about ${cost} sats onchain for fees, has ${funds}: fund ${bumper.address}`);
-            continue;
-          }
-          patch(pos.positionId, { forcedExit: { stage: "unrolling", why, at: nowSecs(), estimatedCostSats: cost } });
-          say(pos.positionId, `exit started: ${why}, about ${cost} sats in fees`);
+          setExit(pos.positionId, { stage: "unrolling", estimatedCostSats: p.costSats });
+          say(pos.positionId, `exit started, about ${p.costSats} sats in fees`);
           return;
         } catch (err) {
           say(pos.positionId, `check failed: ${err?.message || err}`);
@@ -345,5 +344,83 @@ export function createForcedExits({
     }
   }
 
-  return { tick, isExiting: (pos) => active(pos) };
+  async function whenIdle() {
+    while (busy) await new Promise((r) => setTimeout(r, 200));
+  }
+  const find = (id) => findPosition(store.read().positions, id);
+
+  /** What the operator can ask; each throws with a reason when it cannot be done. */
+  const commands = {
+    /** All open positions. Positions whose term has not ended are listed too. */
+    list: async () => {
+      const open = Object.values(store.read().positions || {}).filter((p) => p.status === "open");
+      const spots = {};
+      const out = [];
+      for (const pos of open) {
+        const cur = String(pos.currency || "USD").toUpperCase();
+        spots[cur] ??= await getSpot(cur).catch(() => 0);
+        out.push(await plan(pos, { spot: spots[cur] }));
+      }
+      return { positions: out.sort((x, y) => (x.expiresAt || 0) - (y.expiresAt || 0)), ...(await fees()) };
+    },
+    plan: async ({ id }) => ({ ...(await plan(find(id))), ...(await fees()) }),
+    /** `seen` is the plan the operator confirmed: another coin since then needs another look. */
+    exit: async ({ id, seen }) => {
+      await whenIdle();
+      const pos = find(id);
+      if (seen && seen !== pos.vtxoTxid) throw new Error("the position has another coin now; look again");
+      if (active(pos)) throw new Error(`this position is being exited already (${pos.forcedExit.stage})`);
+      const p = await plan(pos);
+      if (!p.possible) throw new Error(`not possible: ${p.why}`);
+      patch(pos.positionId, { forcedExit: { stage: "requested", at: nowSecs() } });
+      said.delete(pos.positionId);
+      say(pos.positionId, "exit requested by the operator");
+      setTimeout(() => tick().catch(() => {}), 0);
+      return { ...p, stage: "requested", ...(await fees()) };
+    },
+    cancel: async ({ id }) => {
+      await whenIdle();
+      const pos = find(id);
+      const { stage, steps } = pos.forcedExit || {};
+      if (stage !== "requested" && !(stage === "unrolling" && !steps)) {
+        throw new Error(stage && active(pos) ? "too late: the exit is onchain already" : "no exit was requested");
+      }
+      setExit(pos.positionId, { stage: "cancelled" });
+      say(pos.positionId, "exit cancelled by the operator");
+      return { positionId: pos.positionId, stage: "cancelled" };
+    },
+    /** Requested, running and finished exits. */
+    status: async () => ({
+      exits: Object.values(store.read().positions || {})
+        .filter((p) => p.forcedExit)
+        .map((p) => ({
+          positionId: p.positionId,
+          coinTxid: p.vtxoTxid,
+          status: p.status,
+          stage: p.forcedExit.stage,
+          steps: p.forcedExit.steps || 0,
+          message: said.get(p.positionId) || null,
+          closeTxid: p.closeTxid || null,
+          userPayoutSats: p.userPayoutSats ?? null,
+          lpPayoutSats: p.lpPayoutSats ?? null,
+        })),
+      ...(await fees()),
+    }),
+    /** User signatures from elsewhere, for contracts from before the LP kept them. */
+    import: async ({ manifests }) => {
+      const imported = [];
+      for (const pos of Object.values(store.read().positions || {})) {
+        if (pos.status !== "open" || pos.disputeManifest?.user_manifest_sig_hex) continue;
+        const found = findSignedManifest(pos, manifests, lpPubHex);
+        if (!found) continue;
+        patch(pos.positionId, { disputeManifest: found });
+        say(pos.positionId, "user's signature added");
+        imported.push({ positionId: pos.positionId, coinTxid: pos.vtxoTxid });
+      }
+      return { imported };
+    },
+  };
+  const fees = async () => ({ feeAddress: bumper.address, feeSats: await bumper.getBalance().catch(() => null) });
+
+  return { tick, commands, isExiting: (pos) => active(pos) };
 }
