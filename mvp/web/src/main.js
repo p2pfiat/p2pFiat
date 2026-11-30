@@ -2031,13 +2031,12 @@ function contractExpiryHtml(p) {
   const left = at.getTime() - Date.now();
   const when = `${fmtTxWhen(at.getTime())} (${left > 0 ? fmtTimeLeft(Math.floor(left / 1000)) : "expired"})`;
   return left < EXPIRY_WARN_MS
-    ? `<br/><span class="accent-red">⚠ Arkade coin expires ${when}. A roll does not extend it: renew it, or close and lock again.</span>${renewHtml(p, at)}`
+    ? `<br/><span class="accent-red">⚠ Arkade coin expires ${when}. The app renews it while it is open and the LP is online.</span>${renewHtml(p, at)}`
     : `<br/><span title="After this the Arkade operator may sweep the contract coin">Arkade coin valid until ${when}</span>${renewHtml(p, at)}`;
 }
 
-// Renewing a contract coin for 7 new days (see renew.js). The app does it by itself once a renewal
-// has worked in this wallet, and only while it is open.
-const LS_RENEW_OK = "p2pfiat_renew_worked";
+// Renewing a contract coin for 7 new days (see renew.js). The app does it by itself, while it is
+// open, for every position with less than 5 days left.
 const LS_RENEW_TRIES = "p2pfiat_renew_tries"; // { [positionId]: { at, text } } of the last failure
 function renewTries() {
   try {
@@ -2071,7 +2070,6 @@ async function renewPositionNow(id) {
       appWallet.renewPosition(id, { relays: positionLpTarget(p).relays })
     );
     noteRenewTry(id, null);
-    localStorage.setItem(LS_RENEW_OK, "1");
     showToast(`⚡ ${id} renewed for 7 days`, 6000);
   } catch (err) {
     noteRenewTry(id, err?.message || err);
@@ -2088,8 +2086,9 @@ async function renewPositionNow(id) {
 
 let renewInFlight = false;
 async function checkRenewals() {
-  if (!appWallet || renewInFlight || walletTx.busy() || localStorage.getItem(LS_RENEW_OK) !== "1") return;
-  if (!mayRetryRenew(renewTries())) return;
+  if (!appWallet || renewInFlight || walletTx.busy()) return;
+  const tries = renewTries();
+  if (!mayRetryRenew(tries)) return;
   const due = Object.values(loadPositions())
     .filter(
       (p) =>
@@ -2098,7 +2097,12 @@ async function checkRenewals() {
         !p.pendingDispute &&
         renewDue(contractExpiry[p.vtxoTxid])
     )
-    .sort((a, b) => contractExpiry[a.vtxoTxid] - contractExpiry[b.vtxoTxid])[0];
+    // one that keeps failing must not hold up the others: the longest untried first, then by expiry
+    .sort(
+      (a, b) =>
+        (tries[a.positionId]?.at || 0) - (tries[b.positionId]?.at || 0) ||
+        contractExpiry[a.vtxoTxid] - contractExpiry[b.vtxoTxid]
+    )[0];
   if (!due) return;
   renewInFlight = true;
   try {
@@ -3844,6 +3848,7 @@ async function boot() {
     if (document.visibilityState === "visible") refreshNostracleReputation();
   }, 10 * 60_000);
   setInterval(checkAutoRolls, 60_000);
+  setTimeout(checkRenewals, 20_000);
   setInterval(checkRenewals, 60_000);
 
   // Battery-friendly 10s local interest ticker (pauses automatically when tab is hidden)
