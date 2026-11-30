@@ -30,9 +30,14 @@ test("positions that need the user are counted", () => {
 
 test("the hint names hidden money and trouble, and is silent otherwise", () => {
   assert.equal(simpleViewHint({}), null);
-  assert.deepEqual(simpleViewHint({ spendingSats: 20_000 }), { text: "Spending 20,000 sats", warn: false });
-  assert.deepEqual(simpleViewHint({ attention: 1, vaultSats: 5, longs: 2, p2pOrder: true }), {
-    text: "⚠ 1 position needs attention · Vault 5 sats · 2 × 2× Long BTC · P2P order live",
+  assert.deepEqual(simpleViewHint({ spendingSats: 20_000, spendingFiat: "$11.89" }), {
+    text: "Spending wallet 20,000 sats ≈ $11.89",
+    warn: false,
+  });
+  // without a price there are only sats
+  const all = { attention: 1, vaultSats: 5, longs: 2, longSats: 3_000, longFiat: "€1.56", p2pOrder: true };
+  assert.deepEqual(simpleViewHint(all), {
+    text: "⚠ 1 position needs attention\nVault 5 sats\n2× Long BTC 3,000 sats ≈ €1.56\nP2P order live",
     warn: true,
   });
 });
