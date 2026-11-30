@@ -358,10 +358,12 @@ export function createForcedExits({
       const open = Object.values(store.read().positions || {}).filter((p) => p.status === "open");
       const spots = {};
       const out = [];
-      for (const pos of open) {
-        const cur = String(pos.currency || "USD").toUpperCase();
-        spots[cur] ??= await getSpot(cur).catch(() => 0);
-        out.push(await plan(pos, { spot: spots[cur] }));
+      for (const cur of new Set(open.map((p) => String(p.currency || "USD").toUpperCase()))) {
+        spots[cur] = await getSpot(cur).catch(() => 0);
+      }
+      for (let i = 0; i < open.length; i += 6) {
+        const part = open.slice(i, i + 6);
+        out.push(...(await Promise.all(part.map((p) => plan(p, { spot: spots[String(p.currency || "USD").toUpperCase()] })))));
       }
       return { positions: out.sort((x, y) => (x.expiresAt || 0) - (y.expiresAt || 0)), ...(await fees()) };
     },

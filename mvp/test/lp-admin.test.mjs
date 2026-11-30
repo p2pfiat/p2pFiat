@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { askLp, serveAdmin, REQUEST_MAX_AGE_MS } from "../src/lp-admin-channel.mjs";
 import { manifestsIn, run } from "../src/lp-admin.mjs";
+import { buildOverview } from "../src/lp-overview.mjs";
 
 const tmp = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), "lp-admin-")), "admin");
 const plan = {
@@ -102,4 +103,34 @@ test("lists, status, cancel and help", async () => {
   assert.equal(await x.run([]), 0);
   assert.match(x.out.join("\n"), /cbcbcbcb {2}10 USD short .*can exit[\s\S]*No exits[\s\S]*exit cancelled[\s\S]*Usage/);
   x.close();
+});
+
+test("the overview adds up, and shows nothing but what a console needs", () => {
+  const now = 1_796_000_000;
+  const list = {
+    feeAddress: "tb1lp",
+    feeSats: 5,
+    positions: [
+      { positionId: "a", currency: "USD", side: "short", notional: 10, collateralSats: 100, lpSats: 40, termEnd: now - 1, expiresAt: now + 86_400, hasUserSignature: true },
+      { positionId: "b", currency: "USD", side: "long", notional: 3, collateralSats: 50, lpSats: 20, termEnd: now + 9, expiresAt: now + 9 * 86_400, hasUserSignature: false },
+    ],
+  };
+  const positions = {
+    a: { status: "open", userPubHex: "ab".repeat(32), rollCount: 2, fundingRateBpsPerDay: 3, exitSuite: { secretish: 1 } },
+    b: { status: "open" },
+    c: { status: "closed" },
+    d: { status: "submitted" },
+  };
+  const coins = [
+    { txid: "t", vout: 0, value: 7, expiresAt: new Date((now + 2 * 86_400) * 1000), steps: 4 },
+    { txid: "u", vout: 1, value: 9, isSpent: true },
+  ];
+  const o = buildOverview({ lp: { name: "x" }, balance: {}, coins, list, positions, relays: {}, tiers: [], pending: {}, nowSecs: now });
+  assert.deepEqual(o.totals, {
+    open: 2, collateralSats: 150, lpSats: 60, owed: { USD: { toUsers: 10, fromLongs: 3 } },
+    expiringSoon: 1, termEnded: 1, withoutSignature: 1, closed: 1, other: 1,
+  });
+  assert.deepEqual(o.coins, [{ txid: "t", vout: 0, value: 7, daysLeft: 2, steps: 4 }]);
+  assert.deepEqual([o.positions[0].user, o.positions[0].rollCount, o.positions[0].termEnded], ["abababab", 2, true]);
+  assert.ok(!JSON.stringify(o).includes("secretish"));
 });
