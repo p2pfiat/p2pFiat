@@ -10,6 +10,7 @@
  *   quote           (POST /quote)
  *   open/propose    (POST /open/propose)
  *   open/finalize   (POST /open/finalize)
+ *   renew/*         (POST /renew/propose, start, coin, forfeit): renew the contract coin in a batch
  *   close/propose   (POST /close/propose)
  *   close/finalize  (POST /close/finalize)
  *   positions       (GET  /positions)
@@ -72,6 +73,17 @@ import { createRelayPool } from "../web/src/relay-pool.js";
 import { createProposals } from "./proposals.mjs";
 import { chainHops, outlivesTerm, pickCoin, refreshPlan } from "../web/src/vtxo-refresh.js";
 import { manifestNotional, manifestSigValid } from "../web/src/contract-check.js";
+import {
+  RENEW_INTENT_SECS,
+  attachSigs,
+  buildRenewIntent,
+  followRenewBatch,
+  newTreeKey,
+  psbtB64,
+  renewBlocked,
+  signScriptInputs,
+  withdrawIntent,
+} from "../web/src/renew.js";
 import {
   parsePendingTx,
   ownCheckpointIndex,
@@ -273,6 +285,11 @@ export function queuePendingFinalize(data, arkTxid, { kind, positionId, checkpoi
   data.pendingFinalizes[arkTxid] = { kind, positionId, checkpoints, patch, at: nowSecs, attempts: 0 };
 }
 
+/** Forget a renewal that did not happen. */
+export function dropPendingFinalize(data, txid) {
+  if (data.pendingFinalizes) delete data.pendingFinalizes[txid];
+}
+
 /** The tx is final: apply its position change once and drop the record. Returns the position. */
 export function applyPendingFinalize(data, arkTxid) {
   const rec = data.pendingFinalizes?.[arkTxid];
@@ -413,6 +430,28 @@ export async function createLpServer({
   const pendingRoll = createProposals({ what: "roll" });
   const pendingClose = createProposals({ what: "close" });
   const pendingRefund = new Map();
+  // Contract coins being renewed through a batch: renewId -> { pos, treeKey, ... }
+  const renewals = new Map();
+  const RENEW_PROPOSAL_MS = 60_000;
+  const MAX_RENEW_PROPOSALS = 50;
+  const isRenewing = (positionId) =>
+    [...renewals.values()].some((r) => r.started && r.pos.positionId === positionId);
+  const refuseWhileRenewing = (positionId) => {
+    if (isRenewing(positionId)) throw new RpcError(409, "the position is being renewed; try again in a few minutes");
+  };
+  const deferred = () => {
+    const d = {};
+    d.promise = new Promise((resolve, reject) => Object.assign(d, { resolve, reject }));
+    d.promise.catch(() => {}); // may reject before anyone waits for it
+    return d;
+  };
+  const within = (promise, ms, what) => {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new RpcError(504, `${what} took too long`)), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  };
   let latestOfferEvents = {};
   let actualPort = enableHttp ? port : 0;
 
@@ -557,6 +596,10 @@ export async function createLpServer({
     try {
       const pending = Object.entries(store.read().pendingFinalizes || {});
       for (const [arkTxid, rec] of pending) {
+        if (rec.kind === "renew") {
+          await settleRenewal(arkTxid, rec);
+          continue;
+        }
         try {
           await arkProvider.finalizeTx(arkTxid, rec.checkpoints);
           applyFinalized(arkTxid);
@@ -586,6 +629,77 @@ export async function createLpServer({
     } finally {
       finalizeRetryBusy = false;
     }
+  }
+
+  // A renewal whose outcome is not known yet (the event stream or the LP stopped at the wrong
+  // moment): the batch either created the new coin or left the old one as it was.
+  async function settleRenewal(txid, rec) {
+    if (isRenewing(rec.positionId)) return;
+    try {
+      const r = await indexerProvider.getVtxos({ outpoints: [{ txid, vout: 0 }, { txid: rec.patch.prevVtxoTxid, vout: 0 }] });
+      const coins = r?.vtxos || [];
+      if (coins.some((v) => v.txid === txid)) {
+        applyFinalized(txid);
+        console.log(`  LP renew       : ${rec.positionId} is renewed (${txid.slice(0, 14)}...)`);
+      } else if (Date.now() / 1000 - rec.at > 900 && coins.some((v) => v.txid === rec.patch.prevVtxoTxid && !v.isSpent)) {
+        store.update((d) => dropPendingFinalize(d, txid));
+      }
+    } catch {} // next time
+  }
+
+  /** The dispute manifest and exit suite of a position's renewed coin: the terms do not change. */
+  function renewedPapers(pos, txid, watchtowerPubHex) {
+    const side = pos.side === "long" ? "long" : "short";
+    const notional = Number(pos.notional ?? pos.notionalUsd);
+    const contractScript = VtxoScript.decode(hex.decode(pos.contractTapTreeHex));
+    const userPubXOnly = hex.decode(pos.userPubHex);
+    const quorum = pos.oracleQuorum || oracleQuorum;
+    const { vtxoScript, exitClosure, disputeClosure } = buildDlcContractScript(
+      userPubXOnly,
+      lpKey.pubXOnly,
+      serverXOnly,
+      exitDelaySecs,
+      quorum
+    );
+    if (!disputeClosure || hex.encode(vtxoScript.pkScript) !== hex.encode(contractScript.pkScript)) {
+      throw new RpcError(400, "this contract cannot be renewed; close it and lock again");
+    }
+    const defaultSideFunding = side === "long" ? -fundingRateBpsPerDay : fundingRateBpsPerDay;
+    const disputeManifest = buildDisputeManifest({
+      contractId: pos.positionId,
+      txid,
+      currency: (pos.currency || "USD").toUpperCase(),
+      side,
+      totalSats: pos.totalCollateralSats,
+      notional: manifestNotional(side, notional, Number(pos.carriedInterestUsd || 0)),
+      openedAt: Number(pos.lastRolledAt || pos.openedAt),
+      fundingBps: Number(pos.fundingRateBpsPerDay ?? defaultSideFunding),
+      userPubHex: pos.userPubHex,
+      lpKey,
+      contractScript,
+      disputeClosure,
+    });
+    const now = Math.floor(Date.now() / 1000);
+    const exitSuite = buildLpExitSuite({
+      vtxoTxid: txid,
+      vtxoVout: 0,
+      totalCollateralSats: Number(pos.totalCollateralSats),
+      notionalUsd: notional,
+      openSpotUsd: Number(pos.openSpotUsd ?? pos.openSpotPrice),
+      side,
+      contractScript,
+      exitClosure,
+      exitDelaySecs,
+      userPubXOnly,
+      lpKey,
+      oraclePubHex: quorum.oracles[0].pubkey,
+      oracleEventId: `btc${(pos.currency || "USD").toLowerCase()}-${now + Number(pos.termSecs || tiers[0].termSecs)}`,
+      watchtowerPubHex: watchtowerPubHex || lpKey.pubHex,
+      refundLockTime: now + 7 * 86_400,
+      includeAdaptorPayouts: false,
+      disputeSpec: buildDisputeSpec(contractScript, disputeClosure, quorum),
+    });
+    return { disputeManifest, exitSuite };
   }
 
   // Transport-agnostic LP RPC dispatcher (shared by HTTP and NIP-17 encrypted DMs)
@@ -990,7 +1104,149 @@ export async function createLpServer({
       return position;
     }
 
+    if (method === "renew/propose") {
+      const pos = store.read().positions[body.positionId];
+      if (!pos) throw new RpcError(404, "unknown positionId");
+      if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
+      refuseWhileRenewing(pos.positionId);
+      if (body.vtxoTxid !== pos.vtxoTxid) throw new RpcError(409, "the position's coin is another one at the LP");
+      const userTreeKey = String(body.userTreeKeyHex || "").toLowerCase();
+      if (!/^0[23][0-9a-f]{64}$/.test(userTreeKey)) throw new RpcError(400, "userTreeKeyHex must be a compressed key");
+      renewedPapers(pos, "00".repeat(32)); // refuse here what could not be signed later
+      const r = await indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
+      const blocked = renewBlocked((r?.vtxos || [])[0], pos.totalCollateralSats);
+      if (blocked) throw new RpcError(400, blocked);
+
+      for (const [id, x] of renewals) if (!x.started && Date.now() - x.at > RENEW_PROPOSAL_MS) renewals.delete(id);
+      if (renewals.size >= MAX_RENEW_PROPOSALS) throw new RpcError(503, "too many renewals in progress; try again later");
+      const treeKey = await newTreeKey();
+      const renewId = crypto.randomBytes(16).toString("hex");
+      const expireAt = Math.floor(Date.now() / 1000) + RENEW_INTENT_SECS;
+      renewals.set(renewId, {
+        pos,
+        treeKey,
+        cosigners: [userTreeKey, treeKey.pubHex],
+        expireAt,
+        watchtowerPubHex: body.watchtowerPubHex,
+        at: Date.now(),
+        coin: deferred(),
+        forfeit: deferred(),
+      });
+      return { renewId, lpTreeKeyHex: treeKey.pubHex, expireAt };
+    }
+
+    if (method === "renew/start") {
+      const s = renewals.get(body.renewId);
+      if (!s || s.started || Date.now() - s.at > RENEW_PROPOSAL_MS) throw new RpcError(410, "unknown or expired renewal");
+      const { pos, treeKey, cosigners } = s;
+      const cur = store.read().positions[pos.positionId];
+      if (cur?.status !== "open" || cur.vtxoTxid !== pos.vtxoTxid) throw new RpcError(409, "position changed since the proposal");
+      refuseWhileRenewing(pos.positionId);
+      const userPub = hex.decode(pos.userPubHex);
+      const intent = buildRenewIntent(pos, { cosigners, expireAt: s.expireAt });
+      try {
+        attachSigs(intent.proof, userPub, body.userProofSigs, "user");
+        attachSigs(intent.deleteProof, userPub, body.userDeleteSigs, "user");
+      } catch (err) {
+        throw new RpcError(400, err.message);
+      }
+      s.started = true;
+      const lpDeleteSigs = signScriptInputs(intent.deleteProof, lpKey);
+      attachSigs(intent.proof, lpKey.pubXOnly, signScriptInputs(intent.proof, lpKey), "LP");
+      attachSigs(intent.deleteProof, lpKey.pubXOnly, lpDeleteSigs, "LP");
+
+      const intentId = deferred();
+      const abort = new AbortController();
+      const finish = (why) => {
+        if (!renewals.delete(body.renewId) || !why) return;
+        s.coin.reject(new RpcError(502, why));
+        s.forfeit.reject(new RpcError(502, why));
+        console.warn(`  LP renew       : ${pos.positionId} not renewed (${why})`);
+      };
+      try {
+        followRenewBatch({
+          arkProvider,
+          info: await arkProvider.getInfo(),
+          pos,
+          treeKey,
+          cosigners,
+          intentId: intentId.promise,
+          abort,
+          onCoin: (outpoint) => {
+            s.outpoint = outpoint;
+            s.papers = renewedPapers(pos, outpoint.split(":")[0], s.watchtowerPubHex);
+            s.coin.resolve(s.papers);
+          },
+          onForfeit: (tx) => s.forfeit.resolve(tx),
+        }).then(
+          ({ outpoint, commitmentTxid }) => {
+            finish();
+            applyFinalized(outpoint.split(":")[0]);
+            console.log(`  LP renew       : ${pos.positionId} renewed in batch ${commitmentTxid.slice(0, 14)}...`);
+          },
+          async (err) => {
+            finish(err?.message || String(err));
+            // after the forfeit was sent the batch may still finish: settleRenewal finds out
+            if (s.registered) await withdrawIntent(arkProvider, intent);
+          }
+        );
+        intentId.resolve(await arkProvider.registerIntent({ message: intent.message, proof: psbtB64(intent.proof) }));
+        s.registered = true;
+      } catch (err) {
+        intentId.reject(err);
+        abort.abort();
+        finish(`Arkade refused it: ${err?.message || err}`);
+        throw new RpcError(502, `Arkade refused the renewal: ${err?.message || err}`);
+      }
+      return { intentId: await intentId.promise, lpDeleteSigs };
+    }
+
+    if (method === "renew/coin") {
+      const s = renewals.get(body.renewId);
+      if (!s?.started) throw new RpcError(404, "unknown renewal");
+      const papers = await within(s.coin.promise, 15_000, "the batch");
+      if (body.outpoint !== s.outpoint) throw new RpcError(409, "the LP sees another new coin");
+      return papers;
+    }
+
+    if (method === "renew/forfeit") {
+      const s = renewals.get(body.renewId);
+      if (!s?.started || s.forfeited) throw new RpcError(404, "unknown renewal");
+      const tx = await within(s.forfeit.promise, 15_000, "the batch");
+      // without both manifest signatures the LP could not force an exit of the new coin
+      if (!body.userManifestSigHex) throw new RpcError(400, "the manifest signature is missing");
+      const disputeManifest = withUserSig(s.papers.disputeManifest, body.userManifestSigHex);
+      if (s.forfeited) throw new RpcError(409, "already done");
+      try {
+        attachSigs(tx, hex.decode(s.pos.userPubHex), body.userForfeitSigs, "user");
+      } catch (err) {
+        throw new RpcError(400, err.message);
+      }
+      s.forfeited = true;
+      attachSigs(tx, lpKey.pubXOnly, signScriptInputs(tx, lpKey), "LP");
+      const txid = s.outpoint.split(":")[0];
+      store.update((d) =>
+        queuePendingFinalize(d, txid, {
+          kind: "renew",
+          positionId: s.pos.positionId,
+          checkpoints: [],
+          patch: {
+            prevVtxoTxid: s.pos.vtxoTxid,
+            vtxoTxid: txid,
+            vtxoVout: 0,
+            disputeManifest,
+            renewedTxid: txid,
+            renewedAt: Math.floor(Date.now() / 1000),
+            renewCount: Number(s.pos.renewCount || 0) + 1,
+          },
+        })
+      );
+      await arkProvider.submitSignedForfeitTxs([psbtB64(tx)]);
+      return { submitted: true };
+    }
+
     if (method === "roll/propose") {
+      refuseWhileRenewing(body.positionId);
       const pos = store.read().positions[body.positionId];
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
@@ -1171,6 +1427,7 @@ export async function createLpServer({
     }
 
     if (method === "roll/finalize") {
+      refuseWhileRenewing(body.positionId);
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
       const pend = pendingRoll.take(body.positionId, {
         position: store.read().positions[body.positionId],
@@ -1210,6 +1467,7 @@ export async function createLpServer({
     }
 
     if (method === "close/propose") {
+      refuseWhileRenewing(body.positionId);
       const pos = store.read().positions[body.positionId];
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
@@ -1303,6 +1561,7 @@ export async function createLpServer({
     }
 
     if (method === "close/finalize") {
+      refuseWhileRenewing(body.positionId);
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
       const pend = pendingClose.take(body.positionId, {
         position: store.read().positions[body.positionId],
@@ -1503,6 +1762,10 @@ export async function createLpServer({
           "POST /open/finalize": "open/finalize",
           "POST /roll/propose": "roll/propose",
           "POST /roll/finalize": "roll/finalize",
+          "POST /renew/propose": "renew/propose",
+          "POST /renew/start": "renew/start",
+          "POST /renew/coin": "renew/coin",
+          "POST /renew/forfeit": "renew/forfeit",
           "POST /close/propose": "close/propose",
           "POST /close/finalize": "close/finalize",
         };

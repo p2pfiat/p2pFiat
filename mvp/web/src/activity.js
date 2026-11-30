@@ -55,7 +55,10 @@ export function recordPositions(log, positions) {
     const ms = (secs) => (Number(secs) > 0 ? Number(secs) * 1000 : undefined);
     const spot = Number(p.openSpotPrice ?? p.openSpotUsd ?? 0);
     const rolls = Number(p.rollCount || 0);
-    if (rolls > 0) {
+    if (p.renewedTxid && p.renewedTxid === p.vtxoTxid) {
+      // the coin was renewed, nothing else; what came before was logged before
+      add(p.vtxoTxid, { ...base, kind: "renew", at: ms(p.renewedAt) });
+    } else if (rolls > 0) {
       add(p.vtxoTxid, {
         ...base,
         kind: "roll",

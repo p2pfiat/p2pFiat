@@ -87,6 +87,16 @@ import {
   manifestNotional,
   MAX_CLOCK_SKEW_SECS,
 } from "./contract-check.js";
+import {
+  RENEW_INTENT_SECS,
+  attachSigs,
+  buildRenewIntent,
+  followRenewBatch,
+  newTreeKey,
+  renewBlocked,
+  signScriptInputs,
+  withdrawIntent,
+} from "./renew.js";
 import { LS_ACTIVITY, loadActivity, recordPositions, saveActivity } from "./activity.js";
 import { bountyForCollateral, positionBountySats, watchtowerCanProtect, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
@@ -652,7 +662,7 @@ export async function restorePositionsFromNostr(timeoutMs = 4000) {
     } else if (localPos.status === "open" && remotePos.status === "closed") {
       localMap[id] = remotePos;
       restoredCount++;
-    } else if ((remotePos.rollCount || 0) > (localPos.rollCount || 0)) {
+    } else if (coinNumber(remotePos) > coinNumber(localPos)) {
       localMap[id] = remotePos;
       restoredCount++;
     }
@@ -660,6 +670,9 @@ export async function restorePositionsFromNostr(timeoutMs = 4000) {
   if (restoredCount > 0) savePositions(localMap, { skipNostrBackup: true });
   return { restoredCount, totalCount: Object.keys(localMap).length };
 }
+
+/** Counts up with every new contract coin of a position. */
+const coinNumber = (p) => Number(p.rollCount || 0) + Number(p.renewCount || 0);
 
 export function getOrCreatePrivKeyHex(nostrAccount = null) {
   let k = localStorage.getItem(LS_KEY);
@@ -2451,6 +2464,238 @@ export class BrowserP2pFiatWallet {
       }
     }
     return rolled;
+  }
+
+  /**
+   * Give a position's contract coin 7 new days: the wallet and the LP take it together through an
+   * Arkade batch, into the same contract. Nothing else of the position changes. Takes 10 to 60 s;
+   * both must stay online. If it fails, the old coin stays as it was.
+   */
+  async renewPosition(positionId, { relays = [] } = {}) {
+    const pos = loadPositions()[positionId];
+    if (!pos || pos.status !== "open") throw new Error("Not an open position");
+    if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
+    if (pos.pendingDispute || pos.disputeBroadcastTxid) throw new Error("A forced exit of this position is in progress");
+    const leaves = this._disputeLeavesOf(pos);
+    if (leaves.length === 0) throw new Error("This contract cannot be renewed; close it and lock again");
+    if (pos.pendingRenew && !(await this._settleRenewal(positionId)).settled) {
+      throw new Error("The previous renewal of this position is still being checked; try again in a few minutes");
+    }
+    if (loadPositions()[positionId]?.vtxoTxid !== pos.vtxoTxid) return loadPositions()[positionId]; // it had worked
+    const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
+    const blocked = renewBlocked((r?.vtxos || [])[0], pos.totalCollateralSats);
+    if (blocked) throw new Error(`Cannot renew: ${blocked}`);
+    const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
+    const target = {
+      url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
+      pubkey: pos.lpPubkey || pos.lpPubHex || null,
+      preferNip17: pos.lpTransport === "nostr-nip17",
+      relays: Array.isArray(relays) ? relays : [],
+    };
+
+    const treeKey = await newTreeKey();
+    const prop = await this.callLp(target, "renew/propose", {
+      positionId,
+      vtxoTxid: pos.vtxoTxid,
+      userTreeKeyHex: treeKey.pubHex,
+      watchtowerPubHex: getWatchtowerPubkey() || undefined,
+    });
+    const lpTreeKey = String(prop.lpTreeKeyHex || "").toLowerCase();
+    if (!/^0[23][0-9a-f]{64}$/.test(lpTreeKey) || lpTreeKey === treeKey.pubHex) throw new Error("LP sent a bad batch key");
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (!(Number(prop.expireAt) > nowSecs && Number(prop.expireAt) <= nowSecs + RENEW_INTENT_SECS + MAX_CLOCK_SKEW_SECS)) {
+      throw new Error("LP sent a bad expiry time");
+    }
+    const cosigners = [treeKey.pubHex, lpTreeKey];
+    const intent = buildRenewIntent(pos, { cosigners, expireAt: prop.expireAt });
+    const userDeleteSigs = signScriptInputs(intent.deleteProof, this.userKey);
+
+    let resolveId;
+    let rejectId;
+    const intentId = new Promise((resolve, reject) => ([resolveId, rejectId] = [resolve, reject]));
+    intentId.catch(() => {});
+    const abort = new AbortController();
+    let renewed = null; // the fields of the new coin, once that is known and checked
+    let handedOver = false;
+    // the stream must be open before the LP registers the intent
+    const done = followRenewBatch({
+      arkProvider: this.arkProvider,
+      info: await this.arkProvider.getInfo(),
+      pos,
+      treeKey,
+      cosigners,
+      intentId,
+      confirm: true, // a wallet that is gone by now keeps the contract out of the batch
+      abort,
+      onCoin: async (outpoint) => {
+        const papers = await this.callLp(target, "renew/coin", { renewId: prop.renewId, outpoint });
+        renewed = this._renewedCoin(pos, outpoint, papers, { leaves, lpPubHex });
+      },
+      onForfeit: async (tx) => {
+        // kept before the old coin is signed away, so a closed tab cannot lose the new one
+        const map = loadPositions();
+        map[positionId] = { ...map[positionId], pendingRenew: { at: Math.floor(Date.now() / 1000), coin: renewed } };
+        savePositions(map);
+        handedOver = true;
+        await this.callLp(target, "renew/forfeit", {
+          renewId: prop.renewId,
+          userForfeitSigs: signScriptInputs(tx, this.userKey),
+          userManifestSigHex: renewed.disputeManifest.user_manifest_sig_hex,
+        });
+      },
+    });
+    done.catch(() => {});
+    let start = null;
+    try {
+      start = await this.callLp(target, "renew/start", {
+        renewId: prop.renewId,
+        userProofSigs: signScriptInputs(intent.proof, this.userKey),
+        userDeleteSigs,
+      });
+      resolveId(start.intentId);
+      await done;
+    } catch (err) {
+      rejectId(err);
+      abort.abort();
+      if (start) {
+        // free the old coin, in case the LP does not
+        try {
+          attachSigs(intent.deleteProof, this.userKey.pubXOnly, userDeleteSigs, "user");
+          attachSigs(intent.deleteProof, hex.decode(lpPubHex), start.lpDeleteSigs, "LP");
+          await withdrawIntent(this.arkProvider, intent);
+        } catch {}
+      }
+      if (!handedOver) throw err;
+      // the batch may have finished all the same
+      for (const waitMs of [0, 3_000, 8_000]) {
+        await new Promise((res) => setTimeout(res, waitMs));
+        const { settled, position } = await this._settleRenewal(positionId);
+        if (settled && position?.vtxoTxid === renewed.vtxoTxid) return this._afterRenewal(positionId);
+      }
+      throw err;
+    }
+    this._applyRenewedCoin(positionId, renewed);
+    return this._afterRenewal(positionId);
+  }
+
+  /** The fields of the renewed coin, after checking what the LP signed for it. */
+  _renewedCoin(pos, outpoint, papers, { leaves, lpPubHex }) {
+    const isLong = pos.side === "long";
+    const txid = outpoint.split(":")[0];
+    const notional = Number(pos.notional ?? pos.notionalUsd);
+    checkManifest(papers.disputeManifest, {
+      contractId: pos.positionId,
+      outpoint,
+      currency: pos.currency || "USD",
+      side: isLong ? "long" : "short",
+      totalSats: Number(pos.totalCollateralSats),
+      notional: manifestNotional(pos.side, notional, Number(pos.carriedInterestUsd || 0)),
+      notionalTolerance: 0.011 + notional * 0.0005,
+      fundingBps: Number(pos.fundingRateBpsPerDay ?? (isLong ? -3 : 3)),
+      userPubHex: this.userKey.pubHex,
+      lpPubHex,
+      pkScriptHex: pos.contractPkScriptHex,
+      leafHashesHex: leaves.map((l) => l.leafHashHex),
+      nowSecs: Number(pos.lastRolledAt || pos.openedAt), // the term goes on
+    });
+    const suite = papers.exitSuite;
+    if (pos.exitSuite?.refund && !suite?.refund?.tx_hex) throw new Error("LP sent no refund transaction — refusing to sign");
+    this._checkExitSuite(suite, { txid, totalSats: Number(pos.totalCollateralSats), lpPubHex, lean: true });
+    let refund = suite?.refund || null;
+    if (refund) {
+      const hash = exitTxSighash(
+        refund.tx_hex,
+        hex.decode(pos.contractPkScriptHex),
+        pos.totalCollateralSats,
+        hex.decode(pos.exitScriptHex)
+      );
+      refund = { ...refund, user_sig: hex.encode(schnorrSign(this.userKey, hash)) };
+    }
+    return {
+      prevVtxoTxid: pos.vtxoTxid,
+      vtxoTxid: txid,
+      vtxoVout: 0,
+      disputeManifest: {
+        ...papers.disputeManifest,
+        user_manifest_sig_hex: hex.encode(
+          schnorrSign(this.userKey, computeDisputeManifestHash(papers.disputeManifest))
+        ),
+      },
+      exitSuite: suite ? { ...suite, payouts: [], refund } : null,
+      renewedTxid: txid,
+      renewedAt: Math.floor(Date.now() / 1000),
+      renewCount: Number(pos.renewCount || 0) + 1,
+      watchtowerRegistered: false,
+    };
+  }
+
+  /** Only the coin is new: whatever else changed meanwhile (an auto-roll setting) is kept. */
+  _applyRenewedCoin(positionId, coin) {
+    const map = loadPositions();
+    const { pendingRenew, pendingDispute, lastDisputeTxHex, disputeBroadcastTxid, ...kept } = map[positionId];
+    map[positionId] = { ...kept, ...coin };
+    savePositions(map);
+    return map[positionId];
+  }
+
+  /** The watchtower's package names the old coin: send the new one. */
+  async _afterRenewal(positionId) {
+    const wtPub = getWatchtowerPubkey();
+    if (wtPub) {
+      try {
+        await this.registerWithWatchtower(positionId, wtPub);
+        const map = loadPositions();
+        if (map[positionId]) {
+          Object.assign(map[positionId], { watchtowerRegistered: true, watchtowerPubkey: wtPub });
+          savePositions(map);
+        }
+      } catch {}
+    }
+    return loadPositions()[positionId];
+  }
+
+  /**
+   * Find out how a renewal ended whose outcome is unknown. `settled` is true when the record is
+   * now right: the new coin exists, or the old one is still there long after the batch.
+   */
+  async _settleRenewal(positionId) {
+    const pos = loadPositions()[positionId];
+    const pending = pos?.pendingRenew;
+    if (!pending) return { settled: true, position: pos };
+    const r = await this.indexerProvider.getVtxos({
+      outpoints: [
+        { txid: pending.coin.vtxoTxid, vout: 0 },
+        { txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) },
+      ],
+    });
+    const coins = r?.vtxos || [];
+    if (coins.some((v) => v.txid === pending.coin.vtxoTxid)) {
+      return { settled: true, position: this._applyRenewedCoin(positionId, pending.coin) };
+    }
+    const map = loadPositions();
+    const old = coins.find((v) => v.txid === pos.vtxoTxid);
+    if (old && !old.isSpent && Date.now() / 1000 - pending.at > 900) {
+      delete map[positionId].pendingRenew;
+      savePositions(map);
+      return { settled: true, position: map[positionId] };
+    }
+    return { settled: false, position: pos };
+  }
+
+  /** Finish renewals interrupted by a closed tab or a lost connection. */
+  async settleRenewals() {
+    let renewed = 0;
+    for (const p of Object.values(loadPositions())) {
+      if (!p?.pendingRenew) continue;
+      try {
+        const { settled, position } = await this._settleRenewal(p.positionId);
+        if (settled && position?.vtxoTxid !== p.vtxoTxid) {
+          renewed++;
+          await this._afterRenewal(p.positionId);
+        }
+      } catch {} // next time
+    }
+    return renewed;
   }
 
   async closePosition(positionId) {

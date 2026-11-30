@@ -1,0 +1,557 @@
+// Renewing a contract coin: the real wallet code and the real LP against an Arkade operator that
+// is simulated here, with real tree transactions, MuSig2 signatures and forfeit checks.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+
+const mem = new Map();
+globalThis.localStorage = {
+  getItem: (k) => mem.get(k) ?? null,
+  setItem: (k, v) => mem.set(k, String(v)),
+  removeItem: (k) => mem.delete(k),
+};
+
+import * as sdk from "@arkade-os/sdk";
+import * as btc from "@scure/btc-signer";
+import * as musig2 from "@scure/btc-signer/musig2.js";
+import { tapLeafHash } from "@scure/btc-signer/payment.js";
+import { schnorr } from "@noble/curves/secp256k1.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { hex, base64 } from "@scure/base";
+import { keyFromHex, randomEvenKey, schnorrSign } from "../src/crypto.mjs";
+import { buildDlcContractScript, buildDisputeManifest, buildDefaultArkScript } from "../src/contract.mjs";
+import { createLpServer } from "../src/lp.mjs";
+import { manifestSigValid } from "../web/src/contract-check.js";
+import { mayRetryRenew, renewBlocked, renewDue, RENEW_RETRY_MS } from "../web/src/renew.js";
+import { recordPositions } from "../web/src/activity.js";
+import * as W from "../web/src/wallet.js";
+
+const DAY = 86_400;
+const NOW = Math.floor(Date.now() / 1000);
+
+test("when a contract coin is renewed", () => {
+  const at = (days) => new Date((NOW + days * DAY) * 1000);
+  assert.equal(renewDue(at(4.9), NOW), true);
+  assert.equal(renewDue(at(5.1), NOW), false);
+  assert.equal(renewDue(at(-0.1), NOW), false);
+  assert.equal(renewDue(undefined, NOW), false);
+  const coin = { value: 5000, expiresAt: at(2) };
+  assert.equal(renewBlocked(coin, 5000, NOW), null);
+  assert.match(renewBlocked(null, 5000, NOW), /not on Arkade/);
+  assert.match(renewBlocked({ ...coin, isSpent: true }, 5000, NOW), /spent/);
+  assert.match(renewBlocked({ ...coin, isUnrolled: true }, 5000, NOW), /onchain/);
+  assert.match(renewBlocked({ ...coin, isSwept: true }, 5000, NOW), /expired/);
+  assert.match(renewBlocked({ ...coin, expiresAt: at(-1) }, 5000, NOW), /expired/);
+  assert.match(renewBlocked({ ...coin, expiresAt: at(6.5) }, 5000, NOW), /free/);
+  assert.match(renewBlocked(coin, 5001, NOW), /value/);
+  assert.equal(mayRetryRenew({}), true);
+  assert.equal(mayRetryRenew({ a: { at: 1 }, b: { at: 1000 } }, 1000 + RENEW_RETRY_MS - 1), false);
+  assert.equal(mayRetryRenew({ a: { at: 1 }, b: { at: 1000 } }, 1000 + RENEW_RETRY_MS), true);
+});
+
+test("a renewal is not logged as a lock or a roll", () => {
+  const log = {};
+  const p = { positionId: "p", status: "open", vtxoTxid: "aa".repeat(32), openedAt: NOW, openSpotUsd: 90_000 };
+  recordPositions(log, { p });
+  const q = { ...p, prevVtxoTxid: p.vtxoTxid, vtxoTxid: "bb".repeat(32), renewedTxid: "bb".repeat(32), renewedAt: NOW + 5 };
+  recordPositions(log, { p: q });
+  assert.equal(log["aa".repeat(32)].kind, "open");
+  assert.equal(log["bb".repeat(32)].kind, "renew");
+  recordPositions(log, { p: { ...q, prevVtxoTxid: q.vtxoTxid, vtxoTxid: "cc".repeat(32), rollCount: 1, lastRolledAt: NOW + 9 } });
+  assert.equal(log["bb".repeat(32)].kind, "renew");
+  assert.equal(log["cc".repeat(32)].kind, "roll");
+});
+
+// ---------------------------------------------------------------- the simulated operator
+const server = randomEvenKey();
+const sweeper = randomEvenKey();
+const INFO = {
+  version: "",
+  signerPubkey: `02${server.pubHex}`,
+  forfeitPubkey: `02${sweeper.pubHex}`,
+  forfeitAddress: btc.p2wpkh(hex.decode(`02${sweeper.pubHex}`), btc.TEST_NETWORK).address,
+  checkpointTapscript: hex.encode(
+    sdk.CSVMultisigTapscript.encode({ timelock: { type: "seconds", value: 604_672n }, pubkeys: [sweeper.pubXOnly] }).script
+  ),
+  network: "mutinynet",
+  unilateralExitDelay: "2048",
+  boardingExitDelay: "604672",
+  dust: "330",
+  fees: { intentFee: {}, txFeeRate: "0" },
+};
+const low = (b) => hex.encode(b);
+const decode = (b64) => sdk.Transaction.fromPSBT(base64.decode(b64));
+
+class FakeArk {
+  constructor() {
+    this.streams = new Set();
+    this.coins = new Map(); // "txid:0" -> coin
+    this.fault = {};
+    this.calls = [];
+  }
+  emit(...events) {
+    for (const s of this.streams) for (const e of events) s.push(structuredClone(e));
+  }
+  getInfo = async () => INFO;
+  getEventStream = (signal) => {
+    const queue = [];
+    let wake = () => {};
+    let closed = false;
+    const s = { push: (e) => (queue.push(e), wake()) };
+    this.streams.add(s);
+    const self = this;
+    const stop = () => ((closed = true), self.streams.delete(s), wake());
+    signal.addEventListener("abort", stop);
+    return (async function* () {
+      try {
+        while (!closed) {
+          while (queue.length) yield queue.shift();
+          if (!closed) await new Promise((r) => (wake = r));
+        }
+      } finally {
+        stop();
+      }
+    })();
+  };
+  registerIntent = async ({ message, proof }) => {
+    this.calls.push("register");
+    if (this.fault.register) throw new Error("INVALID_INTENT_PROOF");
+    const tx = decode(proof);
+    // like arkd: both inputs (the message and the coin) signed by every key of the leaf but its own
+    for (const i of [0, 1]) sdk.verifyTapscriptSignatures(tx, i, this.parties.map((k) => k.pubHex), [], [btc.SigHash.ALL]);
+    const input = tx.getInput(1);
+    this.old = `${low(input.txid)}:${input.index}`;
+    assert.equal(this.coins.get(this.old).isSpent, false);
+    this.intent = { id: `intent-${Math.random()}`, message, outputs: [tx.getOutput(0)] };
+    if (!this.fault.noBatch) {
+      setTimeout(() => {
+        const hash = low(sha256(new TextEncoder().encode(this.intent.id)));
+        this.emit({ type: "batch_started", id: "batch-1", intentIdHashes: [hash], batchExpiry: 604_672n });
+      }, 10);
+    }
+    return this.intent.id;
+  };
+  deleteIntent = async ({ proof }) => {
+    const tx = decode(proof);
+    for (const i of [0, 1]) sdk.verifyTapscriptSignatures(tx, i, this.parties.map((k) => k.pubHex), [], [btc.SigHash.ALL]);
+    this.calls.push("delete");
+  };
+  confirmRegistration = async (id) => {
+    assert.equal(id, this.intent.id);
+    setTimeout(() => this.buildBatch(), 10);
+  };
+  buildBatch() {
+    const op = randomEvenKey();
+    const stranger = randomEvenKey();
+    const ours = this.intent.message.cosigners_public_keys.map((k) => hex.decode(k));
+    const opPub = hex.decode(`02${op.pubHex}`);
+    const strangerPub = hex.decode(`02${stranger.pubHex}`);
+    const sweep = sdk.CSVMultisigTapscript.encode({ timelock: { type: "seconds", value: 604_672n }, pubkeys: [sweeper.pubXOnly] });
+    this.root32 = tapLeafHash(sweep.script);
+    const tweakOf = (keys) =>
+      schnorr.utils.taggedHash("TapTweak", musig2.keyAggExport(musig2.keyAggregate(musig2.sortKeys([...keys]))), this.root32);
+    const aggScript = (keys) =>
+      btc.Script.encode(["OP_1", musig2.keyAggExport(musig2.keyAggregate(musig2.sortKeys([...keys]), [tweakOf(keys)], [true]))]);
+    const leafKeys = this.fault.droppedCosigner ? [ours[0], opPub] : [...ours, opPub];
+    const rootKeys = [...ours, opPub, strangerPub];
+    const total = this.intent.outputs[0].amount;
+    const out = this.fault.stolenOutput ? { amount: total, script: btc.Script.encode(["OP_1", stranger.pubXOnly]) } : this.intent.outputs[0];
+
+    const commitment = new sdk.Transaction();
+    commitment.addInput({ txid: "ee".repeat(32), index: 0, witnessUtxo: { amount: 1_000_000n, script: aggScript([opPub]) } });
+    commitment.addOutput({ amount: total + 7_000n, script: aggScript(rootKeys) });
+    commitment.addOutput({ amount: 330n, script: btc.Script.encode(["OP_1", sweeper.pubXOnly]) });
+    this.commitment = commitment;
+    const node = (txid, index, keys, outputs) => {
+      const tx = new sdk.Transaction({ version: 3 });
+      tx.addInput({ txid, index });
+      keys.forEach((key, i) => sdk.setArkPsbtField(tx, 0, sdk.CosignerPublicKey, { index: i, key }));
+      for (const o of outputs) tx.addOutput(o);
+      tx.addOutput(sdk.P2A);
+      return tx;
+    };
+    const root = node(commitment.id, 0, rootKeys, [
+      { amount: total, script: aggScript(leafKeys) },
+      { amount: 7_000n, script: aggScript([strangerPub, opPub]) },
+    ]);
+    const leaf = node(root.id, 0, leafKeys, [{ amount: out.amount, script: out.script }]);
+    this.leaf = leaf;
+    const chunk = (tx, children) => ({ txid: tx.id, tx: base64.encode(tx.toPSBT()), children });
+    const chunks = [chunk(root, { 0: leaf.id }), chunk(leaf, {})];
+    this.tree = sdk.TxTree.create(chunks);
+    this.txs = [
+      { tx: root, keys: rootKeys, prev: commitment.getOutput(0) },
+      { tx: leaf, keys: leafKeys, prev: root.getOutput(0) },
+    ];
+    this.tweakOf = tweakOf;
+    this.nonces = new Map(); // txid -> Map(xonly -> pubNonce)
+    this.partials = new Map(); // txid -> Map(pub -> bytes)
+    this.helpers = [op, stranger].map((k) => new sdk.TreeSignerSession(hex.decode(k.privHex)));
+    this.helperKeys = [opPub, strangerPub];
+    this.waiting = new Set(ours.map(low));
+    this.emit(
+      ...chunks.map((c) => ({ type: "tree_tx", id: "batch-1", topic: [], batchIndex: 0, chunk: c })),
+      {
+        type: "tree_signing_started",
+        id: "batch-1",
+        cosignersPublicKeys: [...ours, strangerPub].map(low),
+        unsignedCommitmentTx: base64.encode(commitment.toPSBT()),
+      }
+    );
+  }
+  submitTreeNonces = async (_id, pub, nonces) => {
+    for (const { tx } of this.txs) {
+      if (!this.nonces.has(tx.id)) this.nonces.set(tx.id, new Map());
+      this.nonces.get(tx.id).set(pub, nonces.get(tx.id).pubNonce);
+    }
+    this.waiting.delete(pub);
+    if (this.waiting.size) return;
+    for (const [i, h] of this.helpers.entries()) {
+      await h.init(this.tree, this.root32, this.commitment.getOutput(0).amount);
+      const n = await h.getNonces();
+      for (const { tx, keys } of this.txs) {
+        if (keys.some((k) => low(k) === low(this.helperKeys[i]))) this.nonces.get(tx.id).set(low(this.helperKeys[i]), n.get(tx.id).pubNonce);
+      }
+    }
+    this.waiting = new Set(this.intent.message.cosigners_public_keys);
+    this.emit(
+      ...this.txs.map(({ tx }) => ({
+        type: "tree_nonces",
+        id: "batch-1",
+        topic: [],
+        txid: tx.id,
+        nonces: new Map([...this.nonces.get(tx.id)].map(([k, v]) => [k.slice(2), { pubNonce: v }])),
+      }))
+    );
+  };
+  sessionOf({ tx, keys, prev }) {
+    const sorted = musig2.sortKeys([...keys]);
+    const agg = musig2.nonceAggregate(sorted.map((k) => this.nonces.get(tx.id).get(low(k))));
+    const msg = tx.preimageWitnessV1(0, [prev.script], btc.SigHash.DEFAULT, [prev.amount]);
+    return new musig2.Session(agg, sorted, msg, [this.tweakOf(keys)], [true]);
+  }
+  submitTreeSignatures = async (_id, pub, sigs) => {
+    for (const { tx } of this.txs) {
+      if (!this.partials.has(tx.id)) this.partials.set(tx.id, new Map());
+      this.partials.get(tx.id).set(pub, sigs.get(tx.id).encode());
+    }
+    this.waiting.delete(pub);
+    if (this.waiting.size) return;
+    for (const [i, h] of this.helpers.entries()) {
+      const me = low(this.helperKeys[i]);
+      for (const t of this.txs) {
+        const k = [...t.keys].some((x) => low(x) === me);
+        if (!k) continue;
+        const ctx = this.sessionOf(t);
+        this.partials.get(t.tx.id).set(me, ctx.sign(h.myNonces.get(t.tx.id).secNonce, h.secretKey));
+      }
+    }
+    const signed = this.txs.map((t) => {
+      const parts = musig2.sortKeys([...t.keys]).map((k) => this.partials.get(t.tx.id).get(low(k)));
+      return { type: "tree_signature", id: "batch-1", topic: [], batchIndex: 0, txid: t.tx.id, signature: low(this.sessionOf(t).partialSigAgg(parts)) };
+    });
+    if (this.fault.badTreeSignature) signed[1].signature = "11".repeat(64);
+    if (this.fault.noTreeSignature) signed.pop();
+    const c = new sdk.Transaction({ version: 3 });
+    c.addInput({ txid: this.commitment.id, index: 1 });
+    c.addOutput({ amount: 330n, script: btc.Script.encode(["OP_1", sweeper.pubXOnly]) });
+    c.addOutput(sdk.P2A);
+    let final = this.commitment;
+    if (this.fault.otherCommitment) {
+      final = new sdk.Transaction();
+      final.addInput({ txid: "dd".repeat(32), index: 0 });
+      final.addOutput(this.commitment.getOutput(0));
+      final.addOutput(this.commitment.getOutput(1));
+    }
+    this.connector = c;
+    this.emit(
+      ...signed,
+      { type: "tree_tx", id: "batch-1", topic: [], batchIndex: 1, chunk: { txid: c.id, tx: base64.encode(c.toPSBT()), children: {} } },
+      { type: "batch_finalization", id: "batch-1", commitmentTx: base64.encode(final.toPSBT()) }
+    );
+  };
+  submitSignedForfeitTxs = async ([b64]) => {
+    this.calls.push("forfeit");
+    const tx = decode(b64);
+    assert.equal(`${low(tx.getInput(0).txid)}:${tx.getInput(0).index}`, this.old);
+    assert.equal(low(tx.getInput(1).txid), this.connector.id);
+    assert.deepEqual(tx.getOutput(0).script, btc.OutScript.encode(btc.Address(btc.TEST_NETWORK).decode(INFO.forfeitAddress)));
+    sdk.verifyTapscriptSignatures(tx, 0, this.parties.map((k) => k.pubHex), [], [btc.SigHash.DEFAULT]);
+    if (this.fault.failAfterForfeit) return this.emit({ type: "batch_failed", id: "batch-1", reason: "round failed" });
+    const coin = this.coins.get(this.old);
+    coin.isSpent = true;
+    this.coins.set(`${this.leaf.id}:0`, { ...coin, txid: this.leaf.id, isSpent: false, expiresAt: new Date(Date.now() + 7 * DAY * 1000) });
+    if (this.fault.streamLost) {
+      for (const s of [...this.streams]) s.push({ type: "batch_failed", id: "batch-1", reason: "connection lost" });
+      return;
+    }
+    this.emit({ type: "batch_finalized", id: "batch-1", commitmentTxid: this.commitment.id });
+  };
+  getVtxos = async ({ outpoints } = {}) => ({
+    vtxos: (outpoints || []).map((o) => this.coins.get(`${o.txid}:${o.vout}`)).filter(Boolean),
+  });
+}
+
+const ark = new FakeArk();
+// the LP's providers (the SDK copy of mvp/) and the network both answer from the simulation
+for (const m of ["getInfo", "getEventStream", "registerIntent", "deleteIntent", "confirmRegistration", "submitTreeNonces", "submitTreeSignatures", "submitSignedForfeitTxs"]) {
+  sdk.RestArkProvider.prototype[m] = (...a) => ark[m](...a);
+}
+sdk.RestIndexerProvider.prototype.getVtxos = (...a) => ark.getVtxos(...a);
+const realFetch = globalThis.fetch;
+globalThis.fetch = async () => new Response("{}", { status: 503 });
+
+const user = randomEvenKey();
+const lpKey = randomEvenKey();
+ark.parties = [user, lpKey];
+let lp;
+test("start the LP", async () => {
+  lp = await createLpServer({
+    enableHttp: false,
+    dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "lp-renew-")),
+    lpName: "test",
+    lpKeyHex: lpKey.privHex,
+    relays: [],
+  });
+});
+test.after(async () => {
+  globalThis.fetch = realFetch;
+  await lp?.close?.();
+  setTimeout(() => process.exit(process.exitCode || 0), 200).unref();
+});
+
+let n = 0;
+/** An open position that both sides know, with its coin on the simulated Arkade. */
+function openPosition(extra = {}, coin = {}) {
+  const exitDelay = BigInt(INFO.unilateralExitDelay);
+  const quorum = { threshold: 2, oracles: [1, 2, 3].map((i) => ({ pubkey: keyFromHex(String(i).repeat(64)).pubHex })) };
+  const { vtxoScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
+    user.pubXOnly, lpKey.pubXOnly, server.pubXOnly, exitDelay, quorum
+  );
+  const vtxoTxid = String(++n).padStart(64, "0");
+  const pos = {
+    positionId: `pos-${n}`, status: "open", side: "short", currency: "USD", notional: 10, notionalUsd: 10, openedAt: NOW - 2 * DAY,
+    vtxoTxid, vtxoVout: 0, openSpotUsd: 90_000, openSpotPrice: 90_000, termSecs: DAY, fundingRateBpsPerDay: 3, oracleQuorum: quorum,
+    carriedInterestUsd: 0.02, totalCollateralSats: 22_222, userPubHex: user.pubHex, lpPubHex: lpKey.pubHex, lpPubkey: lpKey.pubHex,
+    contractPkScriptHex: hex.encode(vtxoScript.pkScript), contractTapTreeHex: hex.encode(vtxoScript.encode()),
+    settleScriptHex: hex.encode(settleClosure.script), exitScriptHex: hex.encode(exitClosure.script),
+    disputeScriptHex: disputeClosure.scriptHex, disputeCsvSequence: disputeClosure.csvSequence, exitDelaySecs: Number(exitDelay),
+    disputeControlBlockHex: "00", lpTransport: "nostr-nip17", lpUrl: "", exitSuite: { refund: { tx_hex: "00" } }, ...extra,
+  };
+  ark.coins.set(`${vtxoTxid}:0`, { txid: vtxoTxid, vout: 0, value: pos.totalCollateralSats, isSpent: false, expiresAt: new Date(Date.now() + 2 * DAY * 1000), ...coin });
+  lp.store.update((d) => void (d.positions[pos.positionId] = structuredClone(pos)));
+  const map = JSON.parse(mem.get("p2pfiat_user_positions") || "{}");
+  map[pos.positionId] = pos;
+  mem.set("p2pfiat_user_positions", JSON.stringify(map));
+  return pos;
+}
+const mine = (id) => JSON.parse(mem.get("p2pfiat_user_positions"))[id];
+const atLp = (id) => lp.store.read().positions[id];
+
+let tamper = (_m, r) => r;
+let sent = [];
+const registered = [];
+const wallet = Object.create(W.BrowserP2pFiatWallet.prototype);
+Object.assign(wallet, {
+  userKey: W.keyFromHex(user.privHex), serverXOnly: server.pubXOnly, exitDelaySecs: BigInt(INFO.unilateralExitDelay), info: INFO,
+  userArkScript: buildDefaultArkScript(user.pubXOnly, server.pubXOnly, BigInt(INFO.unilateralExitDelay)),
+  arkProvider: ark, indexerProvider: ark,
+  callLp: async (_t, method, params) => {
+    sent.push(method);
+    const r = JSON.parse(JSON.stringify(await lp.handleRpc(method, JSON.parse(JSON.stringify(params)))));
+    return tamper(method, r);
+  },
+  registerWithWatchtower: async (id) => void registered.push([id, mine(id).vtxoTxid]),
+});
+async function renew(pos, { fault = {}, change } = {}) {
+  ark.fault = fault;
+  ark.calls = [];
+  sent = [];
+  tamper = change || ((_m, r) => r);
+  try {
+    return await wallet.renewPosition(pos.positionId);
+  } finally {
+    ark.fault = {};
+    tamper = (_m, r) => r;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+}
+const unchanged = (pos) => {
+  assert.equal(mine(pos.positionId).vtxoTxid, pos.vtxoTxid);
+  assert.equal(atLp(pos.positionId).vtxoTxid, pos.vtxoTxid);
+  assert.equal(ark.coins.get(`${pos.vtxoTxid}:0`).isSpent, false);
+};
+
+test("a renewal gives both the same new coin, with the terms unchanged", async () => {
+  const pos = openPosition();
+  const r = await renew(pos);
+  const rec = atLp(pos.positionId);
+  assert.notEqual(r.vtxoTxid, pos.vtxoTxid);
+  assert.equal(r.vtxoTxid, ark.leaf.id);
+  assert.deepEqual(registered.at(-1), [pos.positionId, r.vtxoTxid]);
+  assert.ok(ark.coins.get(`${r.vtxoTxid}:0`).expiresAt - Date.now() > 6.9 * DAY * 1000);
+  for (const k of ["vtxoTxid", "prevVtxoTxid", "renewCount", "renewedTxid"]) assert.equal(rec[k], r[k], k);
+  for (const k of ["notional", "openedAt", "totalCollateralSats", "fundingRateBpsPerDay", "carriedInterestUsd", "openSpotUsd", "termSecs"]) {
+    assert.equal(r[k], pos[k], k);
+    assert.equal(rec[k], pos[k], k);
+  }
+  for (const m of [r.disputeManifest, rec.disputeManifest]) {
+    assert.equal(m.vtxo_outpoint, `${r.vtxoTxid}:0`);
+    assert.equal(m.notional_fiat, 10.02);
+    assert.equal(m.opened_at, pos.openedAt);
+    assert.ok(manifestSigValid(m, m.user_manifest_sig_hex, user.pubHex));
+    assert.ok(manifestSigValid(m, m.lp_manifest_sig_hex, lpKey.pubHex));
+  }
+  assert.ok(r.exitSuite.refund.user_sig && r.exitSuite.refund.tx_hex);
+  assert.equal(r.pendingRenew, undefined);
+  assert.equal(Object.keys(lp.store.read().pendingFinalizes || {}).length, 0);
+  assert.equal(ark.streams.size, 0, "event streams closed");
+});
+
+test("a renewed coin can be renewed again", async () => {
+  const pos = openPosition();
+  const first = await renew(pos);
+  ark.coins.get(`${first.vtxoTxid}:0`).expiresAt = new Date(Date.now() + 3 * DAY * 1000);
+  const second = await renew(pos);
+  assert.equal(second.renewCount, 2);
+  assert.equal(second.prevVtxoTxid, first.vtxoTxid);
+  assert.equal(atLp(pos.positionId).vtxoTxid, second.vtxoTxid);
+});
+
+test("a long renews too", async () => {
+  const pos = openPosition({ side: "long", fundingRateBpsPerDay: -3, carriedInterestUsd: -0.01 });
+  const r = await renew(pos);
+  assert.equal(r.disputeManifest.side, "long");
+});
+
+test("a batch that steals or cheats gets no forfeit, and the old coin stays", async () => {
+  for (const [fault, why] of [
+    [{ stolenOutput: true }, /holds the contract 0 times/],
+    [{ droppedCosigner: true }, /holds the contract 0 times/],
+    [{ badTreeSignature: true }, /not fully signed/],
+    [{ noTreeSignature: true }, /not fully signed/],
+    [{ otherCommitment: true }, /changed after it was checked/],
+  ]) {
+    const pos = openPosition();
+    await assert.rejects(renew(pos, { fault }), why);
+    assert.ok(!ark.calls.includes("forfeit"), JSON.stringify(fault));
+    assert.ok(ark.calls.includes("delete"), "the intent is withdrawn");
+    unchanged(pos);
+  }
+});
+
+test("a dishonest LP gets no forfeit signature", async () => {
+  const attacks = {
+    "user payout address": (m) => (m.user_payout_script_hex = m.lp_payout_script_hex),
+    notional: (m) => (m.notional_fiat = 5),
+    "opening time": (m) => (m.opened_at += 2 * DAY),
+    coin: (m) => (m.vtxo_outpoint = `${"77".repeat(32)}:0`),
+  };
+  for (const [what, change] of Object.entries(attacks)) {
+    const pos = openPosition();
+    await assert.rejects(
+      renew(pos, {
+        change: (m, r) => {
+          if (m !== "renew/coin") return r;
+          const { lp_manifest_sig_hex, ...fields } = r.disputeManifest;
+          change(fields);
+          return { ...r, disputeManifest: { ...fields, lp_manifest_sig_hex } };
+        },
+      }),
+      new RegExp(`wrong ${what}`)
+    );
+    assert.ok(!sent.includes("renew/forfeit"), what);
+    unchanged(pos);
+  }
+  const pos = openPosition();
+  await assert.rejects(renew(pos, { change: (m, r) => (m === "renew/coin" ? { ...r, exitSuite: null } : r) }), /no refund/);
+  unchanged(pos);
+  const pos2 = openPosition();
+  await assert.rejects(renew(pos2, { change: (m, r) => (m === "renew/propose" ? { ...r, lpTreeKeyHex: "zz" } : r) }), /bad batch key/);
+  unchanged(pos2);
+});
+
+test("the LP refuses forged or missing signatures", async () => {
+  const pos = openPosition();
+  const userTreeKeyHex = `02${randomEvenKey().pubHex}`;
+  const propose = () => lp.handleRpc("renew/propose", { positionId: pos.positionId, vtxoTxid: pos.vtxoTxid, userTreeKeyHex });
+  const p = await propose();
+  await assert.rejects(lp.handleRpc("renew/start", { renewId: p.renewId }), /signature of the user/);
+  const forged = [[0, "11".repeat(64) + "01"], [1, "11".repeat(64) + "01"]];
+  await assert.rejects(lp.handleRpc("renew/start", { renewId: p.renewId, userProofSigs: forged, userDeleteSigs: forged }), /signature of the user/);
+  await assert.rejects(lp.handleRpc("renew/propose", { positionId: pos.positionId, vtxoTxid: "ff".repeat(32), userTreeKeyHex }), /another one/);
+  await assert.rejects(lp.handleRpc("renew/propose", { positionId: pos.positionId, vtxoTxid: pos.vtxoTxid, userTreeKeyHex: "02" }), /compressed key/);
+  // a proposal alone locks nothing
+  await propose();
+  unchanged(pos);
+});
+
+test("refused by Arkade, no batch, or a failed batch: the old coin stays and can be renewed later", async () => {
+  const pos = openPosition();
+  await assert.rejects(renew(pos, { fault: { register: true } }), /INVALID_INTENT_PROOF/);
+  unchanged(pos);
+  // the batch fails after the forfeit was handed over: only Arkade knows, so the record says so
+  await assert.rejects(renew(pos, { fault: { failAfterForfeit: true } }), /round failed/);
+  unchanged(pos);
+  assert.ok(mine(pos.positionId).pendingRenew);
+  await assert.rejects(wallet.renewPosition(pos.positionId), /still being checked/);
+  // 15 minutes later it is clear that it did not happen
+  const map = JSON.parse(mem.get("p2pfiat_user_positions"));
+  map[pos.positionId].pendingRenew.at -= 1000;
+  mem.set("p2pfiat_user_positions", JSON.stringify(map));
+  const r = await renew(pos);
+  assert.equal(atLp(pos.positionId).vtxoTxid, r.vtxoTxid);
+});
+
+test("a lost connection after the forfeit: both find the new coin", async () => {
+  const pos = openPosition();
+  const r = await renew(pos, { fault: { streamLost: true } });
+  assert.equal(r.vtxoTxid, ark.leaf.id);
+  assert.equal(mine(pos.positionId).pendingRenew, undefined);
+  assert.equal(Object.values(lp.store.read().pendingFinalizes).length >= 1, true);
+});
+
+test("a tab closed after the forfeit: the next start finds the new coin, keeping later settings", async () => {
+  const pos = openPosition();
+  const r = await renew(pos);
+  const { pendingRenew, ...now } = mine(pos.positionId);
+  const map = JSON.parse(mem.get("p2pfiat_user_positions"));
+  map[pos.positionId] = { ...pos, autoRoll: true, pendingRenew: { at: NOW, coin: { ...now, autoRoll: undefined } } };
+  mem.set("p2pfiat_user_positions", JSON.stringify(map));
+  assert.equal(await wallet.settleRenewals(), 1);
+  assert.equal(mine(pos.positionId).vtxoTxid, r.vtxoTxid);
+});
+
+test("a position is not rolled or closed while it is renewed", async () => {
+  const pos = openPosition();
+  let seen = [];
+  await renew(pos, {
+    change: (m, r) => {
+      if (m === "renew/start") {
+        for (const x of ["roll/propose", "roll/finalize", "close/propose", "close/finalize"]) {
+          seen.push(lp.handleRpc(x, { positionId: pos.positionId, signedArkTxB64: "" }).catch((e) => e.status));
+        }
+        seen.push(
+          lp
+            .handleRpc("renew/propose", { positionId: pos.positionId, vtxoTxid: pos.vtxoTxid, userTreeKeyHex: `02${user.pubHex}` })
+            .catch((e) => e.status)
+        );
+      }
+      return r;
+    },
+  });
+  assert.deepEqual(await Promise.all(seen), [409, 409, 409, 409, 409]);
+});
+
+test("coins that are too fresh or gone are not renewed", async () => {
+  const fresh = openPosition({}, { expiresAt: new Date(Date.now() + 6.9 * DAY * 1000) });
+  await assert.rejects(renew(fresh), /less than 6 days/);
+  const gone = openPosition({}, { isSwept: true });
+  await assert.rejects(renew(gone), /expired/);
+  const exiting = openPosition({ disputeBroadcastTxid: "aa".repeat(32) });
+  await assert.rejects(renew(exiting), /forced exit/);
+});
