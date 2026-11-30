@@ -1,9 +1,24 @@
-// Pure helpers for the opt-in client-side Auto-Rollover (no DOM, no wallet):
+// Pure helpers for the client-side Auto-Rollover (no DOM, no wallet):
 // kept separate so the decision logic can be unit-tested in Node.
 
 export const AUTO_ROLL_FRACTION = 0.5;
 export const AUTO_ROLL_RETRY_MS = 5 * 60_000;
 export const AUTO_ROLL_MAX_DRIFT_PCT = 2.0;
+
+const LS_AUTO_ROLL_NEW = "p2pfiat_autoroll_new";
+
+/** Whether new positions get Auto-Roll: yes, unless the user switched it off. */
+export function autoRollNewPositions(storage = globalThis.localStorage) {
+  try {
+    return storage.getItem(LS_AUTO_ROLL_NEW) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function setAutoRollNewPositions(on, storage = globalThis.localStorage) {
+  storage.setItem(LS_AUTO_ROLL_NEW, on ? "1" : "0");
+}
 
 export function autoRollTermSecs(p) {
   return Math.max(60, Number(p?.termSecs || 86_400));

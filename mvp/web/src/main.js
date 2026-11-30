@@ -15,6 +15,7 @@ import QRCode from "qrcode";
 import {
   AUTO_ROLL_MAX_DRIFT_PCT,
   AUTO_ROLL_RETRY_MS,
+  autoRollNewPositions,
   autoRollStatusLine,
   autoRollTermSecs,
   chooseGuardSpot,
@@ -28,6 +29,7 @@ import {
   spotFeedsFor,
   NO_INDEPENDENT_SPOT_TEXT,
   formatRollReason,
+  setAutoRollNewPositions,
   spotFromHealth,
 } from "./autoroll.js";
 import {
@@ -452,6 +454,14 @@ function offerOraclesHtml(quorum) {
   return `Oracles ${r.threshold} of ${r.oracles.length}: ${items.join(" · ")}`;
 }
 
+/** The Auto-Roll choice next to the Lock button; off and fixed for a P2P maker, who cannot roll. */
+function renderLockAutoRoll(selected) {
+  const box = $("lock-autoroll");
+  const p2p = selected.offer?.makerType === "p2p";
+  box.disabled = p2p;
+  box.checked = !p2p && autoRollNewPositions();
+}
+
 /** Tell which oracles the selected offer uses, next to the quote. */
 function renderSelectedOracles(selected) {
   const el = $("offer-oracles");
@@ -736,6 +746,7 @@ function renderOrderBook() {
   const selected = getSelectedLp();
   renderNostracles(selected.offer?.oracleQuorum);
   renderSelectedOracles(selected);
+  renderLockAutoRoll(selected);
 
   if (oracle.medianMidUsd) {
     const pofTag = oracle.isSybilResistant
@@ -2281,6 +2292,7 @@ async function checkAutoRolls() {
               expectedSpot: liveSpot,
               maxSpotDriftPct: AUTO_ROLL_MAX_DRIFT_PCT,
               relays: target.relays,
+              auto: true,
             }),
           (r) => r?.lastRollUserSurplusSats
         ));
@@ -3470,6 +3482,9 @@ async function boot() {
     $("orderbook-drawer").classList.toggle("hidden");
     renderOrderBook();
   };
+
+  $("lock-autoroll").checked = autoRollNewPositions();
+  $("lock-autoroll").onchange = (e) => setAutoRollNewPositions(e.target.checked);
 
   $("open-btn").onclick = async () => {
     const amt = getActiveTradeNotionalFiat();

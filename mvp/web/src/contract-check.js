@@ -152,6 +152,16 @@ export function checkQuote(q, { notional, side, currency, termSecs }) {
   if (!(lp >= user) || Number(q.totalCollateralSats) !== user + lp) refuse("LP collateral");
 }
 
+/**
+ * The rate a roll is compared with. A click accepts up to 10 bps/day worse than now; automatic rolls
+ * together accept no more than that below what the user last agreed to, or they could step it down
+ * without end.
+ */
+export function rollRateBase(pos, auto = false) {
+  const now = Number(pos.fundingRateBpsPerDay ?? (pos.side === "long" ? -3 : 3));
+  return auto ? Number(pos.agreedRateBps ?? now) : now;
+}
+
 /** Throws when a roll would worsen the user's rate by more than 10 bps per day. */
 export function checkRollRate(oldBps, newBps) {
   if (!Number.isFinite(Number(newBps)) || Number(newBps) < Number(oldBps) - 10) {

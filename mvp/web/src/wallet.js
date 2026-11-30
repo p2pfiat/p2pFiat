@@ -67,6 +67,7 @@ import {
 import { createCoinReservations } from "./tx-queue.js";
 import { chainHops, outlivesTerm, pickCoin, refreshPlan } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
+import { autoRollNewPositions } from "./autoroll.js";
 import { checkQuoteOracles } from "./oracle-choice.js";
 import {
   SETTLE_MAX_DRIFT_PCT,
@@ -82,6 +83,7 @@ import {
   checkQuote,
   checkRefundTx,
   checkRollRate,
+  rollRateBase,
   manifestNotional,
   payoutScriptHex,
   MAX_CLOCK_SKEW_SECS,
@@ -2202,6 +2204,8 @@ export class BrowserP2pFiatWallet {
     // The coin this lock spends: while it is unspent the tx was never submitted and the record
     // may be dropped; once spent, a pending tx holds it and the record must stay.
     pendingPos.inputOutpoint = { txid: userVtxo.txid, vout: Number(userVtxo.vout) };
+    // a P2P maker answers no roll requests
+    pendingPos.autoRoll = autoRollNewPositions() && !String(q.quoteId).startsWith("p2pq-");
     const preMap = loadPositions();
     preMap[pendingPos.positionId] = pendingPos;
     savePositions(preMap);
@@ -2375,7 +2379,7 @@ export class BrowserP2pFiatWallet {
 
   async rollPosition(
     positionId,
-    { expectedSpot = 0, maxSpotDriftPct = SETTLE_MAX_DRIFT_PCT, relays = [] } = {}
+    { expectedSpot = 0, maxSpotDriftPct = SETTLE_MAX_DRIFT_PCT, relays = [], auto = false } = {}
   ) {
     const map = loadPositions();
     const pos = map[positionId];
@@ -2430,7 +2434,8 @@ export class BrowserP2pFiatWallet {
     const isLong = pos.side === "long";
     const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
     const newRate = isLong ? -Math.abs(Number(prop.fundingRateBpsPerDay)) : Number(prop.fundingRateBpsPerDay);
-    checkRollRate(pos.fundingRateBpsPerDay ?? (isLong ? -3 : 3), newRate);
+    const baseRate = rollRateBase(pos, auto);
+    checkRollRate(baseRate, newRate);
     const carried = carriedAfterRoll(pos, split);
     const leaves = this._disputeLeavesOf(pos);
     let disputeManifest = null;
@@ -2489,6 +2494,7 @@ export class BrowserP2pFiatWallet {
       totalCollateralSats: newTotalSats,
       termSecs,
       fundingRateBpsPerDay: newRate,
+      agreedRateBps: auto ? baseRate : newRate,
       lastRolledAt: Number(disputeManifest?.opened_at || nowSecs),
       rollCount: Number(pos.rollCount || 0) + 1,
       lastRollInterestUsd: accruedFiat(pos, nowSecs),
