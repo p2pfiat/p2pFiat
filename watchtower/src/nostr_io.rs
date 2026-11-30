@@ -620,6 +620,9 @@ mod spot_tests {
     }
 }
 
+/// Nostracles look for requests about every half minute (22 to 30 s measured on 2026-11-30).
+const DISPUTE_RPC_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Request BIP-340 Schnorr signatures over NIP-17 RPC (`sign_dispute`) from `oracle_pubkeys`
 /// and wait up to `timeout` for `>= need` replies. `round` keeps request ids of a second round
 /// apart from the first.
@@ -725,6 +728,10 @@ pub async fn resolve_pending_disputes(
         }
         let Some(dispute) = &c.package.dispute else { continue };
         let Some(manifest) = &dispute.manifest else { continue };
+        // Before the end of the term the oracles sign only with the user's consent: wait for it
+        if manifest.manifest_version == 3 && now < manifest.ends_at {
+            continue;
+        }
 
         // A Nostracle that signed a dispute tx for this coin refuses every other tx for it, so
         // a retry must rebuild exactly the first attempt's tx: reuse its timestamp and spot.
@@ -797,7 +804,7 @@ pub async fn resolve_pending_disputes(
                 &pks,
                 pks.len(),
                 &reqs[idx].rpc_params,
-                Duration::from_secs(20),
+                DISPUTE_RPC_TIMEOUT,
                 &format!("r1l{idx}"),
             )
             .await
@@ -838,7 +845,7 @@ pub async fn resolve_pending_disputes(
                 &missing,
                 missing.len(),
                 &reqs[idx].rpc_params,
-                Duration::from_secs(20),
+                DISPUTE_RPC_TIMEOUT,
                 "r2",
             )
             .await

@@ -76,6 +76,7 @@ import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
 import { marginSats } from "./settle-check.js";
+import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
 import { mayRetryRenew, renewDue } from "./renew.js";
 import { positionsNeedingAttention, showToFiat, simpleViewHint } from "./simple-view.js";
@@ -391,7 +392,7 @@ function computeAccruedInterestUsd(pos, nowMs = Date.now()) {
   if (pos.status !== "open") return Number(pos.accruedInterestUsd || 0);
   const fundingBps = Number(pos.fundingRateBpsPerDay ?? 3);
   const sinceTs = Number(pos.lastRolledAt || pos.openedAt || nowMs / 1000);
-  const elapsedSecs = Math.max(0, nowMs / 1000 - sinceTs);
+  const elapsedSecs = Math.max(0, Math.min(nowMs / 1000, accrualEnd(pos.disputeManifest)) - sinceTs);
   const carried = Number(pos.carriedInterestUsd || 0);
   return carried + Number(pos.notional ?? pos.notionalUsd ?? 0) * (fundingBps / 10_000) * (elapsedSecs / 86_400);
 }
@@ -1365,6 +1366,8 @@ function renderPositions() {
                   (p.awaitingFinalize
                     ? `<br/><button class="btn small primary" data-recover="${p.positionId}">Recover lock</button> <span class="muted">signs your part again and asks the LP to finish it</span>`
                     : "")
+                : p.settledOnchain
+                ? `Settled onchain → User: ${Number(p.userPayoutSats || 0).toLocaleString()} sats, paid to the Bitcoin Vault`
                 : `Closed at ${pSym}${p.closeSpotUsd} → User: ${p.userPayoutSats} sats${p.accruedInterestUsd ? ` (incl. ${fmtInterestFiat(p.accruedInterestUsd, pCur)} ${isLong ? "funding" : "yield"})` : ""}`
             }
             ${positionTxLinksHtml(p)}${isOpen ? positionOraclesHtml(p) + contractExpiryHtml(p) : ""}
@@ -2001,7 +2004,7 @@ function positionTxLinksHtml(p) {
   const links = [
     txLinkHtml(p.vtxoTxid, rolls > 0 ? "Latest roll" : "Lock"),
     rolls > 0 ? txLinkHtml(p.prevVtxoTxid, rolls === 1 ? "Lock" : "Previous roll") : "",
-    txLinkHtml(p.closeTxid, "Close"),
+    txLinkHtml(p.closeTxid, p.settledOnchain ? "Forced exit" : "Close", p.settledOnchain ? { l1: true } : undefined),
     txLinkHtml(p.disputeBroadcastTxid, "Forced exit", { l1: true }),
   ].filter(Boolean);
   return links.length ? `<br/>Transactions: ${links.join(" · ")}` : "";
@@ -2018,6 +2021,7 @@ async function refreshContractExpiry() {
   contractExpiryAt = Date.now();
   try {
     contractExpiry = await appWallet.contractExpiries();
+    await appWallet.checkOnchainContracts().catch(() => {});
     renderPositions();
     renderStuckTxs();
   } catch {} // next time
@@ -2026,6 +2030,9 @@ async function refreshContractExpiry() {
 const EXPIRY_WARN_MS = 2 * 86_400_000;
 
 function contractExpiryHtml(p) {
+  if (p.onchain) {
+    return `<br/><span class="accent-red">This contract is onchain: the LP or a watchtower is settling it. Your share arrives in the Bitcoin Vault.</span>`;
+  }
   const at = contractExpiry[p.vtxoTxid];
   if (!at) return "";
   const left = at.getTime() - Date.now();
@@ -2095,6 +2102,7 @@ async function checkRenewals() {
         p.status === "open" &&
         !hasLegacyDisputeLeaf(p) &&
         !p.pendingDispute &&
+        !p.onchain &&
         renewDue(contractExpiry[p.vtxoTxid])
     )
     // one that keeps failing must not hold up the others: the longest untried first, then by expiry

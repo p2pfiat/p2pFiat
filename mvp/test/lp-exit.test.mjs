@@ -1,0 +1,324 @@
+// Manifest v3 (the end of the term) and the LP's forced exit, against simulated oracles and chain.
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as btc from "@scure/btc-signer";
+import { hex } from "@scure/base";
+import { schnorr } from "@noble/curves/secp256k1.js";
+import { Unroll } from "@arkade-os/sdk";
+import { keyFromHex, randomEvenKey, schnorrSign } from "../src/crypto.mjs";
+import { buildDlcContractScript, buildDisputeManifest } from "../src/contract.mjs";
+import { createForcedExits, exitDecision, settledAmounts, termEnd } from "../src/lp-exit.mjs";
+import { accrualEnd, computeDisputeManifestHash, disputeLeavesFromTapTree, exitConsentHash, manifestAccrued } from "../web/src/dispute-manifest.js";
+import { checkManifest, payoutScriptHex } from "../web/src/contract-check.js";
+import { accruedFiat } from "../web/src/settle-check.js";
+import { buildDisputeTx, collectDisputeSigs } from "../web/src/dispute-exit.js";
+
+const HOUR = 3_600;
+const DAY = 24 * HOUR;
+const NOW = 1_796_000_000;
+const user = randomEvenKey();
+const lpKey = randomEvenKey();
+const server = randomEvenKey();
+const oracleKeys = [1, 2, 3].map((i) => keyFromHex(String(i).repeat(64)));
+const quorum = { threshold: 2, oracles: oracleKeys.map((k, i) => ({ name: `O${i + 1}`, pubkey: k.pubHex })) };
+const { vtxoScript, disputeClosure } = buildDlcContractScript(user.pubXOnly, lpKey.pubXOnly, server.pubXOnly, 2048n, quorum);
+const txid = "ab".repeat(32);
+
+function manifestOf({ side = "short", openedAt = NOW - 2 * DAY, endsAt = NOW - DAY, fundingBps = side === "long" ? -3 : 3, total = 40_000, notional = 12 } = {}) {
+  const m = buildDisputeManifest({
+    contractId: "pos-1", txid, currency: "USD", side, totalSats: total, notional, openedAt, fundingBps,
+    userPubHex: user.pubHex, lpKey, contractScript: vtxoScript, disputeClosure, endsAt,
+  });
+  return { ...m, user_manifest_sig_hex: hex.encode(schnorrSign(user, computeDisputeManifestHash(m))) };
+}
+function position(opts = {}) {
+  const m = manifestOf(opts);
+  return {
+    positionId: "pos-1", status: "open", side: m.side, currency: "USD", notional: m.notional_fiat, openedAt: m.opened_at, termSecs: DAY,
+    fundingRateBpsPerDay: m.funding_rate_bps_per_day, carriedInterestUsd: 0, totalCollateralSats: m.total_collateral_sats,
+    vtxoTxid: txid, vtxoVout: 0, oracleQuorum: quorum, userPubHex: user.pubHex, lpPubHex: lpKey.pubHex, disputeManifest: m,
+    contractPkScriptHex: hex.encode(vtxoScript.pkScript), contractTapTreeHex: hex.encode(vtxoScript.encode()),
+    disputeCsvSequence: disputeClosure.csvSequence, exitDelaySecs: 2048, ...opts.pos,
+  };
+}
+const coin = (hoursLeft, extra = {}) => ({ txid, vout: 0, value: 40_000, expiresAt: new Date((NOW + hoursLeft * HOUR) * 1000), ...extra });
+
+test("manifest v3 hash and exit consent match the oracles' (vector shared with nostracle)", () => {
+  const m = {
+    contract_id: "pos-vector-1", vtxo_outpoint: `${"aa".repeat(32)}:0`, currency: "USD", side: "short", total_collateral_sats: 333_334,
+    notional_fiat: 100, opened_at: 1_795_000_000, funding_rate_bps_per_day: 3, user_pubkey_hex: "11".repeat(32), lp_pubkey_hex: "22".repeat(32),
+    vtxo_pk_script_hex: `5120${"33".repeat(32)}`, dispute_script_hex: "51", user_payout_script_hex: `5120${"44".repeat(32)}`,
+    lp_payout_script_hex: `5120${"55".repeat(32)}`, manifest_version: 3, ends_at: 1_795_086_400,
+    dispute_leaf_hashes_hex: ["bb".repeat(32), "aa".repeat(32), "CC".repeat(32)],
+  };
+  assert.equal(hex.encode(computeDisputeManifestHash(m)), "6078b3619c7b26760c3d6b545af5d9d3586c8d1624d7402674d72f4e0cf6e281");
+  assert.equal(hex.encode(exitConsentHash(m)), "587b9526d5c8b5642ea7784594565b74ce12a793747771d0e956c722af8941a9");
+  assert.equal(hex.encode(computeDisputeManifestHash({ ...m, manifest_version: 2 })), "362770732e8595c4c6c159e5aa17b142188bbd8e1ed09f7fde9547b801005116");
+});
+
+test("the wallet accepts only a manifest with the agreed end", () => {
+  const m = manifestOf({ openedAt: NOW, endsAt: NOW + DAY });
+  const expected = {
+    contractId: "pos-1", outpoint: `${txid}:0`, currency: "USD", side: "short", totalSats: 40_000, notional: 12, fundingBps: 3,
+    userPubHex: user.pubHex, lpPubHex: lpKey.pubHex, pkScriptHex: hex.encode(vtxoScript.pkScript), leafHashesHex: disputeClosure.leafHashesHex, nowSecs: NOW,
+  };
+  checkManifest(m, { ...expected, termSecs: DAY });
+  checkManifest(m, { ...expected, endsAt: NOW + DAY });
+  assert.throws(() => checkManifest(m, { ...expected, termSecs: HOUR }), /wrong end of term/);
+  assert.throws(() => checkManifest(m, { ...expected, endsAt: NOW + DAY - 1 }), /wrong end of term/);
+  assert.throws(() => checkManifest(m, expected), /wrong version/, "no end agreed");
+  // an LP that leaves the end out could force an exit at any time
+  const v2 = manifestOf({ openedAt: NOW, endsAt: null });
+  assert.equal(v2.manifest_version, 2);
+  assert.throws(() => checkManifest(v2, { ...expected, termSecs: DAY }), /wrong version/);
+  checkManifest(v2, expected);
+  // the end is covered by the signature
+  assert.throws(() => checkManifest({ ...m, ends_at: NOW + HOUR }, { ...expected, termSecs: HOUR }), /signature is invalid/);
+});
+
+test("funding stops at the end of the term, in the wallet and in a forced exit", () => {
+  const pos = position();
+  const oneDay = 12 * 0.0003;
+  assert.ok(Math.abs(accruedFiat(pos, NOW) - oneDay) < 1e-12);
+  assert.ok(Math.abs(accruedFiat(pos, NOW + 30 * DAY) - oneDay) < 1e-12);
+  assert.ok(Math.abs(accruedFiat(pos, NOW - 1.5 * DAY) - oneDay / 2) < 1e-12);
+  assert.ok(Math.abs(manifestAccrued(pos.disputeManifest, NOW + 30 * DAY) - oneDay) < 1e-12);
+  const a = buildDisputeTx(pos.disputeManifest, { disputeTimestamp: NOW - DAY, spot: 60_000, csvSequence: 1 });
+  const b = buildDisputeTx(pos.disputeManifest, { disputeTimestamp: NOW + 9 * DAY, spot: 60_000, csvSequence: 1 });
+  assert.equal(a.userSats, b.userSats);
+  assert.equal(b.params.ends_at, NOW - DAY);
+  // v2 contracts keep accruing until their next roll
+  const v2 = position({ endsAt: null });
+  assert.equal(accrualEnd(v2.disputeManifest), Infinity);
+  assert.ok(accruedFiat(v2, NOW + DAY) > 2.9 * oneDay);
+  assert.equal(termEnd(v2), NOW - DAY);
+});
+
+test("when the LP exits", () => {
+  const decide = (pos, c, { spot = 60_000, cost = 0, at = NOW } = {}) => exitDecision(pos, { coin: c, spot, cost, nowSecs: at });
+  const at60k = position(); // the user is owed 12.0036 USD = 20,006 sats of 40,000
+  // before the end: never, however close the expiry
+  assert.match(decide(position({ endsAt: NOW + HOUR }), coin(2)).why, /term has not ended/);
+  // expiry near: always
+  assert.deepEqual(decide(at60k, coin(35)), { exit: true, why: "the coin expires in 35 h" });
+  assert.equal(decide(at60k, coin(37)).exit, false, "no reason: the LP holds half");
+  // after the grace period: when the LP is up, or on a long
+  assert.equal(decide(at60k, coin(100), { spot: 70_000 }).exit, true);
+  assert.equal(decide(at60k, coin(100), { spot: 70_000, at: NOW - HOUR }).exit, false, "still in the grace period");
+  assert.equal(decide(at60k, coin(100), { spot: 50_000 }).exit, false, "the LP is down");
+  assert.equal(decide(position({ side: "long" }), coin(100)).exit, true);
+  // not possible
+  assert.match(decide(at60k, coin(-1)).why, /expired/);
+  assert.match(decide(at60k, coin(10, { isSwept: true })).why, /expired/);
+  assert.match(decide(at60k, coin(10, { isSpent: true })).why, /not there/);
+  assert.match(decide(at60k, undefined).why, /not there/);
+  assert.match(decide({ ...at60k, status: "closed" }, coin(10)).why, /not open/);
+  const noSig = position();
+  delete noSig.disputeManifest.user_manifest_sig_hex;
+  assert.match(decide(noSig, coin(10)).why, /lacks a signature/);
+  assert.match(decide({ ...at60k, vtxoTxid: "cd".repeat(32) }, coin(10)).why, /no manifest for this coin/);
+  assert.match(decide(at60k, coin(10), { spot: 0 }).why, /no price/);
+  // not worth it
+  assert.match(decide(at60k, coin(10), { cost: 11_000 }).why, /costs about 11000 sats of a 1999/);
+  // already onchain (someone put it there): settle it
+  assert.equal(decide(at60k, coin(100, { isUnrolled: true })).exit, true);
+});
+
+test("settled amounts are read from the manifest's addresses", () => {
+  const m = manifestOf();
+  const tx = { vout: [{ scriptpubkey: m.lp_payout_script_hex, value: 7 }, { scriptpubkey: payoutScriptHex(user.pubHex), value: 5 }, { scriptpubkey: "51", value: 1_000 }] };
+  assert.deepEqual(settledAmounts(tx, m), { userPayoutSats: 5, lpPayoutSats: 7 });
+});
+
+/** Nostracles as in nostracle's dispute.rs: one tx per coin, committed leaf with the own key, v3 end. */
+function oracles({ nowSecs, offline = [] }) {
+  const locks = new Map();
+  const asked = [];
+  return {
+    asked,
+    locks,
+    request: async (pub, p) => {
+      asked.push(pub);
+      const key = oracleKeys.find((k) => k.pubHex === pub);
+      if (offline.includes(pub)) throw new Error("NIP-17 RPC timeout for sign_dispute");
+      const hash = computeDisputeManifestHash(p);
+      for (const who of ["user", "lp"]) assert.ok(schnorr.verify(hex.decode(p[`${who}_manifest_sig_hex`]), hash, hex.decode(p[`${who}_pubkey_hex`])));
+      if (p.manifest_version === 3 && nowSecs() < p.ends_at) {
+        if (!p.user_exit_sig_hex) throw new Error("before that only the user may force an exit");
+        assert.ok(schnorr.verify(hex.decode(p.user_exit_sig_hex), exitConsentHash(p), hex.decode(p.user_pubkey_hex)));
+      }
+      const tx = btc.Transaction.fromRaw(hex.decode(p.raw_tx_hex), { allowUnknownOutputs: true });
+      const lock = locks.get(`${pub}:${p.vtxo_outpoint}`);
+      if (lock && lock !== tx.id) throw new Error(`vtxo_outpoint already signed for dispute tx ${lock}`);
+      assert.ok(p.dispute_script_hex.includes(pub), "the leaf holds this oracle's key");
+      const leaf = hex.decode(p.dispute_script_hex);
+      const sighash = tx.preimageWitnessV1(0, [hex.decode(p.vtxo_pk_script_hex)], 0, [BigInt(p.total_collateral_sats)], undefined, leaf, 0xc0);
+      locks.set(`${pub}:${p.vtxo_outpoint}`, tx.id);
+      return { signature_hex: hex.encode(schnorrSign(key, sighash)) };
+    },
+  };
+}
+
+/** A whole LP around one position: chain, indexer, oracles and clock. */
+function world({ pos = position(), hours = 20, hops = 3, funds = 50_000, enabled = true, offline = [], spot = 60_000, landsOnchain = true } = {}) {
+  const w = { now: NOW, spot, log: [], sent: [], step: 0, coin: coin(hours), chain: {}, data: { positions: { [pos.positionId]: pos } }, offline };
+  const store = { read: () => structuredClone(w.data), update: (f) => f(w.data) };
+  w.oracles = oracles({ nowSecs: () => w.now, offline: w.offline });
+  w.exits = createForcedExits({
+    store,
+    enabled,
+    nowSecs: () => w.now,
+    log: { log: (t) => w.log.push(t) },
+    indexerProvider: {
+      getVtxos: async () => ({ vtxos: [w.coin] }),
+      getVtxoChain: async () => ({ chain: [...Array(hops).fill({ type: "INDEXER_CHAINED_TX_TYPE_TREE" }), { type: "INDEXER_CHAINED_TX_TYPE_COMMITMENT" }] }),
+    },
+    onchainProvider: { getFeeRate: async () => 1 },
+    bumper: { address: "tb1lp", getBalance: async () => funds },
+    openUnroll: async () => ({
+      next: async () => {
+        if (w.step < hops) return { type: w.step++ % 2 ? Unroll.StepType.WAIT : Unroll.StepType.UNROLL };
+        w.coin.isUnrolled = true;
+        w.onchainAt = w.now;
+        return { type: Unroll.StepType.DONE };
+      },
+    }),
+    esplora: async (url, body) => {
+      if (url === "/tx") {
+        w.sent.push(body);
+        const tx = btc.Transaction.fromRaw(hex.decode(body), { allowUnknownOutputs: true, allowUnknownInputs: true });
+        if (landsOnchain) w.chain.spend = { txid: tx.id, outs: [0, 1].map((i) => ({ scriptpubkey: hex.encode(tx.getOutput(i).script), value: Number(tx.getOutput(i).amount) })) };
+        return tx.id;
+      }
+      if (url.endsWith("/outspend/0")) return w.chain.spend ? { spent: true, txid: w.chain.spend.txid, status: { confirmed: true, block_time: w.now } } : { spent: false };
+      if (url.endsWith("/status")) return { confirmed: true, block_time: w.onchainAt ?? NOW };
+      if (url === "/blocks/tip/hash") return "tip";
+      if (url === "/block/tip") return { mediantime: w.now - 200 };
+      if (url === `/tx/${w.chain.spend?.txid}`) return { vout: w.chain.spend.outs };
+      throw new Error(`unexpected ${url}`);
+    },
+    requestSig: (...a) => w.oracles.request(...a),
+    getSpot: async () => w.spot,
+  });
+  w.pos = () => w.data.positions[pos.positionId];
+  w.run = async (minutes) => {
+    for (let i = 0; i < minutes; i += 5) {
+      await w.exits.tick();
+      w.now += 300;
+    }
+  };
+  return w;
+}
+
+test("a whole exit: unroll, wait, sign at the live price, broadcast, close", async () => {
+  const w = world();
+  await w.exits.tick();
+  assert.equal(w.pos().forcedExit.stage, "unrolling");
+  assert.ok(w.exits.isExiting(w.pos()));
+  await w.run(25);
+  assert.equal(w.pos().forcedExit.stage, "waiting");
+  assert.equal(w.oracles.asked.length, 0, "nothing is signed before the coin is onchain and the delay is over");
+  w.spot = 66_000; // the price when it is signed counts
+  await w.run(60);
+  const p = w.pos();
+  assert.equal(p.status, "closed");
+  assert.equal(p.closeSpotUsd, 66_000);
+  assert.ok(Math.abs(p.userPayoutSats - Math.round((12.0036 / 66_000) * 1e8)) <= 1, `${p.userPayoutSats}`);
+  assert.equal(p.userPayoutSats + p.lpPayoutSats, 40_000 - 350);
+  assert.equal(p.settledOnchain, true);
+  assert.equal(w.sent.length, 1);
+  // the witness is that of a committed 2-of-3 leaf
+  const sentTx = btc.Transaction.fromRaw(hex.decode(w.sent[0]), { allowUnknownOutputs: true, allowUnknownInputs: true });
+  const wit = sentTx.getInput(0).finalScriptWitness;
+  assert.equal(wit.length, 4);
+  assert.ok(disputeClosure.allLeaves.some((l) => l.scriptHex === hex.encode(wit[2])));
+  assert.equal(w.exits.isExiting(p), false);
+});
+
+test("without permission it only says what it would do", async () => {
+  const w = world({ enabled: false });
+  await w.run(30);
+  assert.equal(w.pos().forcedExit, undefined);
+  assert.equal(w.log.filter((l) => /would be exited/.test(l)).length, 1, "said once");
+});
+
+test("it does not start without fee money, nor before the term ends", async () => {
+  const poor = world({ funds: 100 });
+  await poor.run(10);
+  assert.equal(poor.pos().forcedExit, undefined);
+  assert.match(poor.log[0], /fund tb1lp/);
+  const early = world({ pos: position({ endsAt: NOW + DAY, openedAt: NOW }) });
+  await early.run(30);
+  assert.equal(early.pos().forcedExit, undefined);
+});
+
+test("one oracle offline: the other two do it", async () => {
+  const w = world({ offline: [oracleKeys[0].pubHex] });
+  await w.run(120);
+  assert.equal(w.pos().status, "closed");
+});
+
+test("too few oracles: it keeps its price and finishes when one returns", async () => {
+  const offline = oracleKeys.slice(0, 2).map((k) => k.pubHex);
+  const w = world({ offline });
+  await w.run(120);
+  assert.equal(w.pos().forcedExit.stage, "waiting");
+  assert.equal(w.pos().forcedExit.spot, 60_000);
+  w.spot = 80_000; // the oracle that signed is bound to the first transaction
+  w.offline.length = 0;
+  await w.run(15);
+  assert.equal(w.pos().status, "closed");
+  assert.equal(w.pos().closeSpotUsd, 60_000);
+});
+
+test("settled by a watchtower or the user first: it does not compete", async () => {
+  const w = world();
+  await w.run(25);
+  for (const k of oracleKeys) w.oracles.locks.set(`${k.pubHex}:${txid}:0`, "ff".repeat(32));
+  await w.run(60);
+  assert.equal(w.pos().forcedExit.stage, "waiting");
+  assert.equal(w.pos().forcedExit.spot, null, "no price is kept");
+  assert.equal(w.sent.length, 0);
+  assert.ok(w.log.some((l) => /someone else/.test(l)));
+  const m = w.pos().disputeManifest;
+  w.chain.spend = { txid: "ee".repeat(32), outs: [{ scriptpubkey: m.user_payout_script_hex, value: 19_000 }, { scriptpubkey: m.lp_payout_script_hex, value: 20_000 }] };
+  await w.run(10);
+  assert.equal(w.pos().status, "closed");
+  assert.equal(w.pos().lpPayoutSats, 20_000);
+});
+
+test("the user closes meanwhile: the exit is dropped", async () => {
+  const w = world({ hops: 9 });
+  await w.run(10);
+  w.coin.isSpent = true;
+  await w.run(10);
+  assert.equal(w.pos().forcedExit.stage, "dropped");
+  assert.equal(w.sent.length, 0);
+});
+
+test("a payout that is not accepted yet is sent again", async () => {
+  const w = world({ landsOnchain: false });
+  await w.run(90);
+  assert.equal(w.pos().forcedExit.stage, "signed");
+  assert.ok(w.sent.length > 1);
+  assert.equal(new Set(w.sent).size, 1, "always the same transaction");
+});
+
+test("the oracles refuse the LP before the end, and take the user's consent", async () => {
+  const pos = position({ endsAt: NOW + HOUR, openedAt: NOW - HOUR });
+  const o = oracles({ nowSecs: () => NOW });
+  const collect = async (consent) => {
+    const built = buildDisputeTx(pos.disputeManifest, { disputeTimestamp: NOW, spot: 60_000, csvSequence: pos.disputeCsvSequence });
+    if (consent) built.params.user_exit_sig_hex = hex.encode(schnorrSign(user, exitConsentHash(pos.disputeManifest)));
+    return collectDisputeSigs({
+      manifest: pos.disputeManifest, built, oracles: quorum.oracles, request: o.request,
+      leaves: disputeLeavesFromTapTree({ tapTreeHex: pos.contractTapTreeHex, pkScriptHex: pos.contractPkScriptHex, oracleQuorum: quorum }),
+      controlBlockHex: "00",
+    });
+  };
+  const refused = await collect(false);
+  assert.equal(refused.signedAny, false);
+  assert.match(refused.errors[0], /only the user/);
+  const ok = await collect(true);
+  assert.equal(ok.sigsByOracle.size, 2);
+});
