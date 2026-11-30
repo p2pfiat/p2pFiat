@@ -620,8 +620,8 @@ mod spot_tests {
     }
 }
 
-/// Nostracles look for requests about every half minute (22 to 30 s measured on 2026-11-30).
-const DISPUTE_RPC_TIMEOUT: Duration = Duration::from_secs(90);
+/// Nostracles look for requests about every half minute (22 to 82 s measured on 2026-11-30).
+const DISPUTE_RPC_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Request BIP-340 Schnorr signatures over NIP-17 RPC (`sign_dispute`) from `oracle_pubkeys`
 /// and wait up to `timeout` for `>= need` replies. `round` keeps request ids of a second round

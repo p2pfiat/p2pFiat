@@ -12,9 +12,9 @@ const DUST = 350n;
 export const DISPUTE_MINER_FEE_SATS = 350n;
 /**
  * How long to wait for a Nostracle's signature. They look for requests about every half minute
- * (22 to 30 s measured on 2026-11-30).
+ * (22 to 82 s measured on 2026-11-30).
  */
-export const DISPUTE_RPC_TIMEOUT_MS = 90_000;
+export const DISPUTE_RPC_TIMEOUT_MS = 180_000;
 
 /** The unsigned payout transaction of `manifest` at `spot`, and the `sign_dispute` parameters. */
 export function buildDisputeTx(manifest, { disputeTimestamp, spot, csvSequence }) {
