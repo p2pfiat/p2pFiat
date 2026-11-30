@@ -1,6 +1,7 @@
 // What the wallet checks before it signs a roll or close proposed by an LP: the price against an
 // independent one, and the amounts against the position's own terms at that price.
 // Pure and DOM-free so it can be unit-tested in Node.
+import { accrualEnd } from "./dispute-manifest.js";
 
 export const SETTLE_MAX_DRIFT_PCT = 2.0;
 const DUST = 350;
@@ -11,12 +12,13 @@ function fiatSats(fiat, spot, total) {
   return Math.min(Math.max(raw, DUST), total - DUST);
 }
 
-/** Interest accrued so far, in fiat (negative when the user pays funding). */
+/** Interest accrued so far, in fiat (negative when the user pays funding). It stops at term end. */
 export function accruedFiat(pos, nowSecs) {
   const isLong = pos.side === "long";
   const notional = Number(pos.notional ?? pos.notionalUsd);
   const bps = Number(pos.fundingRateBpsPerDay ?? (isLong ? -3 : 3));
-  const elapsed = Math.max(0, nowSecs - Number(pos.lastRolledAt || pos.openedAt || nowSecs));
+  const until = Math.min(nowSecs, accrualEnd(pos.disputeManifest));
+  const elapsed = Math.max(0, until - Number(pos.lastRolledAt || pos.openedAt || nowSecs));
   return Number(pos.carriedInterestUsd || 0) + notional * (bps / 10_000) * (elapsed / 86_400);
 }
 

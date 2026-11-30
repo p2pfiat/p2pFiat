@@ -54,10 +54,8 @@ import {
   spentByTx,
 } from "./position-sync.js";
 import {
-  buildDisputeWitnessSigs,
   hasLegacyDisputeLeaf,
   LEGACY_POSITION_TEXT,
-  parseDisputeLeaf,
 } from "./dispute-witness.js";
 import {
   parsePendingTx,
@@ -86,6 +84,7 @@ import {
   checkRefundTx,
   checkRollRate,
   manifestNotional,
+  payoutScriptHex,
   MAX_CLOCK_SKEW_SECS,
 } from "./contract-check.js";
 import {
@@ -105,9 +104,14 @@ import {
   disputeLeafHashesHex,
   disputeLeafHashHex,
   disputeLeavesFromTapTree,
-  planDisputeRound1,
-  planDisputeRound2,
+  exitConsentHash,
 } from "./dispute-manifest.js";
+import {
+  buildDisputeTx,
+  collectDisputeSigs,
+  finalizeDisputeTx,
+  DISPUTE_RPC_TIMEOUT_MS,
+} from "./dispute-exit.js";
 import {
   getOrCreateNostrAccount,
   getActiveIdentity,
@@ -789,6 +793,8 @@ export class BrowserP2pFiatWallet {
 
   constructor(deps) {
     Object.assign(this, deps);
+    // where a forced exit pays this user (the manifest's user_payout_script)
+    this.exitPayment = btc.p2tr(this.userKey.pubXOnly, undefined, btc.TEST_NETWORK);
     // Coins picked for a transaction in progress; never picked twice (see tx-queue.js).
     this._coins = createCoinReservations();
   }
@@ -804,9 +810,13 @@ export class BrowserP2pFiatWallet {
   async getVaultBalance() {
     const address = this.vaultPayment.address;
     try {
-      const r = await fetch(`${ESPLORA_URL}/address/${address}/utxo`);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const utxos = await r.json();
+      const at = async (payment, payout) => {
+        const r = await fetch(`${ESPLORA_URL}/address/${payment.address}/utxo`);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return (await r.json()).map((u) => ({ ...u, payout }));
+      };
+      // a forced exit pays to the key of the Spending wallet, onchain: part of the Vault from then on
+      const utxos = (await Promise.all([at(this.vaultPayment, false), at(this.exitPayment, true)])).flat();
       let confirmed = 0;
       let unconfirmed = 0;
       for (const u of utxos) {
@@ -861,10 +871,10 @@ export class BrowserP2pFiatWallet {
         txid: u.txid,
         index: Number(u.vout),
         witnessUtxo: {
-          script: this.vaultPayment.script,
+          script: (u.payout ? this.exitPayment : this.vaultPayment).script,
           amount: BigInt(u.value),
         },
-        tapInternalKey: this.vaultKey.pubXOnly,
+        tapInternalKey: (u.payout ? this.userKey : this.vaultKey).pubXOnly,
       });
     }
     tx.addOutputAddress(destAddress.trim(), BigInt(sendAmt), btc.TEST_NETWORK);
@@ -873,7 +883,9 @@ export class BrowserP2pFiatWallet {
       tx.addOutputAddress(this.vaultPayment.address, BigInt(change), btc.TEST_NETWORK);
     }
 
-    tx.sign(hex.decode(this.vaultKey.privHex));
+    for (const [payout, key] of [[false, this.vaultKey], [true, this.userKey]]) {
+      if (selected.some((u) => Boolean(u.payout) === payout)) tx.sign(hex.decode(key.privHex));
+    }
     tx.finalize();
     const rawHex = hex.encode(tx.extract());
 
@@ -934,6 +946,56 @@ export class BrowserP2pFiatWallet {
       }
     }
     return out;
+  }
+
+  /**
+   * Contracts that went onchain: the LP may force an exit once the term has ended, and so may a
+   * watchtower. Marks the ones that settled as closed; true when something changed.
+   */
+  async checkOnchainContracts() {
+    const open = Object.values(loadPositions()).filter((p) => p.status === "open" && p.vtxoTxid);
+    let changed = false;
+    for (let i = 0; i < open.length; i += 20) {
+      const part = open.slice(i, i + 20);
+      const r = await this.indexerProvider.getVtxos({
+        outpoints: part.map((p) => ({ txid: p.vtxoTxid, vout: Number(p.vtxoVout || 0) })),
+      });
+      for (const coin of (r?.vtxos || []).filter((v) => v.isUnrolled)) {
+        const pos = part.find((p) => p.vtxoTxid === coin.txid);
+        if (!pos) continue;
+        const get = async (path) => {
+          const res = await fetch(`${ESPLORA_URL}${path}`);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json();
+        };
+        const spend = await get(`/tx/${coin.txid}/outspend/${coin.vout}`);
+        const tx = spend.spent && spend.status?.confirmed ? await get(`/tx/${spend.txid}`) : null;
+        const map = loadPositions();
+        const cur = map[pos.positionId];
+        if (!cur || cur.status !== "open" || cur.vtxoTxid !== coin.txid) continue;
+        if (!tx) {
+          if (cur.onchain) continue;
+          cur.onchain = true;
+        } else {
+          const paid = (script) =>
+            tx.vout.filter((o) => o.scriptpubkey === script).reduce((sum, o) => sum + Number(o.value), 0);
+          const mine = hex.encode(this.exitPayment.script);
+          const isUser = String(cur.userPubHex || "").toLowerCase() === this.userKey.pubHex.toLowerCase();
+          const other = payoutScriptHex(isUser ? cur.lpPubHex || cur.lpPubkey : cur.userPubHex);
+          Object.assign(cur, {
+            status: "closed",
+            settledOnchain: true,
+            closedAt: Number(spend.status.block_time) || Math.floor(Date.now() / 1000),
+            closeTxid: spend.txid,
+            userPayoutSats: paid(isUser ? mine : other),
+            lpPayoutSats: paid(isUser ? other : mine),
+          });
+        }
+        savePositions(map);
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   /**
@@ -1327,7 +1389,11 @@ export class BrowserP2pFiatWallet {
           lp_pubkey_hex: this.userKey.pubHex.toLowerCase(),
           vtxo_pk_script_hex: hex.encode(contractScript.pkScript),
           // v2: commit to every k-of-n subset leaf (p2pfiat/p2pFiat#20)
-          manifest_version: disputeClosure.allLeaves ? 2 : 1,
+          // v3: and to the end of the term, for wallets that ask for it
+          manifest_version: !disputeClosure.allLeaves ? 1 : Number(params.manifestVersion) >= 3 ? 3 : 2,
+          ...(disputeClosure.allLeaves && Number(params.manifestVersion) >= 3
+            ? { ends_at: openedAt + Number(quote.termSecs || 86_400) }
+            : {}),
           dispute_script_hex: disputeClosure.scriptHex,
           ...(disputeClosure.allLeaves ? { dispute_leaf_hashes_hex: disputeClosure.leafHashesHex } : {}),
           user_payout_script_hex: userPayoutScriptHex,
@@ -2031,6 +2097,7 @@ export class BrowserP2pFiatWallet {
     const prop = await this.callLp(t, "open/propose", {
       quoteId: q.quoteId,
       userPubHex: this.userKey.pubHex,
+      manifestVersion: 3,
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
       userInput: {
         txid: userVtxo.txid,
@@ -2100,6 +2167,7 @@ export class BrowserP2pFiatWallet {
         pkScriptHex: contractPkHex,
         leafHashesHex: disputeClosure.leafHashesHex,
         nowSecs: Math.floor(Date.now() / 1000),
+        termSecs: Number(q.termSecs || 86_400),
       });
       preSignedManifest = {
         ...prop.disputeManifest,
@@ -2327,8 +2395,11 @@ export class BrowserP2pFiatWallet {
 
     // before the proposal, which is only valid for a minute
     const liveSpot = await this._independentSpot(pos, expectedSpot);
+    const termSecs = Number(pos.termSecs || 86_400);
     const prop = await this.callLp(target, "roll/propose", {
       positionId,
+      termSecs,
+      manifestVersion: 3,
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
     });
     checkSpotDrift("roll", prop.rollSpotUsd, liveSpot, maxSpotDriftPct);
@@ -2381,6 +2452,7 @@ export class BrowserP2pFiatWallet {
         pkScriptHex: pos.contractPkScriptHex,
         leafHashesHex: leaves.map((l) => l.leafHashHex),
         nowSecs,
+        termSecs,
       });
       disputeManifest = {
         ...prop.disputeManifest,
@@ -2418,7 +2490,7 @@ export class BrowserP2pFiatWallet {
       openSpotUsd: Number(prop.rollSpotUsd),
       openSpotPrice: Number(prop.rollSpotUsd),
       totalCollateralSats: newTotalSats,
-      termSecs: Number(prop.termSecs || pos.termSecs || 86_400),
+      termSecs,
       fundingRateBpsPerDay: newRate,
       lastRolledAt: Number(disputeManifest?.opened_at || nowSecs),
       rollCount: Number(pos.rollCount || 0) + 1,
@@ -2600,6 +2672,7 @@ export class BrowserP2pFiatWallet {
       pkScriptHex: pos.contractPkScriptHex,
       leafHashesHex: leaves.map((l) => l.leafHashHex),
       nowSecs: Number(pos.lastRolledAt || pos.openedAt), // the term goes on
+      ...(Number(pos.disputeManifest?.manifest_version) === 3 ? { endsAt: Number(pos.disputeManifest.ends_at) } : {}),
     });
     const suite = papers.exitSuite;
     if (pos.exitSuite?.refund && !suite?.refund?.tx_hex) throw new Error("LP sent no refund transaction — refusing to sign");
@@ -2979,197 +3052,63 @@ export class BrowserP2pFiatWallet {
       throw new Error("This position lacks a 2-party signed dispute manifest (re-open or roll to enable)");
     }
 
-    // Always derive dispute tx fields from the 2-party signed manifest so BOTH Taker (User)
-    // and Maker (LP) in a P2P match construct the exact same canonical dispute transaction.
-    const side = String(manifest.side || pos.side || "short").toLowerCase() === "long" ? "long" : "short";
-    const total = BigInt(manifest.total_collateral_sats);
-    const dust = 350n;
-    const notional = Number(manifest.notional_fiat);
-    const openedAt = Number(manifest.opened_at);
     // A Nostracle that signed a dispute tx for this coin refuses every other tx for it (its
     // anti-cherry-pick lock). The tx is fixed by (timestamp, spot), so the first attempt's values
     // are kept and reused on every retry; otherwise one interrupted attempt would lock the
     // signing Nostracles to a tx this wallet can never rebuild.
     const pending = pos.pendingDispute;
     const disputeTimestamp = pending ? Number(pending.disputeTimestamp) : Math.floor(Date.now() / 1000);
-    const fundingBps = Number(manifest.funding_rate_bps_per_day);
     const liveSpot = pending ? Number(pending.spot) : Number(spotPrice || pos.openSpotPrice || pos.openSpotUsd);
-    if (!Number.isFinite(liveSpot) || liveSpot <= 0) {
-      throw new Error("Live BTC spot price unavailable for dispute calculation");
-    }
+    const built = buildDisputeTx(manifest, {
+      disputeTimestamp,
+      spot: liveSpot,
+      csvSequence: Number(pos.disputeCsvSequence) || ((1 << 22) | Math.floor(Number(pos.exitDelaySecs || 512) / 512)),
+    });
     if (!pending) {
       pos.pendingDispute = { disputeTimestamp, spot: liveSpot, at: Date.now() };
       map[positionId] = pos;
       savePositions(map);
     }
-
-    const elapsedDays = Math.max(0, disputeTimestamp - openedAt) / 86_400;
-    const accruedFiat = notional * (fundingBps / 10_000) * elapsedDays;
-    // Leave 350 sats as Bitcoin L1 miner fee so the dispute tx passes mempool min-relay-fee directly.
-    const minerFeeSats = total > dust * 2n + 350n ? 350n : 0n;
-    const distributable = total - minerFeeSats;
-    const clampSats = (targetFiat) => {
-      const raw = BigInt(Math.round((Math.max(0.01, targetFiat) / liveSpot) * 1e8));
-      const maxOut = distributable - dust;
-      return raw < dust ? dust : raw > maxOut ? maxOut : raw;
-    };
-    const userAmt =
-      side === "long"
-        ? distributable - clampSats(Math.max(0.01, notional - accruedFiat))
-        : clampSats(Math.max(0.01, notional + accruedFiat));
-    const lpAmt = distributable - userAmt;
-
-    const uDest = hex.decode(manifest.user_payout_script_hex);
-    const lDest = hex.decode(manifest.lp_payout_script_hex);
-    const csvSeq =
-      Number(pos.disputeCsvSequence) ||
-      ((1 << 22) | Math.floor(Number(pos.exitDelaySecs || 512) / 512));
-
-    const [vtxoTxid, vtxoVoutStr] = String(manifest.vtxo_outpoint).split(":");
-    const tx = new btc.Transaction({ version: 2, lockTime: 0 });
-    tx.addInput({ txid: vtxoTxid, index: Number(vtxoVoutStr || 0), sequence: csvSeq });
-    tx.addOutput({ script: uDest, amount: userAmt });
-    tx.addOutput({ script: lDest, amount: lpAmt });
-
-    const contractPkScript = hex.decode(manifest.vtxo_pk_script_hex);
-    const leafSighash = (leafScript) =>
-      tx.preimageWitnessV1(0, [contractPkScript], btc.SigHash.DEFAULT, [total], undefined, leafScript, 0xc0);
+    // Before the end of the term the oracles want the user's consent; the other party has none
+    const isUser = String(manifest.user_pubkey_hex).toLowerCase() === this.userKey.pubHex.toLowerCase();
+    if (Number(manifest.manifest_version) === 3 && isUser) {
+      built.params.user_exit_sig_hex = hex.encode(schnorrSign(this.userKey, exitConsentHash(manifest)));
+    }
 
     const peer = this.getNip17Peer();
     if (peer.sockets.size === 0) {
       const ok = await peer.connect();
       if (ok === 0) throw new Error("Could not connect to Nostr relays for dispute RPC");
     }
-
-    const isV2 = Number(manifest.manifest_version) === 2;
-    const baseParams = {
-      contract_id: manifest.contract_id,
-      vtxo_outpoint: manifest.vtxo_outpoint,
-      currency: manifest.currency,
-      side: manifest.side,
-      total_collateral_sats: manifest.total_collateral_sats,
-      notional_fiat: manifest.notional_fiat,
-      opened_at: manifest.opened_at,
-      dispute_timestamp: disputeTimestamp,
-      funding_rate_bps_per_day: manifest.funding_rate_bps_per_day,
-      bounty_sats: 0,
-      miner_fee_sats: Number(minerFeeSats),
-      fee_paid_sats: 0,
-      user_pubkey_hex: manifest.user_pubkey_hex,
-      lp_pubkey_hex: manifest.lp_pubkey_hex,
-      user_manifest_sig_hex: manifest.user_manifest_sig_hex,
-      lp_manifest_sig_hex: manifest.lp_manifest_sig_hex,
-      raw_tx_hex: hex.encode(tx.toBytes(true, false)),
-      vtxo_pk_script_hex: manifest.vtxo_pk_script_hex,
-      user_payout_script_hex: manifest.user_payout_script_hex,
-      lp_payout_script_hex: manifest.lp_payout_script_hex,
-      ...(isV2
-        ? { manifest_version: 2, dispute_leaf_hashes_hex: manifest.dispute_leaf_hashes_hex }
-        : {}),
-    };
-
     const oracles = pos.oracleQuorum.oracles;
     const threshold = Number(pos.oracleQuorum.threshold || 2);
-    const errors = [];
-
-    // Ask `oraclePubs` to sign the (fixed) dispute tx for `leafScript`; returns verified sigs.
-    const requestLeafSigs = async (leafScript, oraclePubs) => {
-      const sighash = leafSighash(leafScript);
-      const params = { ...baseParams, dispute_script_hex: hex.encode(leafScript), sighash_hex: hex.encode(sighash) };
-      const sigs = new Map();
-      await Promise.all(
-        oraclePubs.map(async (pub) => {
-          const o = oracles.find((x) => x.pubkey.toLowerCase() === pub) || { pubkey: pub };
-          try {
-            const res = await peer.request(o.pubkey, "sign_dispute", params, 20_000);
-            if (!res?.signature_hex || res.signature_hex.length !== 128) {
-              throw new Error("missing signature_hex");
-            }
-            const sigBytes = hex.decode(res.signature_hex);
-            if (!schnorr.verify(sigBytes, sighash, hex.decode(o.pubkey))) {
-              throw new Error("invalid BIP-340 signature");
-            }
-            sigs.set(pub, sigBytes);
-          } catch (err) {
-            errors.push(`${o.name || o.pubkey.slice(0, 8)}: ${err.message}`);
-          }
-        })
-      );
-      return sigs;
-    };
-
-    // Round 1. v1: every oracle signs the primary leaf. v2: each oracle signs a committed leaf
-    // that contains its own key (the primary leaf if it is in it); a Nostracle refuses leaves
-    // without its key, so asking everyone for the primary leaf would hide the online oracles
-    // outside it. Every request is for this same fixed tx (the Nostracle txid lock allows it).
-    const primaryScript = hex.decode(manifest.dispute_script_hex);
-    const primaryLeaf = {
-      script: primaryScript,
+    const { leaf, sigsByOracle, errors, signedAny, usedFallbackLeaf } = await collectDisputeSigs({
+      manifest,
+      built,
+      leaves: this._disputeLeavesOf(pos),
       controlBlockHex: pos.disputeControlBlockHex,
-      pubkeysHex: parseDisputeLeaf(primaryScript).pubkeysHex,
-      leafHashHex: disputeLeafHashHex(primaryScript),
-    };
-    const oraclePubs = oracles.map((o) => o.pubkey.toLowerCase());
-    let leaves = [primaryLeaf];
-    if (isV2) {
-      const committed = new Set((manifest.dispute_leaf_hashes_hex || []).map((h) => h.toLowerCase()));
-      leaves = this._disputeLeavesOf(pos).filter((l) => committed.has(l.leafHashHex));
-    }
-    const round1 = isV2
-      ? planDisputeRound1(primaryLeaf, leaves, oraclePubs)
-      : [{ leaf: primaryLeaf, pubkeysHex: oraclePubs }];
-    const sigsByLeaf = new Map();
-    await Promise.all(
-      round1.map(async ({ leaf, pubkeysHex }) => {
-        sigsByLeaf.set(leaf.leafHashHex, await requestLeafSigs(leaf.script, pubkeysHex));
-      })
-    );
-
+      oracles,
+      request: (pub, params) => peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS),
+    });
     // Nobody signed anything, so no Nostracle locked this tx: a retry may build a fresh one.
-    if ([...sigsByLeaf.values()].every((m) => m.size === 0)) {
+    if (!signedAny) {
       const fresh = loadPositions();
       if (fresh[positionId]) {
         delete fresh[positionId].pendingDispute;
         savePositions(fresh);
       }
     }
-
-    // Round 2 (v2): the primary leaf if all its oracles are live, else the first committed leaf
-    // whose oracles all are; ask only those that have not signed that leaf yet.
-    let leafScript = primaryLeaf.script;
-    let controlBlockHex = primaryLeaf.controlBlockHex;
-    let sigsByOracle = sigsByLeaf.get(primaryLeaf.leafHashHex) || new Map();
-    let usedFallbackLeaf = false;
-    if (isV2) {
-      const plan = planDisputeRound2(primaryLeaf, leaves, sigsByLeaf);
-      if (plan) {
-        leafScript = plan.leaf.script;
-        controlBlockHex = plan.leaf.controlBlockHex;
-        sigsByOracle = plan.have;
-        if (plan.missing.length > 0) {
-          for (const [pk, sig] of await requestLeafSigs(leafScript, plan.missing)) sigsByOracle.set(pk, sig);
-        }
-        usedFallbackLeaf = plan.leaf.leafHashHex !== primaryLeaf.leafHashHex;
-      }
-    }
-
     if (sigsByOracle.size < threshold) {
       throw new Error(
         `Only ${sigsByOracle.size}/${threshold} Nostracles signed (${errors.join("; ")})`
       );
     }
-
-    // Witness signatures follow the leaf script's own key order; every key of a CSVMultisig
-    // leaf must sign (see dispute-witness.js).
-    let witnessSigs;
+    let rawTxHex;
     try {
-      ({ sigs: witnessSigs } = buildDisputeWitnessSigs(leafScript, sigsByOracle));
+      rawTxHex = finalizeDisputeTx(built, leaf, sigsByOracle);
     } catch (err) {
       throw new Error(`${err.message}${errors.length ? ` (${errors.join("; ")})` : ""}`);
     }
-    const witnessStack = [...witnessSigs, leafScript, hex.decode(controlBlockHex)];
-    tx.updateInput(0, { finalScriptWitness: witnessStack });
-    const rawTxHex = hex.encode(tx.toBytes(true, true));
 
     let broadcastTxid = null;
     try {
@@ -3190,9 +3129,9 @@ export class BrowserP2pFiatWallet {
       threshold,
       totalOracles: oracles.length,
       usedFallbackLeaf,
-      disputeLeafHex: hex.encode(leafScript),
-      userPayoutSats: Number(userAmt),
-      lpPayoutSats: Number(lpAmt),
+      disputeLeafHex: hex.encode(leaf.script),
+      userPayoutSats: Number(built.userSats),
+      lpPayoutSats: Number(built.lpSats),
       spotPrice: liveSpot,
       rawTxHex,
       broadcastTxid,

@@ -195,6 +195,7 @@ export function buildDisputeManifest({
   lpKey,
   contractScript,
   disputeClosure,
+  endsAt = null,
 }) {
   const fields = {
     contract_id: contractId,
@@ -210,7 +211,9 @@ export function buildDisputeManifest({
     vtxo_pk_script_hex: hex.encode(contractScript.pkScript),
     // v2: commit to every k-of-n subset leaf so any k online oracles can sign a
     // dispute (p2pfiat/p2pFiat#20). dispute_script_hex stays as the primary leaf.
-    manifest_version: 2,
+    // v3 adds the end of the term, for wallets that ask for it.
+    manifest_version: endsAt ? 3 : 2,
+    ...(endsAt ? { ends_at: Number(endsAt) } : {}),
     dispute_script_hex: disputeClosure.scriptHex,
     dispute_leaf_hashes_hex: disputeClosure.leafHashesHex,
     user_payout_script_hex: payoutScriptHex(userPubHex),

@@ -5,6 +5,8 @@
 // k oracles can sign a dispute. v2 (`p2pfiat/dispute-manifest/v2`) commits to the BIP-341 leaf
 // hashes of EVERY k-of-n subset leaf, so any k online oracles can. Spec: p2pfiat/p2pFiat#20;
 // oracle side: p2pfiat/nostracle#7; watchtower side: watchtower/src/dispute.rs.
+// v3 (`p2pfiat/dispute-manifest/v3`) adds `ends_at`, the end of the term: funding stops there, and
+// before it the oracles force an exit only with the user's consent (`exitConsentHash`).
 import { VtxoScript } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
 import { hex } from "@scure/base";
@@ -13,6 +15,8 @@ import { parseDisputeLeaf } from "./dispute-witness.js";
 
 export const MANIFEST_TAG_V1 = "p2pfiat/dispute-manifest/v1";
 export const MANIFEST_TAG_V2 = "p2pfiat/dispute-manifest/v2";
+export const MANIFEST_TAG_V3 = "p2pfiat/dispute-manifest/v3";
+export const EXIT_CONSENT_TAG = "p2pfiat/exit-consent/v1";
 
 const enc = new TextEncoder();
 
@@ -48,13 +52,14 @@ export function disputeLeafHashesHex(scripts) {
 }
 
 /**
- * Deterministic BIP-340 tagged hash of a Contract Manifest. `manifest_version: 2` commits to
- * `dispute_leaf_hashes_hex` (sorted, comma-joined) in place of `dispute_script_hex`; anything
- * else is v1. Matches nostracle `compute_manifest_hash` and the watchtower's.
+ * Deterministic BIP-340 tagged hash of a Contract Manifest. `manifest_version: 2` and `3` commit
+ * to `dispute_leaf_hashes_hex` (sorted, comma-joined) in place of `dispute_script_hex`, `3` also to
+ * `ends_at`; anything else is v1. Matches nostracle `compute_manifest_hash` and the watchtower's.
  */
 export function computeDisputeManifestHash(m) {
-  const v2 = Number(m.manifest_version) === 2;
-  const disputeField = v2
+  const version = Number(m.manifest_version);
+  const multi = version === 2 || version === 3;
+  const disputeField = multi
     ? [...(m.dispute_leaf_hashes_hex || [])].map((h) => String(h).trim().toLowerCase()).sort().join(",")
     : String(m.dispute_script_hex).trim().toLowerCase();
   const canonical = [
@@ -72,8 +77,26 @@ export function computeDisputeManifestHash(m) {
     disputeField,
     String(m.user_payout_script_hex).trim().toLowerCase(),
     String(m.lp_payout_script_hex).trim().toLowerCase(),
+    ...(version === 3 ? [String(Number(m.ends_at))] : []),
   ].join("|");
-  return taggedHash(v2 ? MANIFEST_TAG_V2 : MANIFEST_TAG_V1, enc.encode(canonical));
+  const tag = version === 3 ? MANIFEST_TAG_V3 : multi ? MANIFEST_TAG_V2 : MANIFEST_TAG_V1;
+  return taggedHash(tag, enc.encode(canonical));
+}
+
+/** What the user signs to force an exit before a v3 contract's term ends. */
+export function exitConsentHash(m) {
+  return taggedHash(EXIT_CONSENT_TAG, computeDisputeManifestHash(m));
+}
+
+/** When funding stops, in unix seconds: the end of the term of a v3 contract, else never. */
+export function accrualEnd(manifest) {
+  return Number(manifest?.manifest_version) === 3 ? Number(manifest.ends_at) : Infinity;
+}
+
+/** Interest of a manifest at `atSecs`, in fiat (negative when the user pays funding). */
+export function manifestAccrued(m, atSecs) {
+  const elapsed = Math.max(0, Math.min(Number(atSecs), accrualEnd(m)) - Number(m.opened_at));
+  return Number(m.notional_fiat) * (Number(m.funding_rate_bps_per_day) / 10_000) * (elapsed / 86_400);
 }
 
 /**

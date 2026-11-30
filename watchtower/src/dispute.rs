@@ -42,25 +42,28 @@ pub const DEFAULT_DISPUTE_MINER_FEE_SATS: u64 = 350;
 pub const MAX_DISPUTE_MINER_FEE_SATS: u64 = 5_000;
 const MANIFEST_TAG: &[u8] = b"p2pfiat/dispute-manifest/v1";
 const MANIFEST_TAG_V2: &[u8] = b"p2pfiat/dispute-manifest/v2";
+const MANIFEST_TAG_V3: &[u8] = b"p2pfiat/dispute-manifest/v3";
 
 /// Deterministic BIP-340 tagged hash of a Contract Manifest, matching
 /// `nostracle::dispute::compute_manifest_hash` and `mvp/web/src/dispute-manifest.js`:
-/// v1 over `dispute_script_hex`, v2 over the sorted, comma-joined committed leaf hashes.
+/// v1 over `dispute_script_hex`, v2 over the sorted, comma-joined committed leaf hashes, v3 over
+/// those and `ends_at`.
 pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
-    let (tag, dispute_field) = if m.manifest_version == 2 {
+    let (tag, dispute_field) = if matches!(m.manifest_version, 2 | 3) {
         let mut hashes: Vec<String> = m
             .dispute_leaf_hashes_hex
             .iter()
             .map(|h| h.trim().to_lowercase())
             .collect();
         hashes.sort();
-        (MANIFEST_TAG_V2, hashes.join(","))
+        let tag = if m.manifest_version == 3 { MANIFEST_TAG_V3 } else { MANIFEST_TAG_V2 };
+        (tag, hashes.join(","))
     } else {
         (MANIFEST_TAG, m.dispute_script_hex.trim().to_lowercase())
     };
     let notional_cents = (m.notional_fiat * 100.0).round() as i64;
     let funding_bps_x100 = (m.funding_rate_bps_per_day * 100.0).round() as i64;
-    let canonical = format!(
+    let mut canonical = format!(
         "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         m.contract_id.trim(),
         m.vtxo_outpoint.trim().to_lowercase(),
@@ -77,6 +80,9 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
         m.user_payout_script_hex.trim().to_lowercase(),
         m.lp_payout_script_hex.trim().to_lowercase(),
     );
+    if m.manifest_version == 3 {
+        canonical.push_str(&format!("|{}", m.ends_at));
+    }
     let tag_hash = sha256::Hash::hash(tag);
     let mut preimage = Vec::with_capacity(64 + canonical.len());
     preimage.extend_from_slice(tag_hash.as_byte_array());
@@ -88,7 +94,7 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
 /// Cryptographically verify BOTH User and LP BIP-340 signatures on a `DisputeManifest`.
 pub fn verify_dispute_manifest(m: &DisputeManifest) -> Result<()> {
     ensure!(
-        m.manifest_version == 1 || m.manifest_version == 2,
+        matches!(m.manifest_version, 1..=3),
         "unsupported manifest_version {}",
         m.manifest_version
     );
@@ -179,7 +185,13 @@ pub fn build_watchtower_dispute_tx(
     );
 
     let distributable = manifest.total_collateral_sats - bounty_sats - miner_fee_sats;
-    let elapsed_secs = (dispute_timestamp - manifest.opened_at) as f64;
+    // v3: funding stops at the end of the term
+    let until = if manifest.manifest_version == 3 {
+        dispute_timestamp.min(manifest.ends_at)
+    } else {
+        dispute_timestamp
+    };
+    let elapsed_secs = until.saturating_sub(manifest.opened_at) as f64;
     let accrued_fiat =
         manifest.notional_fiat * (manifest.funding_rate_bps_per_day / 10_000.0) * (elapsed_secs / 86_400.0);
 
@@ -279,9 +291,12 @@ pub fn build_watchtower_dispute_tx(
         "sighash_hex": sighash_hex,
     });
     let mut rpc_params = rpc_params;
-    if manifest.manifest_version == 2 {
-        rpc_params["manifest_version"] = json!(2);
+    if manifest.manifest_version >= 2 {
+        rpc_params["manifest_version"] = json!(manifest.manifest_version);
         rpc_params["dispute_leaf_hashes_hex"] = json!(manifest.dispute_leaf_hashes_hex);
+    }
+    if manifest.manifest_version == 3 {
+        rpc_params["ends_at"] = json!(manifest.ends_at);
     }
 
     Ok(BuiltDisputeTx {
@@ -358,7 +373,7 @@ pub fn dispute_leaves(dispute: &DisputePackageSpec) -> Vec<DisputeLeafSpec> {
         script_hex: dispute.script_hex.trim().to_lowercase(),
         control_block_hex: dispute.control_block_hex.trim().to_lowercase(),
     };
-    let Some(m) = dispute.manifest.as_ref().filter(|m| m.manifest_version == 2) else {
+    let Some(m) = dispute.manifest.as_ref().filter(|m| matches!(m.manifest_version, 2 | 3)) else {
         return vec![primary];
     };
     let committed: std::collections::HashSet<String> = m
@@ -635,6 +650,7 @@ mod tests {
             lp_manifest_sig_hex: String::new(),
             manifest_version: 1,
             dispute_leaf_hashes_hex: Vec::new(),
+            ends_at: 0,
         };
         let digest = compute_manifest_hash(&manifest);
         let msg = Message::from_digest(digest);
@@ -809,6 +825,7 @@ mod tests {
             lp_manifest_sig_hex: String::new(),
             manifest_version: 2,
             dispute_leaf_hashes_hex: hashes,
+            ends_at: 0,
         };
         let msg = Message::from_digest(compute_manifest_hash(&manifest));
         manifest.user_manifest_sig_hex = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &user_kp).serialize());
@@ -1074,10 +1091,17 @@ mod tests {
             lp_manifest_sig_hex: String::new(),
             manifest_version: 2,
             dispute_leaf_hashes_hex: vec!["bb".repeat(32), "aa".repeat(32), "CC".repeat(32)],
+            ends_at: 0,
         };
         assert_eq!(
             hex::encode(compute_manifest_hash(&m)),
             "362770732e8595c4c6c159e5aa17b142188bbd8e1ed09f7fde9547b801005116"
+        );
+        // v3, shared with nostracle and `mvp/test/dispute-manifest-v3.test.mjs`
+        let v3 = DisputeManifest { manifest_version: 3, ends_at: 1_795_086_400, ..m };
+        assert_eq!(
+            hex::encode(compute_manifest_hash(&v3)),
+            "6078b3619c7b26760c3d6b545af5d9d3586c8d1624d7402674d72f4e0cf6e281"
         );
     }
 
