@@ -314,6 +314,24 @@ body {
 .advanced-toggle:hover { color: var(--accent); }
 .advanced-toggle .caret { display: inline-block; width: 14px; transition: transform 0.15s ease; }
 .advanced-toggle.open .caret { transform: rotate(90deg); }
+.qr-scan {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 0.74rem;
+}
+/* square, like the part of the picture that is read */
+.qr-scan-video {
+  width: 100%;
+  max-width: 280px;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 12px;
+  border: 1px solid var(--card-border);
+  background: #000;
+}
 .drawer-slot > .card {
   margin-top: 10px;
   background: #0b1019;
