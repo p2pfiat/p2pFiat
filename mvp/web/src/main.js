@@ -76,6 +76,8 @@ import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
 import { marginSats } from "./settle-check.js";
+import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
+import { mayRetryRenew, renewDue } from "./renew.js";
 import { positionsNeedingAttention, showToFiat, simpleViewHint } from "./simple-view.js";
 import { pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
@@ -1437,6 +1439,13 @@ function renderPositions() {
     };
   });
 
+  container.querySelectorAll("[data-renew]").forEach((btn) => {
+    btn.onclick = () => {
+      if (walletBusyGuard()) return;
+      renewPositionNow(btn.getAttribute("data-renew"));
+    };
+  });
+
   container.querySelectorAll("[data-autoroll]").forEach((cb) => {
     cb.onchange = () => {
       const id = cb.getAttribute("data-autoroll");
@@ -2022,8 +2031,81 @@ function contractExpiryHtml(p) {
   const left = at.getTime() - Date.now();
   const when = `${fmtTxWhen(at.getTime())} (${left > 0 ? fmtTimeLeft(Math.floor(left / 1000)) : "expired"})`;
   return left < EXPIRY_WARN_MS
-    ? `<br/><span class="accent-red">⚠ Arkade coin expires ${when}. A roll does not extend it: close and lock again to renew.</span>`
-    : `<br/><span title="After this the Arkade operator may sweep the contract coin">Arkade coin valid until ${when}</span>`;
+    ? `<br/><span class="accent-red">⚠ Arkade coin expires ${when}. A roll does not extend it: renew it, or close and lock again.</span>${renewHtml(p, at)}`
+    : `<br/><span title="After this the Arkade operator may sweep the contract coin">Arkade coin valid until ${when}</span>${renewHtml(p, at)}`;
+}
+
+// Renewing a contract coin for 7 new days (see renew.js). The app does it by itself once a renewal
+// has worked in this wallet, and only while it is open.
+const LS_RENEW_OK = "p2pfiat_renew_worked";
+const LS_RENEW_TRIES = "p2pfiat_renew_tries"; // { [positionId]: { at, text } } of the last failure
+function renewTries() {
+  try {
+    return JSON.parse(localStorage.getItem(LS_RENEW_TRIES) || "{}") || {};
+  } catch {
+    return {};
+  }
+}
+function noteRenewTry(id, failure) {
+  const tries = renewTries();
+  if (failure) tries[id] = { at: Date.now(), text: String(failure).slice(0, 200) };
+  else delete tries[id];
+  localStorage.setItem(LS_RENEW_TRIES, JSON.stringify(tries));
+}
+
+function renewHtml(p, at) {
+  const left = (at.getTime() - Date.now()) / 1000;
+  if (p.status !== "open" || hasLegacyDisputeLeaf(p) || left <= 0 || left >= FREE_REFRESH_SECS) return "";
+  const last = renewTries()[p.positionId];
+  return (
+    ` <button class="link-btn" data-renew="${p.positionId}" title="Takes the contract coin through an Arkade batch together with the LP: 7 new days, nothing else changes. Takes up to a minute; keep this tab open.">Renew for 7 days</button>` +
+    (last ? `<br/><span class="muted">Last renewal failed ${fmtTxWhen(last.at)}: ${escapeHtml(last.text)}</span>` : "")
+  );
+}
+
+async function renewPositionNow(id) {
+  showToast(`Renewing ${id}: keep this tab open, it takes up to a minute…`, 6000);
+  try {
+    const p = loadPositions()[id];
+    await walletTx.run(`Renewing ${id}`, () =>
+      appWallet.renewPosition(id, { relays: positionLpTarget(p).relays })
+    );
+    noteRenewTry(id, null);
+    localStorage.setItem(LS_RENEW_OK, "1");
+    showToast(`⚡ ${id} renewed for 7 days`, 6000);
+  } catch (err) {
+    noteRenewTry(id, err?.message || err);
+    const unsure = Boolean(loadPositions()[id]?.pendingRenew);
+    showToast(
+      `⚠ ${id} not renewed: ${err?.message || err}. ${unsure ? "Checking what Arkade did with it…" : "The position is unchanged."}`,
+      8000
+    );
+  }
+  contractExpiryAt = 0;
+  await refreshContractExpiry();
+  await refresh();
+}
+
+let renewInFlight = false;
+async function checkRenewals() {
+  if (!appWallet || renewInFlight || walletTx.busy() || localStorage.getItem(LS_RENEW_OK) !== "1") return;
+  if (!mayRetryRenew(renewTries())) return;
+  const due = Object.values(loadPositions())
+    .filter(
+      (p) =>
+        p.status === "open" &&
+        !hasLegacyDisputeLeaf(p) &&
+        !p.pendingDispute &&
+        renewDue(contractExpiry[p.vtxoTxid])
+    )
+    .sort((a, b) => contractExpiry[a.vtxoTxid] - contractExpiry[b.vtxoTxid])[0];
+  if (!due) return;
+  renewInFlight = true;
+  try {
+    await renewPositionNow(due.positionId); // one at a time: others may want the wallet too
+  } finally {
+    renewInFlight = false;
+  }
 }
 
 /** The Nostracles this position committed to when it was opened, with their relay status. */
@@ -2352,6 +2434,7 @@ async function refresh() {
         );
       }
     }
+    await appWallet.settleRenewals().catch(() => 0);
     const pendingRes = await appWallet.reconcilePendingPositions().catch(() => ({ promotedCount: 0 }));
     if (pendingRes?.promotedCount > 0) {
       showToast(
@@ -3761,6 +3844,7 @@ async function boot() {
     if (document.visibilityState === "visible") refreshNostracleReputation();
   }, 10 * 60_000);
   setInterval(checkAutoRolls, 60_000);
+  setInterval(checkRenewals, 60_000);
 
   // Battery-friendly 10s local interest ticker (pauses automatically when tab is hidden)
   setInterval(() => {
