@@ -23,6 +23,7 @@ import crypto from "node:crypto";
 import {
   Wallet,
   SingleKey,
+  OnchainWallet,
   Ramps,
   RestArkProvider,
   RestIndexerProvider,
@@ -71,8 +72,11 @@ import {
 import { Nip17Peer } from "./nip17.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { createProposals } from "./proposals.mjs";
+import { createForcedExits } from "./lp-exit.mjs";
+import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { chainHops, outlivesTerm, pickCoin, refreshPlan } from "../web/src/vtxo-refresh.js";
 import { manifestNotional, manifestSigValid } from "../web/src/contract-check.js";
+import { accrualEnd } from "../web/src/dispute-manifest.js";
 import {
   RENEW_INTENT_SECS,
   attachSigs,
@@ -132,6 +136,15 @@ class RpcError extends Error {
     this.status = status;
   }
 }
+
+/** For how long a position has accrued funding: until now, or until its term ended. */
+function fundedSecs(pos) {
+  const until = Math.min(Math.floor(Date.now() / 1000), accrualEnd(pos.disputeManifest));
+  return Math.max(0, until - Number(pos.lastRolledAt || pos.openedAt || 0));
+}
+
+/** Wallets that know manifest v3 ask for it; older ones cannot check it and get v2. */
+const wantsEnd = (body) => Number(body?.manifestVersion) >= 3;
 
 /**
  * The manifest with the user's signature: the LP needs both signatures to force an exit itself.
@@ -350,6 +363,7 @@ export async function createLpServer({
   publishIntervalMs = 45_000,
   logStartup = false,
   publishStatusNotes = false,
+  forceExit = process.env.LP_FORCE_EXIT === "1",
 } = {}) {
   // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
   const relays = [...configuredRelays];
@@ -436,6 +450,12 @@ export async function createLpServer({
   const MAX_RENEW_PROPOSALS = 50;
   const isRenewing = (positionId) =>
     [...renewals.values()].some((r) => r.started && r.pos.positionId === positionId);
+  const refuseWhileExiting = (positionId) => {
+    const stage = store.read().positions[positionId]?.forcedExit?.stage;
+    if (["unrolling", "waiting", "signed"].includes(stage)) {
+      throw new RpcError(409, "the LP is exiting this position onchain; it can still be closed until that has finished");
+    }
+  };
   const refuseWhileRenewing = (positionId) => {
     if (isRenewing(positionId)) throw new RpcError(409, "the position is being renewed; try again in a few minutes");
   };
@@ -678,6 +698,7 @@ export async function createLpServer({
       lpKey,
       contractScript,
       disputeClosure,
+      endsAt: Number(pos.disputeManifest?.manifest_version) === 3 ? pos.disputeManifest.ends_at : null,
     });
     const now = Math.floor(Date.now() / 1000);
     const exitSuite = buildLpExitSuite({
@@ -961,6 +982,7 @@ export async function createLpServer({
           lpKey,
           contractScript,
           disputeClosure,
+          endsAt: wantsEnd(body) ? openedAt + Number(quote.termSecs || tiers[0].termSecs) : null,
         });
       }
       const liveAnn =
@@ -1109,6 +1131,7 @@ export async function createLpServer({
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
       refuseWhileRenewing(pos.positionId);
+      refuseWhileExiting(pos.positionId);
       if (body.vtxoTxid !== pos.vtxoTxid) throw new RpcError(409, "the position's coin is another one at the LP");
       const userTreeKey = String(body.userTreeKeyHex || "").toLowerCase();
       if (!/^0[23][0-9a-f]{64}$/.test(userTreeKey)) throw new RpcError(400, "userTreeKeyHex must be a compressed key");
@@ -1247,6 +1270,7 @@ export async function createLpServer({
 
     if (method === "roll/propose") {
       refuseWhileRenewing(body.positionId);
+      refuseWhileExiting(body.positionId);
       const pos = store.read().positions[body.positionId];
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
@@ -1256,7 +1280,7 @@ export async function createLpServer({
       const notional = Number(pos.notional ?? pos.notionalUsd);
       const spot = await requireSpot(cur);
       const rollSpotUsd = spot.price;
-      const elapsedSecs = Math.max(0, Math.floor(Date.now() / 1000) - Number(pos.lastRolledAt || pos.openedAt || 0));
+      const elapsedSecs = fundedSecs(pos);
       const defaultSideFunding = side === "long" ? -fundingRateBpsPerDay : fundingRateBpsPerDay;
       const prevFundingBps = Number(pos.fundingRateBpsPerDay ?? defaultSideFunding);
       const prevCarriedInterestUsd = Number(pos.carriedInterestUsd || 0);
@@ -1342,6 +1366,15 @@ export async function createLpServer({
       const lpCkSig = schnorrSign(lpKey, ckHash);
 
       const termSecs = Number(body.termSecs || pos.termSecs || tiers[0].termSecs);
+      // The LP cannot force an exit before the new term ends: the coin must outlive it
+      const rollCoin = (
+        await indexerProvider
+          .getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] })
+          .catch(() => null)
+      )?.vtxos?.[0];
+      if (rollCoin && !outlivesTerm(rollCoin, termSecs)) {
+        throw new RpcError(400, "the contract coin expires on Arkade too soon for a new term; renew it first");
+      }
       const rollTier = findTierForTerm(termSecs);
       const newFundingRateBpsPerDay =
         side === "long" ? -rollTier.fundingRateBpsPerDay : rollTier.fundingRateBpsPerDay;
@@ -1362,6 +1395,7 @@ export async function createLpServer({
               lpKey,
               contractScript,
               disputeClosure,
+              endsAt: wantsEnd(body) ? rolledAt + termSecs : null,
             })
           : null;
       const primaryOracle = posQuorum?.oracles?.[0];
@@ -1428,6 +1462,7 @@ export async function createLpServer({
 
     if (method === "roll/finalize") {
       refuseWhileRenewing(body.positionId);
+      refuseWhileExiting(body.positionId);
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
       const pend = pendingRoll.take(body.positionId, {
         position: store.read().positions[body.positionId],
@@ -1477,7 +1512,7 @@ export async function createLpServer({
       const notional = Number(pos.notional ?? pos.notionalUsd);
       const spot = await requireSpot(cur);
       const closeSpotUsd = spot.price;
-      const elapsedSecs = Math.max(0, Math.floor(Date.now() / 1000) - Number(pos.lastRolledAt || pos.openedAt || 0));
+      const elapsedSecs = fundedSecs(pos);
       const defaultSideFunding = side === "long" ? -fundingRateBpsPerDay : fundingRateBpsPerDay;
       const fundingBps = Number(pos.fundingRateBpsPerDay ?? defaultSideFunding);
       const prevCarriedInterestUsd = Number(pos.carriedInterestUsd || 0);
@@ -1894,6 +1929,38 @@ export async function createLpServer({
   }, 5_000);
   bootFinalizeTimer.unref?.();
 
+  // Forced exits of positions whose user is gone (see lp-exit.mjs); it only reports unless allowed.
+  const exitIdentity = SingleKey.fromHex(lpKey.privHex);
+  const forcedExits = createForcedExits({
+    store,
+    indexerProvider,
+    onchainProvider,
+    bumper: await OnchainWallet.create(exitIdentity, info.network, onchainProvider),
+    esplora: async (url, body) => {
+      const r = await fetch(`${ESPLORA_URL}${url}`, {
+        ...(body ? { method: "POST", body } : {}),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const text = await r.text();
+      if (!r.ok) throw new Error(`${url.split("/")[1]}: ${text.slice(0, 200) || r.status}`);
+      try {
+        return JSON.parse(text);
+      } catch {
+        return text.trim();
+      }
+    },
+    requestSig: (pub, params) => {
+      if (!nip17Peer) throw new Error("no Nostr relays");
+      return nip17Peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS);
+    },
+    getSpot: async (cur) => (await requireSpot(cur)).price,
+    enabled: forceExit,
+  });
+  const exitTimer = setInterval(() => {
+    forcedExits.tick().catch((err) => console.warn(`  LP exit        : ${err?.message || err}`));
+  }, 3 * 60_000);
+  exitTimer.unref?.();
+
   const settleTimer = setInterval(() => {
     compactLpVtxos().catch(() => {});
   }, 30 * 60 * 1000);
@@ -1919,6 +1986,7 @@ export async function createLpServer({
     getArkBalance,
     onboardLpBoardingUtxos,
     compactLpVtxos,
+    forcedExits,
     handleRpc,
     close: async () => {
       if (publishTimer) clearInterval(publishTimer);
@@ -1926,6 +1994,7 @@ export async function createLpServer({
       clearTimeout(bootOnboardTimer);
       clearInterval(settleTimer);
       clearInterval(finalizeRetryTimer);
+      clearInterval(exitTimer);
       clearTimeout(bootFinalizeTimer);
       clearTimeout(bootSettleTimer);
       nip17Peer?.close();

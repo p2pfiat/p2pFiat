@@ -71,12 +71,17 @@ pub struct DisputeManifest {
     pub lp_payout_script_hex: String,
     pub user_manifest_sig_hex: String,
     pub lp_manifest_sig_hex: String,
-    /// `1` (commits to `dispute_script_hex`) or `2` (commits to `dispute_leaf_hashes_hex`).
+    /// `1` (commits to `dispute_script_hex`), `2` (commits to `dispute_leaf_hashes_hex`) or `3`
+    /// (v2 plus `ends_at`).
     #[serde(default = "default_manifest_version")]
     pub manifest_version: u8,
-    /// v2: BIP-341 leaf hashes of every committed k-of-n subset dispute leaf.
+    /// v2 and v3: BIP-341 leaf hashes of every committed k-of-n subset dispute leaf.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dispute_leaf_hashes_hex: Vec<String>,
+    /// v3: unix time at which the term ends. Funding stops there, and the oracles sign for a
+    /// watchtower only from then on.
+    #[serde(default)]
+    pub ends_at: u64,
 }
 
 fn default_manifest_version() -> u8 {
