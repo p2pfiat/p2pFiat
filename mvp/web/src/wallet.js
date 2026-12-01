@@ -61,6 +61,7 @@ import {
   parsePendingTx,
   ownCheckpointIndex,
   signCheckpoint,
+  hasValidSignatureFrom,
   checkpointOwnerKey,
   contributionOf,
 } from "./pending-recovery.js";
@@ -1821,11 +1822,14 @@ export class BrowserP2pFiatWallet {
     if (!pend) {
       throw new Error(`Arkade has no pending transaction ${arkTxid.slice(0, 12)}… for this coin (it may have expired)`);
     }
-    const { checkpoints } = parsePendingTx({
+    const { arkTx, checkpoints } = parsePendingTx({
       arkTxid,
       finalArkTxB64: pend.finalArkTx,
       checkpointsB64: pend.signedCheckpointTxs,
     });
+    if (!hasValidSignatureFrom(arkTx, this.userKey.pubXOnly)) {
+      throw new Error("Pending transaction does not carry a valid signature from this wallet");
+    }
     const mine = ownCheckpointIndex(checkpoints, hex.encode(this.userArkScript.pkScript));
     if (mine < 0) throw new Error("The pending transaction has no checkpoint for this wallet's coin");
     const signed = [...pend.signedCheckpointTxs];
@@ -1907,6 +1911,9 @@ export class BrowserP2pFiatWallet {
       finalArkTxB64: pend.finalArkTx,
       checkpointsB64: pend.signedCheckpointTxs,
     });
+    if (!hasValidSignatureFrom(arkTx, this.userKey.pubXOnly)) {
+      throw new Error("Pending transaction does not carry a valid signature from this wallet");
+    }
     const mine = ownCheckpointIndex(checkpoints, hex.encode(this.userArkScript.pkScript));
     if (mine < 0) throw new Error("The pending transaction has no checkpoint for this wallet's coin");
     const lpPub = checkpoints.map((ck, i) => (i === mine ? null : checkpointOwnerKey(ck))).find(Boolean);
@@ -2309,11 +2316,18 @@ export class BrowserP2pFiatWallet {
     } catch (finErr) {
       // 1. Trustless check: is the contract coin (output 0) live on Arkade? A known but
       //    unfinalized tx (submitted, never finalized) has no outputs and does not count.
-      try {
-        if (await this._outpointExists(arkTx.id, 0)) {
-          pos = reconcilePendingPosition(pendingPos, { vtxoExistsOnArkade: true }).position;
-        }
-      } catch {}
+      //    When the LP reports "503 finalize pending", wait briefly for its background retry.
+      const finMsg = String(finErr?.message || "");
+      const delays = /finalize pending|503/i.test(finMsg) ? [0, 1500, 2500, 4000] : [0];
+      for (const waitMs of delays) {
+        if (waitMs) await new Promise((r) => setTimeout(r, waitMs));
+        try {
+          if (await this._outpointExists(arkTx.id, 0)) {
+            pos = reconcilePendingPosition(pendingPos, { vtxoExistsOnArkade: true }).position;
+            break;
+          }
+        } catch {}
+      }
       // 2. Fallback: ask LP if it recorded the finalized position.
       if (!pos) {
         try {

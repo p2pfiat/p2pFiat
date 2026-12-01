@@ -318,6 +318,19 @@ export function applyPendingFinalize(data, arkTxid) {
   return p || null;
 }
 
+/** Submitted positions whose tx is no longer queued in `pendingFinalizes` (e.g. legacy/crash gap). */
+export function findOrphanSubmittedPositions(data) {
+  const queuedIds = new Set(Object.values(data?.pendingFinalizes || {}).map((r) => r?.positionId).filter(Boolean));
+  return Object.values(data?.positions || {}).filter(
+    (p) =>
+      p?.status === "submitted" &&
+      p?.vtxoTxid &&
+      !queuedIds.has(p.positionId) &&
+      !data?.pendingFinalizes?.[p.vtxoTxid] &&
+      !data?.pendingFinalizes?.[String(p.vtxoTxid).toLowerCase()]
+  );
+}
+
 /**
  * Wrap a log function so messages matching `match` are printed once, then summarised every
  * `intervalMs` ("…repeated N times") instead of on every repeat. Other messages pass through.
@@ -675,6 +688,24 @@ export async function createLpServer({
             Object.assign(r, { attempts: Number(r.attempts || 0) + 1, lastError: msg });
           });
         }
+      }
+      const orphans = findOrphanSubmittedPositions(store.read());
+      for (const pos of orphans) {
+        try {
+          const r = await indexerProvider.getVtxos({
+            outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }],
+          });
+          if ((r?.vtxos || []).length > 0) {
+            store.update((d) => {
+              if (d.positions?.[pos.positionId]?.status === "submitted") {
+                d.positions[pos.positionId].status = "open";
+              }
+            });
+            console.log(
+              `  LP recover     : promoted submitted position ${pos.positionId} (${pos.vtxoTxid.slice(0, 14)}...) to open (found on Arkade)`
+            );
+          }
+        } catch {}
       }
     } finally {
       finalizeRetryBusy = false;

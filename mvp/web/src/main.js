@@ -77,6 +77,7 @@ import {
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
+import { createAutoRecoverer } from "./auto-recover.js";
 import { marginSats, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
@@ -160,23 +161,34 @@ function renderStuckTxs() {
     list.parentNode.insertBefore(box, list);
   }
   box.innerHTML = orphans
-    .map(
-      (t) => `
+    .map((t) => {
+      const txid = String(t.arkTxid || "").toLowerCase();
+      const st = autoRecoverer?.getState("tx:" + txid);
+      const btnHtml = st?.inFlight
+        ? `<button class="btn primary small" disabled>Recovering automatically…</button>`
+        : `<button class="btn primary small" data-recover-tx="${escapeHtml(t.arkTxid)}">Recover &amp; refund</button>`;
+      const errHtml =
+        !st?.inFlight && st?.lastError
+          ? `<div class="muted">Auto-recovery failed: ${escapeHtml(st.lastError)}</div>`
+          : "";
+      return `
       <div class="pos-item">
         <div class="pos-top"><strong>⚠ Stuck transaction</strong><span class="pill muted-pill">not finalized</span></div>
         <div class="pos-meta">
-          <code>${t.arkTxid.slice(0, 16)}…</code> was submitted to Arkade but never finalized.
+          <code>${escapeHtml(t.arkTxid.slice(0, 16))}…</code> was submitted to Arkade but never finalized.
           <strong>${Number(t.coin.value).toLocaleString()} sats</strong> of this wallet are locked by it.
           Recovering finishes it with the LP and pays the locked contract back to both sides.
         </div>
-        <div class="action-row"><button class="btn primary small" data-recover-tx="${t.arkTxid}">Recover &amp; refund</button></div>
-      </div>`
-    )
+        <div class="action-row">${btnHtml}</div>
+        ${errHtml}
+      </div>`;
+    })
     .join("");
   box.querySelectorAll("[data-recover-tx]").forEach((btn) => {
     btn.onclick = async () => {
       if (walletBusyGuard()) return;
       const txid = btn.getAttribute("data-recover-tx");
+      autoRecoverer.reset("tx:" + String(txid || "").toLowerCase());
       btn.disabled = true;
       btn.textContent = "Recovering…";
       try {
@@ -226,6 +238,41 @@ walletTx.onChange(({ running, waiting }) => {
     : "";
   pill.hidden = !busy;
 });
+
+const autoRecoverer = createAutoRecoverer({
+  runLock: (id) => walletTx.run(`Recovering ${id}`, () => appWallet.recoverStuckLock(id)),
+  runTx: (txid) => walletTx.run(`Recovering ${txid.slice(0, 10)}…`, () => appWallet.recoverStuckTx(txid)),
+  isBusy: () => walletTx.busy(),
+  onStateChange: () => {
+    renderStuckTxs();
+    renderPositions();
+  },
+  onRecovered: async (target, r) => {
+    if (target.kind === "tx") {
+      showToast(
+        r.status === "recovered-and-refunded"
+          ? `✓ Auto-recovered: ${Number(r.userRefundSats).toLocaleString()} sats refunded to Spending, plus your change`
+          : "✓ Auto-recovered: stuck transaction is now final on Arkade",
+        9000
+      );
+    } else {
+      showToast(
+        r.status === "already-final"
+          ? `✓ ${target.id} is already final on Arkade`
+          : `✓ Auto-recovered ${target.id}: lock is now final on Arkade`,
+        6000
+      );
+    }
+    stuckTxs = await appWallet.findStuckTransactions().catch(() => stuckTxs);
+    renderStuckTxs();
+    await refresh();
+  },
+});
+
+function triggerAutoRecovery() {
+  if (!appWallet || walletTx.busy()) return;
+  autoRecoverer.runOnce({ positions: loadPositions(), stuckTxs }).catch(() => {});
+}
 
 // Own payouts (close payouts, yield paid out on a roll) raise the available balance just like
 // an incoming payment, but Auto-Stabilize must not lock them. Every balance reading goes
@@ -1399,10 +1446,19 @@ function renderPositions() {
                     ? `<br/><span class="accent-green">Paid to Available BTC: +${Number(p.totalPaidInterestSats).toLocaleString()} sats</span>`
                     : "")
                 : p.status === "pending"
-                ? `<span class="accent-red">⏳ ${p.awaitingFinalize ? "Waiting for Arkade to finalize this lock — your coin is held by a submitted transaction" : "Waiting for Arkade confirmation"}. Not active yet and not counted in your balances.</span>` +
-                  (p.awaitingFinalize
-                    ? `<br/><button class="btn small primary" data-recover="${p.positionId}">Recover lock</button> <span class="muted">signs your part again and asks the LP to finish it</span>`
-                    : "")
+                ? (() => {
+                    const recSt = autoRecoverer?.getState("lock:" + p.positionId);
+                    const recCtrl = !p.awaitingFinalize
+                      ? ""
+                      : recSt?.inFlight
+                      ? `<br/><button class="btn small primary" disabled>Recovering automatically…</button>`
+                      : `<br/><button class="btn small primary" data-recover="${escapeHtml(p.positionId)}">Recover lock</button> <span class="muted">signs your part again and asks the LP to finish it</span>` +
+                        (recSt?.lastError ? `<div class="muted">Auto-recovery failed: ${escapeHtml(recSt.lastError)}</div>` : "");
+                    return (
+                      `<span class="accent-red">⏳ ${p.awaitingFinalize ? "Waiting for Arkade to finalize this lock — your coin is held by a submitted transaction" : "Waiting for Arkade confirmation"}. Not active yet and not counted in your balances.</span>` +
+                      recCtrl
+                    );
+                  })()
                 : p.settledOnchain
                 ? `Settled onchain → User: ${Number(p.userPayoutSats || 0).toLocaleString()} sats, paid to the Bitcoin Vault`
                 : `Closed at ${pSym}${p.closeSpotUsd} → User: ${p.userPayoutSats} sats${p.accruedInterestUsd ? ` (incl. ${fmtInterestFiat(p.accruedInterestUsd, pCur)} ${isLong ? "funding" : "yield"})` : ""}`
@@ -1567,6 +1623,7 @@ function renderPositions() {
     btn.onclick = async () => {
       const id = btn.getAttribute("data-recover");
       if (walletBusyGuard()) return;
+      autoRecoverer.reset("lock:" + id);
       btn.disabled = true;
       btn.textContent = "Recovering…";
       try {
@@ -2697,18 +2754,9 @@ async function refresh() {
     // (100% LP-independent: works even if the LP is offline after finalizing).
     if (!openPositionsVerified) {
       openPositionsVerified = true;
-      const v = await appWallet.verifyOpenPositionsOnArkade().catch(() => ({ reverted: 0 }));
+      await appWallet.verifyOpenPositionsOnArkade().catch(() => ({ reverted: 0 }));
       stuckTxs = await appWallet.findStuckTransactions().catch(() => []);
       renderStuckTxs();
-      if (stuckTxs.some((t) => !t.positionId)) {
-        showToast("⚠ A transaction of this wallet was never finalized on Arkade — see Your Positions to recover", 9000);
-      }
-      if (v?.reverted > 0) {
-        showToast(
-          `⚠ ${v.reverted} position${v.reverted === 1 ? " was" : "s were"} never finalized on Arkade — see Your Positions to recover`,
-          9000
-        );
-      }
     }
     await appWallet.settleRenewals().catch(() => 0);
     const pendingRes = await appWallet.reconcilePendingPositions().catch(() => ({ promotedCount: 0 }));
@@ -2771,6 +2819,7 @@ async function refresh() {
     tickInterest();
     refreshContractExpiry();
     autoSyncWatchtower();
+    triggerAutoRecovery();
     $("open-btn").disabled = !lpOk;
   } catch (e) {
     showToast(`Sync error: ${e.message}`, 4500);
@@ -4206,6 +4255,7 @@ async function boot() {
   setTimeout(finishFiatSend, 15_000);
   setInterval(finishFiatSend, 60_000);
   setInterval(checkRenewals, 60_000);
+  setInterval(triggerAutoRecovery, 30_000);
 
   // Battery-friendly 10s local interest ticker (pauses automatically when tab is hidden)
   setInterval(() => {
