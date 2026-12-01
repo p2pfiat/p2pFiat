@@ -71,8 +71,8 @@ pub struct DisputeManifest {
     pub lp_payout_script_hex: String,
     pub user_manifest_sig_hex: String,
     pub lp_manifest_sig_hex: String,
-    /// `1` (commits to `dispute_script_hex`), `2` (commits to `dispute_leaf_hashes_hex`) or `3`
-    /// (v2 plus `ends_at`).
+    /// `1` (commits to `dispute_script_hex`), `2` (commits to `dispute_leaf_hashes_hex`), `3`
+    /// (v2 plus `ends_at`) or `4` (v3, with a party's key in every dispute leaf).
     #[serde(default = "default_manifest_version")]
     pub manifest_version: u8,
     /// v2 and v3: BIP-341 leaf hashes of every committed k-of-n subset dispute leaf.

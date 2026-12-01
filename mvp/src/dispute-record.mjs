@@ -28,8 +28,9 @@ export function parseDisputeRecords(events, outpoint, oracles) {
 }
 
 /**
- * The transactions the oracles are bound to, each as `{ built, request }` for collectDisputeSigs:
- * `request` answers with a published signature where there is one and asks the oracle otherwise.
+ * The transactions the oracles are bound to, each as `{ built, request, partySig }` for
+ * collectDisputeSigs: `request` answers with a published signature where there is one and asks the
+ * oracle otherwise; `partySig(sighash, leafScript)` is the published signature of a v4 leaf's party.
  * Only transactions that pay the manifest's two addresses and that an oracle really signed.
  */
 export function boundTransactions(manifest, records, ask) {
@@ -51,6 +52,7 @@ export function boundTransactions(manifest, records, ask) {
         const { params } = buildDisputeTx(manifest, { disputeTimestamp: Number(r.dispute_timestamp), spot: 1, csvSequence: input.sequence });
         byTx.set(tx.id, {
           sigs: new Map(),
+          partySigs: new Map(),
           built: {
             tx,
             leafSighash,
@@ -66,12 +68,14 @@ export function boundTransactions(manifest, records, ask) {
         });
       }
       byTx.get(tx.id).sigs.set(`${r.oracle_pubkey_hex}|${r.dispute_script_hex}`, r.signature_hex);
+      if (r.party_sig_hex) byTx.get(tx.id).partySigs.set(r.dispute_script_hex, hex.decode(r.party_sig_hex));
     } catch {
       // an unusable record
     }
   }
-  return [...byTx.values()].map(({ built, sigs }) => ({
+  return [...byTx.values()].map(({ built, sigs, partySigs }) => ({
     built,
+    partySig: (_sighash, leafScript) => partySigs.get(hex.encode(leafScript)) || null,
     request: async (pub, params) => {
       const sig = sigs.get(`${String(pub).toLowerCase()}|${params.dispute_script_hex}`);
       return sig ? { signature_hex: sig } : ask(pub, params);

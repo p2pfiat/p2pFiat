@@ -151,8 +151,12 @@ function fundedSecs(pos) {
   return Math.max(0, until - Number(pos.lastRolledAt || pos.openedAt || 0));
 }
 
-/** Wallets that know manifest v3 ask for it; older ones cannot check it and get v2. */
-const wantsEnd = (body) => Number(body?.manifestVersion) >= 3;
+/** Wallets that know contracts which the oracles alone cannot spend ask for manifest v4. */
+function requireV4(body) {
+  if (!(Number(body?.manifestVersion) >= 4)) {
+    throw new RpcError(426, "this LP makes only contracts that need two of three parties; refresh the app");
+  }
+}
 
 /**
  * The manifest with the user's signature: the LP needs both signatures to force an exit itself.
@@ -713,7 +717,8 @@ export async function createLpServer({
       lpKey.pubXOnly,
       serverXOnly,
       exitDelaySecs,
-      quorum
+      quorum,
+      { partyLeaves: Number(pos.disputeManifest?.manifest_version) >= 4 }
     );
     if (!disputeClosure || hex.encode(vtxoScript.pkScript) !== hex.encode(contractScript.pkScript)) {
       throw new RpcError(400, "this contract cannot be renewed; close it and lock again");
@@ -732,7 +737,7 @@ export async function createLpServer({
       lpKey,
       contractScript,
       disputeClosure,
-      endsAt: Number(pos.disputeManifest?.manifest_version) === 3 ? pos.disputeManifest.ends_at : null,
+      endsAt: Number(pos.disputeManifest?.manifest_version) >= 3 ? pos.disputeManifest.ends_at : null,
     });
     const now = Math.floor(Date.now() / 1000);
     const exitSuite = buildLpExitSuite({
@@ -912,6 +917,7 @@ export async function createLpServer({
 
     if (method === "open/propose") {
       refuseWhilePaused();
+      requireV4(body);
       const d = store.read();
       const quote = d.quotes[body.quoteId];
       if (!quote) throw new RpcError(404, "unknown quoteId");
@@ -940,7 +946,6 @@ export async function createLpServer({
       const allCoins = await coinsWithSteps();
       if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
       // a coin promised to another open in progress is taken only when there is no other
-      opensInProgress();
       opensInProgress(); // drop what expired
       const promised = new Set([...pendingOpen.values()].map((p) => p.lpOutpoint));
       const free = allCoins.filter((c) => !promised.has(`${c.txid}:${c.vout}`));
@@ -1030,7 +1035,7 @@ export async function createLpServer({
           lpKey,
           contractScript,
           disputeClosure,
-          endsAt: wantsEnd(body) ? openedAt + Number(quote.termSecs || tiers[0].termSecs) : null,
+          endsAt: openedAt + Number(quote.termSecs || tiers[0].termSecs),
         });
       }
       const liveAnn =
@@ -1394,6 +1399,7 @@ export async function createLpServer({
     }
 
     if (method === "roll/propose") {
+      requireV4(body);
       refuseWhileRenewing(body.positionId);
       refuseWhileExiting(body.positionId);
       const pos = store.read().positions[body.positionId];
@@ -1455,16 +1461,17 @@ export async function createLpServer({
       const userPubXOnly = hex.decode(pos.userPubHex);
       const userArkScript = buildDefaultArkScript(userPubXOnly, serverXOnly, exitDelaySecs);
       const posQuorum = pos.oracleQuorum || oracleQuorum;
-      const { vtxoScript: rebuilt, exitClosure, disputeClosure } = buildDlcContractScript(
+      // the new term's contract: a roll moves an older one to the rule of two out of three parties
+      const { vtxoScript: newScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
         lpKey.pubXOnly,
         serverXOnly,
         exitDelaySecs,
         posQuorum
       );
-      const sameContract = hex.encode(rebuilt.pkScript) === hex.encode(contractScript.pkScript);
+      if (!disputeClosure) throw new RpcError(400, "this contract has no oracles; close it and lock again");
 
-      const outputs = [{ script: contractScript.pkScript, amount: newTotal }];
+      const outputs = [{ script: newScript.pkScript, amount: newTotal }];
       if (userSurplus >= DUST) outputs.push({ script: userArkScript.pkScript, amount: userSurplus });
       if (lpSurplus >= DUST) outputs.push({ script: lpArkScript.pkScript, amount: lpSurplus });
 
@@ -1505,24 +1512,22 @@ export async function createLpServer({
         side === "long" ? -rollTier.fundingRateBpsPerDay : rollTier.fundingRateBpsPerDay;
       const rolledAt = Math.floor(Date.now() / 1000);
       // The rolled coin is a new coin: without its own manifest no dispute can be signed for it
-      const disputeManifest =
-        disputeClosure && sameContract
-          ? buildDisputeManifest({
-              contractId: pos.positionId,
-              txid: arkTx.id,
-              currency: cur,
-              side,
-              totalSats: newTotal,
-              notional: manifestNotional(side, notional, newCarriedInterestUsd),
-              openedAt: rolledAt,
-              fundingBps: newFundingRateBpsPerDay,
-              userPubHex: pos.userPubHex,
-              lpKey,
-              contractScript,
-              disputeClosure,
-              endsAt: wantsEnd(body) ? rolledAt + termSecs : null,
-            })
-          : null;
+      const disputeManifest = buildDisputeManifest({
+        contractId: pos.positionId,
+        txid: arkTx.id,
+        currency: cur,
+        side,
+        totalSats: newTotal,
+        notional: manifestNotional(side, notional, newCarriedInterestUsd),
+        openedAt: rolledAt,
+        fundingBps: newFundingRateBpsPerDay,
+        userPubHex: pos.userPubHex,
+        lpKey,
+        contractScript: newScript,
+        disputeClosure,
+        endsAt: rolledAt + termSecs,
+      });
+      const disputeSpec = buildDisputeSpec(newScript, disputeClosure, posQuorum);
       const primaryOracle = posQuorum?.oracles?.[0];
       const oracleEventId = `btc${cur.toLowerCase()}-${Math.floor(Date.now() / 1000) + termSecs}`;
       const refundLockTime = Math.floor(Date.now() / 1000) + 7 * 86_400;
@@ -1534,7 +1539,7 @@ export async function createLpServer({
             notionalUsd: notional,
             openSpotUsd: rollSpotUsd,
             side,
-            contractScript,
+            contractScript: newScript,
             exitClosure,
             exitDelaySecs,
             userPubXOnly,
@@ -1543,8 +1548,8 @@ export async function createLpServer({
             oracleEventId,
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
             refundLockTime,
-            includeAdaptorPayouts: !disputeManifest,
-            disputeSpec: disputeManifest ? buildDisputeSpec(contractScript, disputeClosure, posQuorum) : null,
+            includeAdaptorPayouts: false,
+            disputeSpec,
           })
         : null;
 
@@ -1560,6 +1565,17 @@ export async function createLpServer({
         newFundingRateBpsPerDay,
         rolledAt,
         disputeManifest,
+        contract: {
+          oracleQuorum: posQuorum,
+          contractPkScriptHex: hex.encode(newScript.pkScript),
+          contractTapTreeHex: hex.encode(newScript.encode()),
+          settleScriptHex: hex.encode(settleClosure.script),
+          exitScriptHex: hex.encode(exitClosure.script),
+          disputeScriptHex: disputeClosure.scriptHex,
+          disputeControlBlockHex: disputeSpec.control_block_hex,
+          disputeCsvSequence: disputeClosure.csvSequence,
+          exitDelaySecs: Number(exitDelaySecs),
+        },
         arkTxid: arkTx.id,
         ckUnsignedB64,
         lpArkSig,
@@ -1607,6 +1623,7 @@ export async function createLpServer({
         kind: "roll",
         positionId: body.positionId,
         patch: {
+          ...pend.contract,
           prevVtxoTxid: cur.vtxoTxid,
           vtxoTxid: sub.arkTxid,
           vtxoVout: 0,
@@ -2092,6 +2109,7 @@ export async function createLpServer({
     getSpot: async (cur) => (await requireSpot(cur)).price,
     records: (outpoint, oraclePubs) => fetchDisputeRecords(outpoint, [...relays], oraclePubs),
     lpPubHex: lpKey.pubHex,
+    signAsLp: (sighash) => schnorrSign(lpKey, sighash),
   });
   const exitTimer = setInterval(() => {
     forcedExits.tick().catch((err) => console.warn(`  LP exit        : ${err?.message || err}`));

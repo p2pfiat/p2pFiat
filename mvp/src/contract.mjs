@@ -38,7 +38,7 @@ export {
   disputeLeavesFromTapTree,
   selectFallbackLeaf,
 } from "../web/src/dispute-manifest.js";
-import { disputeLeafHashesHex } from "../web/src/dispute-manifest.js";
+import { buildDisputeLeaves } from "../web/src/dispute-manifest.js";
 import { bountyForCollateral } from "../web/src/watchtower-bounty.js";
 import { computeDisputeManifestHash as manifestHash } from "../web/src/dispute-manifest.js";
 import { payoutScriptHex } from "../web/src/contract-check.js";
@@ -77,37 +77,10 @@ export function buildWatchtowerBountyScript(bountySpec) {
 }
 
 /**
- * Generate all k-element combinations of `items` (preserving order).
- * Used to encode a k-of-n Nostracle dispute quorum as arkd-native `CSVMultisigTapscript`
- * leaves (e.g. 2-of-3 = 3 leaves, 3-of-5 = 10 leaves) because `arkd` only accepts standard
- * ark-lib Closure opcodes (`CHECKSIGVERIFY`/`CHECKSIG`) and rejects `OP_CHECKSIGADD`.
+ * The dispute leaves of a contract, see buildDisputeLeaves. `parties` are the user's and the LP's
+ * x-only keys, for contracts that the oracles alone cannot spend.
  */
-function kCombinations(items, k) {
-  const out = [];
-  const rec = (start, cur) => {
-    if (cur.length === k) {
-      out.push([...cur]);
-      return;
-    }
-    for (let i = start; i <= items.length - (k - cur.length); i++) {
-      cur.push(items[i]);
-      rec(i + 1, cur);
-      cur.pop();
-    }
-  };
-  rec(0, []);
-  return out;
-}
-
-/**
- * Build arkd-compatible `k-of-n` Nostracle On-Demand Dispute Leaves using standard
- * `CSVMultisigTapscript` closures:
- *   `<exitDelaySecs> OP_CHECKSEQUENCEVERIFY OP_DROP <oracle_i1> OP_CHECKSIGVERIFY ... <oracle_ik> OP_CHECKSIG`
- *
- * Every leaf is 100% accepted by `arkd` (`VtxoScript` taptree parser) during offchain
- * `open`, `roll`, and `close`, AND 100% pure Bitcoin L1 Tapscript + Bark Miniscript compatible.
- */
-export function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySecs) {
+export function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySecs, parties = null) {
   if (!Array.isArray(oraclePubsHex) || oraclePubsHex.length < 2) {
     throw new Error("Dispute quorum requires at least 2 oracles");
   }
@@ -115,45 +88,22 @@ export function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySec
   if (!Number.isInteger(k) || k < 2 || k > oraclePubsHex.length) {
     throw new Error(`Invalid quorum threshold ${k} for ${oraclePubsHex.length} oracles`);
   }
-  const normalized = oraclePubsHex.map((p) => p.trim().toLowerCase());
-  const csvVal = (1 << 22) | Number(BigInt(exitDelaySecs) / 512n);
-  const subsets = kCombinations(normalized, k);
-  const allLeaves = subsets.map((subsetPubs) => {
-    const encoded = CSVMultisigTapscript.encode({
-      timelock: { type: "seconds", value: BigInt(exitDelaySecs) },
-      pubkeys: subsetPubs.map((p) => hex.decode(p)),
-    });
-    return {
-      script: encoded.script,
-      scriptHex: hex.encode(encoded.script),
-      oraclePubsHex: subsetPubs,
-    };
-  });
-  const primary = allLeaves[0];
-  return {
-    script: primary.script,
-    scriptHex: primary.scriptHex,
-    oraclePubsHex: primary.oraclePubsHex,
-    allOraclePubsHex: normalized,
-    allLeaves,
-    /** Sorted BIP-341 leaf hashes of every subset leaf: the manifest v2 commitment. */
-    leafHashesHex: disputeLeafHashesHex(allLeaves.map((l) => l.script)),
-    threshold: k,
-    csvSequence: csvVal,
-  };
+  return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties);
 }
 
 /**
  * Build a Design 1 Arkade DLC VtxoScript compatible with live `mutinynet.arkade.sh`
- * (time-based `CSV(unilateralExitDelay)` on the exit leaf, plus optional `k-of-n`
- * Nostracle On-Demand Dispute `CSVMultisigTapscript` subset leaves).
+ * (time-based `CSV(unilateralExitDelay)` on the exit leaf, plus the dispute leaves). Unlocking it
+ * onchain takes user + LP, user + k oracles or LP + k oracles. `partyLeaves: false` rebuilds
+ * contracts from before that, whose dispute leaves hold oracle keys only.
  */
 export function buildDlcContractScript(
   userPubXOnly,
   lpPubXOnly,
   serverXOnly,
   exitDelaySecs,
-  oracleQuorum = null
+  oracleQuorum = null,
+  { partyLeaves = true } = {}
 ) {
   const settleClosure = MultisigTapscript.encode({
     pubkeys: [userPubXOnly, lpPubXOnly, serverXOnly],
@@ -168,7 +118,8 @@ export function buildDlcContractScript(
     disputeClosure = buildNostracleDisputeLeaf(
       oracleQuorum.oracles.map((o) => o.pubkey),
       oracleQuorum.threshold,
-      exitDelaySecs
+      exitDelaySecs,
+      partyLeaves ? [userPubXOnly, lpPubXOnly] : null
     );
     for (const leaf of disputeClosure.allLeaves) {
       leaves.push(leaf.script);
@@ -211,8 +162,8 @@ export function buildDisputeManifest({
     vtxo_pk_script_hex: hex.encode(contractScript.pkScript),
     // v2: commit to every k-of-n subset leaf so any k online oracles can sign a
     // dispute (p2pfiat/p2pFiat#20). dispute_script_hex stays as the primary leaf.
-    // v3 adds the end of the term, for wallets that ask for it.
-    manifest_version: endsAt ? 3 : 2,
+    // v3 adds the end of the term, v4 is for leaves with a party's key
+    manifest_version: endsAt ? disputeClosure.version : 2,
     ...(endsAt ? { ends_at: Number(endsAt) } : {}),
     dispute_script_hex: disputeClosure.scriptHex,
     dispute_leaf_hashes_hex: disputeClosure.leafHashesHex,

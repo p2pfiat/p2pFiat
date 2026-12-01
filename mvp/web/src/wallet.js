@@ -103,7 +103,7 @@ import { LS_ACTIVITY, loadActivity, recordPositions, saveActivity } from "./acti
 import { bountyForCollateral, positionBountySats, watchtowerCanProtect, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   computeDisputeManifestHash,
-  disputeLeafHashesHex,
+  buildDisputeLeaves,
   disputeLeafHashHex,
   disputeLeavesFromTapTree,
   exitConsentHash,
@@ -112,6 +112,7 @@ import {
   buildDisputeTx,
   collectDisputeSigs,
   finalizeDisputeTx,
+  oraclesSigned,
   DISPUTE_RPC_TIMEOUT_MS,
 } from "./dispute-exit.js";
 import {
@@ -152,52 +153,11 @@ const enc = new TextEncoder();
 const NUMS_INTERNAL_KEY_HEX =
   "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 
-function kCombinations(items, k) {
-  const out = [];
-  const rec = (start, cur) => {
-    if (cur.length === k) {
-      out.push([...cur]);
-      return;
-    }
-    for (let i = start; i <= items.length - (k - cur.length); i++) {
-      cur.push(items[i]);
-      rec(i + 1, cur);
-      cur.pop();
-    }
-  };
-  rec(0, []);
-  return out;
-}
-
-function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySecs) {
+function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySecs, parties) {
   if (!Array.isArray(oraclePubsHex) || oraclePubsHex.length < 2) return null;
   const k = Number(threshold);
   if (!Number.isInteger(k) || k < 2 || k > oraclePubsHex.length) return null;
-  const normalized = oraclePubsHex.map((p) => p.trim().toLowerCase());
-  const csvVal = (1 << 22) | Number(BigInt(exitDelaySecs) / 512n);
-  const subsets = kCombinations(normalized, k);
-  const allLeaves = subsets.map((subsetPubs) => {
-    const encoded = CSVMultisigTapscript.encode({
-      timelock: { type: "seconds", value: BigInt(exitDelaySecs) },
-      pubkeys: subsetPubs.map((p) => hex.decode(p)),
-    });
-    return {
-      script: encoded.script,
-      scriptHex: hex.encode(encoded.script),
-      oraclePubsHex: subsetPubs,
-    };
-  });
-  const primary = allLeaves[0];
-  return {
-    script: primary.script,
-    scriptHex: primary.scriptHex,
-    oraclePubsHex: primary.oraclePubsHex,
-    allOraclePubsHex: normalized,
-    allLeaves,
-    leafHashesHex: disputeLeafHashesHex(allLeaves.map((l) => l.script)),
-    threshold: k,
-    csvSequence: csvVal,
-  };
+  return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties);
 }
 
 function buildWatchtowerBountyScript(bountySpec) {
@@ -1314,6 +1274,7 @@ export class BrowserP2pFiatWallet {
       const quote = this._p2pQuotes.get(params.quoteId);
       if (!quote) throw new Error("Unknown or expired P2P quoteId");
       if (Math.floor(Date.now() / 1000) > quote.expiresAt) throw new Error("P2P quote expired");
+      if (!(Number(params.manifestVersion) >= 4)) throw new Error("Refresh the app to match this order");
 
       const takerPubXOnly = hex.decode(params.userPubHex);
       const posQuorum = quote.oracleQuorum || ord.oracleQuorum;
@@ -1415,14 +1376,11 @@ export class BrowserP2pFiatWallet {
           user_pubkey_hex: params.userPubHex.toLowerCase(),
           lp_pubkey_hex: this.userKey.pubHex.toLowerCase(),
           vtxo_pk_script_hex: hex.encode(contractScript.pkScript),
-          // v2: commit to every k-of-n subset leaf (p2pfiat/p2pFiat#20)
-          // v3: and to the end of the term, for wallets that ask for it
-          manifest_version: !disputeClosure.allLeaves ? 1 : Number(params.manifestVersion) >= 3 ? 3 : 2,
-          ...(disputeClosure.allLeaves && Number(params.manifestVersion) >= 3
-            ? { ends_at: openedAt + Number(quote.termSecs || 86_400) }
-            : {}),
+          // every dispute leaf, each with a party's key, and the end of the term
+          manifest_version: 4,
+          ends_at: openedAt + Number(quote.termSecs || 86_400),
           dispute_script_hex: disputeClosure.scriptHex,
-          ...(disputeClosure.allLeaves ? { dispute_leaf_hashes_hex: disputeClosure.leafHashesHex } : {}),
+          dispute_leaf_hashes_hex: disputeClosure.leafHashesHex,
           user_payout_script_hex: userPayoutScriptHex,
           lp_payout_script_hex: lpPayoutScriptHex,
         };
@@ -2207,7 +2165,7 @@ export class BrowserP2pFiatWallet {
     const prop = await this.callLp(t, "open/propose", {
       quoteId: q.quoteId,
       userPubHex: this.userKey.pubHex,
-      manifestVersion: 3,
+      manifestVersion: 4,
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
       userInput: {
         txid: userVtxo.txid,
@@ -2438,7 +2396,10 @@ export class BrowserP2pFiatWallet {
     return pos;
   }
 
-  /** The contract between a user and an LP (or P2P maker), from their keys and the oracles. */
+  /**
+   * The contract between a user and an LP (or P2P maker), from their keys and the oracles. Unlocking
+   * it onchain takes two of three: the user, the LP, a majority of the oracles.
+   */
   _buildContract(userPubXOnly, lpPubXOnly, quorum) {
     const settleClosure = MultisigTapscript.encode({ pubkeys: [userPubXOnly, lpPubXOnly, this.serverXOnly] });
     const exitClosure = CSVMultisigTapscript.encode({
@@ -2450,7 +2411,8 @@ export class BrowserP2pFiatWallet {
         ? buildNostracleDisputeLeaf(
             quorum.oracles.map((o) => o.pubkey),
             quorum.threshold,
-            this.exitDelaySecs
+            this.exitDelaySecs,
+            [userPubXOnly, lpPubXOnly]
           )
         : null;
     const leaves = [settleClosure.script, exitClosure.script];
@@ -2511,7 +2473,7 @@ export class BrowserP2pFiatWallet {
     const prop = await this.callLp(target, "roll/propose", {
       positionId,
       termSecs,
-      manifestVersion: 3,
+      manifestVersion: 4,
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
     });
     checkSpotDrift("roll", prop.rollSpotUsd, liveSpot, maxSpotDriftPct);
@@ -2521,8 +2483,14 @@ export class BrowserP2pFiatWallet {
     const settleLeafHash = tapLeafHash(settleScript);
     const contractPkScript = hex.decode(pos.contractPkScriptHex);
 
+    // The contract of the new term, built here from our own key and the same oracles: an older
+    // contract moves to one that the oracles alone cannot spend
+    const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
+    const next = this._buildContract(this.userKey.pubXOnly, hex.decode(lpPubHex), pos.oracleQuorum);
+    if (!next.disputeClosure) throw new Error("This contract has no oracles; close it and lock again");
+    const newPkScriptHex = hex.encode(next.contractScript.pkScript);
     if (
-      hex.encode(arkTx.getOutput(0).script) !== pos.contractPkScriptHex ||
+      hex.encode(arkTx.getOutput(0).script) !== newPkScriptHex ||
       arkTx.getOutput(0).amount !== BigInt(prop.newTotalCollateralSats)
     ) {
       throw new Error("LP roll proposal output 0 mismatch! Refusing to sign.");
@@ -2543,38 +2511,33 @@ export class BrowserP2pFiatWallet {
     const split = { newTotalSats, userPaidSats: Number(expectedSurplus), nowSecs };
     checkRollSplit(pos, { spot: prop.rollSpotUsd, ...split });
     const isLong = pos.side === "long";
-    const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
     const newRate = isLong ? -Math.abs(Number(prop.fundingRateBpsPerDay)) : Number(prop.fundingRateBpsPerDay);
     const baseRate = rollRateBase(pos, auto);
     checkRollRate(baseRate, newRate);
     const carried = carriedAfterRoll(pos, split);
-    const leaves = this._disputeLeavesOf(pos);
-    let disputeManifest = null;
-    if (leaves.length > 0) {
-      checkManifest(prop.disputeManifest, {
-        contractId: positionId,
-        outpoint: `${arkTx.id}:0`,
-        currency: pos.currency || "USD",
-        side: isLong ? "long" : "short",
-        totalSats: newTotalSats,
-        notional: manifestNotional(pos.side, pos.notional ?? pos.notionalUsd, carried),
-        notionalTolerance: 0.011 + Number(pos.notional ?? pos.notionalUsd) * 0.0005,
-        fundingBps: newRate,
-        userPubHex: this.userKey.pubHex,
-        lpPubHex,
-        pkScriptHex: pos.contractPkScriptHex,
-        leafHashesHex: leaves.map((l) => l.leafHashHex),
-        nowSecs,
-        termSecs,
-      });
-      disputeManifest = {
-        ...prop.disputeManifest,
-        user_manifest_sig_hex: hex.encode(
-          schnorrSign(this.userKey, computeDisputeManifestHash(prop.disputeManifest))
-        ),
-      };
-    }
-    this._checkExitSuite(prop.exitSuite, { txid: arkTx.id, totalSats: newTotalSats, lpPubHex, lean: leaves.length > 0 });
+    checkManifest(prop.disputeManifest, {
+      contractId: positionId,
+      outpoint: `${arkTx.id}:0`,
+      currency: pos.currency || "USD",
+      side: isLong ? "long" : "short",
+      totalSats: newTotalSats,
+      notional: manifestNotional(pos.side, pos.notional ?? pos.notionalUsd, carried),
+      notionalTolerance: 0.011 + Number(pos.notional ?? pos.notionalUsd) * 0.0005,
+      fundingBps: newRate,
+      userPubHex: this.userKey.pubHex,
+      lpPubHex,
+      pkScriptHex: newPkScriptHex,
+      leafHashesHex: next.disputeClosure.leafHashesHex,
+      nowSecs,
+      termSecs,
+    });
+    const disputeManifest = {
+      ...prop.disputeManifest,
+      user_manifest_sig_hex: hex.encode(
+        schnorrSign(this.userKey, computeDisputeManifestHash(prop.disputeManifest))
+      ),
+    };
+    this._checkExitSuite(prop.exitSuite, { txid: arkTx.id, totalSats: newTotalSats, lpPubHex, lean: true });
 
     const ckHash = tapscriptSighash(ck, 0, [contractPkScript], [BigInt(pos.totalCollateralSats)], settleScript);
     const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
@@ -2597,6 +2560,16 @@ export class BrowserP2pFiatWallet {
     const { pendingDispute, lastDisputeTxHex, disputeBroadcastTxid, ...kept } = pos;
     const rolled = {
       ...kept,
+      contractPkScriptHex: newPkScriptHex,
+      contractTapTreeHex: hex.encode(next.contractScript.encode()),
+      settleScriptHex: hex.encode(next.settleClosure.script),
+      exitScriptHex: hex.encode(next.exitClosure.script),
+      disputeScriptHex: next.disputeClosure.scriptHex,
+      disputeControlBlockHex: hex.encode(
+        btc.TaprootControlBlock.encode(next.contractScript.findLeaf(next.disputeClosure.scriptHex)[0])
+      ),
+      disputeCsvSequence: next.disputeClosure.csvSequence,
+      exitDelaySecs: Number(this.exitDelaySecs),
       prevVtxoTxid: pos.vtxoTxid,
       vtxoTxid: arkTx.id,
       vtxoVout: 0,
@@ -2618,10 +2591,11 @@ export class BrowserP2pFiatWallet {
 
     // Co-sign fresh DLC exit payouts + refund tx for the rolled VTXO
     if (prop.exitSuite) {
+      const newPkScript = hex.decode(newPkScriptHex);
       const exitScript = hex.decode(rolled.exitScriptHex);
       const oraclePubXOnly = hex.decode(prop.exitSuite.oracle_pubkey);
       const signedPayouts = (prop.exitSuite.payouts || []).map((p) => {
-        const sighash = exitTxSighash(p.tx_hex, contractPkScript, rolled.totalCollateralSats, exitScript);
+        const sighash = exitTxSighash(p.tx_hex, newPkScript, rolled.totalCollateralSats, exitScript);
         const pointT =
           prop.exitSuite.usesRealKind88Nonces && prop.exitSuite.announcementNoncesHex?.length
             ? computeKormirOutcomePoint(oraclePubXOnly, prop.exitSuite.announcementNoncesHex, p.outcome)
@@ -2630,7 +2604,7 @@ export class BrowserP2pFiatWallet {
       });
       let signedRefund = prop.exitSuite.refund;
       if (signedRefund) {
-        const refHash = exitTxSighash(signedRefund.tx_hex, contractPkScript, rolled.totalCollateralSats, exitScript);
+        const refHash = exitTxSighash(signedRefund.tx_hex, newPkScript, rolled.totalCollateralSats, exitScript);
         signedRefund = { ...signedRefund, user_sig: hex.encode(schnorrSign(this.userKey, refHash)) };
       }
       rolled.exitSuite = { ...prop.exitSuite, payouts: signedPayouts, refund: signedRefund };
@@ -2804,7 +2778,9 @@ export class BrowserP2pFiatWallet {
       pkScriptHex: pos.contractPkScriptHex,
       leafHashesHex: leaves.map((l) => l.leafHashHex),
       nowSecs: Number(pos.lastRolledAt || pos.openedAt), // the term goes on
-      ...(Number(pos.disputeManifest?.manifest_version) === 3 ? { endsAt: Number(pos.disputeManifest.ends_at) } : {}),
+      ...(Number(pos.disputeManifest?.manifest_version) >= 3
+        ? { endsAt: Number(pos.disputeManifest.ends_at), version: Number(pos.disputeManifest.manifest_version) }
+        : {}),
     });
     const suite = papers.exitSuite;
     if (pos.exitSuite?.refund && !suite?.refund?.tx_hex) throw new Error("LP sent no refund transaction — refusing to sign");
@@ -3382,6 +3358,8 @@ export class BrowserP2pFiatWallet {
       controlBlockHex: pos.disputeControlBlockHex,
       oracles,
       request: (pub, params) => peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS),
+      partyPubHex: this.userKey.pubHex,
+      signParty: (sighash) => schnorrSign(this.userKey, sighash),
     });
     // Nobody signed anything, so no Nostracle locked this tx: a retry may build a fresh one.
     if (!signedAny) {
@@ -3391,9 +3369,9 @@ export class BrowserP2pFiatWallet {
         savePositions(fresh);
       }
     }
-    if (sigsByOracle.size < threshold) {
+    if (oraclesSigned({ leaf, sigsByOracle }) < threshold) {
       throw new Error(
-        `Only ${sigsByOracle.size}/${threshold} Nostracles signed (${errors.join("; ")})`
+        `Only ${oraclesSigned({ leaf, sigsByOracle })}/${threshold} Nostracles signed (${errors.join("; ")})`
       );
     }
     let rawTxHex;
@@ -3418,7 +3396,7 @@ export class BrowserP2pFiatWallet {
     savePositions(map);
 
     return {
-      signedCount: sigsByOracle.size,
+      signedCount: oraclesSigned({ leaf, sigsByOracle }),
       threshold,
       totalOracles: oracles.length,
       usedFallbackLeaf,

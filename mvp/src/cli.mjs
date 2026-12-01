@@ -158,6 +158,7 @@ async function main() {
       const prop = await postJson(`${LP_URL}/open/propose`, {
         quoteId: q.quoteId,
         userPubHex: ctx.userKey.pubHex,
+        manifestVersion: 4,
         userInput: {
           txid: userVtxo.txid,
           vout: userVtxo.vout,

@@ -61,7 +61,7 @@ const script = buildDefaultArkScript(user.pubXOnly, server.pubXOnly, 2048n);
 const quote = (notional = 10) => lp.handleRpc("quote", { notional, currency: "USD", side: "short", termSecs: DAY });
 const propose = (quoteId) =>
   lp.handleRpc("open/propose", {
-    quoteId, userPubHex: user.pubHex, manifestVersion: 3, userChangeScriptHex: hex.encode(script.pkScript),
+    quoteId, userPubHex: user.pubHex, manifestVersion: 4, userChangeScriptHex: hex.encode(script.pkScript),
     userInput: { txid: "d".repeat(64), vout: 0, value: 50_000, tapTreeHex: hex.encode(script.encode()), leafScriptHex: hex.encode(script.forfeit()[1].slice(0, -1)) },
   });
 function userSigns(p) {

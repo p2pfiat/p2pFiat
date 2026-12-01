@@ -43,20 +43,26 @@ pub const MAX_DISPUTE_MINER_FEE_SATS: u64 = 5_000;
 const MANIFEST_TAG: &[u8] = b"p2pfiat/dispute-manifest/v1";
 const MANIFEST_TAG_V2: &[u8] = b"p2pfiat/dispute-manifest/v2";
 const MANIFEST_TAG_V3: &[u8] = b"p2pfiat/dispute-manifest/v3";
+const MANIFEST_TAG_V4: &[u8] = b"p2pfiat/dispute-manifest/v4";
 
 /// Deterministic BIP-340 tagged hash of a Contract Manifest, matching
 /// `nostracle::dispute::compute_manifest_hash` and `mvp/web/src/dispute-manifest.js`:
-/// v1 over `dispute_script_hex`, v2 over the sorted, comma-joined committed leaf hashes, v3 over
-/// those and `ends_at`.
+/// v1 over `dispute_script_hex`, v2 over the sorted, comma-joined committed leaf hashes, v3 and v4
+/// over those and `ends_at`. Every dispute leaf of a v4 contract holds the user's or the LP's key
+/// next to the oracles', so a watchtower cannot settle it with the oracles.
 pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
-    let (tag, dispute_field) = if matches!(m.manifest_version, 2 | 3) {
+    let (tag, dispute_field) = if matches!(m.manifest_version, 2..=4) {
         let mut hashes: Vec<String> = m
             .dispute_leaf_hashes_hex
             .iter()
             .map(|h| h.trim().to_lowercase())
             .collect();
         hashes.sort();
-        let tag = if m.manifest_version == 3 { MANIFEST_TAG_V3 } else { MANIFEST_TAG_V2 };
+        let tag = match m.manifest_version {
+            4 => MANIFEST_TAG_V4,
+            3 => MANIFEST_TAG_V3,
+            _ => MANIFEST_TAG_V2,
+        };
         (tag, hashes.join(","))
     } else {
         (MANIFEST_TAG, m.dispute_script_hex.trim().to_lowercase())
@@ -80,7 +86,7 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
         m.user_payout_script_hex.trim().to_lowercase(),
         m.lp_payout_script_hex.trim().to_lowercase(),
     );
-    if m.manifest_version == 3 {
+    if m.manifest_version >= 3 {
         canonical.push_str(&format!("|{}", m.ends_at));
     }
     let tag_hash = sha256::Hash::hash(tag);
@@ -94,7 +100,7 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
 /// Cryptographically verify BOTH User and LP BIP-340 signatures on a `DisputeManifest`.
 pub fn verify_dispute_manifest(m: &DisputeManifest) -> Result<()> {
     ensure!(
-        matches!(m.manifest_version, 1..=3),
+        matches!(m.manifest_version, 1..=4),
         "unsupported manifest_version {}",
         m.manifest_version
     );
@@ -162,6 +168,10 @@ pub fn build_watchtower_dispute_tx(
         .as_ref()
         .ok_or_else(|| anyhow!("dispute package missing 2-party signed manifest"))?;
     verify_dispute_manifest(manifest)?;
+    ensure!(
+        manifest.manifest_version < 4,
+        "this contract is settled by the user or the LP with the oracles, not by a watchtower"
+    );
     ensure!(
         dispute_timestamp >= manifest.opened_at,
         "dispute_timestamp {} precedes opened_at {}",
@@ -685,6 +695,22 @@ mod tests {
     }
 
     #[test]
+    fn a_v4_contract_is_not_the_watchtowers_to_settle() {
+        let (mut dispute, bounty, _) = make_fixture();
+        let m = dispute.manifest.as_mut().unwrap();
+        m.manifest_version = 4;
+        m.dispute_leaf_hashes_hex = vec!["aa".repeat(32)];
+        m.ends_at = 1_760_086_400;
+        let secp = Secp256k1::new();
+        let msg = Message::from_digest(compute_manifest_hash(m));
+        m.user_manifest_sig_hex = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &kp(1)).serialize());
+        m.lp_manifest_sig_hex = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &kp(2)).serialize());
+        verify_dispute_manifest(m).unwrap();
+        let e = build_watchtower_dispute_tx(&dispute, &bounty, 100_000.0, 1_760_086_400, 350).unwrap_err();
+        assert!(e.to_string().contains("not by a watchtower"), "{e}");
+    }
+
+    #[test]
     fn builds_dispute_tx_with_bounty_and_miner_fee() {
         let (dispute, bounty, _) = make_fixture();
         let built = build_watchtower_dispute_tx(
@@ -1102,6 +1128,12 @@ mod tests {
         assert_eq!(
             hex::encode(compute_manifest_hash(&v3)),
             "6078b3619c7b26760c3d6b545af5d9d3586c8d1624d7402674d72f4e0cf6e281"
+        );
+        // v4, shared with nostracle and `mvp/test/two-of-three.test.mjs`
+        let v4 = DisputeManifest { manifest_version: 4, ..v3 };
+        assert_eq!(
+            hex::encode(compute_manifest_hash(&v4)),
+            "f0ad3dc1ff9de0156c0ebe1b5610967fc5e2930c3563ecce34406b33743d01bf"
         );
     }
 
