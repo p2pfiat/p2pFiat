@@ -12,6 +12,7 @@
 
 import "./style.css";
 import QRCode from "qrcode";
+import { createPendingDeltaTracker, formatPendingDelta } from "./pending-deltas.js";
 import {
   AUTO_ROLL_MAX_DRIFT_PCT,
   AUTO_ROLL_RETRY_MS,
@@ -118,6 +119,39 @@ let lastLongSats = 0; // estimated payout of the open longs, and its value in ac
 let lastLongFiat = 0;
 let lastPeggedSats = 0;
 let lastPeggedFiat = 0;
+
+const pendingDeltas = createPendingDeltaTracker();
+
+function currentTierBalances() {
+  return {
+    stable: lastPeggedFiat,
+    spending: lastAvailSats,
+    vault: lastVaultSats,
+    long: lastLongSats,
+  };
+}
+
+function renderPendingDeltas() {
+  const sums = pendingDeltas.totals();
+  const sym = curSym();
+  for (const [tier, elId] of [
+    ["stable", "pending-stable"],
+    ["spending", "pending-spending"],
+    ["vault", "pending-vault"],
+    ["long", "pending-long"],
+  ]) {
+    const el = $(elId);
+    if (!el) continue;
+    const fmt = formatPendingDelta(tier, sums[tier], sym);
+    if (!fmt) {
+      el.textContent = "";
+      el.className = "pending-delta hidden";
+    } else {
+      el.textContent = fmt.text;
+      el.className = `pending-delta ${fmt.tone}`;
+    }
+  }
+}
 let lastArkAddr = "";
 let lastVaultAddr = "";
 let activeLnInvoice = "";
@@ -1574,6 +1608,25 @@ function renderPositions() {
     btn.onclick = async () => {
       const id = btn.getAttribute("data-close");
       if (walletBusyGuard()) return;
+      const p = loadPositions()[id];
+      const pCur = (p?.currency || activeCurrency || "USD").toUpperCase();
+      const pSpot = spots[pCur] || p?.openSpotPrice || p?.openSpotUsd || 60_000;
+      const estSats = p
+        ? estimatePositionSats(p, pSpot, computeAccruedInterestUsd(p, Date.now()))
+        : 0;
+      const pNotional = Number(p?.notional ?? p?.notionalUsd ?? 0);
+      const pendingId =
+        estSats > 0
+          ? pendingDeltas.add({
+              deltas:
+                p?.side === "long"
+                  ? { long: -estSats, spending: estSats }
+                  : { stable: -pNotional, spending: estSats },
+              baseline: currentTierBalances(),
+              sticky: false,
+            })
+          : null;
+      renderPendingDeltas();
       btn.disabled = true;
       btn.textContent = "Closing…";
       try {
@@ -1586,6 +1639,9 @@ function renderPositions() {
         showToast(`Close failed: ${e.message}`, 5000);
         btn.disabled = false;
         btn.textContent = "Close at Spot";
+      } finally {
+        pendingDeltas.remove(pendingId);
+        renderPendingDeltas();
       }
     };
   });
@@ -2529,6 +2585,8 @@ async function refresh() {
     renderPositions();
     renderStuckTxs();
     tickInterest();
+    pendingDeltas.reconcile(currentTierBalances());
+    renderPendingDeltas();
     refreshContractExpiry();
     autoSyncWatchtower();
     $("open-btn").disabled = !lpOk;
@@ -2879,6 +2937,15 @@ async function boot() {
       return;
     }
     const btn = $("vault-submit-btn");
+    const transferAmt = isToArk && vaultIsMax ? lastVaultSats : sats;
+    const pendingId = pendingDeltas.add({
+      deltas: isToArk
+        ? { vault: -transferAmt, spending: transferAmt }
+        : { spending: -transferAmt, vault: transferAmt },
+      baseline: currentTierBalances(),
+      sticky: true,
+    });
+    renderPendingDeltas();
     btn.disabled = true;
     btn.textContent = isToArk ? "Broadcasting L1 tx…" : "Moving to L1 Vault…";
     try {
@@ -2899,6 +2966,8 @@ async function boot() {
       $("vault-panel").classList.add("hidden");
       await refresh();
     } catch (e) {
+      pendingDeltas.remove(pendingId);
+      renderPendingDeltas();
       showToast(`Transfer failed: ${e.message}`, 5000);
     } finally {
       btn.disabled = false;
@@ -3117,6 +3186,21 @@ async function boot() {
     }
     if (walletBusyGuard()) return;
     const btn = $("send-submit-btn");
+    const sendSticky = info.mode === "vault-l1";
+    const spSend = spots[activeCurrency] || spots.USD || 60_000;
+    const sendAmtSats = info.mode === "vault-l1" && sendIsMax ? lastVaultSats : sats;
+    const sendDeltaMap =
+      info.mode === "vault-l1"
+        ? { vault: -sendAmtSats }
+        : sendSource === "stable"
+        ? { stable: -Number(((sendAmtSats / 1e8) * spSend).toFixed(2)) }
+        : { spending: -sendAmtSats };
+    const sendPendingId = pendingDeltas.add({
+      deltas: sendDeltaMap,
+      baseline: currentTierBalances(),
+      sticky: sendSticky,
+    });
+    renderPendingDeltas();
     btn.disabled = true;
     try {
       await walletTx.run("Sending", async () => {
@@ -3197,8 +3281,14 @@ async function boot() {
       await refresh();
       });
     } catch (e) {
+      pendingDeltas.remove(sendPendingId);
+      renderPendingDeltas();
       showToast(`Send failed: ${e.message}`, 5000);
     } finally {
+      if (!sendSticky) {
+        pendingDeltas.remove(sendPendingId);
+        renderPendingDeltas();
+      }
       btn.disabled = false;
       btn.textContent = "Send Now";
     }
@@ -3527,6 +3617,22 @@ async function boot() {
     const selected = getSelectedLp();
     const cur = activeCurrency;
     const side = activeSide;
+    const estSats =
+      side === "long"
+        ? Math.round(Number($("usd-input").value || 0))
+        : Math.round((amt / (spots[cur] || spots.USD || 60_000)) * 1e8);
+    const pendingId =
+      estSats > 0
+        ? pendingDeltas.add({
+            deltas:
+              side === "long"
+                ? { spending: -estSats, long: estSats }
+                : { spending: -estSats, stable: amt },
+            baseline: currentTierBalances(),
+            sticky: false,
+          })
+        : null;
+    renderPendingDeltas();
     $("open-btn").disabled = true;
     $("open-btn").textContent = "Signing & Opening…";
     try {
@@ -3542,6 +3648,8 @@ async function boot() {
     } catch (e) {
       showToast(`Open failed: ${e.message}`, 5000);
     } finally {
+      pendingDeltas.remove(pendingId);
+      renderPendingDeltas();
       $("open-btn").disabled = false;
       applyCurrencyUi();
     }
@@ -3700,6 +3808,8 @@ async function boot() {
         }
       }
     } catch {}
+    pendingDeltas.clearAll();
+    renderPendingDeltas();
     clearAllWalletAuth();
     showToast("Logged out — returning to sign-in…");
     setTimeout(() => location.reload(), 400);

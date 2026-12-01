@@ -921,3 +921,14 @@ body.wallet-busy [data-recover-tx] {
   pointer-events: none;
   cursor: not-allowed;
 }
+.pending-delta {
+  font-size: 0.72rem;
+  font-weight: 600;
+  margin-top: 2px;
+}
+.pending-delta.pos {
+  color: #22c55e;
+}
+.pending-delta.neg {
+  color: #ef4444;
+}
