@@ -1320,7 +1320,7 @@ function updateWalletView() {
     attention: positionsNeedingAttention(positions, {
       nowSecs: Math.floor(Date.now() / 1000),
       expiringIds: Object.values(positions)
-        .filter((p) => contractExpiry[p.vtxoTxid]?.getTime() - Date.now() < EXPIRY_WARN_MS)
+        .filter((p) => contractCoins[p.vtxoTxid]?.expiresAt.getTime() - Date.now() < EXPIRY_WARN_MS || contractCoins[p.vtxoTxid]?.swept)
         .map((p) => p.positionId),
       blockedIds: [...autoRollStatus].filter(([, st]) => st.state === "blocked").map(([id]) => id),
       stuckTxs: stuckTxs.filter((t) => !t.positionId).length,
@@ -2046,17 +2046,17 @@ function positionTxLinksHtml(p) {
   return links.length ? `<br/>Transactions: ${links.join(" · ")}` : "";
 }
 
-// When the contract coins expire on Arkade: { vtxoTxid: Date }. Read every 10 minutes, and sooner
-// (at most every 30 s) when an open position's coin is not in it yet.
-let contractExpiry = {};
+// The contract coins on Arkade: { vtxoTxid: { expiresAt, swept, steps } }. Read every 10 minutes, and
+// sooner (at most every 30 s) when an open position's coin is not in it yet.
+let contractCoins = {};
 let contractExpiryAt = 0;
 async function refreshContractExpiry() {
   if (!appWallet) return;
-  const missing = Object.values(loadPositions()).some((p) => p.status === "open" && p.vtxoTxid && !contractExpiry[p.vtxoTxid]);
+  const missing = Object.values(loadPositions()).some((p) => p.status === "open" && p.vtxoTxid && !contractCoins[p.vtxoTxid]);
   if (Date.now() - contractExpiryAt < (missing ? 30_000 : 10 * 60_000)) return;
   contractExpiryAt = Date.now();
   try {
-    contractExpiry = await appWallet.contractExpiries();
+    contractCoins = await appWallet.contractCoins();
     await appWallet.checkOnchainContracts().catch(() => {});
     renderPositions();
     renderStuckTxs();
@@ -2069,18 +2069,24 @@ function contractExpiryHtml(p) {
   if (p.onchain) {
     return `<br/><span class="accent-red">This contract is onchain: the LP or a watchtower is settling it. Your share arrives in the Bitcoin Vault.</span>`;
   }
-  const at = contractExpiry[p.vtxoTxid];
-  if (!at) return "";
+  const coin = contractCoins[p.vtxoTxid];
+  if (!coin) return "";
+  if (coin.swept) {
+    return `<br/><span class="accent-red">⚠ The Arkade operator swept this contract's coin: it cannot be rolled or closed the usual way. Keep it, and contact the LP.</span>`;
+  }
+  const at = coin.expiresAt;
+  const exit = coin.steps ? ` · exit takes ${coin.steps} transaction${coin.steps === 1 ? "" : "s"}` : "";
   const left = at.getTime() - Date.now();
   const when = `${fmtTxWhen(at.getTime())} (${left > 0 ? fmtTimeLeft(Math.floor(left / 1000)) : "expired"})`;
   return left < EXPIRY_WARN_MS
-    ? `<br/><span class="accent-red">⚠ Arkade coin expires ${when}. The app renews it while it is open and the LP is online.</span>${renewHtml(p, at)}`
-    : `<br/><span title="After this the Arkade operator may sweep the contract coin">Arkade coin valid until ${when}</span>${renewHtml(p, at)}`;
+    ? `<br/><span class="accent-red">⚠ Arkade coin expires ${when}. The app renews it while it is open and the LP is online.${exit}</span>${renewHtml(p, at)}`
+    : `<br/><span title="After this the Arkade operator may sweep the contract coin">Arkade coin valid until ${when}${exit}</span>${renewHtml(p, at)}`;
 }
 
 // Renewing a contract coin for 7 new days (see renew.js). The app does it by itself, while it is
-// open, for every position with less than 5 days left.
-const LS_RENEW_TRIES = "p2pfiat_renew_tries"; // { [positionId]: { at, text } } of the last failure
+// open, for every position with less than 5 days left, and as soon as it is free (from about a day
+// old) when its exit takes many transactions.
+const LS_RENEW_TRIES = "p2pfiat_renew_tries"; // { [positionId]: { at, text, early } } of the last failure
 function renewTries() {
   try {
     return JSON.parse(localStorage.getItem(LS_RENEW_TRIES) || "{}") || {};
@@ -2088,9 +2094,9 @@ function renewTries() {
     return {};
   }
 }
-function noteRenewTry(id, failure) {
+function noteRenewTry(id, failure, early = false) {
   const tries = renewTries();
-  if (failure) tries[id] = { at: Date.now(), text: String(failure).slice(0, 200) };
+  if (failure) tries[id] = { at: Date.now(), text: String(failure).slice(0, 200), early };
   else delete tries[id];
   localStorage.setItem(LS_RENEW_TRIES, JSON.stringify(tries));
 }
@@ -2115,7 +2121,7 @@ async function renewPositionNow(id) {
     noteRenewTry(id, null);
     showToast(`⚡ ${id} renewed for 7 days`, 6000);
   } catch (err) {
-    noteRenewTry(id, err?.message || err);
+    noteRenewTry(id, err?.message || err, Boolean(err?.beforeBatch));
     const unsure = Boolean(loadPositions()[id]?.pendingRenew);
     showToast(
       `⚠ ${id} not renewed: ${err?.message || err}. ${unsure ? "Checking what Arkade did with it…" : "The position is unchanged."}`,
@@ -2131,7 +2137,6 @@ let renewInFlight = false;
 async function checkRenewals() {
   if (!appWallet || renewInFlight || walletTx.busy()) return;
   const tries = renewTries();
-  if (!mayRetryRenew(tries)) return;
   const due = Object.values(loadPositions())
     .filter(
       (p) =>
@@ -2139,13 +2144,15 @@ async function checkRenewals() {
         !hasLegacyDisputeLeaf(p) &&
         !p.pendingDispute &&
         !p.onchain &&
-        renewDue(contractExpiry[p.vtxoTxid])
+        !contractCoins[p.vtxoTxid]?.swept &&
+        mayRetryRenew(tries, p.positionId) &&
+        renewDue(contractCoins[p.vtxoTxid]?.expiresAt, contractCoins[p.vtxoTxid]?.steps)
     )
     // one that keeps failing must not hold up the others: the longest untried first, then by expiry
     .sort(
       (a, b) =>
         (tries[a.positionId]?.at || 0) - (tries[b.positionId]?.at || 0) ||
-        contractExpiry[a.vtxoTxid] - contractExpiry[b.vtxoTxid]
+        contractCoins[a.vtxoTxid].expiresAt - contractCoins[b.vtxoTxid].expiresAt
     )[0];
   if (!due) return;
   renewInFlight = true;

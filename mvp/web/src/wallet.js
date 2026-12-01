@@ -65,7 +65,7 @@ import {
   contributionOf,
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
-import { chainHops, isLiveCoin, outlivesTerm, pickCoin, refreshPlan } from "./vtxo-refresh.js";
+import { chainHops, FREE_REFRESH_SECS, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
 import { checkQuoteOracles } from "./oracle-choice.js";
@@ -933,8 +933,12 @@ export class BrowserP2pFiatWallet {
     return plan.reason;
   }
 
-  /** When the contract coins of open positions expire on Arkade: { vtxoTxid: Date }. */
-  async contractExpiries() {
+  /**
+   * The contract coins of open positions on Arkade: { vtxoTxid: { expiresAt, swept, steps } }, where
+   * `steps` is how many transactions an exit takes. Asked only for coins that can be renewed for
+   * free, and once per coin: a coin's chain never changes.
+   */
+  async contractCoins() {
     const open = Object.values(loadPositions()).filter((p) => p.status === "open" && p.vtxoTxid);
     const out = {};
     for (let i = 0; i < open.length; i += 20) {
@@ -943,9 +947,26 @@ export class BrowserP2pFiatWallet {
         outpoints: part.map((p) => ({ txid: p.vtxoTxid, vout: Number(p.vtxoVout || 0) })),
       });
       for (const v of r?.vtxos || []) {
-        if (v.expiresAt) out[v.txid] = v.expiresAt;
+        if (v.expiresAt) out[v.txid] = { expiresAt: v.expiresAt, swept: Boolean(v.isSwept), steps: 0, coin: v };
       }
     }
+    this._contractSteps ??= new Map();
+    const free = Object.entries(out).filter(([, c]) => {
+      const left = secsLeft(c.coin);
+      return !c.swept && left !== null && left > 0 && left < FREE_REFRESH_SECS;
+    });
+    for (let i = 0; i < free.length; i += 4) {
+      await Promise.all(
+        free.slice(i, i + 4).map(async ([txid, c]) => {
+          if (!this._contractSteps.has(txid)) {
+            const steps = await chainHops(this.indexerProvider, [{ ...c.coin, isPreconfirmed: true }]);
+            if (steps > 0) this._contractSteps.set(txid, steps); // 0: no answer, ask again next time
+          }
+          c.steps = this._contractSteps.get(txid) ?? 0;
+        })
+      );
+    }
+    for (const c of Object.values(out)) delete c.coin;
     return out;
   }
 
@@ -2615,7 +2636,17 @@ export class BrowserP2pFiatWallet {
    * Arkade batch, into the same contract. Nothing else of the position changes. Takes 10 to 60 s;
    * both must stay online. If it fails, the old coin stays as it was.
    */
-  async renewPosition(positionId, { relays = [] } = {}) {
+  async renewPosition(positionId, opts = {}) {
+    const progress = { inBatch: false };
+    try {
+      return await this._renewPosition(positionId, opts, progress);
+    } catch (err) {
+      err.beforeBatch = !progress.inBatch; // Arkade never saw it
+      throw err;
+    }
+  }
+
+  async _renewPosition(positionId, { relays = [] }, progress) {
     const pos = loadPositions()[positionId];
     if (!pos || pos.status !== "open") throw new Error("Not an open position");
     if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
@@ -2691,6 +2722,7 @@ export class BrowserP2pFiatWallet {
     done.catch(() => {});
     let start = null;
     try {
+      progress.inBatch = true; // the LP may register it even when its answer is lost
       start = await this.callLp(target, "renew/start", {
         renewId: prop.renewId,
         userProofSigs: signScriptInputs(intent.proof, this.userKey),

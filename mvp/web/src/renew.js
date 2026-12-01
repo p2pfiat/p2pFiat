@@ -51,10 +51,18 @@ const OUTPOINT = /^[0-9a-f]{64}:0$/;
 
 const low = (v) => String(v ?? "").toLowerCase();
 
-/** True when the coin should be renewed now; never when it is too late or not free yet. */
-export function renewDue(expiresAt, nowSecs = Date.now() / 1000) {
+/** Renew a contract as soon as it is free when its exit takes more steps than this. */
+export const RENEW_STEPS = 4;
+
+/**
+ * True when the coin should be renewed now; never when it is too late or not free yet. Free is from
+ * about a day old. Then a coin with a long exit (`steps`) is renewed at once: after that its exit is
+ * one step, and it no longer hangs from a chain that someone else's exit can put onchain.
+ */
+export function renewDue(expiresAt, steps = 0, nowSecs = Date.now() / 1000) {
   const left = secsLeft({ expiresAt }, nowSecs);
-  return left !== null && left > 0 && left < REFRESH_SECS;
+  if (left === null || left <= 0 || left >= FREE_REFRESH_SECS) return false;
+  return left < REFRESH_SECS || Number(steps) > RENEW_STEPS;
 }
 
 /** Why this contract coin (as the indexer reports it) cannot be renewed, or null. */
@@ -70,11 +78,14 @@ export function renewBlocked(coin, totalSats, nowSecs = Date.now() / 1000) {
 }
 
 /**
- * `tries` are the last failures, { [positionId]: { at } }. One failure holds back every position:
- * those with the same LP share a script, so they would add up.
+ * `tries` are the last failures, { [positionId]: { at, early } }. A failure in a batch holds back
+ * every position: those with the same LP share a script, so they would add up. One from before the
+ * batch (`early`: Arkade never saw it) holds back only its own position.
  */
-export function mayRetryRenew(tries, nowMs = Date.now()) {
-  return Object.values(tries || {}).every((t) => nowMs - Number(t?.at || 0) >= RENEW_RETRY_MS);
+export function mayRetryRenew(tries, positionId, nowMs = Date.now()) {
+  return Object.entries(tries || {}).every(
+    ([id, t]) => (t?.early && id !== positionId) || nowMs - Number(t?.at || 0) >= RENEW_RETRY_MS
+  );
 }
 
 /** The contract coin of a position as an input of the intent. */
