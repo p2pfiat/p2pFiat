@@ -2104,15 +2104,36 @@ function noteRenewTry(id, failure, early = false) {
 function renewHtml(p, coin) {
   const left = (coin.expiresAt.getTime() - Date.now()) / 1000;
   const possible = coin.swept || (left > 0 && left < FREE_REFRESH_SECS);
-  if (p.status !== "open" || hasLegacyDisputeLeaf(p) || !possible) return "";
+  if (p.status !== "open" || (hasLegacyDisputeLeaf(p) && !coin.swept) || !possible) return "";
   const last = renewTries()[p.positionId];
   return (
-    ` <button class="link-btn" data-renew="${p.positionId}" title="Takes the contract coin through an Arkade batch together with the LP: 7 new days, nothing else changes. Takes up to a minute; keep this tab open.">${coin.swept ? "Recover" : "Renew for 7 days"}</button>` +
+    ` <button class="link-btn" data-renew="${p.positionId}" title="Takes the contract coin through an Arkade batch together with the LP: 7 new days, nothing else changes. Takes up to a minute; keep this tab open.">${coin.swept ? (appWallet?.needsPayout(p) ? "Recover and pay out" : "Recover") : "Renew for 7 days"}</button>` +
     (last ? `<br/><span class="muted">Last try failed ${fmtTxWhen(last.at)}: ${escapeHtml(last.text)}</span>` : "")
   );
 }
 
+/** A swept contract that Arkade cannot handle any more: paid out at the price of now. */
+async function recoverPayoutNow(id) {
+  const p = loadPositions()[id];
+  const cur = (p.currency || "USD").toUpperCase();
+  if (!confirm(`This closes the position: your share is paid to your Spending wallet at the BTC/${cur} price of now. Go on?`)) return;
+  showToast(`Recovering ${id}: keep this tab open, it takes up to a minute…`, 6000);
+  try {
+    const closed = await walletTx.run(`Recovering ${id}`, () => appWallet.recoverPayout(id, { relays: positionLpTarget(p).relays }));
+    noteRenewTry(id, null);
+    showToast(`⚡ ${id} recovered: ${Number(closed.userPayoutSats).toLocaleString()} sats paid to Spending`, 7000);
+  } catch (err) {
+    noteRenewTry(id, err?.message || err, Boolean(err?.beforeBatch));
+    const unsure = Boolean(loadPositions()[id]?.pendingPayout);
+    showToast(`⚠ ${id} not recovered: ${err?.message || err}. ${unsure ? "Checking what Arkade did with it…" : "Nothing changed."}`, 8000);
+  }
+  contractExpiryAt = 0;
+  await refreshContractExpiry();
+  await refresh();
+}
+
 async function renewPositionNow(id) {
+  if (contractCoins[loadPositions()[id]?.vtxoTxid]?.swept && appWallet.needsPayout(loadPositions()[id])) return recoverPayoutNow(id);
   showToast(`Renewing ${id}: keep this tab open, it takes up to a minute…`, 6000);
   try {
     const p = loadPositions()[id];

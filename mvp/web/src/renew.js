@@ -16,6 +16,9 @@
 // A coin the operator swept (after it expired, or because of someone else's exit) is recovered the
 // same way, except that there is nothing left to sign away. Then both hold back their signatures on
 // the batch tree until the manifest is signed by both.
+//
+// A swept coin whose contract Arkade cannot handle any more (the old dispute format) is paid out
+// instead: one coin for the user and one for the LP, at the price of that moment (`outputs`).
 import {
   Batch,
   CSVMultisigTapscript,
@@ -93,6 +96,8 @@ export function mayRetryRenew(tries, positionId, nowMs = Date.now()) {
   );
 }
 
+const sameContract = (pos) => [{ scriptHex: low(pos.contractPkScriptHex), amount: Number(pos.totalCollateralSats) }];
+
 /** The contract coin of a position as an input of the intent. */
 function coinInput(pos) {
   const tapTree = hex.decode(pos.contractTapTreeHex);
@@ -111,9 +116,10 @@ function coinInput(pos) {
 
 /**
  * The unsigned intent (and the one to withdraw it) both sides build from their own record.
- * `cosigners` are the two tree keys, the user's first.
+ * `cosigners` are the two tree keys, the user's first. `outputs` ([{ scriptHex, amount }]) is what
+ * comes out: the same contract unless given.
  */
-export function buildRenewIntent(pos, { cosigners, expireAt }) {
+export function buildRenewIntent(pos, { cosigners, expireAt, outputs = null }) {
   const message = {
     type: "register",
     onchain_output_indexes: [],
@@ -123,10 +129,11 @@ export function buildRenewIntent(pos, { cosigners, expireAt }) {
   };
   const deleteMessage = { type: "delete", expire_at: 0 };
   const input = coinInput(pos);
-  const output = { script: input.witnessUtxo.script, amount: input.witnessUtxo.amount };
+  const out = (outputs || sameContract(pos)).map((o) => ({ script: hex.decode(o.scriptHex), amount: BigInt(o.amount) }));
+  if (out.reduce((sum, o) => sum + o.amount, 0n) !== input.witnessUtxo.amount) throw new Error("the outputs do not add up");
   return {
     message,
-    proof: Intent.create(message, [input], [output]),
+    proof: Intent.create(message, [input], out),
     deleteMessage,
     deleteProof: Intent.create(deleteMessage, [input], []),
   };
@@ -186,21 +193,23 @@ export const psbtB64 = (tx) => base64.encode(tx.toPSBT());
 const cosignersOf = (tx) => getArkPsbtFields(tx, 0, CosignerPublicKey).map((k) => hex.encode(k.key));
 
 /**
- * The leaf that holds the renewed contract. Positions of one user with one LP share a script, so
- * the leaf is also told by our two tree keys, which no other intent has.
+ * The leaves with what must come out, in that order. Positions of one user with one LP share a
+ * script, so a leaf is also told by our two tree keys, which no other intent has.
  */
-function findNewCoin(tree, pos, cosigners) {
-  const hits = tree.leaves().filter((leaf) => {
-    const o = leaf.getOutput(0);
+function findNewCoins(tree, outputs, cosigners) {
+  const ours = tree.leaves().filter((leaf) => {
     const keys = cosignersOf(leaf);
-    return (
-      hex.encode(o.script) === low(pos.contractPkScriptHex) &&
-      BigInt(o.amount) === BigInt(pos.totalCollateralSats) &&
-      cosigners.every((k) => keys.includes(low(k)))
-    );
+    return cosigners.every((k) => keys.includes(low(k)));
   });
-  if (hits.length !== 1) throw new Error(`the batch holds the contract ${hits.length} times, expected once`);
-  return hits[0];
+  return outputs.map(({ scriptHex, amount }) => {
+    const hits = ours.filter((leaf) => {
+      const o = leaf.getOutput(0);
+      return hex.encode(o.script) === low(scriptHex) && BigInt(o.amount) === BigInt(amount);
+    });
+    const what = outputs.length > 1 ? "a payout" : "the contract";
+    if (hits.length !== 1) throw new Error(`the batch holds ${what} ${hits.length} times, expected once`);
+    return hits[0];
+  });
 }
 
 /** The transactions from the batch output down to the new coin. */
@@ -261,6 +270,7 @@ export async function newTreeKey() {
  *  - `confirm`: this side tells Arkade the intent is ready (one side does);
  *  - `onCoin(outpoint)`: the new coin is known; may be async, the tree is signed meanwhile;
  *  - `onForfeit(tx, outpoint)`: everything is checked; sign and hand over the forfeit;
+ *  - `outputs`: as for `buildRenewIntent`; with more than one, `onCoin` gets all outpoints;
  *  - `recover`: the old coin was swept. There is no forfeit, and `onCoin` must be done, manifest
  *    signatures included, before this side signs the tree.
  * Resolves with { commitmentTxid, outpoint } when the batch is final.
@@ -274,6 +284,7 @@ export async function followRenewBatch({
   intentId,
   confirm = false,
   recover = false,
+  outputs = sameContract(pos),
   onCoin,
   onForfeit,
   abort = new AbortController(),
@@ -285,7 +296,7 @@ export async function followRenewBatch({
   let sweepRoot;
   let batchId;
   let commitmentTxid;
-  let outpoint;
+  let outpoints = [];
   let coinReady;
 
   const handler = {
@@ -308,15 +319,17 @@ export async function followRenewBatch({
       }
       const commitmentTx = Transaction.fromPSBT(base64.decode(event.unsignedCommitmentTx));
       validateVtxoTxGraph(tree, commitmentTx, sweepRoot);
-      const leaf = findNewCoin(tree, pos, cosigners);
-      for (const node of pathTo(tree, leaf.id)) {
-        const keys = cosignersOf(node.root);
-        if (!cosigners.every((c) => keys.includes(low(c)))) throw new Error("a tree transaction lacks one of our keys");
+      const leaves = findNewCoins(tree, outputs, cosigners);
+      for (const leaf of leaves) {
+        for (const node of pathTo(tree, leaf.id)) {
+          const keys = cosignersOf(node.root);
+          if (!cosigners.every((c) => keys.includes(low(c)))) throw new Error("a tree transaction lacks one of our keys");
+        }
       }
       commitmentTxid = commitmentTx.id;
-      outpoint = `${leaf.id}:0`;
-      if (!OUTPOINT.test(outpoint)) throw new Error("bad batch leaf");
-      coinReady = Promise.resolve(onCoin?.(outpoint));
+      outpoints = leaves.map((leaf) => `${leaf.id}:0`);
+      if (!outpoints.every((o) => OUTPOINT.test(o)) || new Set(outpoints).size !== outpoints.length) throw new Error("bad batch leaf");
+      coinReady = Promise.resolve(onCoin?.(outpoints[0], outpoints));
       coinReady.catch(() => {}); // thrown where it is awaited
       await treeKey.session.init(tree, sweepRoot, commitmentTx.getOutput(0).amount);
       await arkProvider.submitTreeNonces(batchId, treeKey.pubHex, await treeKey.session.getNonces());
@@ -332,12 +345,12 @@ export async function followRenewBatch({
     onBatchFinalization: async (event, tree, connectors) => {
       const commitmentTx = Transaction.fromPSBT(base64.decode(event.commitmentTx));
       if (!commitmentTxid || commitmentTx.id !== commitmentTxid) throw new Error("the batch changed after it was checked");
-      checkTreeSigned(tree, outpoint.split(":")[0], commitmentTx, sweepRoot);
+      for (const o of outpoints) checkTreeSigned(tree, o.split(":")[0], commitmentTx, sweepRoot);
       await coinReady;
       if (recover) return;
       if (!connectors) throw new Error("the batch has no connector for the old coin");
       validateConnectorsTxGraph(event.commitmentTx, connectors);
-      await onForfeit(buildForfeit(pos, connectors.leaves()[0], forfeitScript), outpoint);
+      await onForfeit(buildForfeit(pos, connectors.leaves()[0], forfeitScript), outpoints[0]);
     },
   };
 
@@ -351,7 +364,7 @@ export async function followRenewBatch({
   joined.catch(() => {});
   try {
     const finalTxid = await Promise.race([joined, timeout]);
-    return { commitmentTxid: finalTxid, outpoint };
+    return { commitmentTxid: finalTxid, outpoint: outpoints[0], outpoints };
   } finally {
     clearTimeout(timer);
     abort.abort();
