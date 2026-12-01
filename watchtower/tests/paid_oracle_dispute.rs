@@ -148,6 +148,7 @@ async fn paid_oracle_dispute_flow_over_nip17() {
         sweep_fee_sats: 400,
         min_bounty_sats: 1_000,
         min_profit_sats: 100,
+        operator_outage_secs: 0,
         tick_secs: 30,
         accept_nostr_packages: true,
     };

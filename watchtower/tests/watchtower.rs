@@ -452,7 +452,7 @@ fn build_contract_fixture(
     }
 
     let (refund_tx, refund_msg) =
-        build_exit(12_500, 12_500, LockTime::from_height(refund_height).unwrap());
+        build_exit(12_500, 12_500, LockTime::from_consensus(refund_height));
     let m = Message::from_digest_slice(&refund_msg).unwrap();
     let u_refund_sig = secp.sign_schnorr_no_aux_rand(&m, &u_kp);
     let l_refund_sig = secp.sign_schnorr_no_aux_rand(&m, &l_kp);
@@ -497,6 +497,7 @@ fn wt_config(dir: &std::path::Path) -> Config {
         sweep_fee_sats: SWEEP_FEE,
         min_bounty_sats: 2_000,
         min_profit_sats: 500,
+        operator_outage_secs: 0,
         tick_secs: 30,
         accept_nostr_packages: true,
     }
@@ -596,6 +597,56 @@ async fn profitability_guard_refuses_loss_making_unroll() {
     assert!(matches!(rec.state, WatchState::SkippedUnprofitable { .. }));
     assert_eq!(rec.cpfp_fees_spent, 0);
     assert_eq!(chain.wallet_balance(&w1), 1_000_000);
+
+    // still too expensive: nothing is spent; affordable again: the exit starts
+    chain.set_fee_rate(Some(15.0));
+    svc.tick(&HashMap::new(), 1100).await.unwrap();
+    let rec = svc.storage.get("fee-spike-1").unwrap();
+    assert!(matches!(rec.state, WatchState::SkippedUnprofitable { .. }));
+    assert_eq!(rec.cpfp_fees_spent, 0);
+    chain.set_fee_rate(None);
+    svc.tick(&HashMap::new(), 1200).await.unwrap();
+    let rec = svc.storage.get("fee-spike-1").unwrap();
+    assert!(matches!(rec.state, WatchState::Unrolling { .. }));
+    assert_eq!(rec.cpfp_fees_spent, CPFP_FEE);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_short_operator_outage_does_not_start_an_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    let chain = MockChain::new(100);
+    chain.fund_wallet(&w1, 1_000_000, 3);
+    let indexer = MockArkIndexer::new(ArkVtxoState::OperatorUnreachable);
+    let spec = BountySpec {
+        amount_sats: BOUNTY_AMOUNT,
+        vout: 2,
+        primary_pubkey: w1.xonly_pubkey.to_string(),
+        backup_pubkeys: vec![],
+        backup_csv: BACKUP_CSV,
+    };
+    let cfg = Config { operator_outage_secs: 3_600, ..wt_config(dir.path()) };
+    let svc = WatchtowerService::new(
+        cfg,
+        w1.clone(),
+        WatchtowerStorage::open(dir.path().join("wt.json")).unwrap(),
+        chain.clone(),
+        indexer,
+    );
+    svc.register_package(build_contract_fixture("outage-1", spec, None, None, None, 180, 3), 1000).unwrap();
+    let state = || svc.storage.get("outage-1").unwrap().state;
+
+    svc.tick(&HashMap::new(), 10_000).await.unwrap();
+    svc.tick(&HashMap::new(), 11_000).await.unwrap();
+    assert_eq!(state(), WatchState::Watching);
+    // the watchtower itself was off for hours: one failed check is not an outage of hours
+    svc.tick(&HashMap::new(), 50_000).await.unwrap();
+    assert_eq!(state(), WatchState::Watching);
+    svc.tick(&HashMap::new(), 51_700).await.unwrap();
+    svc.tick(&HashMap::new(), 53_400).await.unwrap();
+    assert_eq!(state(), WatchState::Watching);
+    svc.tick(&HashMap::new(), 53_600).await.unwrap();
+    assert!(matches!(state(), WatchState::Unrolling { .. }));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -792,6 +843,46 @@ async fn operator_and_oracle_gone_executes_refund_and_profits() {
     let rec = svc.storage.get("refund-1").unwrap();
     assert!(matches!(rec.state, WatchState::BountySwept { net_profit_sats: 2800, .. }));
     assert_eq!(chain.wallet_balance(&w1), 1_002_800);
+}
+
+/// The contracts of the app lock their refund by time (7 days after the term), not by height.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refund_locked_by_time_waits_for_that_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    let spec = BountySpec {
+        amount_sats: BOUNTY_AMOUNT,
+        vout: 2,
+        primary_pubkey: w1.xonly_pubkey.to_string(),
+        backup_pubkeys: vec![],
+        backup_csv: BACKUP_CSV,
+    };
+    let chain = MockChain::new(100);
+    chain.set_bounty_validator(BountyScript::compile(spec.clone()).unwrap());
+    chain.fund_wallet(&w1, 1_000_000, 6);
+    let refund_time = 1_700_000_000 + 10_000; // the mock chain starts at 1,700,000,000
+    let pkg = build_contract_fixture("refund-time", spec, None, Some("btcusd-missed".into()), None, refund_time, 6);
+    let svc = WatchtowerService::new(
+        wt_config(dir.path()),
+        w1.clone(),
+        WatchtowerStorage::open(dir.path().join("wt.json")).unwrap(),
+        chain.clone(),
+        MockArkIndexer::new(ArkVtxoState::OperatorUnreachable),
+    );
+    svc.register_package(pkg, 3000).unwrap();
+    for _ in 0..4 {
+        svc.tick(&HashMap::new(), 3010).await.unwrap();
+        chain.mine_blocks(1);
+    }
+    chain.mine_blocks(EXIT_CSV as u32);
+    svc.tick(&HashMap::new(), 3030).await.unwrap();
+    assert!(matches!(svc.storage.get("refund-time").unwrap().state, WatchState::VtxoConfirmed { .. }));
+    chain.advance_time(10_000);
+    svc.tick(&HashMap::new(), 3040).await.unwrap();
+    assert!(matches!(
+        svc.storage.get("refund-time").unwrap().state,
+        WatchState::ExitBroadcast { is_refund: true, .. }
+    ));
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -74,6 +74,7 @@ import { Nip17Peer } from "./nip17.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { checkOpenProposal, checkUserOpenSigs, createProposals, OPEN_TTL_MS, QUOTE_TTL_SECS } from "./proposals.mjs";
 import { createForcedExits } from "./lp-exit.mjs";
+import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
 import { buildOverview } from "./lp-overview.mjs";
 import { chooseCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
@@ -2089,6 +2090,7 @@ export async function createLpServer({
       return nip17Peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS);
     },
     getSpot: async (cur) => (await requireSpot(cur)).price,
+    records: (outpoint, oraclePubs) => fetchDisputeRecords(outpoint, [...relays], oraclePubs),
     lpPubHex: lpKey.pubHex,
   });
   const exitTimer = setInterval(() => {
