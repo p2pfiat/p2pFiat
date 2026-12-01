@@ -246,16 +246,6 @@ body {
   gap: 6px;
   margin-top: 6px;
 }
-.relock-check {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-  font-size: 0.78rem;
-  color: var(--muted);
-  cursor: pointer;
-}
-.relock-check input { width: auto; }
 .app-footer {
   display: flex;
   justify-content: space-between;

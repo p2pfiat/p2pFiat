@@ -65,7 +65,7 @@ import {
   contributionOf,
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
-import { chainHops, outlivesTerm, pickCoin, refreshPlan } from "./vtxo-refresh.js";
+import { chainHops, isLiveCoin, outlivesTerm, pickCoin, refreshPlan } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
 import { checkQuoteOracles } from "./oracle-choice.js";
@@ -1593,6 +1593,7 @@ export class BrowserP2pFiatWallet {
         liquidationPrice: pend.ord.makerSide === "long" ? Math.round(pend.quote.spotPrice * 0.5) : 0,
         fundingRateBpsPerDay: pend.ord.makerFundingBps,
         lpName: "P2P Match",
+        p2p: true,
         lpPubkey: pend.senderPubkey,
         lpUrl: "",
         lpTransport: "nostr-nip17",
@@ -2044,16 +2045,8 @@ export class BrowserP2pFiatWallet {
     });
   }
 
-  async openPosition(notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short") {
-    const held = [];
-    try {
-      return await this._openPosition(held, notional, target, lpName, currency, side);
-    } finally {
-      for (const coin of held) this._coins.release(coin);
-    }
-  }
-
-  async _openPosition(held, notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short") {
+  /** A quote that passes every check an opening makes before it touches coins. */
+  async checkedQuote(notional, target, currency = "USD", side = "short") {
     const cur = String(currency || "USD").toUpperCase();
     const posSide = side === "long" ? "long" : "short";
     const t = this._normalizeTarget(target);
@@ -2072,6 +2065,77 @@ export class BrowserP2pFiatWallet {
       accepted: t.acceptOracles,
       approved: this._approvedOracles?.() || [],
     });
+    return q;
+  }
+
+  /** Coins that can be spent now and that no other transaction of this wallet is using. */
+  async freeCoins() {
+    return (await this.wallet.getVtxos()).filter((v) => isLiveCoin(v) && !this._coins.isReserved(v));
+  }
+
+  /** True when Arkade knows all these coins and none is spent, not even by a tx that is not final. */
+  async noneSpent(outpoints) {
+    for (let i = 0; i < outpoints.length; i += 20) {
+      const part = outpoints.slice(i, i + 20);
+      const coins = (await this.indexerProvider.getVtxos({ outpoints: part }))?.vtxos || [];
+      for (const o of part) {
+        const coin = coins.find((v) => v.txid === o.txid && Number(v.vout) === Number(o.vout));
+        if (!coin || coin.isSpent) return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * A checked quote that one coin can pay. Coins are merged when only their sum is enough; when
+   * not even that is, the amount goes down, to `minNotional` at the least.
+   */
+  async _quoteForCoins(notional, minNotional, t, cur, posSide) {
+    let amount = notional;
+    for (let tries = 0; tries < 4; tries++) {
+      const q = await this.checkedQuote(amount, t, cur, posSide);
+      const need = Number(q.userCollateralSats);
+      const coins = await this.freeCoins();
+      if (coins.some((v) => Number(v.value) >= need)) return { q, notional: amount };
+      const sum = coins.reduce((s, v) => s + Number(v.value), 0);
+      if (sum >= need) {
+        const merged = Math.min(sum, Math.ceil(need * 1.003));
+        await this.wallet.send({ address: await this.wallet.getAddress(), amount: merged });
+        for (let i = 0; i < 10; i++) {
+          if ((await this.freeCoins()).some((v) => Number(v.value) >= merged)) break;
+          await new Promise((r) => setTimeout(r, 500));
+        }
+        continue;
+      }
+      amount = Math.min(amount - 0.01, Math.floor((amount * sum * 100) / need) / 100);
+      amount = Math.round(amount * 100) / 100;
+      if (!(amount >= minNotional)) {
+        throw new Error(`Locking ${notional} ${cur} again needs ${need} sats, Spending has ${sum}. Add bitcoin to Spending`);
+      }
+    }
+    throw new Error("The price moves too fast to lock the rest; trying again later");
+  }
+
+  /**
+   * `opts.autoRoll` overrides the saved choice. For the rest of a fiat send: `opts.fiatSendTag`
+   * marks the position, and `opts.minNotional` lets it be a little smaller (see _quoteForCoins).
+   */
+  async openPosition(notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short", opts = {}) {
+    const held = [];
+    try {
+      return await this._openPosition(held, notional, target, lpName, currency, side, opts);
+    } finally {
+      for (const coin of held) this._coins.release(coin);
+    }
+  }
+
+  async _openPosition(held, notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short", opts = {}) {
+    const cur = String(currency || "USD").toUpperCase();
+    const posSide = side === "long" ? "long" : "short";
+    const t = this._normalizeTarget(target);
+    let q;
+    if (opts.minNotional) ({ q, notional } = await this._quoteForCoins(notional, opts.minNotional, t, cur, posSide));
+    else q = await this.checkedQuote(notional, t, cur, posSide);
     // Pick and reserve together: a coin used by another transaction in progress is skipped.
     let userVtxo = this._coins.pick(await this.wallet.getVtxos(), q.userCollateralSats);
     if (userVtxo && !outlivesTerm(userVtxo, q.termSecs)) {
@@ -2205,7 +2269,9 @@ export class BrowserP2pFiatWallet {
     // may be dropped; once spent, a pending tx holds it and the record must stay.
     pendingPos.inputOutpoint = { txid: userVtxo.txid, vout: Number(userVtxo.vout) };
     // a P2P maker answers no roll requests
-    pendingPos.autoRoll = autoRollNewPositions() && !String(q.quoteId).startsWith("p2pq-");
+    pendingPos.p2p = String(q.quoteId).startsWith("p2pq-");
+    pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !pendingPos.p2p;
+    if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
     const preMap = loadPositions();
     preMap[pendingPos.positionId] = pendingPos;
     savePositions(preMap);
