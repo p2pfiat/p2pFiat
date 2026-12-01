@@ -2870,6 +2870,10 @@ export class BrowserP2pFiatWallet {
   async settleRenewals() {
     let renewed = 0;
     for (const p of Object.values(loadPositions())) {
+      if (p?.pendingPayout) {
+        await this._settlePayout(p.positionId).catch(() => {}); // next time
+        continue;
+      }
       if (!p?.pendingRenew) continue;
       try {
         const { settled, position } = await this._settleRenewal(p.positionId);
@@ -2880,6 +2884,163 @@ export class BrowserP2pFiatWallet {
       } catch {} // next time
     }
     return renewed;
+  }
+
+  /** True when a swept contract can only be paid out, not recovered as a contract. */
+  needsPayout(pos) {
+    return hasLegacyDisputeLeaf(pos) || this._disputeLeavesOf(pos).length === 0;
+  }
+
+  /**
+   * Pay out a swept contract through a batch, at the price of now: for contracts that Arkade cannot
+   * handle any more. The user's and the LP's share each become an ordinary coin.
+   */
+  async recoverPayout(positionId, opts = {}) {
+    const progress = { inBatch: false };
+    try {
+      return await this._recoverPayout(positionId, opts, progress);
+    } catch (err) {
+      err.beforeBatch = !progress.inBatch;
+      throw err;
+    }
+  }
+
+  async _recoverPayout(positionId, { relays = [] }, progress) {
+    if (loadPositions()[positionId]?.pendingPayout && !(await this._settlePayout(positionId)).settled) {
+      throw new Error("The previous try is still being checked; try again in a few minutes");
+    }
+    const pos = loadPositions()[positionId];
+    if (pos?.status === "closed") return pos; // it had worked
+    if (!pos || pos.status !== "open") throw new Error("Not an open position");
+    if (pos.pendingRenew) throw new Error("A renewal of this position is still being checked; try again in a few minutes");
+    const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
+    const coin = (r?.vtxos || [])[0];
+    const blocked = renewBlocked(coin, pos.totalCollateralSats);
+    if (blocked) throw new Error(`Cannot recover: ${blocked}`);
+    if (!coin.isSwept) throw new Error("This contract was not swept");
+    const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
+    const target = {
+      url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
+      pubkey: pos.lpPubkey || pos.lpPubHex || null,
+      preferNip17: pos.lpTransport === "nostr-nip17",
+      relays: Array.isArray(relays) ? relays : [],
+    };
+    const liveSpot = await this._independentSpot(pos);
+    const treeKey = await newTreeKey();
+    const prop = await this.callLp(target, "recover/propose", { positionId, vtxoTxid: pos.vtxoTxid, userTreeKeyHex: treeKey.pubHex });
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const total = Number(pos.totalCollateralSats);
+    const userSats = Number(prop.userPayoutSats);
+    checkSpotDrift("payout", prop.closeSpotUsd, liveSpot);
+    if (!Number.isInteger(userSats) || !(userSats > 0 && userSats < total)) throw new Error("LP sent a bad payout — refusing to sign");
+    checkClosePayout(pos, { spot: prop.closeSpotUsd, payoutSats: userSats, nowSecs });
+    const lpTreeKey = String(prop.lpTreeKeyHex || "").toLowerCase();
+    if (!/^0[23][0-9a-f]{64}$/.test(lpTreeKey) || lpTreeKey === treeKey.pubHex) throw new Error("LP sent a bad batch key");
+    if (!/^5120[0-9a-f]{64}$/.test(String(prop.lpScriptHex || ""))) throw new Error("LP sent a bad address");
+    if (!(Number(prop.expireAt) > nowSecs && Number(prop.expireAt) <= nowSecs + RENEW_INTENT_SECS + MAX_CLOCK_SKEW_SECS)) {
+      throw new Error("LP sent a bad expiry time");
+    }
+    const cosigners = [treeKey.pubHex, lpTreeKey];
+    const outputs = [
+      { scriptHex: hex.encode(this.userArkScript.pkScript), amount: userSats },
+      { scriptHex: prop.lpScriptHex, amount: total - userSats },
+    ];
+    const intent = buildRenewIntent(pos, { cosigners, expireAt: prop.expireAt, outputs });
+    const userDeleteSigs = signScriptInputs(intent.deleteProof, this.userKey);
+    let resolveId;
+    let rejectId;
+    const intentId = new Promise((resolve, reject) => ([resolveId, rejectId] = [resolve, reject]));
+    intentId.catch(() => {});
+    const abort = new AbortController();
+    let pending = null;
+    const done = followRenewBatch({
+      arkProvider: this.arkProvider,
+      info: await this.arkProvider.getInfo(),
+      pos,
+      treeKey,
+      cosigners,
+      intentId,
+      confirm: true,
+      abort,
+      recover: true,
+      outputs,
+      onCoin: (outpoint) => {
+        // kept before this wallet signs the batch tree
+        pending = {
+          at: Math.floor(Date.now() / 1000),
+          txid: outpoint.split(":")[0],
+          closed: {
+            status: "closed",
+            closedAt: nowSecs,
+            closeSpotUsd: Number(prop.closeSpotUsd),
+            accruedInterestUsd: accruedFiat(pos, nowSecs),
+            closeTxid: outpoint.split(":")[0],
+            userPayoutSats: userSats,
+            lpPayoutSats: total - userSats,
+            recovered: true,
+          },
+        };
+        const map = loadPositions();
+        map[positionId] = { ...map[positionId], pendingPayout: pending };
+        savePositions(map);
+      },
+    });
+    done.catch(() => {});
+    let start = null;
+    try {
+      progress.inBatch = true;
+      start = await this.callLp(target, "renew/start", {
+        renewId: prop.renewId,
+        userProofSigs: signScriptInputs(intent.proof, this.userKey),
+        userDeleteSigs,
+      });
+      resolveId(start.intentId);
+      await done;
+    } catch (err) {
+      rejectId(err);
+      abort.abort();
+      if (start) {
+        try {
+          attachSigs(intent.deleteProof, this.userKey.pubXOnly, userDeleteSigs, "user");
+          attachSigs(intent.deleteProof, hex.decode(lpPubHex), start.lpDeleteSigs, "LP");
+          await withdrawIntent(this.arkProvider, intent);
+        } catch {}
+      }
+      if (!pending) throw err;
+      for (const waitMs of [0, 3_000, 8_000]) {
+        await new Promise((res) => setTimeout(res, waitMs));
+        const { position } = await this._settlePayout(positionId);
+        if (position?.status === "closed") return position;
+      }
+      throw err;
+    }
+    return this._applyPayout(positionId);
+  }
+
+  _applyPayout(positionId) {
+    const map = loadPositions();
+    const { pendingPayout, ...kept } = map[positionId];
+    if (!pendingPayout) return map[positionId]; // done meanwhile
+    map[positionId] = { ...kept, ...pendingPayout.closed };
+    savePositions(map);
+    return map[positionId];
+  }
+
+  /** How a payout ended whose outcome is unknown: the user's coin exists, or not long afterwards. */
+  async _settlePayout(positionId) {
+    const pos = loadPositions()[positionId];
+    const pending = pos?.pendingPayout;
+    if (!pending) return { settled: true, position: pos };
+    if (await this._outpointExists(pending.txid, 0)) return { settled: true, position: this._applyPayout(positionId) };
+    const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
+    const old = (r?.vtxos || [])[0];
+    if (old && !old.isSpent && Date.now() / 1000 - pending.at > 900) {
+      const map = loadPositions();
+      delete map[positionId].pendingPayout;
+      savePositions(map);
+      return { settled: true, position: map[positionId] };
+    }
+    return { settled: false, position: pos };
   }
 
   async closePosition(positionId) {

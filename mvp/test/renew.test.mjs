@@ -142,7 +142,7 @@ class FakeArk {
     const input = tx.getInput(1);
     this.old = `${low(input.txid)}:${input.index}`;
     assert.equal(this.coins.get(this.old).isSpent, false);
-    this.intent = { id: `intent-${Math.random()}`, message, outputs: [tx.getOutput(0)] };
+    this.intent = { id: `intent-${Math.random()}`, message, outputs: Array.from({ length: tx.outputsLength }, (_, i) => tx.getOutput(i)) };
     if (!this.fault.noBatch) {
       setTimeout(() => {
         const hash = low(sha256(new TextEncoder().encode(this.intent.id)));
@@ -174,8 +174,10 @@ class FakeArk {
       btc.Script.encode(["OP_1", musig2.keyAggExport(musig2.keyAggregate(musig2.sortKeys([...keys]), [tweakOf(keys)], [true]))]);
     const leafKeys = this.fault.droppedCosigner ? [ours[0], opPub] : [...ours, opPub];
     const rootKeys = [...ours, opPub, strangerPub];
-    const total = this.intent.outputs[0].amount;
-    const out = this.fault.stolenOutput ? { amount: total, script: btc.Script.encode(["OP_1", stranger.pubXOnly]) } : this.intent.outputs[0];
+    const total = this.intent.outputs.reduce((sum, o) => sum + o.amount, 0n);
+    const outs = this.intent.outputs.map((o, i) =>
+      this.fault.stolenOutput && i === (this.fault.stolenIndex || 0) ? { amount: o.amount, script: btc.Script.encode(["OP_1", stranger.pubXOnly]) } : o
+    );
 
     const commitment = new sdk.Transaction();
     commitment.addInput({ txid: "ee".repeat(32), index: 0, witnessUtxo: { amount: 1_000_000n, script: aggScript([opPub]) } });
@@ -191,17 +193,18 @@ class FakeArk {
       return tx;
     };
     const root = node(commitment.id, 0, rootKeys, [
-      { amount: total, script: aggScript(leafKeys) },
+      ...outs.map((o) => ({ amount: o.amount, script: aggScript(leafKeys) })),
       { amount: 7_000n, script: aggScript([strangerPub, opPub]) },
     ]);
-    const leaf = node(root.id, 0, leafKeys, [{ amount: out.amount, script: out.script }]);
-    this.leaf = leaf;
+    const leaves = outs.map((o, i) => node(root.id, i, leafKeys, [{ amount: o.amount, script: o.script }]));
+    this.leaves = leaves;
+    this.leaf = leaves[0];
     const chunk = (tx, children) => ({ txid: tx.id, tx: base64.encode(tx.toPSBT()), children });
-    const chunks = [chunk(root, { 0: leaf.id }), chunk(leaf, {})];
+    const chunks = [chunk(root, Object.fromEntries(leaves.map((l, i) => [i, l.id]))), ...leaves.map((l) => chunk(l, {}))];
     this.tree = sdk.TxTree.create(chunks);
     this.txs = [
       { tx: root, keys: rootKeys, prev: commitment.getOutput(0) },
-      { tx: leaf, keys: leafKeys, prev: root.getOutput(0) },
+      ...leaves.map((l, i) => ({ tx: l, keys: leafKeys, prev: root.getOutput(i) })),
     ];
     this.tweakOf = tweakOf;
     this.nonces = new Map(); // txid -> Map(xonly -> pubNonce)
@@ -292,7 +295,13 @@ class FakeArk {
         if (this.fault.badTreeSignature || this.fault.noTreeSignature || this.fault.otherCommitment) return;
         const coin = this.coins.get(this.old);
         coin.isSpent = true;
-        this.coins.set(`${this.leaf.id}:0`, { ...coin, txid: this.leaf.id, isSpent: false, isSwept: false, expiresAt: new Date(Date.now() + 7 * DAY * 1000) });
+        for (const l of this.leaves) {
+          this.coins.set(`${l.id}:0`, { ...coin, txid: l.id, value: Number(l.getOutput(0).amount), isSpent: false, isSwept: false, expiresAt: new Date(Date.now() + 7 * DAY * 1000) });
+        }
+        if (this.fault.streamLost) {
+          for (const s of [...this.streams]) s.push({ type: "batch_failed", id: "batch-1", reason: "connection lost" });
+          return;
+        }
         this.emit({ type: "batch_finalized", id: "batch-1", commitmentTxid: this.commitment.id });
       }, 50);
       return;
@@ -601,6 +610,120 @@ test("a recovery that cheats is not signed, by either side", async () => {
   }
   assert.ok(!ark.calls.includes("tree"));
   assert.equal(atLp(pos2.positionId).vtxoTxid, pos2.vtxoTxid);
+});
+
+/** A contract of the old dispute format (OP_CHECKSIGADD), which Arkade cannot handle. */
+function legacyPosition(extra = {}, coin = { isSwept: true }) {
+  const pos = openPosition(extra, coin);
+  const keys = pos.oracleQuorum.oracles.map((o) => o.pubkey);
+  const leaf = hex.decode(`03040040b27520${keys[0]}ac20${keys[1]}ba20${keys[2]}ba52a2`);
+  const script = new sdk.VtxoScript([hex.decode(pos.settleScriptHex), hex.decode(pos.exitScriptHex), leaf]);
+  const legacy = { disputeScriptHex: hex.encode(leaf), contractPkScriptHex: hex.encode(script.pkScript), contractTapTreeHex: hex.encode(script.encode()) };
+  lp.store.update((d) => void Object.assign(d.positions[pos.positionId], legacy));
+  const map = JSON.parse(mem.get("p2pfiat_user_positions"));
+  Object.assign(map[pos.positionId], legacy);
+  mem.set("p2pfiat_user_positions", JSON.stringify(map));
+  return { ...pos, ...legacy };
+}
+async function payOut(pos, { fault = {}, change, spot = 60_000 } = {}) {
+  ark.fault = fault;
+  ark.calls = [];
+  sent = [];
+  tamper = change || ((_m, r) => r);
+  wallet._independentSpot = async () => spot;
+  try {
+    return await wallet.recoverPayout(pos.positionId);
+  } finally {
+    ark.fault = {};
+    tamper = (_m, r) => r;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+}
+const PRICE = 60_000;
+const priceFeeds = async (u) => {
+  const n = PRICE;
+  const url = String(u);
+  if (/coinbase/.test(url)) return new Response(JSON.stringify({ data: { amount: String(n) } }));
+  if (/kraken/.test(url)) return new Response(JSON.stringify({ result: { XXBTZUSD: { c: [String(n)] } } }));
+  return new Response(JSON.stringify({ last: String(n), price: String(n), Price: n, data: { amount: String(n) } }));
+};
+
+test("a swept contract of the old format is paid out to both", async () => {
+  globalThis.fetch = priceFeeds;
+  try {
+    const pos = legacyPosition();
+    assert.equal(wallet.needsPayout(mine(pos.positionId)), true);
+    await assert.rejects(renew(pos), /old dispute-script format/);
+    const r = await payOut(pos);
+    const rec = atLp(pos.positionId);
+    assert.equal(r.status, "closed");
+    assert.equal(rec.status, "closed");
+    const due = Math.round((10.026 / PRICE) * 1e8);
+    assert.ok(Math.abs(r.userPayoutSats - due) <= 20, `${r.userPayoutSats} ${due}`);
+    assert.equal(r.userPayoutSats + r.lpPayoutSats, pos.totalCollateralSats);
+    for (const k of ["userPayoutSats", "lpPayoutSats", "closeSpotUsd", "closeTxid", "recovered"]) assert.equal(rec[k], r[k], k);
+    assert.equal(r.closeTxid, ark.leaves[0].id);
+    assert.deepEqual(ark.leaves.map((l) => Number(l.getOutput(0).amount)), [r.userPayoutSats, r.lpPayoutSats]);
+    assert.equal(hex.encode(ark.leaves[0].getOutput(0).script), hex.encode(wallet.userArkScript.pkScript));
+    assert.ok(!ark.calls.includes("forfeit"));
+    assert.equal(r.pendingPayout, undefined);
+    assert.equal(Object.keys(lp.store.read().pendingFinalizes || {}).filter((k) => ark.leaves.some((l) => l.id === k)).length, 0);
+    await assert.rejects(lp.handleRpc("recover/propose", { positionId: pos.positionId, vtxoTxid: pos.vtxoTxid, userTreeKeyHex: `02${user.pubHex}` }), /closed/);
+  } finally {
+    globalThis.fetch = async () => new Response("{}", { status: 503 });
+  }
+});
+
+test("a payout that cheats is not signed", async () => {
+  globalThis.fetch = priceFeeds;
+  try {
+    const edit = (f) => (m, x) => (m === "recover/propose" ? { ...x, ...f(x) } : x);
+    for (const [opts, why] of [
+      [{ change: edit((x) => ({ userPayoutSats: x.userPayoutSats - 500 })) }, /close pays/],
+      [{ change: edit(() => ({ userPayoutSats: 22_222 })) }, /bad payout/],
+      [{ change: edit(() => ({ closeSpotUsd: 63_000 })) }, /deviates/],
+      [{ spot: 0 }, /No independent/],
+      [{ change: edit(() => ({ lpScriptHex: "00" })) }, /bad address/],
+      [{ change: edit(() => ({ lpTreeKeyHex: "02" })) }, /bad batch key/],
+      // the LP's own intent then differs from what the user signed
+      [{ change: edit((x) => ({ userPayoutSats: x.userPayoutSats + 1 })) }, /signature of the user/],
+      [{ fault: { stolenOutput: true, stolenIndex: 0 } }, /holds a payout 0 times/],
+      [{ fault: { stolenOutput: true, stolenIndex: 1 } }, /holds a payout 0 times/],
+      [{ fault: { droppedCosigner: true } }, /holds a payout 0 times/],
+    ]) {
+      const pos = legacyPosition();
+      await assert.rejects(payOut(pos, opts), why);
+      assert.ok(!ark.calls.includes("tree"), String(why));
+      assert.equal(mine(pos.positionId).status, "open");
+      assert.equal(atLp(pos.positionId).status, "open");
+    }
+  } finally {
+    globalThis.fetch = async () => new Response("{}", { status: 503 });
+  }
+});
+
+test("only a swept contract is paid out this way; a lost connection is found back", async () => {
+  globalThis.fetch = priceFeeds;
+  try {
+    const live = legacyPosition({}, {});
+    await assert.rejects(payOut(live), /not swept/);
+    await assert.rejects(lp.handleRpc("recover/propose", { positionId: live.positionId, vtxoTxid: live.vtxoTxid, userTreeKeyHex: `02${user.pubHex}` }), /not swept/);
+    const pos = legacyPosition();
+    const r = await payOut(pos, { fault: { streamLost: true } });
+    assert.equal(r.status, "closed");
+    assert.equal(Object.values(lp.store.read().pendingFinalizes).some((x) => x.positionId === pos.positionId), true, "the LP finds out on its own");
+    // a tab closed after signing
+    const pos2 = legacyPosition();
+    await payOut(pos2);
+    const map = JSON.parse(mem.get("p2pfiat_user_positions"));
+    const { closeTxid } = map[pos2.positionId];
+    map[pos2.positionId] = { ...pos2, pendingPayout: { at: NOW, txid: closeTxid, closed: { status: "closed", closeTxid } } };
+    mem.set("p2pfiat_user_positions", JSON.stringify(map));
+    await wallet.settleRenewals();
+    assert.equal(mine(pos2.positionId).status, "closed");
+  } finally {
+    globalThis.fetch = async () => new Response("{}", { status: 503 });
+  }
 });
 
 test("an LP that cannot recover, or sees the coin otherwise, is not used", async () => {
