@@ -49,7 +49,12 @@ test("when a contract coin is renewed", () => {
   assert.match(renewBlocked(null, 5000, NOW), /not on Arkade/);
   assert.match(renewBlocked({ ...coin, isSpent: true }, 5000, NOW), /spent/);
   assert.match(renewBlocked({ ...coin, isUnrolled: true }, 5000, NOW), /onchain/);
-  assert.match(renewBlocked({ ...coin, isSwept: true }, 5000, NOW), /expired/);
+  assert.equal(renewBlocked({ ...coin, isSwept: true }, 5000, NOW), null, "recovered");
+  assert.equal(renewBlocked({ ...coin, isSwept: true, expiresAt: at(-3) }, 5000, NOW), null);
+  assert.equal(renewBlocked({ ...coin, isSwept: true, expiresAt: at(6.5) }, 5000, NOW), null, "free, however fresh");
+  assert.match(renewBlocked({ ...coin, isSwept: true, isUnrolled: true }, 5000, NOW), /onchain/);
+  assert.match(renewBlocked({ ...coin, isSwept: true, isSpent: true }, 5000, NOW), /spent/);
+  assert.match(renewBlocked({ ...coin, isSwept: true }, 5001, NOW), /value/);
   assert.match(renewBlocked({ ...coin, expiresAt: at(-1) }, 5000, NOW), /expired/);
   assert.match(renewBlocked({ ...coin, expiresAt: at(6.5) }, 5000, NOW), /free/);
   assert.match(renewBlocked(coin, 5001, NOW), /value/);
@@ -246,6 +251,7 @@ class FakeArk {
     return new musig2.Session(agg, sorted, msg, [this.tweakOf(keys)], [true]);
   }
   submitTreeSignatures = async (_id, pub, sigs) => {
+    this.calls.push("tree");
     for (const { tx } of this.txs) {
       if (!this.partials.has(tx.id)) this.partials.set(tx.id, new Map());
       this.partials.get(tx.id).set(pub, sigs.get(tx.id).encode());
@@ -279,6 +285,18 @@ class FakeArk {
       final.addOutput(this.commitment.getOutput(1));
     }
     this.connector = c;
+    if (this.coins.get(this.old).isSwept) {
+      // no forfeit for a swept coin, so no connector either; the batch is final once the tree is signed
+      this.emit(...signed, { type: "batch_finalization", id: "batch-1", commitmentTx: base64.encode(final.toPSBT()) });
+      setTimeout(() => {
+        if (this.fault.badTreeSignature || this.fault.noTreeSignature || this.fault.otherCommitment) return;
+        const coin = this.coins.get(this.old);
+        coin.isSpent = true;
+        this.coins.set(`${this.leaf.id}:0`, { ...coin, txid: this.leaf.id, isSpent: false, isSwept: false, expiresAt: new Date(Date.now() + 7 * DAY * 1000) });
+        this.emit({ type: "batch_finalized", id: "batch-1", commitmentTxid: this.commitment.id });
+      }, 50);
+      return;
+    }
     this.emit(
       ...signed,
       { type: "tree_tx", id: "batch-1", topic: [], batchIndex: 1, chunk: { txid: c.id, tx: base64.encode(c.toPSBT()), children: {} } },
@@ -537,6 +555,63 @@ test("a tab closed after the forfeit: the next start finds the new coin, keeping
   assert.equal(mine(pos.positionId).vtxoTxid, r.vtxoTxid);
 });
 
+test("a swept contract is recovered: no forfeit, and both manifest signatures before the tree", async () => {
+  const pos = openPosition({}, { isSwept: true, expiresAt: new Date(Date.now() - DAY * 1000) });
+  const order = [];
+  const push = ark.calls.push;
+  const r = await renew(pos, { change: (m, x) => (order.push(m, [...ark.calls].filter((y) => y === "tree").length), x) });
+  assert.equal(ark.calls.push, push);
+  const rec = atLp(pos.positionId);
+  assert.equal(r.vtxoTxid, ark.leaf.id);
+  for (const k of ["vtxoTxid", "prevVtxoTxid", "renewCount"]) assert.equal(rec[k], r[k], k);
+  for (const k of ["notional", "openedAt", "totalCollateralSats", "carriedInterestUsd"]) assert.equal(r[k], pos[k], k);
+  for (const m of [r.disputeManifest, rec.disputeManifest]) {
+    assert.equal(m.vtxo_outpoint, `${r.vtxoTxid}:0`);
+    assert.ok(manifestSigValid(m, m.user_manifest_sig_hex, user.pubHex) && manifestSigValid(m, m.lp_manifest_sig_hex, lpKey.pubHex));
+  }
+  assert.ok(!ark.calls.includes("forfeit"));
+  assert.equal(r.pendingRenew, undefined);
+  // the LP had signed nothing of the tree when it got the user's signature
+  assert.deepEqual(order.slice(order.indexOf("renew/forfeit")), ["renew/forfeit", 0]);
+});
+
+test("a recovery that cheats is not signed, by either side", async () => {
+  for (const [fault, why] of [[{ stolenOutput: true }, /holds the contract 0 times/], [{ droppedCosigner: true }, /holds the contract 0 times/]]) {
+    const pos = openPosition({}, { isSwept: true });
+    await assert.rejects(renew(pos, { fault }), why);
+    assert.ok(!ark.calls.includes("tree"), JSON.stringify(fault));
+    unchanged(pos);
+  }
+  // a manifest with other terms: the user signs no tree, so there is no batch
+  const pos = openPosition({}, { isSwept: true });
+  await assert.rejects(
+    renew(pos, { change: (m, x) => (m === "renew/coin" ? { ...x, disputeManifest: { ...x.disputeManifest, notional_fiat: 1 } } : x) }),
+    /wrong notional/
+  );
+  assert.ok(!ark.calls.includes("tree"));
+  unchanged(pos);
+  // the LP signs no tree without the user's manifest signature
+  const pos2 = openPosition({}, { isSwept: true });
+  const call = wallet.callLp;
+  wallet.callLp = (t, m, p) => call(t, m, m === "renew/forfeit" ? { ...p, userManifestSigHex: "11".repeat(64) } : p);
+  try {
+    await assert.rejects(renew(pos2), /manifest signature is invalid/);
+  } finally {
+    wallet.callLp = call;
+  }
+  assert.ok(!ark.calls.includes("tree"));
+  assert.equal(atLp(pos2.positionId).vtxoTxid, pos2.vtxoTxid);
+});
+
+test("an LP that cannot recover, or sees the coin otherwise, is not used", async () => {
+  const swept = openPosition({}, { isSwept: true });
+  await assert.rejects(renew(swept, { change: (m, x) => (m === "renew/propose" ? { ...x, recover: undefined } : x) }), /cannot recover/);
+  const live = openPosition();
+  await assert.rejects(renew(live, { change: (m, x) => (m === "renew/propose" ? { ...x, recover: true } : x) }), /another state/);
+  unchanged(swept);
+  unchanged(live);
+});
+
 test("the contract coins: expiry, swept, and exit steps only where renewing is free, asked once", async () => {
   mem.set("p2pfiat_user_positions", "{}");
   const deep = openPosition({}, { expiresAt: new Date(Date.now() + 5.5 * DAY * 1000) });
@@ -583,7 +658,7 @@ test("a position is not rolled or closed while it is renewed", async () => {
 test("coins that are too fresh or gone are not renewed", async () => {
   const fresh = openPosition({}, { expiresAt: new Date(Date.now() + 6.9 * DAY * 1000) });
   await assert.rejects(renew(fresh), /less than 6 days/);
-  const gone = openPosition({}, { isSwept: true });
+  const gone = openPosition({}, { expiresAt: new Date(Date.now() - 1000) });
   await assert.rejects(renew(gone), (e) => /expired/.test(e.message) && e.beforeBatch === true);
   const exiting = openPosition({ disputeBroadcastTxid: "aa".repeat(32) });
   await assert.rejects(renew(exiting), /forced exit/);

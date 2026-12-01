@@ -1177,8 +1177,10 @@ export async function createLpServer({
       if (!/^0[23][0-9a-f]{64}$/.test(userTreeKey)) throw new RpcError(400, "userTreeKeyHex must be a compressed key");
       renewedPapers(pos, "00".repeat(32)); // refuse here what could not be signed later
       const r = await indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
-      const blocked = renewBlocked((r?.vtxos || [])[0], pos.totalCollateralSats);
+      const oldCoin = (r?.vtxos || [])[0];
+      const blocked = renewBlocked(oldCoin, pos.totalCollateralSats);
       if (blocked) throw new RpcError(400, blocked);
+      const recover = Boolean(oldCoin.isSwept);
 
       for (const [id, x] of renewals) if (!x.started && Date.now() - x.at > RENEW_PROPOSAL_MS) renewals.delete(id);
       if (renewals.size >= MAX_RENEW_PROPOSALS) throw new RpcError(503, "too many renewals in progress; try again later");
@@ -1192,10 +1194,12 @@ export async function createLpServer({
         expireAt,
         watchtowerPubHex: body.watchtowerPubHex,
         at: Date.now(),
+        recover,
         coin: deferred(),
         forfeit: deferred(),
+        signed: deferred(), // recover: the user's manifest signature is there
       });
-      return { renewId, lpTreeKeyHex: treeKey.pubHex, expireAt };
+      return { renewId, lpTreeKeyHex: treeKey.pubHex, expireAt, recover };
     }
 
     if (method === "renew/start") {
@@ -1224,6 +1228,7 @@ export async function createLpServer({
         if (!renewals.delete(body.renewId) || !why) return;
         s.coin.reject(new RpcError(502, why));
         s.forfeit.reject(new RpcError(502, why));
+        s.signed.reject(new RpcError(502, why));
         console.warn(`  LP renew       : ${pos.positionId} not renewed (${why})`);
       };
       try {
@@ -1235,10 +1240,13 @@ export async function createLpServer({
           cosigners,
           intentId: intentId.promise,
           abort,
-          onCoin: (outpoint) => {
+          recover: s.recover,
+          onCoin: async (outpoint) => {
             s.outpoint = outpoint;
             s.papers = renewedPapers(pos, outpoint.split(":")[0], s.watchtowerPubHex);
             s.coin.resolve(s.papers);
+            // nothing is signed away afterwards, so the tree is signed only with both signatures
+            if (s.recover) await within(s.signed.promise, 25_000, "the user's signature");
           },
           onForfeit: (tx) => s.forfeit.resolve(tx),
         }).then(
@@ -1275,18 +1283,21 @@ export async function createLpServer({
     if (method === "renew/forfeit") {
       const s = renewals.get(body.renewId);
       if (!s?.started || s.forfeited) throw new RpcError(404, "unknown renewal");
-      const tx = await within(s.forfeit.promise, 15_000, "the batch");
+      const tx = s.recover ? null : await within(s.forfeit.promise, 15_000, "the batch");
+      if (!s.papers) throw new RpcError(409, "the new coin is not known yet");
       // without both manifest signatures the LP could not force an exit of the new coin
       if (!body.userManifestSigHex) throw new RpcError(400, "the manifest signature is missing");
       const disputeManifest = withUserSig(s.papers.disputeManifest, body.userManifestSigHex);
       if (s.forfeited) throw new RpcError(409, "already done");
-      try {
-        attachSigs(tx, hex.decode(s.pos.userPubHex), body.userForfeitSigs, "user");
-      } catch (err) {
-        throw new RpcError(400, err.message);
+      if (tx) {
+        try {
+          attachSigs(tx, hex.decode(s.pos.userPubHex), body.userForfeitSigs, "user");
+        } catch (err) {
+          throw new RpcError(400, err.message);
+        }
       }
       s.forfeited = true;
-      attachSigs(tx, lpKey.pubXOnly, signScriptInputs(tx, lpKey), "LP");
+      if (tx) attachSigs(tx, lpKey.pubXOnly, signScriptInputs(tx, lpKey), "LP");
       const txid = s.outpoint.split(":")[0];
       store.update((d) =>
         queuePendingFinalize(d, txid, {
@@ -1304,7 +1315,8 @@ export async function createLpServer({
           },
         })
       );
-      await arkProvider.submitSignedForfeitTxs([psbtB64(tx)]);
+      if (tx) await arkProvider.submitSignedForfeitTxs([psbtB64(tx)]);
+      else s.signed.resolve();
       return { submitted: true };
     }
 
