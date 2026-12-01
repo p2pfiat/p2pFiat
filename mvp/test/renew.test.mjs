@@ -35,10 +35,15 @@ const NOW = Math.floor(Date.now() / 1000);
 
 test("when a contract coin is renewed", () => {
   const at = (days) => new Date((NOW + days * DAY) * 1000);
-  assert.equal(renewDue(at(4.9), NOW), true);
-  assert.equal(renewDue(at(5.1), NOW), false);
-  assert.equal(renewDue(at(-0.1), NOW), false);
-  assert.equal(renewDue(undefined, NOW), false);
+  assert.equal(renewDue(at(4.9), 0, NOW), true);
+  assert.equal(renewDue(at(5.1), 0, NOW), false);
+  assert.equal(renewDue(at(-0.1), 99, NOW), false);
+  assert.equal(renewDue(undefined, 99, NOW), false);
+  // a long exit: as soon as it is free, not before
+  assert.equal(renewDue(at(5.9), 5, NOW), true);
+  assert.equal(renewDue(at(5.9), 4, NOW), false);
+  assert.equal(renewDue(at(6.1), 99, NOW), false);
+  assert.equal(renewDue(at(5.9), undefined, NOW), false);
   const coin = { value: 5000, expiresAt: at(2) };
   assert.equal(renewBlocked(coin, 5000, NOW), null);
   assert.match(renewBlocked(null, 5000, NOW), /not on Arkade/);
@@ -48,9 +53,15 @@ test("when a contract coin is renewed", () => {
   assert.match(renewBlocked({ ...coin, expiresAt: at(-1) }, 5000, NOW), /expired/);
   assert.match(renewBlocked({ ...coin, expiresAt: at(6.5) }, 5000, NOW), /free/);
   assert.match(renewBlocked(coin, 5001, NOW), /value/);
-  assert.equal(mayRetryRenew({}), true);
-  assert.equal(mayRetryRenew({ a: { at: 1 }, b: { at: 1000 } }, 1000 + RENEW_RETRY_MS - 1), false);
-  assert.equal(mayRetryRenew({ a: { at: 1 }, b: { at: 1000 } }, 1000 + RENEW_RETRY_MS), true);
+  assert.equal(mayRetryRenew({}, "p"), true);
+  const tries = { a: { at: 1 }, b: { at: 1000 } };
+  assert.equal(mayRetryRenew(tries, "p", 1000 + RENEW_RETRY_MS - 1), false);
+  assert.equal(mayRetryRenew(tries, "p", 1000 + RENEW_RETRY_MS), true);
+  // a failure Arkade never saw holds back only its own position
+  const early = { a: { at: 1000, early: true } };
+  assert.equal(mayRetryRenew(early, "p", 1001), true);
+  assert.equal(mayRetryRenew(early, "a", 1001), false);
+  assert.equal(mayRetryRenew(early, "a", 1000 + RENEW_RETRY_MS), true);
 });
 
 test("a renewal is not logged as a lock or a roll", () => {
@@ -492,7 +503,7 @@ test("the LP refuses forged or missing signatures", async () => {
 
 test("refused by Arkade, no batch, or a failed batch: the old coin stays and can be renewed later", async () => {
   const pos = openPosition();
-  await assert.rejects(renew(pos, { fault: { register: true } }), /INVALID_INTENT_PROOF/);
+  await assert.rejects(renew(pos, { fault: { register: true } }), (e) => /INVALID_INTENT_PROOF/.test(e.message) && e.beforeBatch === false);
   unchanged(pos);
   // the batch fails after the forfeit was handed over: only Arkade knows, so the record says so
   await assert.rejects(renew(pos, { fault: { failAfterForfeit: true } }), /round failed/);
@@ -526,6 +537,28 @@ test("a tab closed after the forfeit: the next start finds the new coin, keeping
   assert.equal(mine(pos.positionId).vtxoTxid, r.vtxoTxid);
 });
 
+test("the contract coins: expiry, swept, and exit steps only where renewing is free, asked once", async () => {
+  mem.set("p2pfiat_user_positions", "{}");
+  const deep = openPosition({}, { expiresAt: new Date(Date.now() + 5.5 * DAY * 1000) });
+  const fresh = openPosition({}, { expiresAt: new Date(Date.now() + 6.9 * DAY * 1000) });
+  const swept = openPosition({}, { isSwept: true });
+  const silent = openPosition();
+  const asked = [];
+  ark.getVtxoChain = async ({ txid }) => {
+    asked.push(txid);
+    if (txid === silent.vtxoTxid) throw new Error("no answer");
+    return { chain: ["a", "b", "a", "c", "d", "e"].map((t) => ({ txid: t, type: "ARK" })) };
+  };
+  const first = await wallet.contractCoins();
+  assert.equal(first[deep.vtxoTxid].steps, 5);
+  assert.deepEqual([first[fresh.vtxoTxid].steps, first[swept.vtxoTxid].swept, first[silent.vtxoTxid].steps], [0, true, 0]);
+  assert.deepEqual(asked.sort(), [deep.vtxoTxid, silent.vtxoTxid].sort());
+  await wallet.contractCoins();
+  assert.equal(asked.filter((t) => t === deep.vtxoTxid).length, 1);
+  assert.equal(asked.filter((t) => t === silent.vtxoTxid).length, 2, "no answer is asked again");
+  assert.equal(renewDue(first[deep.vtxoTxid].expiresAt, first[deep.vtxoTxid].steps), true);
+});
+
 test("a position is not rolled or closed while it is renewed", async () => {
   const pos = openPosition();
   let seen = [];
@@ -551,7 +584,7 @@ test("coins that are too fresh or gone are not renewed", async () => {
   const fresh = openPosition({}, { expiresAt: new Date(Date.now() + 6.9 * DAY * 1000) });
   await assert.rejects(renew(fresh), /less than 6 days/);
   const gone = openPosition({}, { isSwept: true });
-  await assert.rejects(renew(gone), /expired/);
+  await assert.rejects(renew(gone), (e) => /expired/.test(e.message) && e.beforeBatch === true);
   const exiting = openPosition({ disputeBroadcastTxid: "aa".repeat(32) });
   await assert.rejects(renew(exiting), /forced exit/);
 });
