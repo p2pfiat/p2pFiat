@@ -611,6 +611,63 @@ async fn profitability_guard_refuses_loss_making_unroll() {
     assert_eq!(rec.cpfp_fees_spent, CPFP_FEE);
 }
 
+/// A position keeps its id when it is rolled or renewed; its coin is new.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rolled_position_is_watched_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    let chain = MockChain::new(100);
+    chain.fund_wallet(&w1, 1_000_000, 4);
+    let spec = BountySpec {
+        amount_sats: BOUNTY_AMOUNT,
+        vout: 2,
+        primary_pubkey: w1.xonly_pubkey.to_string(),
+        backup_pubkeys: vec![],
+        backup_csv: BACKUP_CSV,
+    };
+    let svc = WatchtowerService::new(
+        wt_config(dir.path()),
+        w1.clone(),
+        WatchtowerStorage::open(dir.path().join("wt.json")).unwrap(),
+        chain.clone(),
+        MockArkIndexer::new(ArkVtxoState::SpentOffchain),
+    );
+    let first = build_contract_fixture("pos-1", spec.clone(), None, None, None, 180, 1);
+    let rolled = build_contract_fixture("pos-1", spec, None, None, None, 180, 2);
+    assert_ne!(first.vtxo_outpoint, rolled.vtxo_outpoint);
+    assert!(svc.register_new_package(first.clone(), 1000).unwrap().1);
+    svc.tick(&HashMap::new(), 1001).await.unwrap();
+    assert_eq!(svc.storage.get("pos-1").unwrap().state, WatchState::SettledOffchain);
+
+    assert!(svc.register_new_package(rolled.clone(), 2000).unwrap().1, "the new coin is taken");
+    let key = format!("pos-1@{}", &rolled.vtxo_outpoint[..16]);
+    let c = svc.storage.get(&key).unwrap();
+    assert_eq!(c.state, WatchState::Watching);
+    assert_eq!(c.package.vtxo_outpoint, rolled.vtxo_outpoint);
+    // both again: nothing changes, also after a restart
+    let reopened = WatchtowerStorage::open(dir.path().join("wt.json")).unwrap();
+    for p in [first.clone(), rolled.clone()] {
+        assert!(!svc.register_new_package(p.clone(), 3000).unwrap().1);
+        assert!(!reopened.insert(p, 3000).unwrap());
+    }
+    assert_eq!(svc.storage.list().len(), 2);
+    assert_eq!(svc.storage.get("pos-1").unwrap().package, first, "never replaced");
+    // the new entry lives its own life
+    svc.tick(&HashMap::new(), 3001).await.unwrap();
+    assert_eq!(svc.storage.get(&key).unwrap().state, WatchState::SettledOffchain);
+    // nobody can send the name of such an entry
+    let mut named = first;
+    named.id = key;
+    assert!(svc.register_package(named, 4000).is_err());
+}
+
+#[test]
+fn the_apps_relays_are_always_listened_to() {
+    let all = nostr_io::with_app_relays(&["wss://nos.lol".into(), "wss://relay.primal.net/".into()]);
+    assert_eq!(all.len(), 6);
+    assert_eq!(all[0], "wss://nos.lol");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_short_operator_outage_does_not_start_an_exit() {
     let dir = tempfile::tempdir().unwrap();
@@ -979,8 +1036,32 @@ async fn decoupled_external_oracle_and_nip17_flow_on_local_relay() {
             package_id: "decoupled-1".into(),
             role: "primary".into(),
             bounty_sats: BOUNTY_AMOUNT,
+            vtxo_outpoint: svc.storage.get("decoupled-1").unwrap().package.vtxo_outpoint,
         })
     );
+
+    // Relays hand out the same message at every look: nothing new, and no second answer.
+    let replies = || async {
+        let f = Filter::new().kind(Kind::GiftWrap).pubkey(user.public_key());
+        user_client.fetch_events(f, Duration::from_secs(3)).await.unwrap().len()
+    };
+    let before = replies().await;
+    assert_eq!(nostr_io::process_incoming_packages(&wt_client, &svc, t).await.unwrap(), 0);
+    assert_eq!(replies().await, before);
+    // Sent again by the app: nothing new, but an answer, so the app knows.
+    user_client
+        .send_private_msg(w1.nostr_keys().public_key(), serde_json::to_string(&req).unwrap(), [])
+        .await
+        .unwrap();
+    assert_eq!(nostr_io::process_incoming_packages(&wt_client, &svc, t).await.unwrap(), 0);
+    assert_eq!(replies().await, before + 1);
+    // Hours old: no answer.
+    user_client
+        .send_private_msg(w1.nostr_keys().public_key(), serde_json::to_string(&req).unwrap(), [])
+        .await
+        .unwrap();
+    assert_eq!(nostr_io::process_incoming_packages(&wt_client, &svc, t + 7_200).await.unwrap(), 0);
+    assert_eq!(replies().await, before + 1);
 
     // Fetch external oracle attestation from relay & run watchtower lifecycle to completion!
     let atts = nostr_io::fetch_external_attestations(&wt_client, &svc).await.unwrap();

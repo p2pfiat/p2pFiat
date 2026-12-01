@@ -120,6 +120,7 @@ async fn main() -> Result<()> {
                 svc.wallet.address
             );
             let nostr = if !relays.is_empty() {
+                let relays = nostr_io::with_app_relays(&relays);
                 Some(nostr_io::connect_client(svc.wallet.nostr_keys(), &relays).await?)
             } else {
                 None

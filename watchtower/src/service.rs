@@ -13,8 +13,8 @@ use kormir::bitcoin::taproot::ControlBlock;
 use kormir::bitcoin::{OutPoint, ScriptBuf, Transaction};
 use kormir::OracleAttestation;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CPFP_CHILD_VBYTES: f64 = 165.0;
@@ -50,9 +50,22 @@ pub enum WatchtowerRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WatchtowerReply {
-    Registered { package_id: String, role: String, bounty_sats: u64 },
+    /// Also sent when the coin was registered before. `vtxo_outpoint` is the coin it is about: a
+    /// position gets a new one at every roll.
+    Registered {
+        package_id: String,
+        role: String,
+        bounty_sats: u64,
+        #[serde(default)]
+        vtxo_outpoint: String,
+    },
     FaucetSent { txid: String, amount_sats: u64, address: String },
-    Rejected { package_id: String, reason: String },
+    Rejected {
+        package_id: String,
+        reason: String,
+        #[serde(default)]
+        vtxo_outpoint: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -79,6 +92,8 @@ pub struct WatchtowerService {
     pub storage: WatchtowerStorage,
     chain: Arc<dyn ChainClient>,
     indexer: Arc<dyn ArkIndexerClient>,
+    /// Messages that got their answer: relays hand them out again at every look.
+    pub answered: Mutex<HashSet<String>>,
 }
 
 impl WatchtowerService {
@@ -89,11 +104,17 @@ impl WatchtowerService {
         chain: Arc<dyn ChainClient>,
         indexer: Arc<dyn ArkIndexerClient>,
     ) -> Self {
-        Self { cfg, wallet, storage, chain, indexer }
+        Self { cfg, wallet, storage, chain, indexer, answered: Mutex::default() }
     }
 
     pub fn register_package(&self, pkg: WatchtowerPackage, now: u64) -> Result<WatchtowerRole> {
+        Ok(self.register_new_package(pkg, now)?.0)
+    }
+
+    /// The watchtower's role, and whether the package is new.
+    pub fn register_new_package(&self, pkg: WatchtowerPackage, now: u64) -> Result<(WatchtowerRole, bool)> {
         ensure!(!pkg.id.trim().is_empty(), "package id must not be empty");
+        ensure!(!pkg.id.contains('@'), "package id must not contain '@'");
         ensure!(!pkg.unroll_txs.is_empty(), "unroll_txs must not be empty");
         ensure!(
             !pkg.payouts.is_empty() || pkg.refund.is_some() || pkg.dispute.is_some(),
@@ -167,8 +188,8 @@ impl WatchtowerService {
             }
         }
 
-        self.storage.insert(pkg, now)?;
-        Ok(role)
+        let new = self.storage.insert(pkg, now)?;
+        Ok((role, new))
     }
 
     /// Send a one-time 20,000-sat onboarding grant on Mutinynet/signet/testnet to `address`.

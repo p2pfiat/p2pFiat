@@ -293,10 +293,11 @@ export const STORED_WRAPS_LIMIT = 50;
 export const MAX_REQUEST_AGE_SECS = 300;
 
 export class Nip17Peer {
-  constructor(myKey, relays = DEFAULT_RELAYS, { onRequest } = {}) {
+  constructor(myKey, relays = DEFAULT_RELAYS, { onRequest, onMessage } = {}) {
     this.myKey = myKey;
     this.relays = [...relays];
     this.onRequest = onRequest || null;
+    this.onMessage = onMessage || null; // (message, sender): everything that is no RPC
     this.sockets = new Map();
     this.lastActivity = new Map();
     this.seenWrapIds = new Set();
@@ -475,6 +476,13 @@ export class Nip17Peer {
       clearTimeout(pend.timer);
       if (msg.ok) pend.resolve(msg.result);
       else pend.reject(new Error(msg.error || "NIP-17 RPC error"));
+      return;
+    }
+
+    if (this.onMessage && typeof msg?.type === "string" && !msg.type.startsWith("p2pfiat-rpc-")) {
+      try {
+        this.onMessage(msg, unwrapped.senderPubkey);
+      } catch {}
       return;
     }
 

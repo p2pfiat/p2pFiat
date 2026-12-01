@@ -271,10 +271,22 @@ impl WatchtowerStorage {
         Ok(())
     }
 
-    pub fn insert(&self, package: WatchtowerPackage, now: u64) -> Result<bool> {
+    /// Store a package; false when this position's coin is known already. A roll or a renewal gives
+    /// a position a new coin under the same id: that is another contract to watch. It is kept next
+    /// to the old one, as `<id>@<start of the txid>`, so no package ever replaces another.
+    pub fn insert(&self, mut package: WatchtowerPackage, now: u64) -> Result<bool> {
         let mut st = self.state.lock().unwrap();
-        if st.contracts.contains_key(&package.id) {
-            return Ok(false);
+        let same_coin = |id: &str| st.contracts.get(id).map(|c| c.package.vtxo_outpoint == package.vtxo_outpoint);
+        match same_coin(&package.id) {
+            None => {}
+            Some(true) => return Ok(false),
+            Some(false) => {
+                let id = format!("{}@{}", package.id, package.vtxo_outpoint.chars().take(16).collect::<String>());
+                if same_coin(&id).is_some() {
+                    return Ok(false);
+                }
+                package.id = id;
+            }
         }
         let id = package.id.clone();
         st.contracts.insert(
