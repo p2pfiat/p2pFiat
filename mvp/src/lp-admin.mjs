@@ -44,6 +44,10 @@ export function planText(p) {
     ...(p.alsoOnchain || []).map(
       (o) => `  ! also puts ${o.positionId} onchain (${o.coinTxid.slice(0, 8)}, ${sats(o.collateralSats)}): it can then only be settled onchain`
     ),
+    ...(p.losesExit || []).map(
+      (o) => `  ! ${o.positionId} (${o.coinTxid.slice(0, 8)}, ${sats(o.collateralSats)}) LOSES ITS OWN EXIT: it hangs from this chain, and the operator claims what it was made from`
+    ),
+    ...(p.lossUnknown ? [`  ! for ${p.lossUnknown} other contracts that could not be checked`] : []),
   ].join("\n");
 }
 
@@ -79,8 +83,13 @@ export async function run(argv, { dir, print = console.log, confirm, stdin = rea
       throw new Error(`not possible: ${p.why}${tooDear ? "; to accept that, add --max-fee <sats>" : ""}`);
     }
     if (p.costSats > p.lpSats) print("  ! the fees are more than the LP's whole share");
-    if (!(await confirm("This cannot be undone once the first step is onchain. Type yes to start: "))) return print("Not started.");
-    await askLp(dir, "exit", { id: p.positionId, seen: p.coinTxid, maxCost });
+    const loss = (p.losesExit?.length || 0) + (p.lossUnknown || 0);
+    const word = loss ? `yes ${loss}` : "yes";
+    const question = loss
+      ? `${loss} other contracts lose, or may lose, their own exit. Renew those first. Type "${word}" to start anyway: `
+      : "This cannot be undone once the first step is onchain. Type yes to start: ";
+    if (!(await confirm(question, word))) return print("Not started.");
+    await askLp(dir, "exit", { id: p.positionId, seen: p.coinTxid, maxCost, acceptLoss: loss });
     print("Requested. Follow it with: status");
   } else if (command === "status") {
     const r = await askLp(dir, "status");
@@ -106,11 +115,11 @@ export async function run(argv, { dir, print = console.log, confirm, stdin = rea
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const dataDir = path.resolve(process.env.LP_DATA_DIR || path.resolve(import.meta.dirname, "../data"));
-  const confirm = async (question) => {
+  const confirm = async (question, word) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     const answer = await rl.question(question);
     rl.close();
-    return answer.trim().toLowerCase() === "yes";
+    return answer.trim().toLowerCase() === word;
   };
   run(process.argv.slice(2), { dir: path.join(dataDir, "admin"), confirm }).then(
     (code) => process.exit(code || 0),

@@ -151,15 +151,47 @@ export function createForcedExits({
   const coinOf = async (pos) =>
     (await indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] }))?.vtxos?.[0];
 
-  /** Every transaction that must be onchain before the contract coin is. */
+  /** Every transaction that must be onchain before the contract coin is; it never changes. */
+  const chains = new Map();
   async function chainTxids(pos) {
-    const r = await indexerProvider.getVtxoChain({ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) });
-    const list = r?.txs?.length ? r.txs : r?.chain || [];
-    return [...new Set(list.filter((t) => !String(t.type).toLowerCase().includes("commitment")).map((t) => t.txid))];
+    const key = `${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`;
+    if (!chains.has(key)) {
+      const r = await indexerProvider.getVtxoChain({ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) });
+      const list = r?.txs?.length ? r.txs : r?.chain || [];
+      const ids = [...new Set(list.filter((t) => !String(t.type).toLowerCase().includes("commitment")).map((t) => t.txid))];
+      if (ids.length === 0) return ids;
+      if (chains.size > 2_000) chains.clear();
+      chains.set(key, ids);
+    }
+    return chains.get(key);
+  }
+
+  /**
+   * Other open contracts that hang from a transaction of this exit. Such a transaction has spent
+   * outputs; once it is onchain the operator claims those (about 68 minutes later), and everything
+   * made from them can no longer be exited. Seen on 2026-11-30: one exit did that to four others.
+   */
+  async function harmedBy(pos, txids) {
+    const steps = new Set(txids);
+    const others = Object.values(store.read().positions || {}).filter(
+      (p) => p.status === "open" && p.positionId !== pos.positionId && !steps.has(p.vtxoTxid)
+    );
+    const out = [];
+    let unknown = 0;
+    for (let i = 0; i < others.length; i += 6) {
+      await Promise.all(
+        others.slice(i, i + 6).map(async (p) => {
+          const chain = await chainTxids(p).catch(() => []);
+          if (chain.length === 0) unknown++;
+          else if (chain.some((t) => steps.has(t))) out.push({ positionId: p.positionId, coinTxid: p.vtxoTxid, collateralSats: Number(p.totalCollateralSats) });
+        })
+      );
+    }
+    return { losesExit: out, lossUnknown: unknown };
   }
 
   /** What an exit of `pos` would come down to now. */
-  async function plan(pos, { asked = true, spot, maxCost = pos.forcedExit?.maxCost } = {}) {
+  async function plan(pos, { asked = true, spot, withHarm = false, maxCost = pos.forcedExit?.maxCost } = {}) {
     const coin = await coinOf(pos);
     const cur = String(pos.currency || "USD").toUpperCase();
     const price = spot ?? (await getSpot(cur).catch(() => 0));
@@ -189,6 +221,7 @@ export function createForcedExits({
       alsoOnchain: Object.values(store.read().positions || {})
         .filter((p) => p.status === "open" && p.positionId !== pos.positionId && (txids || []).includes(p.vtxoTxid))
         .map((p) => ({ positionId: p.positionId, coinTxid: p.vtxoTxid, collateralSats: Number(p.totalCollateralSats) })),
+      ...(withHarm ? await harmedBy(pos, txids || []) : {}),
       stage: pos.forcedExit?.stage || null,
     };
   }
@@ -367,15 +400,22 @@ export function createForcedExits({
       }
       return { positions: out.sort((x, y) => (x.expiresAt || 0) - (y.expiresAt || 0)), ...(await fees()) };
     },
-    plan: async ({ id, maxCost }) => ({ ...(await plan(find(id), { maxCost })), ...(await fees()) }),
-    /** `seen` is the plan the operator confirmed: another coin since then needs another look. */
-    exit: async ({ id, seen, maxCost }) => {
+    plan: async ({ id, maxCost }) => ({ ...(await plan(find(id), { maxCost, withHarm: true })), ...(await fees()) }),
+    /**
+     * `seen` is the coin the operator confirmed: another one since then needs another look.
+     * `acceptLoss` is how many other contracts the operator accepts to lose their own exit.
+     */
+    exit: async ({ id, seen, maxCost, acceptLoss = 0 }) => {
       await whenIdle();
       const pos = find(id);
       if (seen && seen !== pos.vtxoTxid) throw new Error("the position has another coin now; look again");
       if (active(pos)) throw new Error(`this position is being exited already (${pos.forcedExit.stage})`);
-      const p = await plan(pos, { maxCost });
+      const p = await plan(pos, { maxCost, withHarm: true });
       if (!p.possible) throw new Error(`not possible: ${p.why}`);
+      const loss = p.losesExit.length + p.lossUnknown;
+      if (loss > Number(acceptLoss)) {
+        throw new Error(`${loss} other contracts would lose, or may lose, their own exit; that was not accepted`);
+      }
       patch(pos.positionId, { forcedExit: { stage: "requested", at: nowSecs(), ...(Number(maxCost) > 0 ? { maxCost: Number(maxCost) } : {}) } });
       said.delete(pos.positionId);
       say(pos.positionId, "exit requested by the operator");

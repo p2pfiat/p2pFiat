@@ -84,7 +84,9 @@ export async function chainHops(indexer, coins, sample = 3) {
     try {
       const r = await indexer.getVtxoChain({ txid: c.txid, vout: c.vout });
       const chain = r?.txs?.length ? r.txs : r?.chain || [];
-      max = Math.max(max, chain.filter((t) => !String(t.type).toLowerCase().includes("commitment") && t.type !== 1).length);
+      // a transaction that several branches share is listed more than once
+      const steps = chain.filter((t) => !String(t.type).toLowerCase().includes("commitment") && t.type !== 1);
+      max = Math.max(max, new Set(steps.map((t, i) => t.txid ?? i)).size);
     } catch {}
   }
   return max;

@@ -63,9 +63,9 @@ test("exit shows everything and starts only after yes", async () => {
   assert.match(text, /Not started/);
   assert.ok(!x.calls.some(([c]) => c === "exit"));
   await x.run(["exit", "cbcbcbcb"], { confirm: async () => true });
-  assert.deepEqual(x.calls.at(-1), ["exit", { id: "pos-1", seen: plan.coinTxid }]);
+  assert.deepEqual(x.calls.at(-1), ["exit", { id: "pos-1", seen: plan.coinTxid, acceptLoss: 0 }]);
   await x.run(["exit", "cbcbcbcb", "--max-fee", "12000"], { confirm: async () => true });
-  assert.deepEqual(x.calls.at(-1), ["exit", { id: "pos-1", seen: plan.coinTxid, maxCost: 12_000 }]);
+  assert.deepEqual(x.calls.at(-1), ["exit", { id: "pos-1", seen: plan.coinTxid, maxCost: 12_000, acceptLoss: 0 }]);
   for (const bad of [["--max-fee"], ["--max-fee", "x"], ["--max-fee", "-1"], ["--fee", "5"], ["--max-fee", "5", "6"]]) {
     await assert.rejects(x.run(["exit", "cbcbcbcb", ...bad], { confirm: async () => true }), /use: exit/);
   }
@@ -75,6 +75,18 @@ test("exit shows everything and starts only after yes", async () => {
 test("exit does not even ask when it is not possible", async () => {
   const x = lp({ plan: async () => ({ ...plan, possible: false, why: "the term has not ended" }) });
   await assert.rejects(x.run(["exit", "pos-1"], { confirm: async () => assert.fail("asked") }), /term has not ended/);
+  x.close();
+});
+
+test("the loss of other contracts' exits must be typed", async () => {
+  const harmed = { ...plan, losesExit: [{ positionId: "pos-5", coinTxid: "a9".repeat(32), collateralSats: 33_252 }], lossUnknown: 1 };
+  const x = lp({ plan: async () => harmed });
+  let word;
+  await x.run(["exit", "cbcbcbcb"], { confirm: async (_q, w) => ((word = w), false) });
+  assert.equal(word, "yes 2");
+  assert.match(x.out.join("\n"), /pos-5 \(a9a9a9a9, 33,252 sats\) LOSES ITS OWN EXIT/);
+  await x.run(["exit", "cbcbcbcb"], { confirm: async () => true });
+  assert.equal(x.calls.at(-1)[1].acceptLoss, 2);
   x.close();
 });
 
