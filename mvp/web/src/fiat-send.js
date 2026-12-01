@@ -10,9 +10,20 @@ export const LS_FIAT_SEND = "p2pfiat_fiat_send";
 /** The LPs' smallest and largest position. */
 export const MIN_NOTIONAL = 1;
 export const MAX_NOTIONAL = 100;
+/** What must stay, if anything stays: the smallest position and room for slackOf. */
+export const MIN_REST = 1.05;
+/** Coins unspent this long after an interrupted payment: it was not made. */
+export const UNPAID_AFTER_MS = 180_000;
+/** A send younger than this may still be running, in this or another tab. */
+export const RUNNING_MS = 90_000;
 
 const cents = (v) => Math.round(Number(v) * 100);
 const notionalOf = (p) => Number(p?.notional ?? p?.notionalUsd ?? 0);
+/**
+ * Locking again costs the LP's spread. When Spending holds too few sats for that, a position may
+ * be opened this much smaller; the difference stays in Spending.
+ */
+export const slackOf = (notional) => Math.max(1, Math.ceil(cents(notional) * 0.005)) / 100;
 const curOf = (p) => String(p?.currency || "USD").toUpperCase();
 
 /** Positions the fiat wallet can be paid from: open, closeable with an LP. */
@@ -24,8 +35,14 @@ export function canFundSend(p) {
       !p.onchain &&
       !p.pendingDispute &&
       !p.disputeBroadcastTxid &&
-      !String(p.lpName || "").startsWith("P2P") // a P2P maker cannot close
+      !isP2p(p) // a P2P maker cannot close
   );
+}
+
+/** Opened with a P2P maker. Positions from before this was recorded are told by their name. */
+function isP2p(p) {
+  if (typeof p.p2p === "boolean") return p.p2p;
+  return /\(P2P\)$|^P2P (Peer|Match)$/.test(String(p.lpName || "").trim());
 }
 
 /**
@@ -36,9 +53,10 @@ export function canFundSend(p) {
  *   3. else as few positions as possible.
  * `first` is a position the user picked: it is always closed, others are added only if needed.
  * `rate(c)` is the value of one unit of currency `c` in `currency`. Throws when the wallet holds
- * less, or would be left with less than a position can be. The result is the record of the send.
+ * less, or would be left with less than a position can be. `margin`: how much more than `debit`
+ * may really leave (a swap fee that is not certain yet). The result is the record of the send.
  */
-export function planFiatSend({ positions, debit, currency, rate = () => 1, first = null, id = `send-${Date.now().toString(36)}` }) {
+export function planFiatSend({ positions, debit, currency, rate = () => 1, first = null, margin = 0, id = `send-${Date.now().toString(36)}` }) {
   const want = cents(debit);
   if (!(want > 0)) throw new Error("Enter an amount to send");
   const all = (positions || []).map((p) => {
@@ -58,7 +76,7 @@ export function planFiatSend({ positions, debit, currency, rate = () => 1, first
   // what stays must be nothing, or at least the smallest position in the currency it is opened in
   const fits = (list) => {
     const rest = list.reduce((s, x) => s + x.value, 0) - want;
-    return Math.abs(rest) < 0.5 || (rest > 0 && rest >= cents(MIN_NOTIONAL) * list[list.length - 1].rate - 0.5);
+    return Math.abs(rest) < 0.5 || rest >= cents(MIN_REST) * list[list.length - 1].rate + cents(margin) - 0.5;
   };
   // add from `pool` until it fits, then leave out what turned out not to be needed
   const gather = (pool) => {
@@ -90,7 +108,7 @@ export function planFiatSend({ positions, debit, currency, rate = () => 1, first
   const chosen = choose(own) || choose([...own, ...all.filter((x) => !x.own)]);
   if (!chosen) {
     throw new Error(
-      `At least ${MIN_NOTIONAL} ${currency} must stay in the wallet: send less, or all of it (${text(total)})`
+      `At least ${MIN_REST} ${currency} must stay in the wallet: send less, or all of it (${text(total)})`
     );
   }
   const last = chosen[chosen.length - 1];
@@ -100,7 +118,7 @@ export function planFiatSend({ positions, debit, currency, rate = () => 1, first
     currency,
     debit: want / 100,
     state: "planned",
-    close: chosen.map((x) => ({ positionId: x.p.positionId, value: x.value / 100, notional: notionalOf(x.p) * x.rate / last.rate })),
+    close: chosen.map((x) => ({ positionId: x.p.positionId, value: x.value / 100 })),
     rate: last.rate,
     // how the rest is opened again: like the last position closed
     from: {
@@ -117,124 +135,175 @@ export function planFiatSend({ positions, debit, currency, rate = () => 1, first
   };
 }
 
+/** What is left of the closed positions once `debit` has left, in the currency of `plan.from`. */
+function restOf(plan, debit, closed) {
+  const value = closed.reduce((s, x) => s + cents(x.value), 0);
+  return Math.max(0, Math.round((value - cents(debit)) / plan.rate));
+}
+
 /**
  * The positions to open once `debit` has left the wallet and `closed` (entries of `plan.close`) are
- * closed: amounts in the currency of `plan.from`, none larger than the largest one closed (whose
- * coin pays for it).
+ * closed: amounts in the currency of `plan.from`.
  */
 export function restToOpen(plan, debit, closed = plan.close) {
-  const value = closed.reduce((s, x) => s + cents(x.value), 0);
-  const rest = Math.round((value - cents(debit)) / plan.rate);
+  const rest = restOf(plan, debit, closed);
   if (rest < cents(MIN_NOTIONAL)) return [];
-  const largest = Math.max(...closed.map((x) => cents(x.notional)));
-  const most = Math.max(cents(MIN_NOTIONAL), Math.min(cents(MAX_NOTIONAL), largest));
-  const n = Math.ceil(rest / most);
+  const n = Math.ceil(rest / cents(MAX_NOTIONAL));
   const part = Math.floor(rest / n);
   return Array.from({ length: n }, (_, i) => (i === n - 1 ? rest - part * (n - 1) : part) / 100);
 }
 
-export function loadFiatSend(storage = globalThis.localStorage) {
+/** The parts to open, and what is too little for a position and stays in Spending. */
+function withParts(record, debit, closed) {
+  const parts = restToOpen(record, debit, closed);
+  const inSpending = parts.length ? 0 : restOf(record, debit, closed) / 100;
+  return { ...record, state: "sent", debit, close: closed, parts, opened: 0, inSpending };
+}
+
+/**
+ * One tab at a time may send or finish a send: `fn` runs under a lock shared by all tabs, or this
+ * throws. A closed tab gives its lock back by itself.
+ */
+export async function withFiatSendLock(fn, locks = globalThis.navigator?.locks) {
+  if (!locks?.request) return fn();
+  return locks.request("p2pfiat-fiat-send", { ifAvailable: true }, (lock) => {
+    if (!lock) throw new Error("Another tab of this wallet is busy with a send");
+    return fn();
+  });
+}
+
+// The record belongs to one wallet (`owner`: its public key): another account signed in on this
+// device must not finish it with its own money.
+const keyOf = (owner) => `${LS_FIAT_SEND}:${owner}`;
+
+export function loadFiatSend(owner, storage = globalThis.localStorage) {
+  if (!owner) return null;
   try {
-    const r = JSON.parse(storage.getItem(LS_FIAT_SEND) || "null");
+    const r = JSON.parse(storage.getItem(keyOf(owner)) || "null");
     return r && Array.isArray(r.close) ? r : null;
   } catch {
     return null;
   }
 }
 
-export function saveFiatSend(record, storage = globalThis.localStorage) {
-  if (record) storage.setItem(LS_FIAT_SEND, JSON.stringify(record));
-  else storage.removeItem(LS_FIAT_SEND);
+export function saveFiatSend(owner, record, storage = globalThis.localStorage) {
+  if (!owner) throw new Error("no wallet to save the send of");
+  if (record) storage.setItem(keyOf(owner), JSON.stringify(record));
+  else storage.removeItem(keyOf(owner));
 }
 
 /**
  * Close what is still open and open what is still missing; safe to repeat. `wallet`:
- * { positions(), close(id), open({ notional, currency, from, tag }), save(record or null) }.
+ * { positions(), close(id), open({ notional, minNotional, currency, from, tag }) -> the position,
+ * save(record or null) }. Returns how much less than planned could be opened (see slackOf).
  */
 export async function settleFiatSend(record, wallet) {
   for (const { positionId } of record.close) {
-    if (wallet.positions()[positionId]?.status === "open") await wallet.close(positionId);
+    const p = wallet.positions()[positionId];
+    // not here is not closed: opening the rest would use other money
+    if (!p) throw new Error(`position ${positionId} is not in this wallet`);
+    if (p.status === "closed") continue;
+    if (p.onchain || p.pendingDispute || p.disputeBroadcastTxid) {
+      throw new Error(`position ${positionId} is in a forced exit; waiting until that is done`);
+    }
+    if (p.status !== "open") throw new Error(`position ${positionId} is ${p.status}; trying again later`);
+    await wallet.close(positionId);
   }
   const parts = record.parts || [];
   for (let i = record.opened || 0; i < parts.length; i++) {
     const tag = `${record.id}:${i}`;
-    const made = Object.values(wallet.positions()).find((p) => p.fiatSendTag === tag);
+    let made = Object.values(wallet.positions()).find((p) => p.fiatSendTag === tag);
     if (made?.status === "pending") throw new Error("the new position still waits for Arkade; trying again later");
-    if (!made) await wallet.open({ notional: parts[i], currency: record.from.currency, from: record.from, tag });
+    if (!made) {
+      made = await wallet.open({
+        notional: parts[i],
+        minNotional: Math.max(MIN_NOTIONAL, (cents(parts[i]) - cents(slackOf(parts[i]))) / 100),
+        currency: record.from.currency,
+        from: record.from,
+        tag,
+      });
+    }
+    record.short = (Number(record.short || 0) * 100 + cents(parts[i]) - cents(notionalOf(made) || parts[i])) / 100;
     record.opened = i + 1;
     wallet.save(record);
   }
   wallet.save(null);
+  return Number(record.short || 0);
 }
 
 /**
  * Make the payment and lower the wallet by it. `spendingCovers`: pay before closing anything.
- * `send()` pays; `debitOf(result)` says what left the wallet in `plan.currency` (the planned amount
- * when absent). Throws when nothing was paid. Otherwise resolves with { sent, settled, error }:
- * `settled` false means the payment went out and the rest is still to be done.
+ * `wallet` is as for settleFiatSend, and `coins()` lists the coins that can be spent (null when not
+ * certain). `send(coins)` pays; an error with `notSent` says that certainly nothing left. `debitOf`
+ * says what left the wallet in `plan.currency` (the planned amount when absent).
+ * Throws when nothing was paid, or with `unsure` when nobody knows: the record then stays, to be
+ * checked later or answered by the user. Otherwise resolves with { sent, settled, debit, short,
+ * inSpending, error }; `settled` false means the payment went out and the rest is still to be done.
  */
-export async function sendFromFiat({ plan, spendingCovers, send, debitOf, wallet }) {
-  const record = { ...plan };
+export async function sendFromFiat({ plan, spendingCovers, send, debitOf, wallet, now = Date.now }) {
+  let record = { ...plan, at: now() };
   const closed = [];
   // nothing was paid: put back what was closed for it
   const putBack = async () => {
     if (closed.length === 0) return wallet.save(null);
-    Object.assign(record, { state: "sent", debit: 0, close: closed, parts: restToOpen(record, 0, closed), opened: 0 });
+    record = withParts(record, 0, closed);
     wallet.save(record);
     await settleFiatSend(record, wallet).catch(() => {}); // else it stays to be finished
   };
-  if (!spendingCovers) {
-    record.state = "funding";
-    record.parts = [];
-    try {
-      for (const x of record.close) {
-        wallet.save({ ...record, closing: x.positionId });
+  try {
+    if (!spendingCovers) {
+      record.state = "funding";
+      for (const x of plan.close) {
+        wallet.save(record);
         await wallet.close(x.positionId);
         closed.push(x);
       }
-    } catch (err) {
-      await putBack();
-      throw err;
     }
-  }
-  record.state = "sending";
-  record.parts = restToOpen(record, record.debit);
-  wallet.save(record);
-  let sent;
-  try {
-    sent = await send();
+    record = { ...record, state: "sending", at: now(), coins: await wallet.coins() };
+    wallet.save(record);
   } catch (err) {
     await putBack();
     throw err;
   }
-  const actual = Number(debitOf?.(sent));
-  if (actual > 0) record.debit = cents(actual) / 100;
-  Object.assign(record, { state: "sent", parts: restToOpen(record, record.debit), opened: 0 });
-  wallet.save(record);
+  let sent;
   try {
-    await settleFiatSend(record, wallet);
-    return { sent, settled: true, debit: record.debit };
+    sent = await send(record.coins);
+  } catch (err) {
+    if (err?.notSent) {
+      await putBack();
+      throw err;
+    }
+    record = { ...record, state: "unsure", at: now() };
+    wallet.save(record);
+    throw Object.assign(new Error(`${err?.message || err}. It is not certain whether the money left`), { unsure: true });
+  }
+  const actual = Number(debitOf?.(sent));
+  record = withParts(record, actual > 0 ? cents(actual) / 100 : record.debit, plan.close);
+  wallet.save(record);
+  const result = { sent, debit: record.debit, inSpending: record.inSpending };
+  try {
+    return { ...result, short: await settleFiatSend(record, wallet), settled: true };
   } catch (error) {
-    return { sent, settled: false, debit: record.debit, error };
+    return { ...result, settled: false, error };
   }
 }
 
 /**
- * What to do with a stored record found later: "settle" it by itself, or "ask" the user, because
- * the app stopped while paying and cannot know whether the money left.
+ * What to do with a stored record: "running" for one just made, "settle" it, "putback" (stopped
+ * before the payment), "check" the coins it would have spent, or "ask" the user.
  */
-export function pendingKind(record) {
+export function pendingKind(record, nowMs = Date.now()) {
   if (!record) return null;
-  return record.state === "sent" ? "settle" : "ask";
+  if (record.state === "sent") return "settle";
+  const age = nowMs - Number(record.at || 0);
+  if (record.state !== "unsure" && age < RUNNING_MS) return "running";
+  if (record.state === "planned" || record.state === "funding") return "putback";
+  return Array.isArray(record.coins) && record.coins.length > 0 && age >= UNPAID_AFTER_MS ? "check" : "ask";
 }
 
-/** The user's answer for an interrupted send: it was `paid`, or it was not. */
+/** The record once it is known whether an interrupted send was `paid`; null: nothing to do. */
 export function resolveInterrupted(record, paid, positions) {
-  const closed = record.close.filter((x) => positions[x.positionId]?.status !== "open");
   // not paid: only what is already closed is opened again
-  const close = paid ? record.close : closed;
-  if (close.length === 0) return null;
-  const next = { ...record, state: "sent", close, debit: paid ? record.debit : 0, opened: 0 };
-  next.parts = restToOpen(next, next.debit, close);
-  return next;
+  const close = paid ? record.close : record.close.filter((x) => positions[x.positionId]?.status === "closed");
+  return close.length ? withParts(record, paid ? record.debit : 0, close) : null;
 }

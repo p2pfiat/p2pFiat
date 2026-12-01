@@ -77,7 +77,7 @@ import {
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
-import { marginSats } from "./settle-check.js";
+import { marginSats, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
 import { mayRetryRenew, renewDue } from "./renew.js";
@@ -92,6 +92,8 @@ import {
   saveFiatSend,
   sendFromFiat,
   settleFiatSend,
+  slackOf,
+  withFiatSendLock,
 } from "./fiat-send.js";
 import { positionsNeedingAttention, showToFiat, simpleViewHint } from "./simple-view.js";
 import { pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
@@ -129,7 +131,6 @@ let lastLongSats = 0; // estimated payout of the open longs, and its value in ac
 let lastLongFiat = 0;
 let lastPeggedSats = 0;
 let lastPeggedFiat = 0;
-let lastPeggedNotional = 0; // the fiat wallet as shown: what a send from it lowers
 let lastArkAddr = "";
 let lastVaultAddr = "";
 let activeLnInvoice = "";
@@ -1043,7 +1044,6 @@ function tickInterest() {
   lastLongFiat = longEquityActive;
   lastPeggedSats = peggedSatsTotal;
   lastPeggedFiat = peggedActive + totalInterestActive;
-  lastPeggedNotional = peggedActive;
   $("pegged-usd").textContent = fmtFiat(peggedActive, activeCurrency);
   if ($("pegged-sats")) $("pegged-sats").textContent = `≈ ${peggedSatsTotal.toLocaleString()} sats`;
   const sub = $("accrued-interest-total");
@@ -1801,16 +1801,22 @@ function updateSendUi() {
     }
     bar.innerHTML = parts.join("<br/>");
   } else if (sendSource === "stable") {
-    const short = rawAmt > lastPeggedNotional + 0.005;
+    const sendable = fiatSendable();
+    const short = rawAmt > sendable + 0.005;
     bar.className = short ? "roll-hint" : "roll-hint good";
     parts.push(
-      `🛡 Available: <strong>${fmtFiat(lastPeggedNotional, activeCurrency)}</strong> ${activeCurrency} backed by BTC` +
-        (short ? ` <span class="accent-red">(need ${fmtFiat(rawAmt - lastPeggedNotional, activeCurrency)} more)</span>` : "")
+      `🛡 Available: <strong>${fmtFiat(sendable, activeCurrency)}</strong> ${activeCurrency} backed by BTC` +
+        (short ? ` <span class="accent-red">(need ${fmtFiat(rawAmt - sendable, activeCurrency)} more)</span>` : "")
     );
     parts.push(
       `<span class="muted">The balance goes down by exactly what you send${info.mode === "ln" ? ", swap fee included" : ""}.</span>`
     );
-    const preview = fiatSendPreview(rawAmt);
+    let previewAmt = rawAmt;
+    if (info.mode === "ln" && sats > 0 && sp > 0) {
+      loadLnFees();
+      previewAmt = Math.round((lnLeaving(sats) / 1e8) * sp * 100) / 100;
+    }
+    const preview = fiatSendPreview(previewAmt, { margin: info.mode === "ln" ? lnMargin(previewAmt) : 0 });
     if (preview) parts.push(preview);
     bar.innerHTML = parts.join("<br/>");
   } else if (sendSource === "vault") {
@@ -2165,7 +2171,31 @@ function fiatSendPositions() {
     .map((x) => x.p);
 }
 
-function planSendFromFiat(debit, { first = null, without = new Set() } = {}) {
+/** What a send from the fiat wallet can use, in the active currency: not what is in a forced exit or P2P. */
+function fiatSendable() {
+  const spot = spots[activeCurrency];
+  return fiatSendPositions().reduce((sum, p) => {
+    const cur = (p.currency || "USD").toUpperCase();
+    const rate = cur === activeCurrency ? 1 : spot > 0 && spots[cur] > 0 ? spot / spots[cur] : 0;
+    return sum + Number(p.notional ?? p.notionalUsd ?? 0) * rate;
+  }, 0);
+}
+
+// Swap fees of a Lightning payment, for the amount that leaves the wallet
+let lnFees = null;
+let lnFeesAt = 0;
+async function loadLnFees() {
+  if (Date.now() - lnFeesAt < 5 * 60_000) return lnFees;
+  lnFeesAt = Date.now();
+  lnFees = (await appWallet.getLightningInfo()).fees?.submarine || null;
+  if (lnFees && !$("send-panel").classList.contains("hidden")) updateSendUi();
+  return lnFees;
+}
+const lnLeaving = (sats) =>
+  lnFees ? Math.ceil(sats * (1 + Number(lnFees.percentage || 0) / 100)) + Number(lnFees.minerFees || 0) : Math.ceil(sats * 1.01);
+const lnMargin = (fiat) => Math.max(0.02, Math.ceil(fiat) / 100);
+
+function planSendFromFiat(debit, { first = null, without = new Set(), margin = 0 } = {}) {
   const spot = spots[activeCurrency];
   return planFiatSend({
     positions: fiatSendPositions().filter((p) => !without.has(p.lpPubkey || p.lpPubHex || p.lpUrl)),
@@ -2173,6 +2203,7 @@ function planSendFromFiat(debit, { first = null, without = new Set() } = {}) {
     currency: activeCurrency,
     rate: (other) => (spot > 0 && spots[other] > 0 ? spot / spots[other] : 0),
     first,
+    margin,
   });
 }
 
@@ -2196,16 +2227,19 @@ function renderSendFromChoice() {
 }
 
 /** What sending `debit` will do to the positions, in words. */
-function fiatSendPreview(debit) {
+function fiatSendPreview(debit, { margin = 0 } = {}) {
   if (!(debit > 0)) return "";
   try {
-    const plan = planSendFromFiat(debit, { first: $("send-from-position").value || null });
+    const plan = planSendFromFiat(debit, { first: $("send-from-position").value || null, margin });
     const map = loadPositions();
     const closes = plan.close.map((x) => escapeHtml(fiatPositionText(map[x.positionId]))).join(" and ");
     const rest = restToOpen(plan, plan.debit);
     return (
       `↻ Releases ${closes}` +
-      (rest.length ? `, then locks ${rest.map((n) => fmtFiat(n, plan.from.currency)).join(" + ")} again.` : ".")
+      (rest.length ? `, then locks ${rest.map((n) => fmtFiat(n, plan.from.currency)).join(" + ")} again.` : ".") +
+      (rest.length && lastAvailSats < 100
+        ? ` <span class="muted">Spending is empty, so the LP's spread can make that up to ${fmtFiat(rest.reduce((s, n) => s + slackOf(n), 0), plan.from.currency)} less.</span>`
+        : "")
     );
   } catch (err) {
     return `<span class="accent-red">${escapeHtml(err.message)}</span>`;
@@ -2230,23 +2264,37 @@ function fiatReopenTarget(from, notional) {
   };
 }
 
-function fiatSendWallet(btn) {
+const fiatOwner = () => appWallet?.userKey?.pubHex || null;
+
+/** The wallet as fiat-send.js sees it. `needSats`: what the payment takes. */
+function fiatSendWallet(btn, needSats = 0) {
+  const owner = fiatOwner();
   return {
     positions: loadPositions,
     save: (record) => {
-      saveFiatSend(record);
+      saveFiatSend(owner, record);
       renderFiatSendPending();
+    },
+    // a coin of a position just closed takes a moment to appear
+    coins: async () => {
+      for (let i = 0; i < 12; i++) {
+        const coins = await appWallet.freeCoins();
+        if (coins.reduce((sum, v) => sum + Number(v.value), 0) >= needSats) return coins.map(({ txid, vout }) => ({ txid, vout }));
+        await new Promise((r) => setTimeout(r, 1_000));
+      }
+      throw new Error("The released bitcoin is not in Spending yet, or not enough for this payment; nothing was sent");
     },
     close: async (id) => {
       if (btn) btn.textContent = "Releasing the position…";
       await runOwnPayoutOp(() => appWallet.closePosition(id), (r) => r?.userPayoutSats);
     },
-    open: async ({ notional, currency, from, tag }) => {
+    open: async ({ notional, minNotional, currency, from, tag }) => {
       if (btn) btn.textContent = `Locking the other ${fmtFiat(notional, currency)}…`;
       const target = fiatReopenTarget(from, notional);
-      await appWallet.openPosition(notional, target, target.lpName, currency, "short", {
+      return appWallet.openPosition(notional, target, target.lpName, currency, "short", {
         autoRoll: from.autoRoll,
         fiatSendTag: tag,
+        minNotional,
       });
     },
   };
@@ -2257,56 +2305,75 @@ function renderFiatSendPending(error) {
   const el = $("fiat-send-pending");
   if (!el) return;
   if (error !== undefined) fiatSendError = error || "";
-  const record = loadFiatSend();
+  const record = loadFiatSend(fiatOwner());
+  const kind = pendingKind(record);
   // while the send itself runs there is nothing to tell
-  const show = Boolean(record) && !walletTx.busy();
+  const show = Boolean(kind) && kind !== "running" && !walletTx.busy();
   el.classList.toggle("hidden", !show);
   if (!show) return;
   const amount = fmtFiat(record.debit, record.currency);
-  const settle = pendingKind(record) === "settle";
-  el.innerHTML = settle
-    ? `⏳ ${record.debit > 0 ? `${amount} was sent; your ${record.currency} balance is not up to date yet.` : "A position closed for a send that did not happen is not locked again yet."}` +
+  el.innerHTML = kind === "settle" || kind === "putback"
+    ? `⏳ ${kind === "settle" && record.debit > 0 ? `${amount} was sent; your ${record.currency} balance is not up to date yet.` : "A position closed for a send that did not happen is not locked again yet."}` +
       (fiatSendError ? ` <span class="muted">${escapeHtml(fiatSendError)}</span>` : "") +
       `<br/><button class="link-btn warn" data-fiat-send="retry">Finish now</button> <button class="link-btn" data-fiat-send="drop">Stop trying</button>`
-    : `⚠ A send of ${amount} was interrupted. Check Recent Activity: did the money leave?` +
+    : `⚠ A send of ${amount} was interrupted. Check Recent Activity: did the money leave? The app looks too; when it did not, this goes away by itself.` +
       `<br/><button class="link-btn warn" data-fiat-send="paid">Yes, lower my balance</button> <button class="link-btn" data-fiat-send="unpaid">No, keep my balance</button>`;
   el.querySelectorAll("[data-fiat-send]").forEach((b) => {
     b.onclick = () => answerFiatSend(b.getAttribute("data-fiat-send"));
   });
 }
 
-function answerFiatSend(answer) {
+async function answerFiatSend(answer) {
   if (walletBusyGuard()) return;
-  const record = loadFiatSend();
-  if (!record) return renderFiatSendPending("");
-  if (answer === "drop") {
-    if (!confirm("Stop trying? Your positions and Spending bitcoin stay as they are now.")) return;
-    saveFiatSend(null);
-    return renderFiatSendPending("");
+  if (answer === "drop" && !confirm("Stop trying? Your positions and Spending bitcoin stay as they are now.")) return;
+  const owner = fiatOwner();
+  try {
+    await withFiatSendLock(async () => {
+      const record = loadFiatSend(owner);
+      if (!record) return;
+      if (answer === "drop") saveFiatSend(owner, null);
+      if (answer === "paid" || answer === "unpaid") {
+        saveFiatSend(owner, resolveInterrupted(record, answer === "paid", loadPositions()));
+      }
+    });
+  } catch (err) {
+    return showToast(err.message, 4000);
   }
-  if (answer === "paid" || answer === "unpaid") {
-    saveFiatSend(resolveInterrupted(record, answer === "paid", loadPositions()));
-    renderFiatSendPending("");
-  }
-  finishFiatSend();
+  renderFiatSendPending("");
+  if (answer !== "drop") finishFiatSend();
 }
 
 let fiatSendInFlight = false;
 async function finishFiatSend() {
-  if (!appWallet || fiatSendInFlight || walletTx.busy() || pendingKind(loadFiatSend()) !== "settle") {
+  const owner = fiatOwner();
+  const todo = () => pendingKind(loadFiatSend(owner));
+  if (!owner || fiatSendInFlight || walletTx.busy() || !["settle", "putback", "check"].includes(todo())) {
     return renderFiatSendPending();
   }
   fiatSendInFlight = true;
   let failure = "";
+  let done = false;
   try {
-    await walletTx.run("Finishing a send", () => settleFiatSend(loadFiatSend(), fiatSendWallet()));
+    await withFiatSendLock(() =>
+      walletTx.run("Finishing a send", async () => {
+        // read again: another tab may have finished it meanwhile
+        let record = loadFiatSend(owner);
+        const kind = pendingKind(record);
+        if (kind === "putback" || (kind === "check" && (await appWallet.noneSpent(record.coins)))) {
+          record = resolveInterrupted(record, false, loadPositions());
+          saveFiatSend(owner, record);
+        }
+        if (record && pendingKind(record) === "settle") await settleFiatSend(record, fiatSendWallet());
+        done = !loadFiatSend(owner);
+      })
+    );
   } catch (err) {
     failure = err?.message || String(err);
   } finally {
     fiatSendInFlight = false;
   }
   renderFiatSendPending(failure);
-  if (!failure) await refresh();
+  if (done) await refresh();
 }
 
 /** The Nostracles this position committed to when it was opened, with their relay status. */
@@ -3119,32 +3186,46 @@ async function boot() {
       btn.textContent = "Create Invoice";
     }
   };
-  async function sendFromFiatWallet({ info, targetAddr, sats, pay, btn }) {
-    if (loadFiatSend()) throw new Error("An earlier send from this wallet is not finished yet (see above the balance)");
+  async function sendFromFiatWallet({ info, targetAddr, pay, btn }) {
+    const owner = fiatOwner();
+    if (loadFiatSend(owner)) throw new Error("An earlier send from this wallet is not finished yet (see above the balance)");
     const cur = activeCurrency;
-    const spot = spots[cur];
-    if (!(spot > 0)) throw new Error(`No ${cur} price yet; try again in a moment`);
+    const oldSpot = spots[cur];
     const typed = Math.round(Number($("send-sats-input").value || 0) * 100) / 100;
+    const first = $("send-from-position").value || null;
+
+    // the price shown can be hours old, and it decides how many sats the amount is
+    btn.textContent = "Checking the price…";
+    const [sample] = fiatSendPositions();
+    if (!sample) throw new Error(`The ${cur} wallet has no position that can be released now`);
+    const spot = (await fetchGuardSpot(cur, sample)).spot;
+    const others = new Set(fiatSendPositions().map((p) => (p.currency || "USD").toUpperCase()).filter((o) => o !== cur));
+    for (const other of others) await fetchGuardSpot(other, sample).catch(() => {});
+
     // sats that leave the wallet; a Lightning swap adds its fee to the invoice
-    let leaving = sats;
+    let paying = Math.round((typed / spot) * 1e8);
     let debit = typed;
+    let margin = 0;
+    const asked = Number(info.amountSats || 0);
     if (info.mode === "ln") {
-      const invoiced = appWallet.decodeLightningInvoice(targetAddr).amountSats || sats;
-      const fees = (await appWallet.getLightningInfo()).fees?.submarine;
-      leaving = fees
-        ? Math.ceil(invoiced * (1 + Number(fees.percentage || 0) / 100)) + Number(fees.minerFees || 0)
-        : Math.ceil(invoiced * 1.01);
-      debit = Math.round((leaving / 1e8) * spot * 100) / 100;
+      await loadLnFees();
+      paying = appWallet.decodeLightningInvoice(targetAddr).amountSats || paying;
+      debit = Math.round((lnLeaving(paying) / 1e8) * spot * 100) / 100;
+      margin = lnMargin(debit);
+    } else if (asked > 0 && typed.toFixed(2) === ((asked / 1e8) * oldSpot).toFixed(2)) {
+      // the recipient asked for sats: exactly those, at their value now
+      paying = asked;
+      debit = Math.round((asked / 1e8) * spot * 100) / 100;
     }
-    const spendingCovers = Number((await appWallet.getBalance()).available || 0) >= leaving;
+    let leaving = info.mode === "ln" ? lnLeaving(paying) : paying;
+    const available = Number((await appWallet.getBalance()).available || 0);
 
     // before anything moves: the LPs that must close and re-open have to answer. Choosing by
     // itself, the app passes over an LP that does not.
     btn.textContent = "Checking the LP…";
-    const first = $("send-from-position").value || null;
     const without = new Set();
     const answered = new Set();
-    let plan = planSendFromFiat(debit, { first });
+    let plan = planSendFromFiat(debit, { first, margin });
     for (let i = 0; i < plan.close.length; i++) {
       const p = loadPositions()[plan.close[i].positionId];
       const key = p.lpPubkey || p.lpPubHex || p.lpUrl;
@@ -3152,35 +3233,68 @@ async function boot() {
       try {
         await appWallet.fetchLpHealth(positionLpTarget(p));
         answered.add(key);
-      } catch (err) {
+      } catch {
         const silent = new Error(`${p.lpName || "The LP"} does not answer, so its position cannot be released now`);
         if (first === p.positionId) throw silent;
         without.add(key);
         try {
-          plan = planSendFromFiat(debit, { first, without });
+          plan = planSendFromFiat(debit, { first, without, margin });
         } catch {
           throw silent;
         }
         i = -1;
       }
     }
-    const rest = restToOpen(plan, plan.debit);
-    if (rest.length) {
-      await appWallet.requestQuote(rest[0], fiatReopenTarget(plan.from, rest[0]), plan.from.currency, "short");
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const released = plan.close.reduce((sum, { positionId }) => {
+      const p = loadPositions()[positionId];
+      const pCur = (p.currency || "USD").toUpperCase();
+      return sum + userEquitySats(p, pCur === cur ? spot : spots[pCur], nowSecs);
+    }, 0);
+    // an L1 payment also costs a fee on the coins it uses (0.2%)
+    if (info.mode === "l1") leaving += Math.ceil(0.002 * (available >= leaving ? available : available + released));
+    const spendingCovers = available >= leaving;
+    if (available + released < leaving) throw new Error("This position does not release enough for the payment; choose a larger one");
+    let needed = 0;
+    for (const part of restToOpen(plan, plan.debit)) {
+      const q = await appWallet.checkedQuote(part, fiatReopenTarget(plan.from, part), plan.from.currency, "short");
+      needed += Number(q.userCollateralSats);
+    }
+    // _quoteForCoins may open 0.5% less; keep some of that for a price that moves meanwhile
+    const missing = Math.ceil(needed * 0.997 - (available + released - leaving));
+    if (missing > 0) {
+      throw new Error(`Spending has about ${missing} sats too few to lock the rest again (the LP's spread). Add bitcoin to Spending, or send the whole position`);
     }
 
     const result = await sendFromFiat({
       plan,
       spendingCovers,
-      send: pay,
+      send: async (coins) => {
+        try {
+          return await pay(paying);
+        } catch (err) {
+          // Arkade marks a coin as spent as soon as the payment is submitted. A batch (L1) can
+          // still finish after an error, so there it is checked later.
+          if (info.mode !== "l1") {
+            await new Promise((r) => setTimeout(r, 3_000));
+            err.notSent = await appWallet.noneSpent(coins).catch(() => false);
+          }
+          throw err;
+        }
+      },
       // Lightning: what the swap really took; otherwise exactly the amount entered
       debitOf: (sent) => (info.mode === "ln" && sent?.amount ? (Number(sent.amount) / 1e8) * spot : 0),
-      wallet: fiatSendWallet(btn),
+      wallet: fiatSendWallet(btn, leaving),
     });
-    if (result.settled) {
-      showToast(`Sent. Your ${cur} backed by BTC is ${fmtFiat(result.debit, cur)} lower.`, 6000);
-    } else {
+    if (!result.settled) {
       showToast(`Sent, but the ${cur} balance is not lowered yet: ${result.error?.message}. The app retries.`, 9000);
+    } else {
+      const kept = result.short || result.inSpending;
+      showToast(
+        `Sent. Your ${cur} backed by BTC is ${fmtFiat(result.debit, cur)} lower` +
+          (kept > 0 ? `; another ${fmtFiat(kept, plan.from.currency)} could not be locked again and is in Spending.` : "."),
+        kept > 0 ? 9000 : 6000
+      );
     }
     renderFiatSendPending(result.error?.message);
   }
@@ -3278,7 +3392,7 @@ async function boot() {
       if ($("send-sats-input").readOnly) return;
       const pct = Number(btn.getAttribute("data-pct"));
       if (sendSource === "stable") {
-        const val = Math.floor(lastPeggedNotional * pct * 100 + 1e-6) / 100;
+        const val = Math.floor(fiatSendable() * pct * 100 + 1e-6) / 100;
         $("send-sats-input").value = val > 0 ? val.toFixed(2) : "";
       } else {
         const srcBal = sendSource === "vault" ? lastVaultSats : lastAvailSats;
@@ -3319,7 +3433,7 @@ async function boot() {
     btn.disabled = true;
     try {
       await walletTx.run("Sending", async () => {
-      const pay = async () => {
+      const pay = async (sats) => {
         btn.textContent =
           info.mode === "vault-l1"
             ? "Broadcasting L1 tx…"
@@ -3356,8 +3470,8 @@ async function boot() {
         return { txid };
       };
 
-      if (sendSource === "stable") await sendFromFiatWallet({ info, targetAddr, sats, pay, btn });
-      else await pay();
+      if (sendSource === "stable") await withFiatSendLock(() => sendFromFiatWallet({ info, targetAddr, pay, btn }));
+      else await pay(sats);
 
       $("send-addr-input").value = "";
       $("send-sats-input").value = "";
