@@ -75,8 +75,11 @@ import { createProposals } from "./proposals.mjs";
 import { createForcedExits } from "./lp-exit.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
 import { buildOverview } from "./lp-overview.mjs";
+import { chooseCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
+import { results } from "./lp-result.mjs";
+import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
-import { chainHops, outlivesTerm, pickCoin, refreshPlan } from "../web/src/vtxo-refresh.js";
+import { chainHops, outlivesTerm, refreshPlan } from "../web/src/vtxo-refresh.js";
 import { manifestNotional, manifestSigValid } from "../web/src/contract-check.js";
 import { accrualEnd } from "../web/src/dispute-manifest.js";
 import {
@@ -374,7 +377,7 @@ export async function createLpServer({
   };
   const tiers =
     Array.isArray(offerTiers) && offerTiers.length > 0
-      ? offerTiers
+      ? [...offerTiers]
       : [{ termSecs: defaultTermSecs, fundingRateBpsPerDay, spreadBps }];
   const findTierForTerm = (reqTermSecs) => {
     const n = Number(reqTermSecs);
@@ -391,6 +394,12 @@ export async function createLpServer({
     store.write(state);
   }
   const lpKey = keyFromHex(lpKeyHex || state.lpKeyHex);
+  // Changes of the operator (lp-admin commands) win over the configuration
+  tiers.splice(0, tiers.length, ...applySettings(tiers, state.settings));
+  const isPaused = () => store.read().settings?.paused === true;
+  const refuseWhilePaused = () => {
+    if (isPaused()) throw new RpcError(503, "This LP is not taking new positions at the moment");
+  };
 
   bootLog("1/4", `Starting ${lpName} (Arkade: ${ARK_URL}, relays: ${relays.length})...`);
   const arkProvider = new RestArkProvider(ARK_URL);
@@ -429,6 +438,24 @@ export async function createLpServer({
       "3/4",
       `Wallet ready (available: ${Number(bootBal.available || 0).toLocaleString()} sats, open positions: ${openCount}); connecting to ${relays.length} Nostr relay(s)...`
     );
+  }
+  // Exit steps of the LP's own coins; a coin's chain never changes, so each is asked once.
+  const stepsOf = new Map();
+  async function coinsWithSteps() {
+    const coins = await wallet.getVtxos();
+    const live = new Set(coins.map((c) => `${c.txid}:${c.vout}`));
+    for (const key of stepsOf.keys()) if (!live.has(key)) stepsOf.delete(key);
+    await Promise.all(
+      coins.map(async (c) => {
+        const key = `${c.txid}:${c.vout}`;
+        if (!stepsOf.has(key)) {
+          const steps = c.isPreconfirmed ? await chainHops(indexerProvider, [c]) : 1;
+          if (steps > 0) stepsOf.set(key, steps); // 0: Arkade did not answer; ask again next time
+        }
+        c.steps = stepsOf.get(key) ?? null;
+      })
+    );
+    return coins;
   }
   const lpArkScript = buildDefaultArkScript(lpKey.pubXOnly, serverXOnly, exitDelaySecs);
   const lpDefaultSettleLeaf = lpArkScript.forfeit();
@@ -491,6 +518,8 @@ export async function createLpServer({
   }
 
   async function buildAndPublishOffer() {
+    // paused: the last offers expire by themselves
+    if (isPaused()) return { event: null, events: [], relayResult: { okRelays: [], failedRelays: [] }, paused: true };
     const [spotUsd, spotEur, bal] = await Promise.all([
       fetchBtcSpot("USD"),
       fetchBtcSpot("EUR"),
@@ -824,6 +853,7 @@ export async function createLpServer({
     }
 
     if (method === "quote") {
+      refuseWhilePaused();
       const currency = String(body.currency || "USD").toUpperCase();
       if (currency !== "USD" && currency !== "EUR") {
         throw new RpcError(400, `unsupported currency: ${currency}`);
@@ -874,6 +904,7 @@ export async function createLpServer({
     }
 
     if (method === "open/propose") {
+      refuseWhilePaused();
       const d = store.read();
       const quote = d.quotes[body.quoteId];
       if (!quote) throw new RpcError(404, "unknown quoteId");
@@ -899,7 +930,14 @@ export async function createLpServer({
         : null;
 
       if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
-      const lpVtxo = pickCoin(await wallet.getVtxos(), quote.lpCollateralSats);
+      const allCoins = await coinsWithSteps();
+      if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
+      // a coin promised to another open in progress is taken only when there is no other
+      opensInProgress();
+      const promised = new Set([...pendingOpen.values()].map((p) => p.lpOutpoint));
+      const free = allCoins.filter((c) => !promised.has(`${c.txid}:${c.vout}`));
+      const lpVtxo =
+        chooseCoin(free, quote.lpCollateralSats, quote.termSecs) || chooseCoin(allCoins, quote.lpCollateralSats, quote.termSecs);
       if (!lpVtxo) {
         throw new RpcError(503, `LP lacks a VTXO >= ${quote.lpCollateralSats} sats`);
       }
@@ -1019,6 +1057,7 @@ export async function createLpServer({
         : null;
 
       pendingOpen.set(positionId, {
+        lpOutpoint: `${lpVtxo.txid}:${lpVtxo.vout}`,
         at: Date.now(),
         quote,
         openedAt,
@@ -1902,20 +1941,30 @@ export async function createLpServer({
   bootOnboardTimer.unref?.();
 
   // Renew the LP's coins through a batch before they expire or their exit chain gets long.
-  async function compactLpVtxos() {
-    if (settling || onboarding || opensInProgress() > 0 || pendingRoll.count() > 0 || pendingClose.count() > 0) return;
+  const coinsInUse = () =>
+    settling || onboarding || opensInProgress() > 0 || pendingRoll.count() > 0 || pendingClose.count() > 0;
+  async function renewLpCoins(reason, thresholdSeconds) {
     settling = true;
     try {
-      const coins = await wallet.getVtxos();
-      const plan = refreshPlan(coins, { maxHops: await chainHops(indexerProvider, coins) });
-      if (!plan) return;
       const manager = await wallet.getVtxoManager();
-      const txid = await manager.renewVtxos(undefined, { thresholdSeconds: plan.thresholdSeconds });
-      console.log(`  LP VTXO round  : renewed coins (${plan.reason}) in batch ${txid || "ok"}`);
-    } catch (err) {
-      console.warn(`  LP VTXO round  : skipped (${err?.message || err})`);
+      const txid = await manager.renewVtxos(undefined, { thresholdSeconds, split: renewSplit });
+      console.log(`  LP VTXO round  : renewed coins (${reason}) in batch ${txid || "ok"}`);
+      return txid;
     } finally {
       settling = false;
+    }
+  }
+  async function compactLpVtxos() {
+    if (coinsInUse()) return;
+    try {
+      const coins = await coinsWithSteps();
+      const deepest = Math.max(0, ...coins.map((c) => c.steps || 0));
+      // refreshPlan's own limit is for a user's few coins; the LP renews whenever it is free
+      const plan = refreshPlan(coins, { maxHops: deepest > LP_MAX_STEPS ? Infinity : 0 });
+      if (!plan || coinsInUse()) return;
+      await renewLpCoins(Number.isFinite(deepest) ? `${plan.reason.replace("Infinity", deepest)}` : plan.reason, plan.thresholdSeconds);
+    } catch (err) {
+      console.warn(`  LP VTXO round  : skipped (${err?.message || err})`);
     }
   }
   // Keep finalizing txs whose finalize failed (also those left by a previous run).
@@ -1965,10 +2014,12 @@ export async function createLpServer({
   const adminChannel = serveAdmin(path.join(dataDir, "admin"), {
     ...forcedExits.commands,
     overview: async () => {
-      const [coins, balance, list] = await Promise.all([wallet.getVtxos(), getArkBalance(), forcedExits.commands.list()]);
-      for (const coin of coins) coin.steps = coin.isPreconfirmed ? await chainHops(indexerProvider, [coin]) : 1;
+      const [coins, balance, list] = await Promise.all([coinsWithSteps(), getArkBalance(), forcedExits.commands.list()]);
       const data = store.read();
       return buildOverview({
+        paused: isPaused(),
+        renewFeeSats: renewFee(coins),
+        result: results(data.positions, list.positions, { faucetClaims: data.faucetClaims }),
         lp: { name: lpName, pubkey: lpKey.pubHex, network: info.network, startedAt, arkAddress: await wallet.getAddress() },
         balance,
         coins,
@@ -1978,6 +2029,35 @@ export async function createLpServer({
         tiers,
         pending: { finalizes: Object.keys(data.pendingFinalizes || {}).length, renewals: renewals.size, opens: opensInProgress(), renewingCoins: settling },
       });
+    },
+    /** Stop or resume taking new positions. Existing ones go on as before. */
+    setPaused: async ({ paused }) => {
+      if (typeof paused !== "boolean") throw new Error("paused must be true or false");
+      store.update((d) => void (d.settings = { ...d.settings, paused }));
+      console.log(`  LP admin       : ${paused ? "paused: no new positions" : "taking new positions again"}`);
+      if (!paused) buildAndPublishOffer().catch(() => {});
+      return { paused };
+    },
+    /** Change the rate and spread of one of the offers, for new and rolled positions. */
+    setOffer: async (params) => {
+      const next = checkOffer(tiers, params);
+      const i = tiers.findIndex((t) => t.termSecs === next.termSecs);
+      tiers[i] = next;
+      store.update((d) => {
+        const others = (d.settings?.tiers || []).filter((t) => Number(t.termSecs) !== next.termSecs);
+        d.settings = { ...d.settings, tiers: [...others, { termSecs: next.termSecs, fundingRateBpsPerDay: next.fundingRateBpsPerDay, spreadBps: next.spreadBps }] };
+      });
+      console.log(`  LP admin       : offer ${next.termSecs}s is now ${next.fundingRateBpsPerDay} bps/day, spread ${next.spreadBps} bps`);
+      buildAndPublishOffer().catch(() => {});
+      return next;
+    },
+    /** Renew and split the LP's coins now, if it costs at most `maxFee` sats. */
+    renewCoins: async ({ maxFee = 0 }) => {
+      if (coinsInUse()) throw new Error("the coins are in use; try again in a minute");
+      const fee = renewFee(await wallet.getVtxos());
+      if (!(fee <= Number(maxFee))) throw new Error(`renewing now costs about ${fee} sats`);
+      if (coinsInUse()) throw new Error("the coins are in use; try again in a minute");
+      return { batch: await renewLpCoins("asked for by the operator", 8 * 86_400), feeSats: fee };
     },
   });
 

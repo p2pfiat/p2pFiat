@@ -170,10 +170,10 @@ function world({ pos = position(), hours = 20, hops = 3, funds = 50_000, ask = t
     lpPubHex: lpKey.pubHex,
     nowSecs: () => w.now,
     log: { log: (t) => w.log.push(t) },
-    indexerProvider: {
+    indexerProvider: (w.indexer = {
       getVtxos: async () => ({ vtxos: [w.coin] }),
       getVtxoChain: async () => ({ chain: [...Array.from({ length: hops }, (_, i) => ({ txid: String(i).repeat(64), type: "INDEXER_CHAINED_TX_TYPE_TREE" })), { type: "INDEXER_CHAINED_TX_TYPE_COMMITMENT" }] }),
-    },
+    }),
     onchainProvider: { getFeeRate: async () => 1 },
     bumper: { address: "tb1lp", getBalance: async () => funds },
     openUnroll: async () => ({
@@ -303,6 +303,29 @@ test("the plan names other contracts that go onchain with it", async () => {
   const p = await w.exits.commands.plan({ id: "pos-1" });
   assert.deepEqual(p.alsoOnchain, [{ positionId: "pos-9", coinTxid: "1".repeat(64), collateralSats: 17_197 }]);
   assert.equal((await w.exits.commands.list()).positions.length, 3);
+});
+
+test("an exit that takes away other contracts' exits is refused until that is accepted", async () => {
+  const w = world({ ask: false });
+  const own = [0, 1, 2].map((i) => String(i).repeat(64)); // the chain of pos-1 in this world
+  const chain = { [txid]: own, ["5".repeat(64)]: [own[0], "f".repeat(64)], ["6".repeat(64)]: ["e".repeat(64)], [own[1]]: own.slice(0, 2) };
+  w.data.positions.hang = { ...position(), positionId: "hang", vtxoTxid: "5".repeat(64), totalCollateralSats: 33_252 };
+  w.data.positions.apart = { ...position(), positionId: "apart", vtxoTxid: "6".repeat(64) };
+  w.data.positions.onway = { ...position(), positionId: "onway", vtxoTxid: own[1] };
+  w.data.positions.old = { ...position(), positionId: "old", vtxoTxid: "7".repeat(64), status: "closed" };
+  w.indexer.getVtxoChain = async ({ txid: t }) => ({ chain: (chain[t] || []).map((x) => ({ txid: x, type: "ARK" })) });
+  const { plan, exit } = w.exits.commands;
+  const p = await plan({ id: "pos-1" });
+  assert.deepEqual(p.losesExit.map((x) => x.positionId), ["hang"]);
+  assert.deepEqual(p.alsoOnchain.map((x) => x.positionId), ["onway"]);
+  assert.equal(p.lossUnknown, 0);
+  await assert.rejects(exit({ id: "pos-1" }), /1 other contracts would lose/);
+  assert.equal(w.pos().forcedExit, undefined);
+  // one that cannot be checked counts as well
+  w.data.positions.dark = { ...position(), positionId: "dark", vtxoTxid: "8".repeat(64) };
+  assert.equal((await plan({ id: "pos-1" })).lossUnknown, 1);
+  await assert.rejects(exit({ id: "pos-1", acceptLoss: 1 }), /2 other contracts/);
+  assert.equal((await exit({ id: "pos-1", acceptLoss: 2 })).stage, "requested");
 });
 
 test("naming positions", () => {
