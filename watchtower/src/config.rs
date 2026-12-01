@@ -35,6 +35,10 @@ pub struct Config {
     /// Minimum expected net profit required before starting an unroll (sats).
     #[serde(default = "d_min_profit")]
     pub min_profit_sats: u64,
+    /// Exit only when the operator has been unreachable for this long: an exit costs fees and
+    /// cannot be undone.
+    #[serde(default = "d_operator_outage")]
+    pub operator_outage_secs: u64,
     /// Main loop period in seconds.
     #[serde(default = "d_tick")]
     pub tick_secs: u64,
@@ -63,6 +67,9 @@ fn d_min_bounty() -> u64 {
 }
 fn d_min_profit() -> u64 {
     500
+}
+fn d_operator_outage() -> u64 {
+    3_600
 }
 fn d_tick() -> u64 {
     30

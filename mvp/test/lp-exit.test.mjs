@@ -12,6 +12,8 @@ import { accrualEnd, computeDisputeManifestHash, disputeLeavesFromTapTree, exitC
 import { checkManifest, payoutScriptHex } from "../web/src/contract-check.js";
 import { accruedFiat } from "../web/src/settle-check.js";
 import { buildDisputeTx, collectDisputeSigs } from "../web/src/dispute-exit.js";
+import { boundTransactions, parseDisputeRecords } from "../src/dispute-record.mjs";
+import { computeEventId } from "../src/offerbook.mjs";
 
 const HOUR = 3_600;
 const DAY = 24 * HOUR;
@@ -199,6 +201,7 @@ function world({ pos = position(), hours = 20, hops = 3, funds = 50_000, ask = t
       throw new Error(`unexpected ${url}`);
     },
     requestSig: (...a) => w.oracles.request(...a),
+    records: async () => w.records || [],
     getSpot: async () => w.spot,
   });
   w.pos = () => w.data.positions[pos.positionId];
@@ -406,6 +409,77 @@ test("settled by a watchtower or the user first: it does not compete", async () 
   await w.run(10);
   assert.equal(w.pos().status, "closed");
   assert.equal(w.pos().lpPayoutSats, 20_000);
+});
+
+/** What nostracle publishes after signing `params` (signature_record in its dispute.rs). */
+async function publish(w, key, params) {
+  const { signature_hex } = await w.oracles.request(key.pubHex, params);
+  return recordEvent(key, {
+    type: "p2pfiat-dispute-signature", vtxo_outpoint: params.vtxo_outpoint, contract_id: params.contract_id, oracle_pubkey_hex: key.pubHex,
+    raw_tx_hex: params.raw_tx_hex, dispute_timestamp: params.dispute_timestamp, dispute_script_hex: params.dispute_script_hex, signature_hex,
+  });
+}
+function recordEvent(key, content) {
+  const ev = { pubkey: key.pubHex, created_at: NOW, kind: 8881, tags: [["x", content.vtxo_outpoint]], content: JSON.stringify(content) };
+  ev.id = computeEventId(ev);
+  return { ...ev, sig: hex.encode(schnorrSign(key, hex.decode(ev.id))) };
+}
+const theirTx = (m) => buildDisputeTx(m, { disputeTimestamp: NOW + HOUR, spot: 61_000, csvSequence: disputeClosure.csvSequence });
+const leafOf = (...ks) => disputeClosure.allLeaves.find((l) => ks.every((k) => l.scriptHex.includes(k.pubHex))).scriptHex;
+
+test("signed for someone who never broadcasts: the LP finishes it with the published signatures", async () => {
+  const w = world();
+  await w.run(25);
+  const m = w.pos().disputeManifest;
+  const { params, tx } = theirTx(m);
+  // the holder got two oracles on one leaf and the third oracle is gone: nothing more is needed
+  const leaf = leafOf(oracleKeys[0], oracleKeys[1]);
+  w.records = [await publish(w, oracleKeys[0], { ...params, dispute_script_hex: leaf }), await publish(w, oracleKeys[1], { ...params, dispute_script_hex: leaf })];
+  w.offline.push(oracleKeys[2].pubHex);
+  await w.run(60);
+  assert.equal(w.pos().status, "closed");
+  assert.equal(btc.Transaction.fromRaw(hex.decode(w.sent[0]), { allowUnknownOutputs: true, allowUnknownInputs: true }).id, tx.id);
+  assert.ok(w.log.some((l) => /someone else had signed/.test(l)));
+});
+
+test("published signatures on different leaves: the oracles complete the same transaction", async () => {
+  const w = world();
+  await w.run(25);
+  const { params } = theirTx(w.pos().disputeManifest);
+  w.records = [
+    await publish(w, oracleKeys[0], { ...params, dispute_script_hex: leafOf(oracleKeys[0], oracleKeys[1]) }),
+    await publish(w, oracleKeys[2], { ...params, dispute_script_hex: leafOf(oracleKeys[1], oracleKeys[2]) }),
+  ];
+  await w.run(60);
+  assert.equal(w.pos().status, "closed");
+  assert.equal(w.sent.length, 1);
+});
+
+test("records are only believed from the contract's own oracles", async () => {
+  const w = world();
+  const m = w.pos().disputeManifest;
+  const { params } = theirTx(m);
+  const p = { ...params, dispute_script_hex: leafOf(oracleKeys[0], oracleKeys[1]) };
+  const good = await publish(w, oracleKeys[0], p);
+  const parse = (ev) => parseDisputeRecords([ev], `${txid}:0`, quorum.oracles).length;
+  assert.equal(parse(good), 1);
+  assert.equal(parse({ ...good, content: good.content.replace("pos-1", "pos-2") }), 0, "changed");
+  assert.equal(parse(recordEvent(user, JSON.parse(good.content))), 0, "a stranger");
+  assert.equal(parse(recordEvent(oracleKeys[1], JSON.parse(good.content))), 0, "another oracle's signature");
+  assert.equal(parse({}), 0);
+  assert.equal(parseDisputeRecords([good], `${"cd".repeat(32)}:0`, quorum.oracles).length, 0, "another coin");
+  const r = JSON.parse(good.content);
+  const bound = (x) => boundTransactions(m, [x], async () => {}).length;
+  assert.equal(bound(r), 1);
+  assert.equal(bound({ ...r, signature_hex: "11".repeat(64) }), 0, "not signed");
+  assert.equal(bound({ ...r, raw_tx_hex: "00" }), 0);
+  const stolen = new btc.Transaction({ version: 2, allowUnknownOutputs: true });
+  stolen.addInput({ txid, index: 0, sequence: disputeClosure.csvSequence });
+  stolen.addOutput({ script: hex.decode(m.lp_payout_script_hex), amount: 20_000n });
+  stolen.addOutput({ script: hex.decode(m.lp_payout_script_hex), amount: 19_650n });
+  const raw = hex.encode(stolen.toBytes(true, false));
+  const { signature_hex } = await oracles({ nowSecs: () => NOW }).request(oracleKeys[0].pubHex, { ...p, raw_tx_hex: raw });
+  assert.equal(bound({ ...r, raw_tx_hex: raw, signature_hex }), 0, "pays other addresses");
 });
 
 test("the user closes meanwhile: the exit is dropped", async () => {

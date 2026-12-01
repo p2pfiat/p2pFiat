@@ -733,6 +733,16 @@ pub async fn resolve_pending_disputes(
             continue;
         }
 
+        // The oracles sign only once the contract's delay has passed; asking earlier wastes minutes
+        match wt.ready_to_exit(&c).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                log::warn!("{}: cannot check the exit delay: {e:#}", c.package.id);
+                continue;
+            }
+        }
+
         // A Nostracle that signed a dispute tx for this coin refuses every other tx for it, so
         // a retry must rebuild exactly the first attempt's tx: reuse its timestamp and spot.
         let cur = manifest.currency.trim().to_uppercase();
