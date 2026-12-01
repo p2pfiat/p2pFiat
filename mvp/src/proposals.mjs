@@ -6,6 +6,29 @@
 // No network or key access here, so it can be unit-tested.
 
 export const PROPOSAL_TTL_MS = 60_000;
+/** An opening fixes a price too: a quote must be proposed, and a proposal finished, within this. */
+export const QUOTE_TTL_SECS = 45;
+export const OPEN_TTL_MS = 30_000;
+
+/** The open proposal `p`, if it may still be finished with the transaction the user signed. */
+export function checkOpenProposal(p, txid, now = Date.now()) {
+  if (!p) throw fail(404, "unknown pending positionId");
+  if (!(now - Number(p.at) <= OPEN_TTL_MS)) throw fail(410, "open proposal expired; request a new quote");
+  if (String(txid) !== String(p.arkTxid)) throw fail(400, "signed transaction is not the proposed open");
+  return p;
+}
+
+/** Both transactions the user returns must carry the user's signature before anything is submitted:
+ *  a submitted open whose checkpoint is not signed yet leaves the price with whoever holds it back. */
+export function checkUserOpenSigs(verify, signedArkTx, signedCk, proposedCkTxid, userPubHex) {
+  if (signedCk.id !== proposedCkTxid) throw fail(400, "signed checkpoint is not the proposed one");
+  try {
+    verify(signedArkTx, 0, [userPubHex]);
+    verify(signedCk, 0, [userPubHex]);
+  } catch {
+    throw fail(400, "the user's signature is missing or invalid");
+  }
+}
 
 function fail(status, message) {
   return Object.assign(new Error(message), { status });

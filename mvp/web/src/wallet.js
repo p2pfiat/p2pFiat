@@ -19,6 +19,7 @@ import {
   CSVMultisigTapscript,
   InMemoryWalletRepository,
   InMemoryContractRepository,
+  verifyTapscriptSignatures,
 } from "@arkade-os/sdk";
 import {
   ArkadeSwaps,
@@ -132,6 +133,9 @@ export const DEFAULT_WATCHTOWER_PUBKEY =
   "beb4bc21ac4e61d62dbcec51dbd8cfd7d45cd941cfb36258011eafe1b5fc8ffe";
 export const DEFAULT_FAUCET_LP_PUBKEY =
   "577fcbd37606362e3c77273287a57c98c325de77e577fc77271c8e7c9ba504cd";
+
+/** A P2P maker finishes an open only within this: the price is fixed from the proposal on. */
+const P2P_OPEN_TTL_MS = 30_000;
 
 const LS_KEY = "p2pfiat_user_privkey_hex";
 const LS_POSITIONS = "p2pfiat_user_positions";
@@ -1379,7 +1383,8 @@ export class BrowserP2pFiatWallet {
         myDefaultLeafScript
       );
 
-      attachTapscriptSig(arkTx, 1, this.userKey.pubXOnly, myDefaultLeafHash, schnorrSign(this.userKey, makerArkHash));
+      // the maker's signature stays here until the taker returns the signed proposal in time
+      const makerArkSig = schnorrSign(this.userKey, makerArkHash);
       const makerCkUnsignedB64 = base64.encode(makerCk.toPSBT());
       const makerCkSigned = Transaction.fromPSBT(base64.decode(makerCkUnsignedB64));
       attachTapscriptSig(makerCkSigned, 0, this.userKey.pubXOnly, myDefaultLeafHash, schnorrSign(this.userKey, makerCkHash));
@@ -1488,6 +1493,9 @@ export class BrowserP2pFiatWallet {
         };
       }
 
+      setTimeout(() => {
+        if (this._p2pPendingOpens.delete(positionId)) this._coins.release({ txid: myVtxo.txid, vout: myVtxo.vout });
+      }, P2P_OPEN_TTL_MS + 1_000);
       this._p2pPendingOpens.set(positionId, {
         reservedCoin: { txid: myVtxo.txid, vout: myVtxo.vout },
         quote,
@@ -1507,6 +1515,10 @@ export class BrowserP2pFiatWallet {
         takerCkUnsignedB64,
         makerCkUnsignedB64,
         makerCkSignedB64: base64.encode(makerCkSigned.toPSBT()),
+        at: Date.now(),
+        arkTxid: arkTx.id,
+        makerArkSig,
+        makerLeafHash: myDefaultLeafHash,
       });
 
       return {
@@ -1527,14 +1539,26 @@ export class BrowserP2pFiatWallet {
     if (method === "open/finalize") {
       const pend = this._p2pPendingOpens.get(params.positionId);
       if (!pend) throw new Error("Unknown pending P2P open");
+      if (Date.now() - pend.at > P2P_OPEN_TTL_MS) throw new Error("Open proposal expired; request a new quote");
+      const signedArkTx = Transaction.fromPSBT(base64.decode(String(params.signedArkTxB64 || "")));
+      if (signedArkTx.id !== pend.arkTxid) throw new Error("Signed transaction is not the proposed open");
+      // a submitted open whose checkpoint the taker has not signed would leave the price with the taker
+      const takerCkSigned = Transaction.fromPSBT(base64.decode(String(params.signedUserCkB64 || "")));
+      if (takerCkSigned.id !== Transaction.fromPSBT(base64.decode(pend.takerCkUnsignedB64)).id) {
+        throw new Error("Signed checkpoint is not the proposed one");
+      }
+      verifyTapscriptSignatures(signedArkTx, 0, [pend.takerPubHex]);
+      verifyTapscriptSignatures(takerCkSigned, 0, [pend.takerPubHex]);
+      this._p2pPendingOpens.delete(params.positionId); // used
       if (pend.reservedCoin) this._coins.release(pend.reservedCoin);
+      attachTapscriptSig(signedArkTx, 1, this.userKey.pubXOnly, pend.makerLeafHash, pend.makerArkSig);
 
-      const sub = await this.arkProvider.submitTx(params.signedArkTxB64, [
+      const sub = await this.arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [
         pend.takerCkUnsignedB64,
         pend.makerCkUnsignedB64,
       ]);
       const finalCk0 = combineTapscriptSigs(
-        Transaction.fromPSBT(base64.decode(params.signedUserCkB64)),
+        takerCkSigned,
         Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]))
       );
       const finalCk1 = combineTapscriptSigs(
@@ -1546,7 +1570,6 @@ export class BrowserP2pFiatWallet {
         base64.encode(finalCk1.toPSBT()),
       ]);
 
-      this._p2pPendingOpens.delete(params.positionId);
       let completedManifest = pend.disputeManifest;
       if (completedManifest && params.userManifestSigHex) {
         const mHash = computeDisputeManifestHash(completedManifest);
@@ -2163,6 +2186,7 @@ export class BrowserP2pFiatWallet {
       // The contract would expire on Arkade with this coin: renew first
       this._coins.release(userVtxo);
       await this.refreshCoins();
+      q = await this.checkedQuote(notional, t, cur, posSide); // a renewal outlasts the first quote
       userVtxo = this._coins.pick(await this.wallet.getVtxos(), q.userCollateralSats);
       if (userVtxo && !outlivesTerm(userVtxo, q.termSecs)) {
         this._coins.release(userVtxo);
