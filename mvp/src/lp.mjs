@@ -37,6 +37,7 @@ import {
   combineTapscriptSigs,
   Transaction,
   toXOnly,
+  verifyTapscriptSignatures,
 } from "@arkade-os/sdk";
 import { hex, base64 } from "@scure/base";
 import {
@@ -71,7 +72,7 @@ import {
 } from "./offerbook.mjs";
 import { Nip17Peer } from "./nip17.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
-import { createProposals } from "./proposals.mjs";
+import { checkOpenProposal, checkUserOpenSigs, createProposals, OPEN_TTL_MS, QUOTE_TTL_SECS } from "./proposals.mjs";
 import { createForcedExits } from "./lp-exit.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
 import { buildOverview } from "./lp-overview.mjs";
@@ -369,6 +370,7 @@ export async function createLpServer({
   publishIntervalMs = 45_000,
   logStartup = false,
   publishStatusNotes = false,
+  maxNotional = Number(process.env.LP_MAX_NOTIONAL || 100),
 } = {}) {
   // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
   const relays = [...configuredRelays];
@@ -464,9 +466,9 @@ export async function createLpServer({
   const lpDefaultLeafHash = tapLeafHash(lpDefaultLeafScript);
 
   const pendingOpen = new Map();
-  // An open that was proposed but never finished must not block the LP's upkeep forever
+  // An open that was proposed but never finished must not block the LP's upkeep
   const opensInProgress = () => {
-    for (const [id, p] of pendingOpen) if (Date.now() - p.at > 5 * 60_000) pendingOpen.delete(id);
+    for (const [id, p] of pendingOpen) if (!p.submitting && Date.now() - p.at > OPEN_TTL_MS) pendingOpen.delete(id);
     return pendingOpen.size;
   };
   let settling = false;
@@ -567,7 +569,7 @@ export async function createLpServer({
           spreadBps: tier.spreadBps,
           fundingRateBpsPerDay: tier.fundingRateBpsPerDay,
           minNotionalUsd: 1,
-          maxNotionalUsd: 100,
+          maxNotionalUsd: maxNotional,
           availableLiquiditySats: Number(bal.available || 0),
           termSecs: tier.termSecs,
           endpointUrl,
@@ -866,6 +868,7 @@ export async function createLpServer({
       if (!Number.isFinite(notional) || notional <= 0) {
         throw new RpcError(400, "notional must be > 0");
       }
+      if (notional > maxNotional) throw new RpcError(400, `at most ${maxNotional} ${currency} per position`);
       const tier = findTierForTerm(termSecs);
       const spot = await requireSpot(currency);
       const effectiveSpot =
@@ -896,9 +899,11 @@ export async function createLpServer({
         totalCollateralSats: userCollateralSats + lpCollateralSats,
         lpPubkey: lpKey.pubHex,
         oracleQuorum,
-        expiresAt: Math.floor(Date.now() / 1000) + 120,
+        expiresAt: Math.floor(Date.now() / 1000) + QUOTE_TTL_SECS,
       };
       store.update((d) => {
+        const now = Math.floor(Date.now() / 1000);
+        for (const [id, q] of Object.entries(d.quotes)) if (!(q.expiresAt >= now)) delete d.quotes[id];
         d.quotes[quote.quoteId] = quote;
       });
       return quote;
@@ -935,6 +940,7 @@ export async function createLpServer({
       if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
       // a coin promised to another open in progress is taken only when there is no other
       opensInProgress();
+      opensInProgress(); // drop what expired
       const promised = new Set([...pendingOpen.values()].map((p) => p.lpOutpoint));
       const free = allCoins.filter((c) => !promised.has(`${c.txid}:${c.vout}`));
       const lpVtxo =
@@ -994,7 +1000,8 @@ export async function createLpServer({
       const lpArkHash = tapscriptSighash(arkTx, 1, prevScripts, prevAmounts, lpDefaultLeafScript);
       const lpCkHash = tapscriptSighash(lpCk, 0, [lpArkScript.pkScript], [BigInt(lpArkInput.value)], lpDefaultLeafScript);
 
-      attachTapscriptSig(arkTx, 1, lpKey.pubXOnly, lpDefaultLeafHash, schnorrSign(lpKey, lpArkHash));
+      // Both LP signatures stay here until the user returns the signed proposal in time
+      const lpArkSig = schnorrSign(lpKey, lpArkHash);
       const lpCkUnsignedB64 = base64.encode(lpCk.toPSBT());
       const lpCkSigned = Transaction.fromPSBT(base64.decode(lpCkUnsignedB64));
       attachTapscriptSig(lpCkSigned, 0, lpKey.pubXOnly, lpDefaultLeafHash, schnorrSign(lpKey, lpCkHash));
@@ -1057,7 +1064,13 @@ export async function createLpServer({
           })
         : null;
 
+      // one position per quote: it is a price
+      store.update((st) => {
+        delete st.quotes[body.quoteId];
+      });
       pendingOpen.set(positionId, {
+        arkTxid: arkTx.id,
+        lpArkSig,
         lpOutpoint: `${lpVtxo.txid}:${lpVtxo.vout}`,
         at: Date.now(),
         quote,
@@ -1098,18 +1111,29 @@ export async function createLpServer({
     }
 
     if (method === "open/finalize") {
-      const pend = pendingOpen.get(body.positionId);
-      if (!pend) throw new RpcError(404, "unknown pending positionId");
+      const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
+      const userCkSigned = Transaction.fromPSBT(base64.decode(String(body.signedUserCkB64 || "")));
+      let pend;
+      try {
+        pend = checkOpenProposal(pendingOpen.get(body.positionId), signedArkTx.id);
+        const ckTxid = Transaction.fromPSBT(base64.decode(pend.userCkUnsignedB64)).id;
+        checkUserOpenSigs(verifyTapscriptSignatures, signedArkTx, userCkSigned, ckTxid, pend.userPubHex);
+      } catch (err) {
+        throw new RpcError(err.status, err.message);
+      }
       const disputeManifest = withUserSig(pend.disputeManifest, body.userManifestSigHex);
+      attachTapscriptSig(signedArkTx, 1, lpKey.pubXOnly, lpDefaultLeafHash, pend.lpArkSig);
 
-      const sub = await arkProvider.submitTx(body.signedArkTxB64, [
-        pend.userCkUnsignedB64,
-        pend.lpCkUnsignedB64,
-      ]);
+      pend.submitting = true; // its coin stays promised meanwhile
+      const sub = await arkProvider
+        .submitTx(base64.encode(signedArkTx.toPSBT()), [pend.userCkUnsignedB64, pend.lpCkUnsignedB64])
+        .catch((err) => {
+          pend.submitting = false;
+          throw err;
+        });
 
       const serverCk0 = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
       const serverCk1 = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[1]));
-      const userCkSigned = Transaction.fromPSBT(base64.decode(body.signedUserCkB64));
 
       const finalCk0 = combineTapscriptSigs(userCkSigned, serverCk0);
       const finalCk1 = combineTapscriptSigs(pend.lpCkSigned, serverCk1);
