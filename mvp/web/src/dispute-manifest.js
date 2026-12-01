@@ -7,7 +7,10 @@
 // oracle side: p2pfiat/nostracle#7; watchtower side: watchtower/src/dispute.rs.
 // v3 (`p2pfiat/dispute-manifest/v3`) adds `ends_at`, the end of the term: funding stops there, and
 // before it the oracles force an exit only with the user's consent (`exitConsentHash`).
-import { VtxoScript } from "@arkade-os/sdk";
+// v4 (`p2pfiat/dispute-manifest/v4`) is v3 for contracts whose dispute leaves hold a party's key next
+// to the oracles': unlocking always takes two of three parties (user, LP, oracle majority). The
+// party signs the payout transaction itself, so no separate consent is needed.
+import { CSVMultisigTapscript, VtxoScript } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
 import { hex } from "@scure/base";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -16,6 +19,7 @@ import { parseDisputeLeaf } from "./dispute-witness.js";
 export const MANIFEST_TAG_V1 = "p2pfiat/dispute-manifest/v1";
 export const MANIFEST_TAG_V2 = "p2pfiat/dispute-manifest/v2";
 export const MANIFEST_TAG_V3 = "p2pfiat/dispute-manifest/v3";
+export const MANIFEST_TAG_V4 = "p2pfiat/dispute-manifest/v4";
 export const EXIT_CONSENT_TAG = "p2pfiat/exit-consent/v1";
 
 const enc = new TextEncoder();
@@ -52,13 +56,13 @@ export function disputeLeafHashesHex(scripts) {
 }
 
 /**
- * Deterministic BIP-340 tagged hash of a Contract Manifest. `manifest_version: 2` and `3` commit
- * to `dispute_leaf_hashes_hex` (sorted, comma-joined) in place of `dispute_script_hex`, `3` also to
- * `ends_at`; anything else is v1. Matches nostracle `compute_manifest_hash` and the watchtower's.
+ * Deterministic BIP-340 tagged hash of a Contract Manifest. `manifest_version: 2` to `4` commit
+ * to `dispute_leaf_hashes_hex` (sorted, comma-joined) in place of `dispute_script_hex`, `3` and `4`
+ * also to `ends_at`; anything else is v1. Matches nostracle `compute_manifest_hash` and the watchtower's.
  */
 export function computeDisputeManifestHash(m) {
   const version = Number(m.manifest_version);
-  const multi = version === 2 || version === 3;
+  const multi = version >= 2 && version <= 4;
   const disputeField = multi
     ? [...(m.dispute_leaf_hashes_hex || [])].map((h) => String(h).trim().toLowerCase()).sort().join(",")
     : String(m.dispute_script_hex).trim().toLowerCase();
@@ -77,9 +81,9 @@ export function computeDisputeManifestHash(m) {
     disputeField,
     String(m.user_payout_script_hex).trim().toLowerCase(),
     String(m.lp_payout_script_hex).trim().toLowerCase(),
-    ...(version === 3 ? [String(Number(m.ends_at))] : []),
+    ...(version === 3 || version === 4 ? [String(Number(m.ends_at))] : []),
   ].join("|");
-  const tag = version === 3 ? MANIFEST_TAG_V3 : multi ? MANIFEST_TAG_V2 : MANIFEST_TAG_V1;
+  const tag = { 2: MANIFEST_TAG_V2, 3: MANIFEST_TAG_V3, 4: MANIFEST_TAG_V4 }[version] || MANIFEST_TAG_V1;
   return taggedHash(tag, enc.encode(canonical));
 }
 
@@ -88,9 +92,9 @@ export function exitConsentHash(m) {
   return taggedHash(EXIT_CONSENT_TAG, computeDisputeManifestHash(m));
 }
 
-/** When funding stops, in unix seconds: the end of the term of a v3 contract, else never. */
+/** When funding stops, in unix seconds: the end of the term of a v3 or v4 contract, else never. */
 export function accrualEnd(manifest) {
-  return Number(manifest?.manifest_version) === 3 ? Number(manifest.ends_at) : Infinity;
+  return Number(manifest?.manifest_version) >= 3 ? Number(manifest.ends_at) : Infinity;
 }
 
 /** Interest of a manifest at `atSecs`, in fiat (negative when the user pays funding). */
@@ -99,11 +103,52 @@ export function manifestAccrued(m, atSecs) {
   return Number(m.notional_fiat) * (Number(m.funding_rate_bps_per_day) / 10_000) * (elapsed / 86_400);
 }
 
+function kCombinations(items, k, start = 0) {
+  if (k === 0) return [[]];
+  return items
+    .slice(start, items.length - k + 1)
+    .flatMap((x, i) => kCombinations(items, k - 1, start + i + 1).map((rest) => [x, ...rest]));
+}
+
+/**
+ * The dispute leaves of a contract: one `CSVMultisigTapscript` per group of k oracles (arkd takes
+ * no OP_CHECKSIGADD). With `parties` (the user's and the LP's x-only keys) each group gets one leaf
+ * per party, with that key first: the oracles alone cannot spend the contract. Without, the older
+ * leaves with oracle keys only.
+ */
+export function buildDisputeLeaves(oraclePubsHex, threshold, exitDelaySecs, parties = null) {
+  const normalized = oraclePubsHex.map((p) => p.trim().toLowerCase());
+  const partyKeys = parties ? parties.map((p) => hex.encode(p)) : [null];
+  const allLeaves = partyKeys.flatMap((party) =>
+    kCombinations(normalized, threshold).map((oracles) => {
+      const { script } = CSVMultisigTapscript.encode({
+        timelock: { type: "seconds", value: BigInt(exitDelaySecs) },
+        pubkeys: [...(party ? [party] : []), ...oracles].map((p) => hex.decode(p)),
+      });
+      return { script, scriptHex: hex.encode(script), oraclePubsHex: oracles, partyPubHex: party };
+    })
+  );
+  const primary = allLeaves[0];
+  return {
+    script: primary.script,
+    scriptHex: primary.scriptHex,
+    oraclePubsHex: primary.oraclePubsHex,
+    allOraclePubsHex: normalized,
+    allLeaves,
+    /** Sorted BIP-341 leaf hashes of every leaf: the manifest's commitment. */
+    leafHashesHex: disputeLeafHashesHex(allLeaves.map((l) => l.script)),
+    threshold,
+    csvSequence: (1 << 22) | Number(BigInt(exitDelaySecs) / 512n),
+    version: parties ? 4 : 3,
+  };
+}
+
 /**
  * Read the contract's real dispute leaves from its encoded taptree: every CSVMultisig leaf
- * whose keys are all quorum oracles and that has exactly `threshold` keys. The tree must
- * produce `pkScriptHex`, so a stored tree that does not match the contract is refused.
- * Returns `[{ scriptHex, script, pubkeysHex, controlBlockHex, leafHashHex }]` in tree order.
+ * with exactly `threshold` quorum oracles, and before them at most one other key: a party's (v4).
+ * The tree must produce `pkScriptHex`, so a stored tree that does not match the contract is refused.
+ * Returns `[{ scriptHex, script, pubkeysHex, partyPubHex, controlBlockHex, leafHashHex }]` in tree
+ * order; `pubkeysHex` are the oracles.
  */
 export function disputeLeavesFromTapTree({ tapTreeHex, pkScriptHex, oracleQuorum }) {
   const vtxoScript = VtxoScript.decode(hex.decode(tapTreeHex));
@@ -121,12 +166,15 @@ export function disputeLeavesFromTapTree({ tapTreeHex, pkScriptHex, oracleQuorum
     } catch {
       continue; // settle / exit / other leaves
     }
-    if (parsed.pubkeysHex.length !== k || !parsed.pubkeysHex.every((pk) => quorum.has(pk))) continue;
+    const keys = [...parsed.pubkeysHex];
+    const partyPubHex = keys.length === k + 1 && !quorum.has(keys[0]) ? keys.shift() : null;
+    if (keys.length !== k || !keys.every((pk) => quorum.has(pk))) continue;
     const [ctrl] = vtxoScript.findLeaf(hex.encode(script));
     leaves.push({
       script,
       scriptHex: hex.encode(script),
-      pubkeysHex: parsed.pubkeysHex,
+      pubkeysHex: keys,
+      partyPubHex,
       controlBlockHex: hex.encode(btc.TaprootControlBlock.encode(ctrl)),
       leafHashHex: disputeLeafHashHex(script),
     });

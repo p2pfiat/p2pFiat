@@ -81,21 +81,33 @@ export function buildDisputeTx(manifest, { disputeTimestamp, spot, csvSequence }
  * Collect the oracles' signatures on a built transaction.
  *  - `leaves`: the committed leaves of a v2/v3 manifest, with control blocks;
  *  - `request(oraclePubHex, params)`: one `sign_dispute` call;
+ *  - `partyPubHex`, `signParty(sighash, leafScript)`: for v4, who forces the exit. Only leaves with
+ *    that party's key are used, and the oracles see its signature first: it is part of the witness;
  *  - `oneByOne`: ask the oracles one after another, in the order of their keys, and give up as
  *    soon as one is bound to another transaction. Two parties asking at the same time could
  *    otherwise each get some oracles and neither enough.
  * Returns { leaf, sigsByOracle, errors, signedAny, usedFallbackLeaf }.
  */
-export async function collectDisputeSigs({ manifest, built, leaves = [], controlBlockHex, oracles, request, oneByOne = false }) {
+export async function collectDisputeSigs({ manifest, built, leaves = [], controlBlockHex, oracles, request, partyPubHex = "", signParty = null, oneByOne = false }) {
   const errors = [];
+  const v4 = Number(manifest.manifest_version || 1) >= 4;
+  const party = String(partyPubHex).toLowerCase();
+  const partySig = (leafScript, sighash) => {
+    if (!v4) return null;
+    const sig = signParty?.(sighash, leafScript);
+    return sig && schnorr.verify(sig, sighash, hex.decode(party)) ? sig : null;
+  };
   let locked = false;
   const ask = async (leafScript, pub, sighash) => {
     const o = oracles.find((x) => x.pubkey.toLowerCase() === pub) || { pubkey: pub };
     try {
+      const own = partySig(leafScript, sighash);
+      if (v4 && !own) throw new Error("no signature of the party in the leaf");
       const res = await request(o.pubkey, {
         ...built.params,
         dispute_script_hex: hex.encode(leafScript),
         sighash_hex: hex.encode(sighash),
+        ...(own ? { party_sig_hex: hex.encode(own) } : {}),
       });
       if (!res?.signature_hex || res.signature_hex.length !== 128) throw new Error("missing signature_hex");
       const sig = hex.decode(res.signature_hex);
@@ -128,16 +140,24 @@ export async function collectDisputeSigs({ manifest, built, leaves = [], control
     return sigs;
   };
 
-  const primaryScript = hex.decode(manifest.dispute_script_hex);
-  const primary = {
-    script: primaryScript,
-    controlBlockHex,
-    pubkeysHex: parseDisputeLeaf(primaryScript).pubkeysHex,
-    leafHashHex: disputeLeafHashHex(primaryScript),
-  };
   const multi = Number(manifest.manifest_version || 1) >= 2;
   const committed = new Set((manifest.dispute_leaf_hashes_hex || []).map((h) => String(h).toLowerCase()));
-  const usable = multi ? leaves.filter((l) => committed.has(l.leafHashHex)) : [primary];
+  let primary;
+  let usable;
+  if (v4) {
+    usable = leaves.filter((l) => committed.has(l.leafHashHex) && l.partyPubHex === party);
+    if (usable.length === 0) throw new Error("the contract has no dispute path for this party");
+    primary = usable[0];
+  } else {
+    const primaryScript = hex.decode(manifest.dispute_script_hex);
+    primary = {
+      script: primaryScript,
+      controlBlockHex,
+      pubkeysHex: parseDisputeLeaf(primaryScript).pubkeysHex,
+      leafHashHex: disputeLeafHashHex(primaryScript),
+    };
+    usable = multi ? leaves.filter((l) => committed.has(l.leafHashHex)) : [primary];
+  }
 
   // Round 1. v1: every oracle signs the primary leaf. v2/v3: each signs a committed leaf with its
   // own key (the primary if it is in it); a Nostracle refuses leaves without its key.
@@ -177,6 +197,11 @@ export async function collectDisputeSigs({ manifest, built, leaves = [], control
       }
     }
   }
+  if (v4) {
+    sigsByOracle = new Map(sigsByOracle);
+    const own = partySig(leaf.script, built.leafSighash(leaf.script));
+    if (own) sigsByOracle.set(party, own);
+  }
   return {
     leaf,
     sigsByOracle,
@@ -186,6 +211,9 @@ export async function collectDisputeSigs({ manifest, built, leaves = [], control
     usedFallbackLeaf: leaf.leafHashHex !== primary.leafHashHex,
   };
 }
+
+/** How many oracles signed the chosen leaf (for v4 the map holds the party's signature too). */
+export const oraclesSigned = ({ leaf, sigsByOracle }) => leaf.pubkeysHex.filter((pk) => sigsByOracle.has(pk)).length;
 
 /** The signed transaction, ready to broadcast; throws when a signature of the leaf is missing. */
 export function finalizeDisputeTx(built, leaf, sigsByOracle) {

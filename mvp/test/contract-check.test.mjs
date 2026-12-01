@@ -32,7 +32,8 @@ const { vtxoScript, exitClosure, disputeClosure } = buildDlcContractScript(
   lp.pubXOnly,
   server.pubXOnly,
   2048n,
-  quorum
+  quorum,
+  { partyLeaves: false } // contracts from before manifest v4
 );
 const NOW = 1_795_000_000;
 const TXID = "ab".repeat(32);

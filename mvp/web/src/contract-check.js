@@ -39,7 +39,8 @@ export function manifestSigValid(manifest, sigHex, pubHex) {
  * Throws unless the manifest says exactly what was agreed and the LP signed it.
  * `expected`: { contractId, outpoint, currency, side, totalSats, notional, notionalTolerance,
  * fundingBps, userPubHex, lpPubHex, pkScriptHex, leafHashesHex, nowSecs, and the end of the term:
- * termSecs (from the manifest's own opening time) or endsAt }. Without an end it must be v2.
+ * termSecs (from the manifest's own opening time) or endsAt, and version: 4 unless it is the
+ * manifest of an older contract's renewed coin }. Without an end it must be v2.
  */
 export function checkManifest(m, expected) {
   const refuse = (what, got, want) => {
@@ -51,7 +52,7 @@ export function checkManifest(m, expected) {
   };
   // the end of the term keeps the LP from forcing an exit before it: never accept less than agreed
   const hasEnd = expected.termSecs !== undefined || expected.endsAt !== undefined;
-  const version = hasEnd ? 3 : 2;
+  const version = hasEnd ? Number(expected.version ?? 4) : 2;
   if (Number(m.manifest_version) !== version) refuse("version", m.manifest_version, version);
   if (hasEnd) {
     const end = expected.endsAt ?? Number(m.opened_at) + Number(expected.termSecs);

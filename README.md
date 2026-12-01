@@ -68,6 +68,8 @@ flowchart TD
     Root --> L2["Leaf 2: On-Demand Dispute<br/>CSV + k-of-n Nostracle Quorum<br/>2-Party Signed Manifest · Mid-Term Exit"]
 ```
 
+> **Two of three parties:** unlocking a contract onchain always takes user + LP, user + a majority of the oracles, or LP + a majority of the oracles (from the end of the term). Each k-of-n group of oracles has one dispute leaf with the user's key and one with the LP's, and the manifest is v4. The oracles alone cannot spend a contract. Contracts from before this keep their oracle-only leaves until they are rolled.
+
 > **Mainnet-hardened Leaf 2 security:** Every Leaf 2 dispute is bound to a **2-party BIP-340 signed Contract Manifest** (`p2pfiat/dispute-manifest/v2`, committing to the BIP-341 leaf hashes of every k-of-n subset dispute leaf so any k online Nostracles can sign; `v1` manifests are still accepted for contracts opened before the upgrade) committing both payout scripts, outpoint, notional, and funding rate. Each Nostracle independently deserializes `raw_tx_hex`, verifies both signatures and payouts within a ±1% volatility band (plus bounded L1 miner fee + optional tiered NUMS P2TR Watchtower bounty), and recomputes the BIP-342 Tapscript sighash before signing. Both LP trades and browser-to-browser P2P matches support Leaf 2 `⚡ Force Exit` and autonomous `ark-watchtower` execution.
 
 ---

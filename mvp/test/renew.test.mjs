@@ -113,6 +113,26 @@ class FakeArk {
     for (const s of this.streams) for (const e of events) s.push(structuredClone(e));
   }
   getInfo = async () => INFO;
+  submitTx = async (tx, cks) => {
+    const ark = decode(tx);
+    for (let i = 0; i < ark.inputsLength; i++) {
+      sdk.verifyTapscriptSignatures(ark, i, this.parties.map((p) => p.pubHex));
+    }
+    const coins = [...this.coins.values()].find((x) => x.txid === low(decode(cks[0]).getInput(0).txid));
+    coins.isSpent = true;
+    this.coins.set(`${ark.id}:0`, { txid: ark.id, vout: 0, value: Number(ark.getOutput(0).amount), isSpent: false, expiresAt: coins.expiresAt });
+    return {
+      arkTxid: ark.id,
+      finalArkTx: tx,
+      signedCheckpointTxs: cks.map((b64) => {
+        const ck = decode(b64);
+        const [, leaf] = ck.getInput(0).tapLeafScript[0];
+        ck.updateInput(0, { tapScriptSig: [[{ pubKey: server.pubXOnly, leafHash: tapLeafHash(leaf.slice(0, -1)) }, new Uint8Array(64).fill(7)]] });
+        return base64.encode(ck.toPSBT());
+      }),
+    };
+  };
+  finalizeTx = async () => {};
   getEventStream = (signal) => {
     const queue = [];
     let wake = () => {};
@@ -368,7 +388,8 @@ function openPosition(extra = {}, coin = {}) {
   const exitDelay = BigInt(INFO.unilateralExitDelay);
   const quorum = { threshold: 2, oracles: [1, 2, 3].map((i) => ({ pubkey: keyFromHex(String(i).repeat(64)).pubHex })) };
   const { vtxoScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
-    user.pubXOnly, lpKey.pubXOnly, server.pubXOnly, exitDelay, quorum
+    user.pubXOnly, lpKey.pubXOnly, server.pubXOnly, exitDelay, quorum,
+    { partyLeaves: Number(extra.disputeManifest?.manifest_version) === 4 }
   );
   const vtxoTxid = String(++n).padStart(64, "0");
   const pos = {
@@ -764,7 +785,7 @@ test("a position is not rolled or closed while it is renewed", async () => {
     change: (m, r) => {
       if (m === "renew/start") {
         for (const x of ["roll/propose", "roll/finalize", "close/propose", "close/finalize"]) {
-          seen.push(lp.handleRpc(x, { positionId: pos.positionId, signedArkTxB64: "" }).catch((e) => e.status));
+          seen.push(lp.handleRpc(x, { positionId: pos.positionId, signedArkTxB64: "", manifestVersion: 4 }).catch((e) => e.status));
         }
         seen.push(
           lp
@@ -785,4 +806,97 @@ test("coins that are too fresh or gone are not renewed", async () => {
   await assert.rejects(renew(gone), (e) => /expired/.test(e.message) && e.beforeBatch === true);
   const exiting = openPosition({ disputeBroadcastTxid: "aa".repeat(32) });
   await assert.rejects(renew(exiting), /forced exit/);
+});
+
+const partiesPerPath = (treeHex, oracles) =>
+  sdk.VtxoScript.decode(hex.decode(treeHex)).scripts.map((x) => {
+    const keys = btc.Script.decode(x).filter((k) => k instanceof Uint8Array && k.length === 32).map(low);
+    return [keys.includes(user.pubHex), keys.includes(lpKey.pubHex), keys.some((k) => oracles.includes(k))].filter(Boolean).length;
+  });
+
+test("a contract of two out of three parties renews into itself", async () => {
+  const ends_at = NOW - DAY;
+  const pos = openPosition({ disputeManifest: { manifest_version: 4, ends_at } });
+  const r = await renew(pos);
+  assert.equal(r.contractPkScriptHex, pos.contractPkScriptHex);
+  assert.equal(r.disputeManifest.manifest_version, 4);
+  assert.equal(r.disputeManifest.ends_at, ends_at);
+  assert.equal(r.disputeManifest.dispute_leaf_hashes_hex.length, 6);
+  assert.ok(manifestSigValid(atLp(pos.positionId).disputeManifest, r.disputeManifest.user_manifest_sig_hex, user.pubHex));
+});
+
+test("an LP that offers the manifest of the old contracts for it is refused", async () => {
+  const pos = openPosition({ disputeManifest: { manifest_version: 4, ends_at: NOW - DAY } });
+  const down = (m, r) => (r.disputeManifest ? { ...r, disputeManifest: { ...r.disputeManifest, manifest_version: 3 } } : r);
+  await assert.rejects(renew(pos, { change: down }), /wrong version/);
+  unchanged(pos);
+});
+
+sdk.RestArkProvider.prototype.submitTx = (tx, cks) => ark.submitTx(tx, cks);
+sdk.RestArkProvider.prototype.finalizeTx = async () => {};
+async function roll(pos, change) {
+  const { fetch } = globalThis;
+  globalThis.fetch = priceFeeds;
+  sent = [];
+  tamper = change || ((_m, r) => r);
+  try {
+    return await wallet.rollPosition(pos.positionId, { expectedSpot: PRICE });
+  } finally {
+    globalThis.fetch = fetch;
+    tamper = (_m, r) => r;
+  }
+}
+const FAR = { expiresAt: new Date(Date.now() + 6 * DAY * 1000) };
+const priced = { openSpotUsd: PRICE, openSpotPrice: PRICE, totalCollateralSats: 33_400, carriedInterestUsd: 0 };
+
+test("a roll moves an older contract to two out of three parties, the same on both sides", async () => {
+  const pos = openPosition({ ...priced, disputeManifest: { manifest_version: 3, ends_at: NOW - DAY } }, FAR);
+  const oracles = pos.oracleQuorum.oracles.map((o) => o.pubkey);
+  assert.ok(partiesPerPath(pos.contractTapTreeHex, oracles).includes(1), "the old one: oracles alone");
+  const r = await roll(pos);
+  const rec = atLp(pos.positionId);
+  assert.notEqual(r.contractPkScriptHex, pos.contractPkScriptHex);
+  assert.ok(partiesPerPath(r.contractTapTreeHex, oracles).every((n) => n >= 2));
+  for (const k of ["vtxoTxid", "contractPkScriptHex", "contractTapTreeHex", "settleScriptHex", "exitScriptHex", "disputeScriptHex", "disputeControlBlockHex", "disputeCsvSequence", "totalCollateralSats"]) {
+    assert.deepEqual(rec[k], r[k], k);
+  }
+  assert.equal(r.disputeManifest.manifest_version, 4);
+  assert.equal(r.disputeManifest.vtxo_pk_script_hex, r.contractPkScriptHex);
+  assert.ok(manifestSigValid(rec.disputeManifest, rec.disputeManifest.user_manifest_sig_hex, user.pubHex));
+  // the refund of the new coin is signed for the new contract
+  const leaf = hex.decode(r.exitScriptHex);
+  const tx = btc.Transaction.fromRaw(hex.decode(r.exitSuite.refund.tx_hex), { allowUnknownOutputs: true });
+  const hash = tx.preimageWitnessV1(0, [hex.decode(r.contractPkScriptHex)], 0, [BigInt(r.totalCollateralSats)], undefined, leaf, 0xc0);
+  assert.ok(schnorr.verify(hex.decode(r.exitSuite.refund.user_sig), hash, user.pubXOnly));
+  assert.ok(schnorr.verify(hex.decode(r.exitSuite.refund.lp_sig), hash, lpKey.pubXOnly));
+  // and rolls, renews and closes on from there
+  const again = await roll(mine(pos.positionId));
+  assert.equal(again.contractPkScriptHex, r.contractPkScriptHex);
+  assert.equal(again.rollCount, 2);
+  const renewed = await renew(mine(pos.positionId));
+  assert.equal(renewed.disputeManifest.manifest_version, 4);
+});
+
+test("a roll into the old contract, or another, is refused", async () => {
+  const pos = openPosition({ ...priced, disputeManifest: { manifest_version: 3, ends_at: NOW - DAY } }, FAR);
+  const before = pos.vtxoTxid;
+  const outputTo = (scriptHex) => (m, r) => {
+    if (m !== "roll/propose") return r;
+    const tx = decode(r.arkTxB64);
+    tx.updateOutput(0, { script: hex.decode(scriptHex) }, true);
+    return { ...r, arkTxB64: base64.encode(tx.toPSBT()) };
+  };
+  await assert.rejects(roll(pos, outputTo(pos.contractPkScriptHex)), /output 0 mismatch/);
+  await assert.rejects(roll(pos, outputTo(`5120${lpKey.pubHex}`)), /output 0 mismatch/);
+  await assert.rejects(roll(pos, (m, r) => (r.disputeManifest ? { ...r, disputeManifest: { ...r.disputeManifest, manifest_version: 3 } } : r)), /wrong version/);
+  assert.equal(mine(pos.positionId).vtxoTxid, before);
+});
+
+test("the LP opens and rolls nothing that the oracles alone could spend", async () => {
+  const pos = openPosition({}, FAR);
+  for (const manifestVersion of [undefined, 2, 3]) {
+    for (const m of ["open/propose", "roll/propose"]) {
+      await assert.rejects(lp.handleRpc(m, { positionId: pos.positionId, quoteId: "q", manifestVersion }), /refresh the app/);
+    }
+  }
 });

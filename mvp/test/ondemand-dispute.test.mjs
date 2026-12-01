@@ -37,7 +37,8 @@ const { vtxoScript, disputeClosure } = buildDlcContractScript(
   lpKey.pubXOnly,
   serverKey.pubXOnly,
   exitDelaySecs,
-  quorum
+  quorum,
+  { partyLeaves: false } // contracts from before manifest v4
 );
 
 assert.ok(disputeClosure, "dispute leaves (disputeClosure) must be present");
