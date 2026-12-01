@@ -12,6 +12,10 @@
 //   4. forfeit  once the tree is fully signed and the manifest checked, the user signs away the old
 //               coin, then the LP. That transaction is only valid together with this batch, so
 //               either the new coin exists or the old one stays as it was.
+//
+// A coin the operator swept (after it expired, or because of someone else's exit) is recovered the
+// same way, except that there is nothing left to sign away. Then both hold back their signatures on
+// the batch tree until the manifest is signed by both.
 import {
   Batch,
   CSVMultisigTapscript,
@@ -70,10 +74,11 @@ export function renewBlocked(coin, totalSats, nowSecs = Date.now() / 1000) {
   if (!coin) return "the contract coin is not on Arkade";
   if (coin.isSpent) return "the contract coin is already spent";
   if (coin.isUnrolled) return "the contract coin is already onchain";
-  const left = secsLeft(coin, nowSecs);
-  if (coin.isSwept || (left !== null && left <= 0)) return "the contract coin has expired";
-  if (left !== null && left >= FREE_REFRESH_SECS) return "renewing is free only with less than 6 days left";
   if (Number(coin.value) !== Number(totalSats)) return "the contract coin has another value than the position";
+  const left = secsLeft(coin, nowSecs);
+  if (coin.isSwept) return null; // recovered: free, and without signing the old coin away
+  if (left !== null && left <= 0) return "the contract coin has expired; it can be recovered once the operator swept it";
+  if (left !== null && left >= FREE_REFRESH_SECS) return "renewing is free only with less than 6 days left";
   return null;
 }
 
@@ -255,7 +260,9 @@ export async function newTreeKey() {
  * Follow the batch. Open it before the intent is registered, then give `intentId` as a promise.
  *  - `confirm`: this side tells Arkade the intent is ready (one side does);
  *  - `onCoin(outpoint)`: the new coin is known; may be async, the tree is signed meanwhile;
- *  - `onForfeit(tx, outpoint)`: everything is checked; sign and hand over the forfeit.
+ *  - `onForfeit(tx, outpoint)`: everything is checked; sign and hand over the forfeit;
+ *  - `recover`: the old coin was swept. There is no forfeit, and `onCoin` must be done, manifest
+ *    signatures included, before this side signs the tree.
  * Resolves with { commitmentTxid, outpoint } when the batch is final.
  */
 export async function followRenewBatch({
@@ -266,6 +273,7 @@ export async function followRenewBatch({
   cosigners,
   intentId,
   confirm = false,
+  recover = false,
   onCoin,
   onForfeit,
   abort = new AbortController(),
@@ -317,16 +325,18 @@ export async function followRenewBatch({
     onTreeNonces: async (event) => {
       const { hasAllNonces } = await treeKey.session.aggregatedNonces(event.txid, event.nonces);
       if (!hasAllNonces) return { fullySigned: false };
+      if (recover) await coinReady;
       await arkProvider.submitTreeSignatures(batchId, treeKey.pubHex, await treeKey.session.sign());
       return { fullySigned: true };
     },
     onBatchFinalization: async (event, tree, connectors) => {
       const commitmentTx = Transaction.fromPSBT(base64.decode(event.commitmentTx));
       if (!commitmentTxid || commitmentTx.id !== commitmentTxid) throw new Error("the batch changed after it was checked");
-      if (!connectors) throw new Error("the batch has no connector for the old coin");
-      validateConnectorsTxGraph(event.commitmentTx, connectors);
       checkTreeSigned(tree, outpoint.split(":")[0], commitmentTx, sweepRoot);
       await coinReady;
+      if (recover) return;
+      if (!connectors) throw new Error("the batch has no connector for the old coin");
+      validateConnectorsTxGraph(event.commitmentTx, connectors);
       await onForfeit(buildForfeit(pos, connectors.leaves()[0], forfeitScript), outpoint);
     },
   };

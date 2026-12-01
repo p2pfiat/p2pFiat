@@ -2658,8 +2658,10 @@ export class BrowserP2pFiatWallet {
     }
     if (loadPositions()[positionId]?.vtxoTxid !== pos.vtxoTxid) return loadPositions()[positionId]; // it had worked
     const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
-    const blocked = renewBlocked((r?.vtxos || [])[0], pos.totalCollateralSats);
+    const oldCoin = (r?.vtxos || [])[0];
+    const blocked = renewBlocked(oldCoin, pos.totalCollateralSats);
     if (blocked) throw new Error(`Cannot renew: ${blocked}`);
+    const recover = Boolean(oldCoin.isSwept);
     const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
     const target = {
       url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
@@ -2675,6 +2677,8 @@ export class BrowserP2pFiatWallet {
       userTreeKeyHex: treeKey.pubHex,
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
     });
+    if (recover && prop.recover !== true) throw new Error("This LP cannot recover swept contracts yet");
+    if (!recover && prop.recover === true) throw new Error("The LP sees another state of the contract coin; try again in a minute");
     const lpTreeKey = String(prop.lpTreeKeyHex || "").toLowerCase();
     if (!/^0[23][0-9a-f]{64}$/.test(lpTreeKey) || lpTreeKey === treeKey.pubHex) throw new Error("LP sent a bad batch key");
     const nowSecs = Math.floor(Date.now() / 1000);
@@ -2692,6 +2696,18 @@ export class BrowserP2pFiatWallet {
     const abort = new AbortController();
     let renewed = null; // the fields of the new coin, once that is known and checked
     let handedOver = false;
+    const handOver = async (forfeitTx) => {
+      // kept before the old coin is signed away, so a closed tab cannot lose the new one
+      const map = loadPositions();
+      map[positionId] = { ...map[positionId], pendingRenew: { at: Math.floor(Date.now() / 1000), coin: renewed } };
+      savePositions(map);
+      handedOver = true;
+      await this.callLp(target, "renew/forfeit", {
+        renewId: prop.renewId,
+        userForfeitSigs: forfeitTx ? signScriptInputs(forfeitTx, this.userKey) : undefined,
+        userManifestSigHex: renewed.disputeManifest.user_manifest_sig_hex,
+      });
+    };
     // the stream must be open before the LP registers the intent
     const done = followRenewBatch({
       arkProvider: this.arkProvider,
@@ -2702,22 +2718,13 @@ export class BrowserP2pFiatWallet {
       intentId,
       confirm: true, // a wallet that is gone by now keeps the contract out of the batch
       abort,
+      recover,
       onCoin: async (outpoint) => {
         const papers = await this.callLp(target, "renew/coin", { renewId: prop.renewId, outpoint });
         renewed = this._renewedCoin(pos, outpoint, papers, { leaves, lpPubHex });
+        if (recover) await handOver(null); // before this wallet signs the batch tree
       },
-      onForfeit: async (tx) => {
-        // kept before the old coin is signed away, so a closed tab cannot lose the new one
-        const map = loadPositions();
-        map[positionId] = { ...map[positionId], pendingRenew: { at: Math.floor(Date.now() / 1000), coin: renewed } };
-        savePositions(map);
-        handedOver = true;
-        await this.callLp(target, "renew/forfeit", {
-          renewId: prop.renewId,
-          userForfeitSigs: signScriptInputs(tx, this.userKey),
-          userManifestSigHex: renewed.disputeManifest.user_manifest_sig_hex,
-        });
-      },
+      onForfeit: (tx) => handOver(tx),
     });
     done.catch(() => {});
     let start = null;
