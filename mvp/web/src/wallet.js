@@ -19,6 +19,7 @@ import {
   CSVMultisigTapscript,
   InMemoryWalletRepository,
   InMemoryContractRepository,
+  verifyTapscriptSignatures,
 } from "@arkade-os/sdk";
 import {
   ArkadeSwaps,
@@ -103,7 +104,7 @@ import { LS_ACTIVITY, loadActivity, recordPositions, saveActivity } from "./acti
 import { bountyForCollateral, positionBountySats, watchtowerCanProtect, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   computeDisputeManifestHash,
-  disputeLeafHashesHex,
+  buildDisputeLeaves,
   disputeLeafHashHex,
   disputeLeavesFromTapTree,
   exitConsentHash,
@@ -112,6 +113,7 @@ import {
   buildDisputeTx,
   collectDisputeSigs,
   finalizeDisputeTx,
+  oraclesSigned,
   DISPUTE_RPC_TIMEOUT_MS,
 } from "./dispute-exit.js";
 import {
@@ -134,6 +136,9 @@ export const DEFAULT_WATCHTOWER_PUBKEY =
 export const DEFAULT_FAUCET_LP_PUBKEY =
   "577fcbd37606362e3c77273287a57c98c325de77e577fc77271c8e7c9ba504cd";
 
+/** A P2P maker finishes an open only within this: the price is fixed from the proposal on. */
+const P2P_OPEN_TTL_MS = 30_000;
+
 const LS_KEY = "p2pfiat_user_privkey_hex";
 const LS_POSITIONS = "p2pfiat_user_positions";
 const LS_LP_URL = "p2pfiat_lp_url";
@@ -149,52 +154,11 @@ const enc = new TextEncoder();
 const NUMS_INTERNAL_KEY_HEX =
   "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 
-function kCombinations(items, k) {
-  const out = [];
-  const rec = (start, cur) => {
-    if (cur.length === k) {
-      out.push([...cur]);
-      return;
-    }
-    for (let i = start; i <= items.length - (k - cur.length); i++) {
-      cur.push(items[i]);
-      rec(i + 1, cur);
-      cur.pop();
-    }
-  };
-  rec(0, []);
-  return out;
-}
-
-function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySecs) {
+function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySecs, parties) {
   if (!Array.isArray(oraclePubsHex) || oraclePubsHex.length < 2) return null;
   const k = Number(threshold);
   if (!Number.isInteger(k) || k < 2 || k > oraclePubsHex.length) return null;
-  const normalized = oraclePubsHex.map((p) => p.trim().toLowerCase());
-  const csvVal = (1 << 22) | Number(BigInt(exitDelaySecs) / 512n);
-  const subsets = kCombinations(normalized, k);
-  const allLeaves = subsets.map((subsetPubs) => {
-    const encoded = CSVMultisigTapscript.encode({
-      timelock: { type: "seconds", value: BigInt(exitDelaySecs) },
-      pubkeys: subsetPubs.map((p) => hex.decode(p)),
-    });
-    return {
-      script: encoded.script,
-      scriptHex: hex.encode(encoded.script),
-      oraclePubsHex: subsetPubs,
-    };
-  });
-  const primary = allLeaves[0];
-  return {
-    script: primary.script,
-    scriptHex: primary.scriptHex,
-    oraclePubsHex: primary.oraclePubsHex,
-    allOraclePubsHex: normalized,
-    allLeaves,
-    leafHashesHex: disputeLeafHashesHex(allLeaves.map((l) => l.script)),
-    threshold: k,
-    csvSequence: csvVal,
-  };
+  return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties);
 }
 
 function buildWatchtowerBountyScript(bountySpec) {
@@ -1311,6 +1275,7 @@ export class BrowserP2pFiatWallet {
       const quote = this._p2pQuotes.get(params.quoteId);
       if (!quote) throw new Error("Unknown or expired P2P quoteId");
       if (Math.floor(Date.now() / 1000) > quote.expiresAt) throw new Error("P2P quote expired");
+      if (!(Number(params.manifestVersion) >= 4)) throw new Error("Refresh the app to match this order");
 
       const takerPubXOnly = hex.decode(params.userPubHex);
       const posQuorum = quote.oracleQuorum || ord.oracleQuorum;
@@ -1380,7 +1345,8 @@ export class BrowserP2pFiatWallet {
         myDefaultLeafScript
       );
 
-      attachTapscriptSig(arkTx, 1, this.userKey.pubXOnly, myDefaultLeafHash, schnorrSign(this.userKey, makerArkHash));
+      // the maker's signature stays here until the taker returns the signed proposal in time
+      const makerArkSig = schnorrSign(this.userKey, makerArkHash);
       const makerCkUnsignedB64 = base64.encode(makerCk.toPSBT());
       const makerCkSigned = Transaction.fromPSBT(base64.decode(makerCkUnsignedB64));
       attachTapscriptSig(makerCkSigned, 0, this.userKey.pubXOnly, myDefaultLeafHash, schnorrSign(this.userKey, makerCkHash));
@@ -1411,14 +1377,11 @@ export class BrowserP2pFiatWallet {
           user_pubkey_hex: params.userPubHex.toLowerCase(),
           lp_pubkey_hex: this.userKey.pubHex.toLowerCase(),
           vtxo_pk_script_hex: hex.encode(contractScript.pkScript),
-          // v2: commit to every k-of-n subset leaf (p2pfiat/p2pFiat#20)
-          // v3: and to the end of the term, for wallets that ask for it
-          manifest_version: !disputeClosure.allLeaves ? 1 : Number(params.manifestVersion) >= 3 ? 3 : 2,
-          ...(disputeClosure.allLeaves && Number(params.manifestVersion) >= 3
-            ? { ends_at: openedAt + Number(quote.termSecs || 86_400) }
-            : {}),
+          // every dispute leaf, each with a party's key, and the end of the term
+          manifest_version: 4,
+          ends_at: openedAt + Number(quote.termSecs || 86_400),
           dispute_script_hex: disputeClosure.scriptHex,
-          ...(disputeClosure.allLeaves ? { dispute_leaf_hashes_hex: disputeClosure.leafHashesHex } : {}),
+          dispute_leaf_hashes_hex: disputeClosure.leafHashesHex,
           user_payout_script_hex: userPayoutScriptHex,
           lp_payout_script_hex: lpPayoutScriptHex,
         };
@@ -1489,6 +1452,9 @@ export class BrowserP2pFiatWallet {
         };
       }
 
+      setTimeout(() => {
+        if (this._p2pPendingOpens.delete(positionId)) this._coins.release({ txid: myVtxo.txid, vout: myVtxo.vout });
+      }, P2P_OPEN_TTL_MS + 1_000);
       this._p2pPendingOpens.set(positionId, {
         reservedCoin: { txid: myVtxo.txid, vout: myVtxo.vout },
         quote,
@@ -1508,6 +1474,10 @@ export class BrowserP2pFiatWallet {
         takerCkUnsignedB64,
         makerCkUnsignedB64,
         makerCkSignedB64: base64.encode(makerCkSigned.toPSBT()),
+        at: Date.now(),
+        arkTxid: arkTx.id,
+        makerArkSig,
+        makerLeafHash: myDefaultLeafHash,
       });
 
       return {
@@ -1528,14 +1498,26 @@ export class BrowserP2pFiatWallet {
     if (method === "open/finalize") {
       const pend = this._p2pPendingOpens.get(params.positionId);
       if (!pend) throw new Error("Unknown pending P2P open");
+      if (Date.now() - pend.at > P2P_OPEN_TTL_MS) throw new Error("Open proposal expired; request a new quote");
+      const signedArkTx = Transaction.fromPSBT(base64.decode(String(params.signedArkTxB64 || "")));
+      if (signedArkTx.id !== pend.arkTxid) throw new Error("Signed transaction is not the proposed open");
+      // a submitted open whose checkpoint the taker has not signed would leave the price with the taker
+      const takerCkSigned = Transaction.fromPSBT(base64.decode(String(params.signedUserCkB64 || "")));
+      if (takerCkSigned.id !== Transaction.fromPSBT(base64.decode(pend.takerCkUnsignedB64)).id) {
+        throw new Error("Signed checkpoint is not the proposed one");
+      }
+      verifyTapscriptSignatures(signedArkTx, 0, [pend.takerPubHex]);
+      verifyTapscriptSignatures(takerCkSigned, 0, [pend.takerPubHex]);
+      this._p2pPendingOpens.delete(params.positionId); // used
       if (pend.reservedCoin) this._coins.release(pend.reservedCoin);
+      attachTapscriptSig(signedArkTx, 1, this.userKey.pubXOnly, pend.makerLeafHash, pend.makerArkSig);
 
-      const sub = await this.arkProvider.submitTx(params.signedArkTxB64, [
+      const sub = await this.arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [
         pend.takerCkUnsignedB64,
         pend.makerCkUnsignedB64,
       ]);
       const finalCk0 = combineTapscriptSigs(
-        Transaction.fromPSBT(base64.decode(params.signedUserCkB64)),
+        takerCkSigned,
         Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]))
       );
       const finalCk1 = combineTapscriptSigs(
@@ -1547,7 +1529,6 @@ export class BrowserP2pFiatWallet {
         base64.encode(finalCk1.toPSBT()),
       ]);
 
-      this._p2pPendingOpens.delete(params.positionId);
       let completedManifest = pend.disputeManifest;
       if (completedManifest && params.userManifestSigHex) {
         const mHash = computeDisputeManifestHash(completedManifest);
@@ -2170,6 +2151,7 @@ export class BrowserP2pFiatWallet {
       // The contract would expire on Arkade with this coin: renew first
       this._coins.release(userVtxo);
       await this.refreshCoins();
+      q = await this.checkedQuote(notional, t, cur, posSide); // a renewal outlasts the first quote
       userVtxo = this._coins.pick(await this.wallet.getVtxos(), q.userCollateralSats);
       if (userVtxo && !outlivesTerm(userVtxo, q.termSecs)) {
         this._coins.release(userVtxo);
@@ -2190,7 +2172,7 @@ export class BrowserP2pFiatWallet {
     const prop = await this.callLp(t, "open/propose", {
       quoteId: q.quoteId,
       userPubHex: this.userKey.pubHex,
-      manifestVersion: 3,
+      manifestVersion: 4,
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
       userInput: {
         txid: userVtxo.txid,
@@ -2428,7 +2410,10 @@ export class BrowserP2pFiatWallet {
     return pos;
   }
 
-  /** The contract between a user and an LP (or P2P maker), from their keys and the oracles. */
+  /**
+   * The contract between a user and an LP (or P2P maker), from their keys and the oracles. Unlocking
+   * it onchain takes two of three: the user, the LP, a majority of the oracles.
+   */
   _buildContract(userPubXOnly, lpPubXOnly, quorum) {
     const settleClosure = MultisigTapscript.encode({ pubkeys: [userPubXOnly, lpPubXOnly, this.serverXOnly] });
     const exitClosure = CSVMultisigTapscript.encode({
@@ -2440,7 +2425,8 @@ export class BrowserP2pFiatWallet {
         ? buildNostracleDisputeLeaf(
             quorum.oracles.map((o) => o.pubkey),
             quorum.threshold,
-            this.exitDelaySecs
+            this.exitDelaySecs,
+            [userPubXOnly, lpPubXOnly]
           )
         : null;
     const leaves = [settleClosure.script, exitClosure.script];
@@ -2501,7 +2487,7 @@ export class BrowserP2pFiatWallet {
     const prop = await this.callLp(target, "roll/propose", {
       positionId,
       termSecs,
-      manifestVersion: 3,
+      manifestVersion: 4,
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
     });
     checkSpotDrift("roll", prop.rollSpotUsd, liveSpot, maxSpotDriftPct);
@@ -2511,8 +2497,14 @@ export class BrowserP2pFiatWallet {
     const settleLeafHash = tapLeafHash(settleScript);
     const contractPkScript = hex.decode(pos.contractPkScriptHex);
 
+    // The contract of the new term, built here from our own key and the same oracles: an older
+    // contract moves to one that the oracles alone cannot spend
+    const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
+    const next = this._buildContract(this.userKey.pubXOnly, hex.decode(lpPubHex), pos.oracleQuorum);
+    if (!next.disputeClosure) throw new Error("This contract has no oracles; close it and lock again");
+    const newPkScriptHex = hex.encode(next.contractScript.pkScript);
     if (
-      hex.encode(arkTx.getOutput(0).script) !== pos.contractPkScriptHex ||
+      hex.encode(arkTx.getOutput(0).script) !== newPkScriptHex ||
       arkTx.getOutput(0).amount !== BigInt(prop.newTotalCollateralSats)
     ) {
       throw new Error("LP roll proposal output 0 mismatch! Refusing to sign.");
@@ -2533,38 +2525,33 @@ export class BrowserP2pFiatWallet {
     const split = { newTotalSats, userPaidSats: Number(expectedSurplus), nowSecs };
     checkRollSplit(pos, { spot: prop.rollSpotUsd, ...split });
     const isLong = pos.side === "long";
-    const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
     const newRate = isLong ? -Math.abs(Number(prop.fundingRateBpsPerDay)) : Number(prop.fundingRateBpsPerDay);
     const baseRate = rollRateBase(pos, auto);
     checkRollRate(baseRate, newRate);
     const carried = carriedAfterRoll(pos, split);
-    const leaves = this._disputeLeavesOf(pos);
-    let disputeManifest = null;
-    if (leaves.length > 0) {
-      checkManifest(prop.disputeManifest, {
-        contractId: positionId,
-        outpoint: `${arkTx.id}:0`,
-        currency: pos.currency || "USD",
-        side: isLong ? "long" : "short",
-        totalSats: newTotalSats,
-        notional: manifestNotional(pos.side, pos.notional ?? pos.notionalUsd, carried),
-        notionalTolerance: 0.011 + Number(pos.notional ?? pos.notionalUsd) * 0.0005,
-        fundingBps: newRate,
-        userPubHex: this.userKey.pubHex,
-        lpPubHex,
-        pkScriptHex: pos.contractPkScriptHex,
-        leafHashesHex: leaves.map((l) => l.leafHashHex),
-        nowSecs,
-        termSecs,
-      });
-      disputeManifest = {
-        ...prop.disputeManifest,
-        user_manifest_sig_hex: hex.encode(
-          schnorrSign(this.userKey, computeDisputeManifestHash(prop.disputeManifest))
-        ),
-      };
-    }
-    this._checkExitSuite(prop.exitSuite, { txid: arkTx.id, totalSats: newTotalSats, lpPubHex, lean: leaves.length > 0 });
+    checkManifest(prop.disputeManifest, {
+      contractId: positionId,
+      outpoint: `${arkTx.id}:0`,
+      currency: pos.currency || "USD",
+      side: isLong ? "long" : "short",
+      totalSats: newTotalSats,
+      notional: manifestNotional(pos.side, pos.notional ?? pos.notionalUsd, carried),
+      notionalTolerance: 0.011 + Number(pos.notional ?? pos.notionalUsd) * 0.0005,
+      fundingBps: newRate,
+      userPubHex: this.userKey.pubHex,
+      lpPubHex,
+      pkScriptHex: newPkScriptHex,
+      leafHashesHex: next.disputeClosure.leafHashesHex,
+      nowSecs,
+      termSecs,
+    });
+    const disputeManifest = {
+      ...prop.disputeManifest,
+      user_manifest_sig_hex: hex.encode(
+        schnorrSign(this.userKey, computeDisputeManifestHash(prop.disputeManifest))
+      ),
+    };
+    this._checkExitSuite(prop.exitSuite, { txid: arkTx.id, totalSats: newTotalSats, lpPubHex, lean: true });
 
     const ckHash = tapscriptSighash(ck, 0, [contractPkScript], [BigInt(pos.totalCollateralSats)], settleScript);
     const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
@@ -2587,6 +2574,16 @@ export class BrowserP2pFiatWallet {
     const { pendingDispute, lastDisputeTxHex, disputeBroadcastTxid, ...kept } = pos;
     const rolled = {
       ...kept,
+      contractPkScriptHex: newPkScriptHex,
+      contractTapTreeHex: hex.encode(next.contractScript.encode()),
+      settleScriptHex: hex.encode(next.settleClosure.script),
+      exitScriptHex: hex.encode(next.exitClosure.script),
+      disputeScriptHex: next.disputeClosure.scriptHex,
+      disputeControlBlockHex: hex.encode(
+        btc.TaprootControlBlock.encode(next.contractScript.findLeaf(next.disputeClosure.scriptHex)[0])
+      ),
+      disputeCsvSequence: next.disputeClosure.csvSequence,
+      exitDelaySecs: Number(this.exitDelaySecs),
       prevVtxoTxid: pos.vtxoTxid,
       vtxoTxid: arkTx.id,
       vtxoVout: 0,
@@ -2608,10 +2605,11 @@ export class BrowserP2pFiatWallet {
 
     // Co-sign fresh DLC exit payouts + refund tx for the rolled VTXO
     if (prop.exitSuite) {
+      const newPkScript = hex.decode(newPkScriptHex);
       const exitScript = hex.decode(rolled.exitScriptHex);
       const oraclePubXOnly = hex.decode(prop.exitSuite.oracle_pubkey);
       const signedPayouts = (prop.exitSuite.payouts || []).map((p) => {
-        const sighash = exitTxSighash(p.tx_hex, contractPkScript, rolled.totalCollateralSats, exitScript);
+        const sighash = exitTxSighash(p.tx_hex, newPkScript, rolled.totalCollateralSats, exitScript);
         const pointT =
           prop.exitSuite.usesRealKind88Nonces && prop.exitSuite.announcementNoncesHex?.length
             ? computeKormirOutcomePoint(oraclePubXOnly, prop.exitSuite.announcementNoncesHex, p.outcome)
@@ -2620,7 +2618,7 @@ export class BrowserP2pFiatWallet {
       });
       let signedRefund = prop.exitSuite.refund;
       if (signedRefund) {
-        const refHash = exitTxSighash(signedRefund.tx_hex, contractPkScript, rolled.totalCollateralSats, exitScript);
+        const refHash = exitTxSighash(signedRefund.tx_hex, newPkScript, rolled.totalCollateralSats, exitScript);
         signedRefund = { ...signedRefund, user_sig: hex.encode(schnorrSign(this.userKey, refHash)) };
       }
       rolled.exitSuite = { ...prop.exitSuite, payouts: signedPayouts, refund: signedRefund };
@@ -2672,8 +2670,10 @@ export class BrowserP2pFiatWallet {
     }
     if (loadPositions()[positionId]?.vtxoTxid !== pos.vtxoTxid) return loadPositions()[positionId]; // it had worked
     const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
-    const blocked = renewBlocked((r?.vtxos || [])[0], pos.totalCollateralSats);
+    const oldCoin = (r?.vtxos || [])[0];
+    const blocked = renewBlocked(oldCoin, pos.totalCollateralSats);
     if (blocked) throw new Error(`Cannot renew: ${blocked}`);
+    const recover = Boolean(oldCoin.isSwept);
     const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
     const target = {
       url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
@@ -2689,6 +2689,8 @@ export class BrowserP2pFiatWallet {
       userTreeKeyHex: treeKey.pubHex,
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
     });
+    if (recover && prop.recover !== true) throw new Error("This LP cannot recover swept contracts yet");
+    if (!recover && prop.recover === true) throw new Error("The LP sees another state of the contract coin; try again in a minute");
     const lpTreeKey = String(prop.lpTreeKeyHex || "").toLowerCase();
     if (!/^0[23][0-9a-f]{64}$/.test(lpTreeKey) || lpTreeKey === treeKey.pubHex) throw new Error("LP sent a bad batch key");
     const nowSecs = Math.floor(Date.now() / 1000);
@@ -2706,6 +2708,18 @@ export class BrowserP2pFiatWallet {
     const abort = new AbortController();
     let renewed = null; // the fields of the new coin, once that is known and checked
     let handedOver = false;
+    const handOver = async (forfeitTx) => {
+      // kept before the old coin is signed away, so a closed tab cannot lose the new one
+      const map = loadPositions();
+      map[positionId] = { ...map[positionId], pendingRenew: { at: Math.floor(Date.now() / 1000), coin: renewed } };
+      savePositions(map);
+      handedOver = true;
+      await this.callLp(target, "renew/forfeit", {
+        renewId: prop.renewId,
+        userForfeitSigs: forfeitTx ? signScriptInputs(forfeitTx, this.userKey) : undefined,
+        userManifestSigHex: renewed.disputeManifest.user_manifest_sig_hex,
+      });
+    };
     // the stream must be open before the LP registers the intent
     const done = followRenewBatch({
       arkProvider: this.arkProvider,
@@ -2716,22 +2730,13 @@ export class BrowserP2pFiatWallet {
       intentId,
       confirm: true, // a wallet that is gone by now keeps the contract out of the batch
       abort,
+      recover,
       onCoin: async (outpoint) => {
         const papers = await this.callLp(target, "renew/coin", { renewId: prop.renewId, outpoint });
         renewed = this._renewedCoin(pos, outpoint, papers, { leaves, lpPubHex });
+        if (recover) await handOver(null); // before this wallet signs the batch tree
       },
-      onForfeit: async (tx) => {
-        // kept before the old coin is signed away, so a closed tab cannot lose the new one
-        const map = loadPositions();
-        map[positionId] = { ...map[positionId], pendingRenew: { at: Math.floor(Date.now() / 1000), coin: renewed } };
-        savePositions(map);
-        handedOver = true;
-        await this.callLp(target, "renew/forfeit", {
-          renewId: prop.renewId,
-          userForfeitSigs: signScriptInputs(tx, this.userKey),
-          userManifestSigHex: renewed.disputeManifest.user_manifest_sig_hex,
-        });
-      },
+      onForfeit: (tx) => handOver(tx),
     });
     done.catch(() => {});
     let start = null;
@@ -2787,7 +2792,9 @@ export class BrowserP2pFiatWallet {
       pkScriptHex: pos.contractPkScriptHex,
       leafHashesHex: leaves.map((l) => l.leafHashHex),
       nowSecs: Number(pos.lastRolledAt || pos.openedAt), // the term goes on
-      ...(Number(pos.disputeManifest?.manifest_version) === 3 ? { endsAt: Number(pos.disputeManifest.ends_at) } : {}),
+      ...(Number(pos.disputeManifest?.manifest_version) >= 3
+        ? { endsAt: Number(pos.disputeManifest.ends_at), version: Number(pos.disputeManifest.manifest_version) }
+        : {}),
     });
     const suite = papers.exitSuite;
     if (pos.exitSuite?.refund && !suite?.refund?.tx_hex) throw new Error("LP sent no refund transaction — refusing to sign");
@@ -2877,6 +2884,10 @@ export class BrowserP2pFiatWallet {
   async settleRenewals() {
     let renewed = 0;
     for (const p of Object.values(loadPositions())) {
+      if (p?.pendingPayout) {
+        await this._settlePayout(p.positionId).catch(() => {}); // next time
+        continue;
+      }
       if (!p?.pendingRenew) continue;
       try {
         const { settled, position } = await this._settleRenewal(p.positionId);
@@ -2887,6 +2898,163 @@ export class BrowserP2pFiatWallet {
       } catch {} // next time
     }
     return renewed;
+  }
+
+  /** True when a swept contract can only be paid out, not recovered as a contract. */
+  needsPayout(pos) {
+    return hasLegacyDisputeLeaf(pos) || this._disputeLeavesOf(pos).length === 0;
+  }
+
+  /**
+   * Pay out a swept contract through a batch, at the price of now: for contracts that Arkade cannot
+   * handle any more. The user's and the LP's share each become an ordinary coin.
+   */
+  async recoverPayout(positionId, opts = {}) {
+    const progress = { inBatch: false };
+    try {
+      return await this._recoverPayout(positionId, opts, progress);
+    } catch (err) {
+      err.beforeBatch = !progress.inBatch;
+      throw err;
+    }
+  }
+
+  async _recoverPayout(positionId, { relays = [] }, progress) {
+    if (loadPositions()[positionId]?.pendingPayout && !(await this._settlePayout(positionId)).settled) {
+      throw new Error("The previous try is still being checked; try again in a few minutes");
+    }
+    const pos = loadPositions()[positionId];
+    if (pos?.status === "closed") return pos; // it had worked
+    if (!pos || pos.status !== "open") throw new Error("Not an open position");
+    if (pos.pendingRenew) throw new Error("A renewal of this position is still being checked; try again in a few minutes");
+    const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
+    const coin = (r?.vtxos || [])[0];
+    const blocked = renewBlocked(coin, pos.totalCollateralSats);
+    if (blocked) throw new Error(`Cannot recover: ${blocked}`);
+    if (!coin.isSwept) throw new Error("This contract was not swept");
+    const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
+    const target = {
+      url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
+      pubkey: pos.lpPubkey || pos.lpPubHex || null,
+      preferNip17: pos.lpTransport === "nostr-nip17",
+      relays: Array.isArray(relays) ? relays : [],
+    };
+    const liveSpot = await this._independentSpot(pos);
+    const treeKey = await newTreeKey();
+    const prop = await this.callLp(target, "recover/propose", { positionId, vtxoTxid: pos.vtxoTxid, userTreeKeyHex: treeKey.pubHex });
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const total = Number(pos.totalCollateralSats);
+    const userSats = Number(prop.userPayoutSats);
+    checkSpotDrift("payout", prop.closeSpotUsd, liveSpot);
+    if (!Number.isInteger(userSats) || !(userSats > 0 && userSats < total)) throw new Error("LP sent a bad payout — refusing to sign");
+    checkClosePayout(pos, { spot: prop.closeSpotUsd, payoutSats: userSats, nowSecs });
+    const lpTreeKey = String(prop.lpTreeKeyHex || "").toLowerCase();
+    if (!/^0[23][0-9a-f]{64}$/.test(lpTreeKey) || lpTreeKey === treeKey.pubHex) throw new Error("LP sent a bad batch key");
+    if (!/^5120[0-9a-f]{64}$/.test(String(prop.lpScriptHex || ""))) throw new Error("LP sent a bad address");
+    if (!(Number(prop.expireAt) > nowSecs && Number(prop.expireAt) <= nowSecs + RENEW_INTENT_SECS + MAX_CLOCK_SKEW_SECS)) {
+      throw new Error("LP sent a bad expiry time");
+    }
+    const cosigners = [treeKey.pubHex, lpTreeKey];
+    const outputs = [
+      { scriptHex: hex.encode(this.userArkScript.pkScript), amount: userSats },
+      { scriptHex: prop.lpScriptHex, amount: total - userSats },
+    ];
+    const intent = buildRenewIntent(pos, { cosigners, expireAt: prop.expireAt, outputs });
+    const userDeleteSigs = signScriptInputs(intent.deleteProof, this.userKey);
+    let resolveId;
+    let rejectId;
+    const intentId = new Promise((resolve, reject) => ([resolveId, rejectId] = [resolve, reject]));
+    intentId.catch(() => {});
+    const abort = new AbortController();
+    let pending = null;
+    const done = followRenewBatch({
+      arkProvider: this.arkProvider,
+      info: await this.arkProvider.getInfo(),
+      pos,
+      treeKey,
+      cosigners,
+      intentId,
+      confirm: true,
+      abort,
+      recover: true,
+      outputs,
+      onCoin: (outpoint) => {
+        // kept before this wallet signs the batch tree
+        pending = {
+          at: Math.floor(Date.now() / 1000),
+          txid: outpoint.split(":")[0],
+          closed: {
+            status: "closed",
+            closedAt: nowSecs,
+            closeSpotUsd: Number(prop.closeSpotUsd),
+            accruedInterestUsd: accruedFiat(pos, nowSecs),
+            closeTxid: outpoint.split(":")[0],
+            userPayoutSats: userSats,
+            lpPayoutSats: total - userSats,
+            recovered: true,
+          },
+        };
+        const map = loadPositions();
+        map[positionId] = { ...map[positionId], pendingPayout: pending };
+        savePositions(map);
+      },
+    });
+    done.catch(() => {});
+    let start = null;
+    try {
+      progress.inBatch = true;
+      start = await this.callLp(target, "renew/start", {
+        renewId: prop.renewId,
+        userProofSigs: signScriptInputs(intent.proof, this.userKey),
+        userDeleteSigs,
+      });
+      resolveId(start.intentId);
+      await done;
+    } catch (err) {
+      rejectId(err);
+      abort.abort();
+      if (start) {
+        try {
+          attachSigs(intent.deleteProof, this.userKey.pubXOnly, userDeleteSigs, "user");
+          attachSigs(intent.deleteProof, hex.decode(lpPubHex), start.lpDeleteSigs, "LP");
+          await withdrawIntent(this.arkProvider, intent);
+        } catch {}
+      }
+      if (!pending) throw err;
+      for (const waitMs of [0, 3_000, 8_000]) {
+        await new Promise((res) => setTimeout(res, waitMs));
+        const { position } = await this._settlePayout(positionId);
+        if (position?.status === "closed") return position;
+      }
+      throw err;
+    }
+    return this._applyPayout(positionId);
+  }
+
+  _applyPayout(positionId) {
+    const map = loadPositions();
+    const { pendingPayout, ...kept } = map[positionId];
+    if (!pendingPayout) return map[positionId]; // done meanwhile
+    map[positionId] = { ...kept, ...pendingPayout.closed };
+    savePositions(map);
+    return map[positionId];
+  }
+
+  /** How a payout ended whose outcome is unknown: the user's coin exists, or not long afterwards. */
+  async _settlePayout(positionId) {
+    const pos = loadPositions()[positionId];
+    const pending = pos?.pendingPayout;
+    if (!pending) return { settled: true, position: pos };
+    if (await this._outpointExists(pending.txid, 0)) return { settled: true, position: this._applyPayout(positionId) };
+    const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
+    const old = (r?.vtxos || [])[0];
+    if (old && !old.isSpent && Date.now() / 1000 - pending.at > 900) {
+      const map = loadPositions();
+      delete map[positionId].pendingPayout;
+      savePositions(map);
+      return { settled: true, position: map[positionId] };
+    }
+    return { settled: false, position: pos };
   }
 
   async closePosition(positionId) {
@@ -3204,6 +3372,8 @@ export class BrowserP2pFiatWallet {
       controlBlockHex: pos.disputeControlBlockHex,
       oracles,
       request: (pub, params) => peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS),
+      partyPubHex: this.userKey.pubHex,
+      signParty: (sighash) => schnorrSign(this.userKey, sighash),
     });
     // Nobody signed anything, so no Nostracle locked this tx: a retry may build a fresh one.
     if (!signedAny) {
@@ -3213,9 +3383,9 @@ export class BrowserP2pFiatWallet {
         savePositions(fresh);
       }
     }
-    if (sigsByOracle.size < threshold) {
+    if (oraclesSigned({ leaf, sigsByOracle }) < threshold) {
       throw new Error(
-        `Only ${sigsByOracle.size}/${threshold} Nostracles signed (${errors.join("; ")})`
+        `Only ${oraclesSigned({ leaf, sigsByOracle })}/${threshold} Nostracles signed (${errors.join("; ")})`
       );
     }
     let rawTxHex;
@@ -3240,7 +3410,7 @@ export class BrowserP2pFiatWallet {
     savePositions(map);
 
     return {
-      signedCount: sigsByOracle.size,
+      signedCount: oraclesSigned({ leaf, sigsByOracle }),
       threshold,
       totalOracles: oracles.length,
       usedFallbackLeaf,

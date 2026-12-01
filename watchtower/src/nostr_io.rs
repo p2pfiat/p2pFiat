@@ -728,9 +728,23 @@ pub async fn resolve_pending_disputes(
         }
         let Some(dispute) = &c.package.dispute else { continue };
         let Some(manifest) = &dispute.manifest else { continue };
+        // Settling a v4 contract takes a key of the user or the LP: only its refund is left here
+        if manifest.manifest_version >= 4 {
+            continue;
+        }
         // Before the end of the term the oracles sign only with the user's consent: wait for it
         if manifest.manifest_version == 3 && now < manifest.ends_at {
             continue;
+        }
+
+        // The oracles sign only once the contract's delay has passed; asking earlier wastes minutes
+        match wt.ready_to_exit(&c).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                log::warn!("{}: cannot check the exit delay: {e:#}", c.package.id);
+                continue;
+            }
         }
 
         // A Nostracle that signed a dispute tx for this coin refuses every other tx for it, so

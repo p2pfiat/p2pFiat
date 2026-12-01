@@ -86,7 +86,7 @@ const oracles = Array.from({ length: 5 }, () => randomEvenKey());
 const quorum = { threshold: 3, oracles: oracles.map((o) => ({ pubkey: o.pubHex })) };
 const [user, lp, server] = [randomEvenKey(), randomEvenKey(), randomEvenKey()];
 const { vtxoScript, disputeClosure } = buildDlcContractScript(
-  user.pubXOnly, lp.pubXOnly, server.pubXOnly, 2048n, quorum
+  user.pubXOnly, lp.pubXOnly, server.pubXOnly, 2048n, quorum, { partyLeaves: false }
 );
 const leaves = disputeLeavesFromTapTree({
   tapTreeHex: hex.encode(vtxoScript.encode()),
@@ -146,7 +146,7 @@ function quorumFixture(n, k) {
   const keys = Array.from({ length: n }, () => randomEvenKey());
   const q = { threshold: k, oracles: keys.map((o) => ({ pubkey: o.pubHex })) };
   const [u, l, srv] = [randomEvenKey(), randomEvenKey(), randomEvenKey()];
-  const { vtxoScript: vs, disputeClosure: dc } = buildDlcContractScript(u.pubXOnly, l.pubXOnly, srv.pubXOnly, 2048n, q);
+  const { vtxoScript: vs, disputeClosure: dc } = buildDlcContractScript(u.pubXOnly, l.pubXOnly, srv.pubXOnly, 2048n, q, { partyLeaves: false });
   const all = disputeLeavesFromTapTree({ tapTreeHex: hex.encode(vs.encode()), pkScriptHex: hex.encode(vs.pkScript), oracleQuorum: q });
   const primaryHash = disputeLeafHashHex(hex.decode(dc.scriptHex));
   const primary = all.find((x) => x.leafHashHex === primaryHash);

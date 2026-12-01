@@ -13,7 +13,8 @@ import { secsLeft } from "../web/src/vtxo-refresh.js";
 import { manifestSigValid } from "../web/src/contract-check.js";
 import { userEquitySats } from "../web/src/settle-check.js";
 import { accrualEnd, disputeLeavesFromTapTree } from "../web/src/dispute-manifest.js";
-import { buildDisputeTx, collectDisputeSigs, finalizeDisputeTx } from "../web/src/dispute-exit.js";
+import { buildDisputeTx, collectDisputeSigs, finalizeDisputeTx, oraclesSigned } from "../web/src/dispute-exit.js";
+import { boundTransactions, parseDisputeRecords } from "./dispute-record.mjs";
 
 const HOUR = 3_600;
 /** Exit when the coin has less than this left: a long chain takes hours to put onchain. */
@@ -120,7 +121,8 @@ export function settledAmounts(tx, manifest) {
 /**
  * `esplora(path, body?)` reads the chain (throws on errors; { status } on it), `bumper` pays the
  * fees of the unroll steps, `requestSig(oraclePubHex, params)` asks an oracle,
- * `getSpot(currency)` is the live price.
+ * `getSpot(currency)` is the live price, `records(outpoint, oraclePubs)` reads the signatures the
+ * oracles published for a coin, `signAsLp(sighash)` is the LP's own signature on a payout (v4).
  */
 export function createForcedExits({
   store,
@@ -130,7 +132,9 @@ export function createForcedExits({
   esplora,
   requestSig,
   getSpot,
+  records = async () => [],
   lpPubHex = "",
+  signAsLp = null,
   log = console,
   nowSecs = () => Math.floor(Date.now() / 1000),
   openUnroll = (outpoint) => Unroll.Session.create(outpoint, bumper, onchainProvider, indexerProvider),
@@ -284,9 +288,8 @@ export function createForcedExits({
     }
     const built = buildDisputeTx(pos.disputeManifest, { disputeTimestamp, spot, csvSequence: Number(pos.disputeCsvSequence) });
     const quorum = pos.oracleQuorum;
-    const res = await collectDisputeSigs({
+    const ask = {
       manifest: pos.disputeManifest,
-      built,
       leaves: disputeLeavesFromTapTree({
         tapTreeHex: pos.contractTapTreeHex,
         pkScriptHex: pos.contractPkScriptHex,
@@ -300,11 +303,12 @@ export function createForcedExits({
           )
         ),
       oracles: quorum.oracles,
-      request: requestSig,
-      oneByOne: true,
-    });
+    };
+    const asLp = { partyPubHex: lpPubHex, signParty: signAsLp };
+    const res = await collectDisputeSigs({ ...ask, ...asLp, built, request: requestSig, oneByOne: true });
     if (!res.signedAny) {
       setExit(id, { disputeTimestamp: null, spot: null });
+      if (res.lockedElsewhere && (await finishTheirs(pos, ask))) return;
       return say(
         id,
         res.lockedElsewhere
@@ -314,7 +318,8 @@ export function createForcedExits({
     }
     let txHex;
     try {
-      if (res.sigsByOracle.size < Number(quorum.threshold)) throw new Error(`only ${res.sigsByOracle.size}/${quorum.threshold} signed`);
+      const signed = oraclesSigned(res);
+      if (signed < Number(quorum.threshold)) throw new Error(`only ${signed}/${quorum.threshold} signed`);
       txHex = finalizeDisputeTx(built, res.leaf, res.sigsByOracle);
     } catch (err) {
       return say(id, `waiting for more oracles: ${err.message} (${res.errors.join("; ")})`);
@@ -322,6 +327,32 @@ export function createForcedExits({
     setExit(id, { stage: "signed", txHex });
     say(id, `payout signed at ${spot}: user ${built.userSats}, LP ${built.lpSats} sats`);
     await broadcast({ ...pos, forcedExit: { ...pos.forcedExit, txHex } });
+  }
+
+  /** Someone else had the payout signed: finish it with the signatures the oracles published. */
+  async function finishTheirs(pos, ask) {
+    const outpoint = `${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`;
+    const oracles = pos.oracleQuorum.oracles;
+    const events = await records(outpoint, oracles.map((o) => o.pubkey.toLowerCase())).catch(() => []);
+    // v4: with the signature the user published, or else the LP's own for the same transaction
+    const tries = boundTransactions(ask.manifest, parseDisputeRecords(events, outpoint, oracles), requestSig).flatMap((b) => [
+      { ...b, partyPubHex: ask.manifest.user_pubkey_hex, signParty: b.partySig },
+      { ...b, partyPubHex: lpPubHex, signParty: signAsLp },
+    ]);
+    for (const { built, ...by } of tries) {
+      let txHex;
+      try {
+        const res = await collectDisputeSigs({ ...ask, ...by, built });
+        txHex = finalizeDisputeTx(built, res.leaf, res.sigsByOracle);
+      } catch {
+        continue; // not enough signatures for this one
+      }
+      setExit(pos.positionId, { stage: "signed", txHex });
+      say(pos.positionId, `finishing the payout someone else had signed: user ${built.userSats}, LP ${built.lpSats} sats`);
+      await broadcast({ ...pos, forcedExit: { ...pos.forcedExit, txHex } });
+      return true;
+    }
+    return false;
   }
 
   async function broadcast(pos) {

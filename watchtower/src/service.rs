@@ -5,7 +5,7 @@ use crate::bounty::{parse_xonly, BountyScript, WatchtowerRole};
 use crate::client::{parse_outpoint, ArkIndexerClient, ArkVtxoState, ChainClient};
 use crate::config::Config;
 use crate::dispute::verify_dispute_manifest;
-use crate::storage::{WatchState, WatchedContract, WatchtowerPackage, WatchtowerStorage};
+use crate::storage::{OperatorOutage, WatchState, WatchedContract, WatchtowerPackage, WatchtowerStorage};
 use crate::wallet::WatchtowerWallet;
 use anyhow::{anyhow, ensure, Context, Result};
 use kormir::bitcoin::consensus::encode::{deserialize, serialize_hex};
@@ -19,6 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const CPFP_CHILD_VBYTES: f64 = 165.0;
 const SWEEP_TX_VBYTES: f64 = 140.0;
+/// An nLockTime below this is a block height, from here on a unix time.
+const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
@@ -274,6 +276,26 @@ impl WatchtowerService {
         Ok(())
     }
 
+    /// The contract's delay after its coin confirmed has passed. The oracles sign only then.
+    async fn exit_delay_passed(&self, pkg: &WatchtowerPackage, vtxo_txid: &str, tip: u32) -> Result<bool> {
+        let Some(st) = self.chain.tx_status(vtxo_txid).await? else { return Ok(false) };
+        let Some(conf_h) = st.block_height else { return Ok(false) };
+        if let Some(csv_secs) = pkg.exit_csv_seconds {
+            let Some(vtxo_time) = st.block_time else { return Ok(false) };
+            let tip_mtp = self.chain.tip_mediantime().await?;
+            return Ok(tip_mtp >= vtxo_time.saturating_add(csv_secs as u64));
+        }
+        let confs = tip.saturating_sub(conf_h).saturating_add(1);
+        Ok(confs >= pkg.exit_csv as u32)
+    }
+
+    /// Whether the coin of a contract is onchain and its delay has passed.
+    pub async fn ready_to_exit(&self, contract: &WatchedContract) -> Result<bool> {
+        let WatchState::VtxoConfirmed { vtxo_txid } = &contract.state else { return Ok(false) };
+        let tip = self.chain.tip_height().await?;
+        self.exit_delay_passed(&contract.package, vtxo_txid, tip).await
+    }
+
     async fn step_contract(
         &self,
         contract: &WatchedContract,
@@ -286,10 +308,10 @@ impl WatchtowerService {
         match &contract.state {
             WatchState::BountySwept { .. }
             | WatchState::SettledOffchain
-            | WatchState::SpentOnchain
-            | WatchState::SkippedUnprofitable { .. } => return Ok(()),
+            | WatchState::SpentOnchain => return Ok(()),
 
-            WatchState::Watching => {
+            // Unprofitable is not final: fees fall, and the exit may still be needed
+            WatchState::Watching | WatchState::SkippedUnprofitable { .. } => {
                 // 1. Stale exit guard.
                 let indexer_url = pkg
                     .ark_indexer_url
@@ -314,7 +336,26 @@ impl WatchtowerService {
                         return Ok(());
                     }
                     ArkVtxoState::Unspent => {
+                        if contract.operator_outage.is_some() || contract.state != WatchState::Watching {
+                            self.storage.update(&pkg.id, |c| {
+                                c.operator_outage = None;
+                                c.state = WatchState::Watching;
+                                c.updated_at = now;
+                                c.last_error = None;
+                            })?;
+                        }
                         if pkg.trigger_height == 0 || tip < pkg.trigger_height {
+                            return Ok(());
+                        }
+                    }
+                    ArkVtxoState::OperatorUnreachable if indexer_url.is_some() => {
+                        let wait = self.cfg.operator_outage_secs;
+                        let outage = OperatorOutage::extend(contract.operator_outage, now, (wait / 2).max(600));
+                        if contract.operator_outage.map(|o| o.since) != Some(outage.since) {
+                            log::warn!("{}: operator unreachable", pkg.id);
+                        }
+                        self.storage.update(&pkg.id, |c| c.operator_outage = Some(outage))?;
+                        if now.saturating_sub(outage.since) < wait {
                             return Ok(());
                         }
                     }
@@ -339,20 +380,25 @@ impl WatchtowerService {
                 // 3. Profitability guard.
                 let (hops, _cpfp_fee, _sweep_fee, est_cost) = self.estimate_cost(pkg).await?;
                 if est_cost.saturating_add(self.cfg.min_profit_sats) > pkg.bounty.amount_sats {
-                    log::warn!(
-                        "{}: unprofitable ({hops} hops, est cost {est_cost} + min profit {} > {} bounty); skipping",
-                        pkg.id,
-                        self.cfg.min_profit_sats,
-                        pkg.bounty.amount_sats
-                    );
-                    self.storage.update(&pkg.id, |c| {
-                        c.state = WatchState::SkippedUnprofitable {
-                            estimated_cost_sats: est_cost,
-                            bounty_sats: pkg.bounty.amount_sats,
-                        };
-                        c.updated_at = now;
-                        c.last_error = None;
-                    })?;
+                    let skipped = WatchState::SkippedUnprofitable {
+                        estimated_cost_sats: est_cost,
+                        bounty_sats: pkg.bounty.amount_sats,
+                    };
+                    if contract.state == WatchState::Watching {
+                        log::warn!(
+                            "{}: unprofitable now ({hops} hops, est cost {est_cost} + min profit {} > {} bounty); will look again",
+                            pkg.id,
+                            self.cfg.min_profit_sats,
+                            pkg.bounty.amount_sats
+                        );
+                    }
+                    if contract.state != skipped {
+                        self.storage.update(&pkg.id, |c| {
+                            c.state = skipped;
+                            c.updated_at = now;
+                            c.last_error = None;
+                        })?;
+                    }
                     return Ok(());
                 }
 
@@ -461,19 +507,8 @@ impl WatchtowerService {
                     return Ok(());
                 }
 
-                let Some(st) = self.chain.tx_status(vtxo_txid).await? else { return Ok(()) };
-                let Some(conf_h) = st.block_height else { return Ok(()) };
-                if let Some(csv_secs) = pkg.exit_csv_seconds {
-                    let Some(vtxo_time) = st.block_time else { return Ok(()) };
-                    let tip_mtp = self.chain.tip_mediantime().await?;
-                    if tip_mtp < vtxo_time.saturating_add(csv_secs as u64) {
-                        return Ok(());
-                    }
-                } else {
-                    let confs = tip.saturating_sub(conf_h).saturating_add(1);
-                    if confs < pkg.exit_csv as u32 {
-                        return Ok(());
-                    }
+                if !self.exit_delay_passed(pkg, vtxo_txid, tip).await? {
+                    return Ok(());
                 }
 
                 let vtxo_script = ScriptBuf::from_bytes(hex::decode(&pkg.vtxo_pk_script)?);
@@ -552,7 +587,12 @@ impl WatchtowerService {
                 // Fallback to timelocked onchain refund if no attestation or dispute tx arrived by refund_height.
                 if finalized.is_none() {
                     if let Some(refund) = &pkg.refund {
-                        if tip >= refund.refund_height {
+                        let due = if refund.refund_height >= LOCKTIME_THRESHOLD {
+                            self.chain.tip_mediantime().await? > u64::from(refund.refund_height)
+                        } else {
+                            tip >= refund.refund_height
+                        };
+                        if due {
                             let unsigned = decode_tx_hex(&refund.tx_hex)?;
                             let u_sig = parse_schnorr_sig(&refund.user_sig)?;
                             let l_sig = parse_schnorr_sig(&refund.lp_sig)?;

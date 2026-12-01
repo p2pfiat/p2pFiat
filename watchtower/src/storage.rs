@@ -27,7 +27,7 @@ pub struct ExitPayout {
 pub struct ExitRefund {
     /// Unsigned v2 refund transaction hex with `nLockTime == refund_height`.
     pub tx_hex: String,
-    /// Block height at which the refund becomes valid.
+    /// The refund's nLockTime: a block height, or a unix time from 500,000,000 on.
     pub refund_height: u32,
     /// Full 64-byte Schnorr signature hex from the user.
     pub user_sig: String,
@@ -71,8 +71,8 @@ pub struct DisputeManifest {
     pub lp_payout_script_hex: String,
     pub user_manifest_sig_hex: String,
     pub lp_manifest_sig_hex: String,
-    /// `1` (commits to `dispute_script_hex`), `2` (commits to `dispute_leaf_hashes_hex`) or `3`
-    /// (v2 plus `ends_at`).
+    /// `1` (commits to `dispute_script_hex`), `2` (commits to `dispute_leaf_hashes_hex`), `3`
+    /// (v2 plus `ends_at`) or `4` (v3, with a party's key in every dispute leaf).
     #[serde(default = "default_manifest_version")]
     pub manifest_version: u8,
     /// v2 and v3: BIP-341 leaf hashes of every committed k-of-n subset dispute leaf.
@@ -192,6 +192,26 @@ pub struct WatchedContract {
     /// other tx for that coin, so retries must rebuild exactly the same tx from these values.
     #[serde(default)]
     pub pending_dispute: Option<PendingDispute>,
+    /// The operator does not answer.
+    #[serde(default)]
+    pub operator_outage: Option<OperatorOutage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OperatorOutage {
+    pub since: u64,
+    pub last_seen: u64,
+}
+
+impl OperatorOutage {
+    /// The outage including another failed check at `now`. A long gap between two checks means the
+    /// watchtower itself was off, so the count starts again.
+    pub fn extend(prev: Option<Self>, now: u64, max_gap: u64) -> Self {
+        match prev {
+            Some(o) if now.saturating_sub(o.last_seen) <= max_gap => Self { last_seen: now, ..o },
+            _ => Self { since: now, last_seen: now },
+        }
+    }
 }
 
 /// Inputs that fix the dispute tx (with the package's manifest and bounty).
@@ -270,6 +290,7 @@ impl WatchtowerStorage {
                 bounty_earned: 0,
                 last_error: None,
                 pending_dispute: None,
+                operator_outage: None,
             },
         );
         self.persist(&st)?;

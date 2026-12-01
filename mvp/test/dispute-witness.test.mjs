@@ -75,7 +75,7 @@ const oracles = Array.from({ length: 5 }, () => randomEvenKey());
 const quorum = { threshold: 3, oracles: oracles.map((o) => ({ pubkey: o.pubHex })) };
 const [user, lp, server] = [randomEvenKey(), randomEvenKey(), randomEvenKey()];
 const { vtxoScript, disputeClosure } = buildDlcContractScript(
-  user.pubXOnly, lp.pubXOnly, server.pubXOnly, 2048n, quorum
+  user.pubXOnly, lp.pubXOnly, server.pubXOnly, 2048n, quorum, { partyLeaves: false }
 );
 const dtx = buildOnDemandDisputeTx({
   vtxoTxid: "cc".repeat(32),

@@ -37,6 +37,7 @@ import {
   combineTapscriptSigs,
   Transaction,
   toXOnly,
+  verifyTapscriptSignatures,
 } from "@arkade-os/sdk";
 import { hex, base64 } from "@scure/base";
 import {
@@ -71,8 +72,9 @@ import {
 } from "./offerbook.mjs";
 import { Nip17Peer } from "./nip17.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
-import { createProposals } from "./proposals.mjs";
+import { checkOpenProposal, checkUserOpenSigs, createProposals, OPEN_TTL_MS, QUOTE_TTL_SECS } from "./proposals.mjs";
 import { createForcedExits } from "./lp-exit.mjs";
+import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
 import { buildOverview } from "./lp-overview.mjs";
 import { chooseCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
@@ -82,6 +84,7 @@ import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { chainHops, outlivesTerm, refreshPlan } from "../web/src/vtxo-refresh.js";
 import { manifestNotional, manifestSigValid } from "../web/src/contract-check.js";
 import { accrualEnd } from "../web/src/dispute-manifest.js";
+import { accruedFiat, userEquitySats } from "../web/src/settle-check.js";
 import {
   RENEW_INTENT_SECS,
   attachSigs,
@@ -148,8 +151,12 @@ function fundedSecs(pos) {
   return Math.max(0, until - Number(pos.lastRolledAt || pos.openedAt || 0));
 }
 
-/** Wallets that know manifest v3 ask for it; older ones cannot check it and get v2. */
-const wantsEnd = (body) => Number(body?.manifestVersion) >= 3;
+/** Wallets that know contracts which the oracles alone cannot spend ask for manifest v4. */
+function requireV4(body) {
+  if (!(Number(body?.manifestVersion) >= 4)) {
+    throw new RpcError(426, "this LP makes only contracts that need two of three parties; refresh the app");
+  }
+}
 
 /**
  * The manifest with the user's signature: the LP needs both signatures to force an exit itself.
@@ -381,6 +388,7 @@ export async function createLpServer({
   publishIntervalMs = 45_000,
   logStartup = false,
   publishStatusNotes = false,
+  maxNotional = Number(process.env.LP_MAX_NOTIONAL || 100),
 } = {}) {
   // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
   const relays = [...configuredRelays];
@@ -476,9 +484,9 @@ export async function createLpServer({
   const lpDefaultLeafHash = tapLeafHash(lpDefaultLeafScript);
 
   const pendingOpen = new Map();
-  // An open that was proposed but never finished must not block the LP's upkeep forever
+  // An open that was proposed but never finished must not block the LP's upkeep
   const opensInProgress = () => {
-    for (const [id, p] of pendingOpen) if (Date.now() - p.at > 5 * 60_000) pendingOpen.delete(id);
+    for (const [id, p] of pendingOpen) if (!p.submitting && Date.now() - p.at > OPEN_TTL_MS) pendingOpen.delete(id);
     return pendingOpen.size;
   };
   let settling = false;
@@ -579,7 +587,7 @@ export async function createLpServer({
           spreadBps: tier.spreadBps,
           fundingRateBpsPerDay: tier.fundingRateBpsPerDay,
           minNotionalUsd: 1,
-          maxNotionalUsd: 100,
+          maxNotionalUsd: maxNotional,
           availableLiquiditySats: Number(bal.available || 0),
           termSecs: tier.termSecs,
           endpointUrl,
@@ -740,7 +748,8 @@ export async function createLpServer({
       lpKey.pubXOnly,
       serverXOnly,
       exitDelaySecs,
-      quorum
+      quorum,
+      { partyLeaves: Number(pos.disputeManifest?.manifest_version) >= 4 }
     );
     if (!disputeClosure || hex.encode(vtxoScript.pkScript) !== hex.encode(contractScript.pkScript)) {
       throw new RpcError(400, "this contract cannot be renewed; close it and lock again");
@@ -759,7 +768,7 @@ export async function createLpServer({
       lpKey,
       contractScript,
       disputeClosure,
-      endsAt: Number(pos.disputeManifest?.manifest_version) === 3 ? pos.disputeManifest.ends_at : null,
+      endsAt: Number(pos.disputeManifest?.manifest_version) >= 3 ? pos.disputeManifest.ends_at : null,
     });
     const now = Math.floor(Date.now() / 1000);
     const exitSuite = buildLpExitSuite({
@@ -896,6 +905,7 @@ export async function createLpServer({
       if (!Number.isFinite(notional) || notional <= 0) {
         throw new RpcError(400, "notional must be > 0");
       }
+      if (notional > maxNotional) throw new RpcError(400, `at most ${maxNotional} ${currency} per position`);
       const tier = findTierForTerm(termSecs);
       const spot = await requireSpot(currency);
       const effectiveSpot =
@@ -926,9 +936,11 @@ export async function createLpServer({
         totalCollateralSats: userCollateralSats + lpCollateralSats,
         lpPubkey: lpKey.pubHex,
         oracleQuorum,
-        expiresAt: Math.floor(Date.now() / 1000) + 120,
+        expiresAt: Math.floor(Date.now() / 1000) + QUOTE_TTL_SECS,
       };
       store.update((d) => {
+        const now = Math.floor(Date.now() / 1000);
+        for (const [id, q] of Object.entries(d.quotes)) if (!(q.expiresAt >= now)) delete d.quotes[id];
         d.quotes[quote.quoteId] = quote;
       });
       return quote;
@@ -936,6 +948,7 @@ export async function createLpServer({
 
     if (method === "open/propose") {
       refuseWhilePaused();
+      requireV4(body);
       const d = store.read();
       const quote = d.quotes[body.quoteId];
       if (!quote) throw new RpcError(404, "unknown quoteId");
@@ -964,7 +977,7 @@ export async function createLpServer({
       const allCoins = await coinsWithSteps();
       if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
       // a coin promised to another open in progress is taken only when there is no other
-      opensInProgress();
+      opensInProgress(); // drop what expired
       const promised = new Set([...pendingOpen.values()].map((p) => p.lpOutpoint));
       const free = allCoins.filter((c) => !promised.has(`${c.txid}:${c.vout}`));
       const lpVtxo =
@@ -1024,7 +1037,8 @@ export async function createLpServer({
       const lpArkHash = tapscriptSighash(arkTx, 1, prevScripts, prevAmounts, lpDefaultLeafScript);
       const lpCkHash = tapscriptSighash(lpCk, 0, [lpArkScript.pkScript], [BigInt(lpArkInput.value)], lpDefaultLeafScript);
 
-      attachTapscriptSig(arkTx, 1, lpKey.pubXOnly, lpDefaultLeafHash, schnorrSign(lpKey, lpArkHash));
+      // Both LP signatures stay here until the user returns the signed proposal in time
+      const lpArkSig = schnorrSign(lpKey, lpArkHash);
       const lpCkUnsignedB64 = base64.encode(lpCk.toPSBT());
       const lpCkSigned = Transaction.fromPSBT(base64.decode(lpCkUnsignedB64));
       attachTapscriptSig(lpCkSigned, 0, lpKey.pubXOnly, lpDefaultLeafHash, schnorrSign(lpKey, lpCkHash));
@@ -1052,7 +1066,7 @@ export async function createLpServer({
           lpKey,
           contractScript,
           disputeClosure,
-          endsAt: wantsEnd(body) ? openedAt + Number(quote.termSecs || tiers[0].termSecs) : null,
+          endsAt: openedAt + Number(quote.termSecs || tiers[0].termSecs),
         });
       }
       const liveAnn =
@@ -1087,7 +1101,13 @@ export async function createLpServer({
           })
         : null;
 
+      // one position per quote: it is a price
+      store.update((st) => {
+        delete st.quotes[body.quoteId];
+      });
       pendingOpen.set(positionId, {
+        arkTxid: arkTx.id,
+        lpArkSig,
         lpOutpoint: `${lpVtxo.txid}:${lpVtxo.vout}`,
         at: Date.now(),
         quote,
@@ -1128,18 +1148,29 @@ export async function createLpServer({
     }
 
     if (method === "open/finalize") {
-      const pend = pendingOpen.get(body.positionId);
-      if (!pend) throw new RpcError(404, "unknown pending positionId");
+      const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
+      const userCkSigned = Transaction.fromPSBT(base64.decode(String(body.signedUserCkB64 || "")));
+      let pend;
+      try {
+        pend = checkOpenProposal(pendingOpen.get(body.positionId), signedArkTx.id);
+        const ckTxid = Transaction.fromPSBT(base64.decode(pend.userCkUnsignedB64)).id;
+        checkUserOpenSigs(verifyTapscriptSignatures, signedArkTx, userCkSigned, ckTxid, pend.userPubHex);
+      } catch (err) {
+        throw new RpcError(err.status, err.message);
+      }
       const disputeManifest = withUserSig(pend.disputeManifest, body.userManifestSigHex);
+      attachTapscriptSig(signedArkTx, 1, lpKey.pubXOnly, lpDefaultLeafHash, pend.lpArkSig);
 
-      const sub = await arkProvider.submitTx(body.signedArkTxB64, [
-        pend.userCkUnsignedB64,
-        pend.lpCkUnsignedB64,
-      ]);
+      pend.submitting = true; // its coin stays promised meanwhile
+      const sub = await arkProvider
+        .submitTx(base64.encode(signedArkTx.toPSBT()), [pend.userCkUnsignedB64, pend.lpCkUnsignedB64])
+        .catch((err) => {
+          pend.submitting = false;
+          throw err;
+        });
 
       const serverCk0 = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
       const serverCk1 = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[1]));
-      const userCkSigned = Transaction.fromPSBT(base64.decode(body.signedUserCkB64));
 
       const finalCk0 = combineTapscriptSigs(userCkSigned, serverCk0);
       const finalCk1 = combineTapscriptSigs(pend.lpCkSigned, serverCk1);
@@ -1197,7 +1228,8 @@ export async function createLpServer({
       return position;
     }
 
-    if (method === "renew/propose") {
+    if (method === "renew/propose" || method === "recover/propose") {
+      const payout = method === "recover/propose";
       const pos = store.read().positions[body.positionId];
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
@@ -1206,10 +1238,28 @@ export async function createLpServer({
       if (body.vtxoTxid !== pos.vtxoTxid) throw new RpcError(409, "the position's coin is another one at the LP");
       const userTreeKey = String(body.userTreeKeyHex || "").toLowerCase();
       if (!/^0[23][0-9a-f]{64}$/.test(userTreeKey)) throw new RpcError(400, "userTreeKeyHex must be a compressed key");
-      renewedPapers(pos, "00".repeat(32)); // refuse here what could not be signed later
+      if (!payout) renewedPapers(pos, "00".repeat(32)); // refuse here what could not be signed later
       const r = await indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
-      const blocked = renewBlocked((r?.vtxos || [])[0], pos.totalCollateralSats);
+      const oldCoin = (r?.vtxos || [])[0];
+      const blocked = renewBlocked(oldCoin, pos.totalCollateralSats);
       if (blocked) throw new RpcError(400, blocked);
+      const recover = Boolean(oldCoin.isSwept);
+      if (payout && !recover) throw new RpcError(400, "the contract coin is not swept: close the position instead");
+
+      let outputs = null;
+      let terms = {};
+      if (payout) {
+        const spot = await requireSpot((pos.currency || "USD").toUpperCase());
+        const now = Math.floor(Date.now() / 1000);
+        const userPayoutSats = userEquitySats(pos, spot.price, now);
+        const lpPayoutSats = Number(pos.totalCollateralSats) - userPayoutSats;
+        const userScript = buildDefaultArkScript(hex.decode(pos.userPubHex), serverXOnly, exitDelaySecs);
+        outputs = [
+          { scriptHex: hex.encode(userScript.pkScript), amount: userPayoutSats },
+          { scriptHex: hex.encode(lpArkScript.pkScript), amount: lpPayoutSats },
+        ];
+        terms = { closeSpotUsd: spot.price, userPayoutSats, lpPayoutSats, accruedInterestUsd: accruedFiat(pos, now) };
+      }
 
       for (const [id, x] of renewals) if (!x.started && Date.now() - x.at > RENEW_PROPOSAL_MS) renewals.delete(id);
       if (renewals.size >= MAX_RENEW_PROPOSALS) throw new RpcError(503, "too many renewals in progress; try again later");
@@ -1223,10 +1273,20 @@ export async function createLpServer({
         expireAt,
         watchtowerPubHex: body.watchtowerPubHex,
         at: Date.now(),
+        recover,
+        outputs,
+        terms,
         coin: deferred(),
         forfeit: deferred(),
+        signed: deferred(), // recover: the user's manifest signature is there
       });
-      return { renewId, lpTreeKeyHex: treeKey.pubHex, expireAt };
+      return {
+        renewId,
+        lpTreeKeyHex: treeKey.pubHex,
+        expireAt,
+        recover,
+        ...(payout ? { ...terms, lpScriptHex: outputs[1].scriptHex } : {}),
+      };
     }
 
     if (method === "renew/start") {
@@ -1237,7 +1297,7 @@ export async function createLpServer({
       if (cur?.status !== "open" || cur.vtxoTxid !== pos.vtxoTxid) throw new RpcError(409, "position changed since the proposal");
       refuseWhileRenewing(pos.positionId);
       const userPub = hex.decode(pos.userPubHex);
-      const intent = buildRenewIntent(pos, { cosigners, expireAt: s.expireAt });
+      const intent = buildRenewIntent(pos, { cosigners, expireAt: s.expireAt, outputs: s.outputs });
       try {
         attachSigs(intent.proof, userPub, body.userProofSigs, "user");
         attachSigs(intent.deleteProof, userPub, body.userDeleteSigs, "user");
@@ -1255,6 +1315,7 @@ export async function createLpServer({
         if (!renewals.delete(body.renewId) || !why) return;
         s.coin.reject(new RpcError(502, why));
         s.forfeit.reject(new RpcError(502, why));
+        s.signed.reject(new RpcError(502, why));
         console.warn(`  LP renew       : ${pos.positionId} not renewed (${why})`);
       };
       try {
@@ -1266,17 +1327,42 @@ export async function createLpServer({
           cosigners,
           intentId: intentId.promise,
           abort,
-          onCoin: (outpoint) => {
+          recover: s.recover,
+          ...(s.outputs ? { outputs: s.outputs } : {}),
+          onCoin: async (outpoint, outpoints) => {
+            if (s.outputs) {
+              // paid out: the LP's own coin tells later whether the batch happened
+              s.outpoint = outpoints[1];
+              const txid = outpoints[1].split(":")[0];
+              store.update((d) =>
+                queuePendingFinalize(d, txid, {
+                  kind: "renew",
+                  positionId: pos.positionId,
+                  checkpoints: [],
+                  patch: {
+                    status: "closed",
+                    prevVtxoTxid: pos.vtxoTxid,
+                    closedAt: Math.floor(Date.now() / 1000),
+                    closeTxid: outpoint.split(":")[0],
+                    recovered: true,
+                    ...s.terms,
+                  },
+                })
+              );
+              return;
+            }
             s.outpoint = outpoint;
             s.papers = renewedPapers(pos, outpoint.split(":")[0], s.watchtowerPubHex);
             s.coin.resolve(s.papers);
+            // nothing is signed away afterwards, so the tree is signed only with both signatures
+            if (s.recover) await within(s.signed.promise, 25_000, "the user's signature");
           },
           onForfeit: (tx) => s.forfeit.resolve(tx),
         }).then(
-          ({ outpoint, commitmentTxid }) => {
+          ({ commitmentTxid }) => {
             finish();
-            applyFinalized(outpoint.split(":")[0]);
-            console.log(`  LP renew       : ${pos.positionId} renewed in batch ${commitmentTxid.slice(0, 14)}...`);
+            applyFinalized(s.outpoint.split(":")[0]);
+            console.log(`  LP renew       : ${pos.positionId} ${s.outputs ? "paid out" : "renewed"} in batch ${commitmentTxid.slice(0, 14)}...`);
           },
           async (err) => {
             finish(err?.message || String(err));
@@ -1297,7 +1383,7 @@ export async function createLpServer({
 
     if (method === "renew/coin") {
       const s = renewals.get(body.renewId);
-      if (!s?.started) throw new RpcError(404, "unknown renewal");
+      if (!s?.started || s.outputs) throw new RpcError(404, "unknown renewal");
       const papers = await within(s.coin.promise, 15_000, "the batch");
       if (body.outpoint !== s.outpoint) throw new RpcError(409, "the LP sees another new coin");
       return papers;
@@ -1305,19 +1391,22 @@ export async function createLpServer({
 
     if (method === "renew/forfeit") {
       const s = renewals.get(body.renewId);
-      if (!s?.started || s.forfeited) throw new RpcError(404, "unknown renewal");
-      const tx = await within(s.forfeit.promise, 15_000, "the batch");
+      if (!s?.started || s.forfeited || s.outputs) throw new RpcError(404, "unknown renewal");
+      const tx = s.recover ? null : await within(s.forfeit.promise, 15_000, "the batch");
+      if (!s.papers) throw new RpcError(409, "the new coin is not known yet");
       // without both manifest signatures the LP could not force an exit of the new coin
       if (!body.userManifestSigHex) throw new RpcError(400, "the manifest signature is missing");
       const disputeManifest = withUserSig(s.papers.disputeManifest, body.userManifestSigHex);
       if (s.forfeited) throw new RpcError(409, "already done");
-      try {
-        attachSigs(tx, hex.decode(s.pos.userPubHex), body.userForfeitSigs, "user");
-      } catch (err) {
-        throw new RpcError(400, err.message);
+      if (tx) {
+        try {
+          attachSigs(tx, hex.decode(s.pos.userPubHex), body.userForfeitSigs, "user");
+        } catch (err) {
+          throw new RpcError(400, err.message);
+        }
       }
       s.forfeited = true;
-      attachSigs(tx, lpKey.pubXOnly, signScriptInputs(tx, lpKey), "LP");
+      if (tx) attachSigs(tx, lpKey.pubXOnly, signScriptInputs(tx, lpKey), "LP");
       const txid = s.outpoint.split(":")[0];
       store.update((d) =>
         queuePendingFinalize(d, txid, {
@@ -1335,11 +1424,13 @@ export async function createLpServer({
           },
         })
       );
-      await arkProvider.submitSignedForfeitTxs([psbtB64(tx)]);
+      if (tx) await arkProvider.submitSignedForfeitTxs([psbtB64(tx)]);
+      else s.signed.resolve();
       return { submitted: true };
     }
 
     if (method === "roll/propose") {
+      requireV4(body);
       refuseWhileRenewing(body.positionId);
       refuseWhileExiting(body.positionId);
       const pos = store.read().positions[body.positionId];
@@ -1401,16 +1492,17 @@ export async function createLpServer({
       const userPubXOnly = hex.decode(pos.userPubHex);
       const userArkScript = buildDefaultArkScript(userPubXOnly, serverXOnly, exitDelaySecs);
       const posQuorum = pos.oracleQuorum || oracleQuorum;
-      const { vtxoScript: rebuilt, exitClosure, disputeClosure } = buildDlcContractScript(
+      // the new term's contract: a roll moves an older one to the rule of two out of three parties
+      const { vtxoScript: newScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
         lpKey.pubXOnly,
         serverXOnly,
         exitDelaySecs,
         posQuorum
       );
-      const sameContract = hex.encode(rebuilt.pkScript) === hex.encode(contractScript.pkScript);
+      if (!disputeClosure) throw new RpcError(400, "this contract has no oracles; close it and lock again");
 
-      const outputs = [{ script: contractScript.pkScript, amount: newTotal }];
+      const outputs = [{ script: newScript.pkScript, amount: newTotal }];
       if (userSurplus >= DUST) outputs.push({ script: userArkScript.pkScript, amount: userSurplus });
       if (lpSurplus >= DUST) outputs.push({ script: lpArkScript.pkScript, amount: lpSurplus });
 
@@ -1451,24 +1543,22 @@ export async function createLpServer({
         side === "long" ? -rollTier.fundingRateBpsPerDay : rollTier.fundingRateBpsPerDay;
       const rolledAt = Math.floor(Date.now() / 1000);
       // The rolled coin is a new coin: without its own manifest no dispute can be signed for it
-      const disputeManifest =
-        disputeClosure && sameContract
-          ? buildDisputeManifest({
-              contractId: pos.positionId,
-              txid: arkTx.id,
-              currency: cur,
-              side,
-              totalSats: newTotal,
-              notional: manifestNotional(side, notional, newCarriedInterestUsd),
-              openedAt: rolledAt,
-              fundingBps: newFundingRateBpsPerDay,
-              userPubHex: pos.userPubHex,
-              lpKey,
-              contractScript,
-              disputeClosure,
-              endsAt: wantsEnd(body) ? rolledAt + termSecs : null,
-            })
-          : null;
+      const disputeManifest = buildDisputeManifest({
+        contractId: pos.positionId,
+        txid: arkTx.id,
+        currency: cur,
+        side,
+        totalSats: newTotal,
+        notional: manifestNotional(side, notional, newCarriedInterestUsd),
+        openedAt: rolledAt,
+        fundingBps: newFundingRateBpsPerDay,
+        userPubHex: pos.userPubHex,
+        lpKey,
+        contractScript: newScript,
+        disputeClosure,
+        endsAt: rolledAt + termSecs,
+      });
+      const disputeSpec = buildDisputeSpec(newScript, disputeClosure, posQuorum);
       const primaryOracle = posQuorum?.oracles?.[0];
       const oracleEventId = `btc${cur.toLowerCase()}-${Math.floor(Date.now() / 1000) + termSecs}`;
       const refundLockTime = Math.floor(Date.now() / 1000) + 7 * 86_400;
@@ -1480,7 +1570,7 @@ export async function createLpServer({
             notionalUsd: notional,
             openSpotUsd: rollSpotUsd,
             side,
-            contractScript,
+            contractScript: newScript,
             exitClosure,
             exitDelaySecs,
             userPubXOnly,
@@ -1489,8 +1579,8 @@ export async function createLpServer({
             oracleEventId,
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
             refundLockTime,
-            includeAdaptorPayouts: !disputeManifest,
-            disputeSpec: disputeManifest ? buildDisputeSpec(contractScript, disputeClosure, posQuorum) : null,
+            includeAdaptorPayouts: false,
+            disputeSpec,
           })
         : null;
 
@@ -1506,6 +1596,17 @@ export async function createLpServer({
         newFundingRateBpsPerDay,
         rolledAt,
         disputeManifest,
+        contract: {
+          oracleQuorum: posQuorum,
+          contractPkScriptHex: hex.encode(newScript.pkScript),
+          contractTapTreeHex: hex.encode(newScript.encode()),
+          settleScriptHex: hex.encode(settleClosure.script),
+          exitScriptHex: hex.encode(exitClosure.script),
+          disputeScriptHex: disputeClosure.scriptHex,
+          disputeControlBlockHex: disputeSpec.control_block_hex,
+          disputeCsvSequence: disputeClosure.csvSequence,
+          exitDelaySecs: Number(exitDelaySecs),
+        },
         arkTxid: arkTx.id,
         ckUnsignedB64,
         lpArkSig,
@@ -1553,6 +1654,7 @@ export async function createLpServer({
         kind: "roll",
         positionId: body.positionId,
         patch: {
+          ...pend.contract,
           prevVtxoTxid: cur.vtxoTxid,
           vtxoTxid: sub.arkTxid,
           vtxoVout: 0,
@@ -1869,6 +1971,7 @@ export async function createLpServer({
           "POST /roll/propose": "roll/propose",
           "POST /roll/finalize": "roll/finalize",
           "POST /renew/propose": "renew/propose",
+          "POST /recover/propose": "recover/propose",
           "POST /renew/start": "renew/start",
           "POST /renew/coin": "renew/coin",
           "POST /renew/forfeit": "renew/forfeit",
@@ -2035,7 +2138,9 @@ export async function createLpServer({
       return nip17Peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS);
     },
     getSpot: async (cur) => (await requireSpot(cur)).price,
+    records: (outpoint, oraclePubs) => fetchDisputeRecords(outpoint, [...relays], oraclePubs),
     lpPubHex: lpKey.pubHex,
+    signAsLp: (sighash) => schnorrSign(lpKey, sighash),
   });
   const exitTimer = setInterval(() => {
     forcedExits.tick().catch((err) => console.warn(`  LP exit        : ${err?.message || err}`));
