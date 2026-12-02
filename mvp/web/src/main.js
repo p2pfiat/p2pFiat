@@ -136,6 +136,7 @@ import {
   getBrowserLocation,
   geoErrorText,
 } from "./nearby-pay.js";
+import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -4744,6 +4745,58 @@ async function boot() {
     } finally {
       btn.disabled = false;
       btn.textContent = "Save";
+    }
+  };
+
+  $("upload-pic-btn").onclick = () => {
+    $("nostr-pic-file")?.click();
+  };
+
+  $("nostr-pic-file").onchange = async () => {
+    const fileInp = $("nostr-pic-file");
+    const file = fileInp?.files?.[0];
+    if (!file) return;
+    fileInp.value = "";
+    const account = appWallet?.authIdentity || appWallet?.nostrKey;
+    if (!account) {
+      showToast("Wallet not ready yet");
+      return;
+    }
+    const uploadBtn = $("upload-pic-btn");
+    const saveBtn = $("publish-profile-btn");
+    const statusEl = $("pic-upload-status");
+    uploadBtn.disabled = true;
+    uploadBtn.textContent = "Uploading…";
+    if (saveBtn) saveBtn.disabled = true;
+    if (statusEl) statusEl.textContent = "Resizing & uploading to Blossom…";
+    try {
+      const { bytes, mimeType } = await prepareProfileImageFile(file);
+      const up = await uploadToBlossomServers(bytes, {
+        mimeType,
+        nostrAccount: account,
+        servers: BLOSSOM_SERVERS,
+      });
+      $("nostr-pic-input").value = up.url;
+      const okHosts = up.succeeded.map((r) => new URL(r.server).host).join(" & ");
+      const failNote = up.failed.length > 0 ? ` (${up.failed.length} failed)` : "";
+      if (statusEl) statusEl.textContent = `Uploaded to ${okHosts}${failNote}`;
+
+      const name = $("nostr-name-input").value.trim() || nostrProfile?.name || "";
+      try {
+        const res = await publishNostrProfile(account, { name, picture: up.url }, getNostrRelays());
+        nostrProfile = { ...(nostrProfile || {}), name, username: name, picture: up.url };
+        renderNostrAccount();
+        showToast(`✓ Photo uploaded to ${okHosts} & saved (${res.accepted}/${res.total} relays)`, 5500);
+      } catch (pubErr) {
+        showToast(`Uploaded to ${okHosts}, click Save to retry profile publish (${pubErr.message})`, 6000);
+      }
+    } catch (e) {
+      if (statusEl) statusEl.textContent = `Upload failed: ${e.message}`;
+      showToast(`Photo upload failed: ${e.message}`, 5000);
+    } finally {
+      uploadBtn.disabled = false;
+      uploadBtn.textContent = "📷 Upload";
+      if (saveBtn) saveBtn.disabled = false;
     }
   };
 
