@@ -136,6 +136,7 @@ import {
   getBrowserLocation,
   geoErrorText,
 } from "./nearby-pay.js";
+import { mergeNearbyPeers, sortNearbyPeers, formatNearbyScanStatus } from "./nearby-scan.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
 
 const $ = (id) => document.getElementById(id);
@@ -1847,8 +1848,36 @@ let nearbyRecv = null;
 let nearbyBroadcastSeq = 0;
 let stopNearbyListen = null;
 let nearbyScanOpen = false;
+let nearbyScanSeq = 0;
+let nearbyGeoInFlight = false;
 const nearbyFoundPeers = new Map();
 const nearbyPendingLookups = new Set();
+let nearbyScanState = {
+  sound: { state: "idle", text: "", count: 0 },
+  geo: { state: "idle", text: "", count: 0 },
+  code: { state: "idle", text: "" },
+  soundMultiCount: 0,
+};
+
+function resetNearbyScanState() {
+  nearbyScanState = {
+    sound: { state: "idle", text: "", count: 0 },
+    geo: { state: "idle", text: "", count: 0 },
+    code: { state: "idle", text: "" },
+    soundMultiCount: 0,
+  };
+}
+
+function updateNearbyScanStatus() {
+  const el = $("send-nearby-status");
+  if (!el) return;
+  const hasGeoPeers = [...nearbyFoundPeers.values()].some((p) => p.via === "geo");
+  el.textContent = formatNearbyScanStatus({
+    ...nearbyScanState,
+    peerCount: nearbyFoundPeers.size,
+    hasGeoPeers,
+  });
+}
 
 function makePeerAvatarEl(peer) {
   const label = (peer.name || "U").trim().charAt(0).toUpperCase() || "U";
@@ -1915,7 +1944,7 @@ function renderNearbyPeers({ onSelect } = {}) {
   const list = $("send-nearby-list");
   if (!list) return;
   list.textContent = "";
-  for (const peer of nearbyFoundPeers.values()) {
+  for (const peer of sortNearbyPeers(nearbyFoundPeers.values())) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "nearby-peer-card";
@@ -2165,8 +2194,16 @@ async function startGeoBroadcast() {
 
 function stopNearbyScan() {
   nearbyScanOpen = false;
+  nearbyScanSeq++;
+  nearbyGeoInFlight = false;
   stopNearbyListen?.();
   stopNearbyListen = null;
+  resetNearbyScanState();
+  const geoBtn = $("send-nearby-geo-btn");
+  if (geoBtn) {
+    geoBtn.disabled = false;
+    geoBtn.textContent = "📍 Location";
+  }
   $("send-nearby")?.classList.add("hidden");
   if ($("send-nearby-btn")) $("send-nearby-btn").textContent = "📡 Nearby";
 }
@@ -3878,7 +3915,7 @@ async function boot() {
       onStop: () => {
         stopSendScan = null;
         $("send-scan").classList.add("hidden");
-        scanBtn.textContent = "📷 Scan";
+        scanBtn.textContent = "📷 Scan QR";
       },
     });
   };
@@ -3891,66 +3928,75 @@ async function boot() {
   }
 
   async function lookupNearbyToken(tokenBytes, { fromCode = false } = {}) {
+    const mySeq = nearbyScanSeq;
     const tHex = Array.from(tokenBytes, (b) => b.toString(16).padStart(2, "0")).join("");
     if (!fromCode && nearbyPendingLookups.has(tHex)) return;
     nearbyPendingLookups.add(tHex);
-    if ($("send-nearby-status")) $("send-nearby-status").textContent = "🔍 Found nearby signal — fetching profile…";
+    if (fromCode) {
+      nearbyScanState.code = { state: "fetching", text: "" };
+    } else {
+      nearbyScanState.code = { state: "idle", text: "" };
+      nearbyScanState.sound = { state: "fetching", text: "", count: nearbyScanState.sound.count };
+    }
+    updateNearbyScanStatus();
     try {
       const expectedNetwork = String(appWallet?.info?.network || "mutinynet").toLowerCase();
       const peers = await fetchNearbyBeacons(tokenBytes, { relays: getNostrRelays(), expectedNetwork });
-      if (!nearbyScanOpen) return;
+      if (!nearbyScanOpen || mySeq !== nearbyScanSeq) return;
       if (peers.length === 0) {
-        if ($("send-nearby-status")) {
-          $("send-nearby-status").textContent = fromCode
-            ? "No active receiver found for that code."
-            : "Signal heard, but no matching beacon found yet — still listening…";
+        if (fromCode) {
+          nearbyScanState.code = { state: "empty", text: "No active receiver found for that code." };
+        } else {
+          nearbyScanState.sound = { state: "empty", text: "", count: 0 };
         }
+        updateNearbyScanStatus();
         return;
       }
-      for (const peer of peers) nearbyFoundPeers.set(peer.pubHex, peer);
-      if ($("send-nearby-status")) {
-        // Anyone who heard the code can answer it with a card of their own, same name and photo
-        $("send-nearby-status").textContent =
-          peers.length > 1
-            ? `⚠ ${peers.length} receivers answered this code and only one is real. Ask the receiver which npub their screen shows and pay only that one.`
-            : "Check that the npub below matches the receiver's screen, then tap to pay:";
+      mergeNearbyPeers(nearbyFoundPeers, peers);
+      nearbyScanState.code = { state: "idle", text: "" };
+      if (peers.length > 1) {
+        nearbyScanState.soundMultiCount = Math.max(nearbyScanState.soundMultiCount, peers.length);
       }
+      nearbyScanState.sound = { state: "found", text: "", count: peers.length };
       renderNearbyPeers({ onSelect: selectNearbyPeer });
+      updateNearbyScanStatus();
     } finally {
       nearbyPendingLookups.delete(tHex);
     }
   }
 
   function startSoundListen() {
+    const mySeq = nearbyScanSeq;
     stopNearbyListen?.();
     stopNearbyListen = null;
-    if ($("send-nearby-status")) {
-      $("send-nearby-status").textContent = "🎤 Listening for nearby sound (or tap Find by Location / enter code)…";
-    }
+    nearbyScanState.sound = { state: "listening", text: "", count: 0 };
+    updateNearbyScanStatus();
     stopNearbyListen = startAcousticListen({
       onToken: (tok) => {
-        if (nearbyScanOpen) lookupNearbyToken(tok).catch(() => {});
+        if (nearbyScanOpen && mySeq === nearbyScanSeq) lookupNearbyToken(tok).catch(() => {});
       },
       onError: (err) => {
-        if (!nearbyScanOpen) return;
-        if ($("send-nearby-status")) $("send-nearby-status").textContent = micErrorText(err);
+        if (!nearbyScanOpen || mySeq !== nearbyScanSeq) return;
+        nearbyScanState.sound = { state: "error", text: micErrorText(err), count: 0 };
+        updateNearbyScanStatus();
       },
     });
   }
 
   async function scanGeoNearby() {
-    if (!nearbyScanOpen) return;
+    if (!nearbyScanOpen || nearbyGeoInFlight) return;
+    const mySeq = nearbyScanSeq;
+    nearbyGeoInFlight = true;
     const geoBtn = $("send-nearby-geo-btn");
     if (geoBtn) {
       geoBtn.disabled = true;
       geoBtn.textContent = "Locating…";
     }
-    if ($("send-nearby-status")) {
-      $("send-nearby-status").textContent = "📍 Reading your location & searching nearby receivers…";
-    }
+    nearbyScanState.geo = { state: "searching", text: "", count: 0 };
+    updateNearbyScanStatus();
     try {
       const { lat, lon } = await getBrowserLocation();
-      if (!nearbyScanOpen) return;
+      if (!nearbyScanOpen || mySeq !== nearbyScanSeq) return;
       const expectedNetwork = String(appWallet?.info?.network || "mutinynet").toLowerCase();
       const peers = await fetchGeoNearbyBeacons({
         lat,
@@ -3958,22 +4004,25 @@ async function boot() {
         relays: getNostrRelays(),
         expectedNetwork,
       });
-      if (!nearbyScanOpen) return;
-      for (const peer of peers) nearbyFoundPeers.set(peer.pubHex, peer);
+      if (!nearbyScanOpen || mySeq !== nearbyScanSeq) return;
+      mergeNearbyPeers(nearbyFoundPeers, peers);
       renderNearbyPeers({ onSelect: selectNearbyPeer });
-      if ($("send-nearby-status")) {
-        $("send-nearby-status").textContent =
-          peers.length > 0
-            ? `Found ${peers.length} receiver${peers.length === 1 ? "" : "s"} by location. Anyone anywhere can post a card for this area: pay only a receiver whose npub you can check on their screen.`
-            : "No receivers broadcasting by location nearby right now. Still listening via sound or enter code.";
-      }
+      nearbyScanState.geo =
+        peers.length > 0
+          ? { state: "found", text: "", count: peers.length }
+          : { state: "empty", text: "", count: 0 };
+      updateNearbyScanStatus();
     } catch (err) {
-      if (!nearbyScanOpen) return;
-      if ($("send-nearby-status")) $("send-nearby-status").textContent = geoErrorText(err);
+      if (!nearbyScanOpen || mySeq !== nearbyScanSeq) return;
+      nearbyScanState.geo = { state: "error", text: geoErrorText(err), count: 0 };
+      updateNearbyScanStatus();
     } finally {
-      if (geoBtn) {
-        geoBtn.disabled = false;
-        geoBtn.textContent = "📍 Find by Location";
+      if (mySeq === nearbyScanSeq) {
+        nearbyGeoInFlight = false;
+        if (geoBtn) {
+          geoBtn.disabled = false;
+          geoBtn.textContent = "📍 Location";
+        }
       }
     }
   }
@@ -3981,6 +4030,9 @@ async function boot() {
   $("send-nearby-btn").onclick = () => {
     if (nearbyScanOpen) return stopNearbyScan();
     stopSendScan?.();
+    nearbyScanSeq++;
+    nearbyGeoInFlight = false;
+    resetNearbyScanState();
     nearbyScanOpen = true;
     nearbyFoundPeers.clear();
     renderNearbyPeers({ onSelect: selectNearbyPeer });
@@ -3988,6 +4040,7 @@ async function boot() {
     $("send-nearby").classList.remove("hidden");
     $("send-nearby-btn").textContent = "✕ Stop";
     startSoundListen();
+    scanGeoNearby();
   };
   $("send-nearby-sound-btn").onclick = () => {
     if (nearbyScanOpen) startSoundListen();
@@ -3997,7 +4050,8 @@ async function boot() {
   const findByCode = () => {
     const tok = parseNearbyCode($("send-nearby-code")?.value);
     if (!tok) {
-      if ($("send-nearby-status")) $("send-nearby-status").textContent = "Enter an 8-character code (e.g. 7K9M-2P4X).";
+      nearbyScanState.code = { state: "error", text: "Enter an 8-character code (e.g. 7K9M-2P4X)." };
+      updateNearbyScanStatus();
       return;
     }
     lookupNearbyToken(tok, { fromCode: true }).catch(() => {});
