@@ -6,6 +6,7 @@
 // Only the operator starts one (src/lp-admin.mjs); nothing starts by itself. One position at a time,
 // in small steps: every stage is stored, so a restart continues.
 //   requested -> unrolling -> waiting (for the contract's delay) -> signed -> closed
+// An exit that can no longer get onchain is stopped, so it does not hold up the next one.
 import { Unroll, VtxoScript } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
 import { hex } from "@scure/base";
@@ -27,6 +28,8 @@ export const EXIT_SHARE = 0.55;
 export const EXIT_MAX_COST = 0.5;
 /** Rough size of one step: a tree or checkpoint transaction and the child that pays its fee. */
 export const EXIT_STEP_VBYTES = 350;
+/** An exit is stopped when no step reached the chain for this long. */
+export const EXIT_STALL_SECS = HOUR;
 /** Extra wait on top of the contract's delay, which counts in median block time. */
 const CSV_MARGIN_SECS = 600;
 
@@ -250,6 +253,12 @@ export function createForcedExits({
     return true;
   }
 
+  /** An exit that cannot get onchain any more. The coins that pay its fees are free again. */
+  function stop(id, why) {
+    setExit(id, { stage: "stopped", stoppedAt: nowSecs(), why });
+    say(id, `exit stopped: ${why}`);
+  }
+
   async function unroll(pos) {
     const id = pos.positionId;
     const coin = await coinOf(pos);
@@ -258,17 +267,31 @@ export function createForcedExits({
       patch(id, (p) => ({ forcedExit: { ...p.forcedExit, stage: "dropped" } }));
       return say(id, "was settled offchain meanwhile; exit dropped");
     }
+    if (coin?.isSwept && !coin.isUnrolled) {
+      // the operator took the batch it hangs from: its steps can no longer confirm
+      return stop(id, "the coin expired on Arkade and was swept before it was onchain");
+    }
     const session = await openUnroll({ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) });
     const step = await session.next();
     if (step.type === Unroll.StepType.DONE) {
       setExit(id, { stage: "waiting", onchainAt: nowSecs() });
       return say(id, "is onchain; waiting for the contract's delay");
     }
-    if (step.type === Unroll.StepType.UNROLL) {
-      // the bumper broadcasts with the fee child; a step already in the mempool is a WAIT next time
-      setExit(id, { steps: Number(pos.forcedExit.steps || 0) + 1, lastStepAt: nowSecs() });
-      say(id, `exit step ${Number(pos.forcedExit.steps || 0) + 1} broadcast`);
+    if (step.type !== Unroll.StepType.UNROLL) return; // a step in the mempool: wait for its block
+    // The bumper broadcasts the step with its fee child, but does not say when that fails: look
+    const txid = step.tx?.id;
+    const landed = txid ? await esplora(`/tx/${txid}`).then(Boolean, () => false) : false;
+    const { steps = 0, lastStepAt, at } = pos.forcedExit;
+    if (landed) {
+      setExit(id, { steps: steps + 1, lastStepAt: nowSecs(), failedTries: 0 });
+      return say(id, `exit step ${steps + 1} broadcast`);
     }
+    const since = Number(lastStepAt || pos.forcedExit.startedAt || at || nowSecs());
+    if (nowSecs() - since >= EXIT_STALL_SECS) {
+      return stop(id, `no step reached the chain for ${Math.round((nowSecs() - since) / 60)} minutes (step ${txid?.slice(0, 14) || "?"}...)`);
+    }
+    setExit(id, { failedTries: Number(pos.forcedExit.failedTries || 0) + 1 });
+    say(id, `exit step ${steps + 1} not accepted by the network yet; trying again`);
   }
 
   async function sign(pos) {
@@ -398,7 +421,7 @@ export function createForcedExits({
             say(pos.positionId, `waits for fees: needs about ${p.costSats} sats onchain, has ${funds}; fund ${bumper.address}`);
             continue;
           }
-          setExit(pos.positionId, { stage: "unrolling", estimatedCostSats: p.costSats });
+          setExit(pos.positionId, { stage: "unrolling", estimatedCostSats: p.costSats, startedAt: nowSecs() });
           say(pos.positionId, `exit started, about ${p.costSats} sats in fees`);
           return;
         } catch (err) {
@@ -474,7 +497,7 @@ export function createForcedExits({
           status: p.status,
           stage: p.forcedExit.stage,
           steps: p.forcedExit.steps || 0,
-          message: said.get(p.positionId) || null,
+          message: said.get(p.positionId) || p.forcedExit.why || null,
           closeTxid: p.closeTxid || null,
           userPayoutSats: p.userPayoutSats ?? null,
           lpPayoutSats: p.lpPayoutSats ?? null,

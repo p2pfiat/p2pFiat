@@ -180,7 +180,7 @@ function oracles({ nowSecs, offline = [] }) {
 /** A whole LP around one position: chain, indexer, oracles and clock. */
 function world({ pos = position(), hours = 20, hops = 3, funds = 50_000, ask = true, offline = [], spot = 60_000, landsOnchain = true } = {}) {
   if (ask) pos.forcedExit = { stage: "requested" };
-  const w = { now: NOW, spot, log: [], sent: [], step: 0, coin: coin(hours), chain: {}, data: { positions: { [pos.positionId]: pos } }, offline };
+  const w = { now: NOW, spot, log: [], sent: [], step: 0, coin: coin(hours), chain: { txs: new Set() }, data: { positions: { [pos.positionId]: pos } }, offline };
   const store = { read: () => structuredClone(w.data), update: (f) => f(w.data) };
   w.oracles = oracles({ nowSecs: () => w.now, offline: w.offline });
   w.exits = createForcedExits({
@@ -197,7 +197,14 @@ function world({ pos = position(), hours = 20, hops = 3, funds = 50_000, ask = t
     bumper: { address: "tb1lp", getBalance: async () => funds },
     openUnroll: async () => ({
       next: async () => {
-        if (w.step < hops) return { type: w.step++ % 2 ? Unroll.StepType.WAIT : Unroll.StepType.UNROLL };
+        if (w.refused) return { type: Unroll.StepType.UNROLL, tx: { id: "f".repeat(64) } }; // the same step, again and again
+        if (w.step < hops) {
+          const n = w.step++;
+          if (n % 2) return { type: Unroll.StepType.WAIT };
+          const id = String(n).padStart(64, "a");
+          if (!w.refused) w.chain.txs.add(id); // the bumper broadcast it
+          return { type: Unroll.StepType.UNROLL, tx: { id } };
+        }
         w.coin.isUnrolled = true;
         w.onchainAt = w.now;
         return { type: Unroll.StepType.DONE };
@@ -215,6 +222,7 @@ function world({ pos = position(), hours = 20, hops = 3, funds = 50_000, ask = t
       if (url === "/blocks/tip/hash") return "tip";
       if (url === "/block/tip") return { mediantime: w.now - 200 };
       if (url === `/tx/${w.chain.spend?.txid}`) return { vout: w.chain.spend.outs };
+      if (w.chain.txs.has(url.slice(4))) return { txid: url.slice(4), status: { confirmed: true } };
       throw new Error(`unexpected ${url}`);
     },
     requestSig: (...a) => w.oracles.request(...a),
@@ -504,6 +512,44 @@ test("records are only believed from the contract's own oracles", async () => {
   const digest = stolen.preimageWitnessV1(0, [hex.decode(m.vtxo_pk_script_hex)], 0, [40_000n], undefined, hex.decode(p.dispute_script_hex), 0xc0);
   const signature_hex = hex.encode(schnorrSign(oracleKeys[0], digest));
   assert.equal(bound({ ...r, raw_tx_hex: raw, signature_hex }), 0, "pays other addresses");
+});
+
+test("a coin swept by Arkade stops its exit, and the next exit goes ahead", async () => {
+  const w = world({ hops: 9 });
+  w.data.positions["pos-2"] = { ...position(), positionId: "pos-2", forcedExit: { stage: "requested" } };
+  await w.run(10);
+  assert.equal(w.pos().forcedExit.stage, "unrolling");
+  w.coin.isSwept = true;
+  await w.exits.tick();
+  assert.equal(w.pos().forcedExit.stage, "stopped");
+  assert.match(w.pos().forcedExit.why, /swept/);
+  assert.equal(w.exits.isExiting(w.pos()), false);
+  w.coin.isSwept = false; // pos-2 has a coin of its own in a real LP
+  w.step = 0;
+  await w.exits.tick();
+  assert.equal(w.data.positions["pos-2"].forcedExit.stage, "unrolling");
+  const st = (await w.exits.commands.status()).exits.find((e) => e.positionId === "pos-1");
+  assert.match(st.message, /swept/);
+});
+
+test("steps the network refuses are not counted, and an hour of them stops the exit", async () => {
+  const w = world({ hops: 9 });
+  await w.run(10);
+  const landed = w.pos().forcedExit.steps;
+  assert.equal(landed, 1);
+  w.refused = true;
+  w.step = 2;
+  await w.run(55);
+  assert.equal(w.pos().forcedExit.stage, "unrolling", "still trying within the hour");
+  assert.equal(w.pos().forcedExit.steps, landed, "nothing counted");
+  assert.ok(w.log.some((l) => /not accepted by the network/.test(l)));
+  // the LP's own log of 2 December: hundreds of 'broadcast' steps, none onchain
+  assert.ok(!w.log.some((l) => /exit step 2 broadcast/.test(l)));
+  await w.run(15);
+  assert.equal(w.pos().forcedExit.stage, "stopped");
+  assert.match(w.pos().forcedExit.why, /no step reached the chain for \d+ minutes/);
+  // it can be asked for again later, which plans it afresh
+  assert.equal(w.exits.isExiting(w.pos()), false);
 });
 
 test("the user closes meanwhile: the exit is dropped", async () => {
