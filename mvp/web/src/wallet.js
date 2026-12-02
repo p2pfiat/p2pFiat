@@ -2474,6 +2474,7 @@ export class BrowserP2pFiatWallet {
 
     // Fetch independent spot and the LP's roll proposal in parallel before locking the queue
     const termSecs = Number(pos.termSecs || 86_400);
+    let proposedAt = 0;
     const [liveSpot, prop] = await Promise.all([
       this._independentSpot(pos, expectedSpot),
       this.callLp(target, "roll/propose", {
@@ -2481,6 +2482,9 @@ export class BrowserP2pFiatWallet {
         termSecs,
         manifestVersion: 4,
         watchtowerPubHex: getWatchtowerPubkey() || undefined,
+      }).then((r) => {
+        proposedAt = Date.now();
+        return r;
       }),
     ]);
     checkSpotDrift("roll", prop.rollSpotUsd, liveSpot, maxSpotDriftPct);
@@ -2561,7 +2565,7 @@ export class BrowserP2pFiatWallet {
       baseRate,
       carried,
       auto,
-      preparedAt: Date.now(),
+      preparedAt: proposedAt,
     };
   }
 
@@ -2645,7 +2649,6 @@ export class BrowserP2pFiatWallet {
       lastRollUserSurplusSats: Number(expectedSurplus),
       totalPaidInterestSats: Number(pos.totalPaidInterestSats || 0) + Number(expectedSurplus),
       disputeManifest,
-      watchtowerRegistered: false,
     };
 
     // Co-sign fresh DLC exit payouts + refund tx for the rolled VTXO
@@ -2675,15 +2678,8 @@ export class BrowserP2pFiatWallet {
     // Sync the new Watchtower package in the background so it never keeps the UI blocked.
     const wtPub = getWatchtowerPubkey();
     if (wtPub) {
-      this.registerWithWatchtower(positionId, wtPub)
-        .then(() => {
-          const latest = loadPositions();
-          if (latest[positionId] && latest[positionId].vtxoTxid === rolled.vtxoTxid) {
-            latest[positionId] = { ...latest[positionId], watchtowerRegistered: true, watchtowerPubkey: wtPub };
-            savePositions(latest);
-          }
-        })
-        .catch(() => {}); // autoSyncWatchtower() retries later
+      // it records the package as sent on the position; autoSyncWatchtower() retries a failure
+      this.registerWithWatchtower(positionId, wtPub).catch(() => {});
     }
     return rolled;
   }
