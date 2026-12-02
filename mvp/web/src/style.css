@@ -939,12 +939,25 @@ body.wallet-busy [data-recover-tx] {
   color: #ef4444;
 }
 
-/* Pay Nearby (acoustic token + encrypted Nostr beacon) */
+/* Pay Nearby (acoustic token + location-based encrypted Nostr beacons) */
 .nearby-recv-bar {
   display: flex;
   justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
   width: 100%;
   margin-top: 2px;
+}
+.nearby-mode-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.nearby-via-tag {
+  font-size: 0.7rem;
+  color: var(--muted);
+  flex: 0 0 auto;
+  margin-left: 6px;
 }
 .nearby-box {
   display: flex;

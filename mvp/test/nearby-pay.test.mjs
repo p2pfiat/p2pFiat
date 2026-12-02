@@ -17,6 +17,13 @@ import {
   deriveNearbyKeys,
   buildNearbyEvent,
   parseNearbyEvent,
+  encodeGeohash,
+  decodeGeohashBounds,
+  geohashWithNeighbors,
+  geoTimeSlot,
+  geoScanSlots,
+  buildGeoNearbyEvent,
+  parseGeoNearbyEvent,
 } from "../web/src/nearby-pay.js";
 
 function keypairFromByte(b) {
@@ -236,4 +243,106 @@ test("buildNearbyEvent protects receiver privacy and parseNearbyEvent validates 
   assert.equal(cleared.event.content, "");
   assert.equal(parseNearbyEvent(cleared.event, token, { nowSecs: nowSecs + 5 }), null);
   assert.notEqual(deriveNearbyKeys(token).channelTag, deriveNearbyKeys(wrongToken).channelTag);
+});
+
+test("geohash encoding, bounds, neighbor cells, and slot rotation", () => {
+  // Known reference points
+  const ams = encodeGeohash(52.3676, 4.9041, 6);
+  assert.equal(ams, "u173zt");
+  const eq = encodeGeohash(0, 0, 6);
+  assert.equal(eq, "s00000");
+
+  const b = decodeGeohashBounds(ams);
+  assert.ok(b.minLat <= 52.3676 && 52.3676 <= b.maxLat);
+  assert.ok(b.minLon <= 4.9041 && 4.9041 <= b.maxLon);
+
+  const cells = geohashWithNeighbors(52.3676, 4.9041, 6);
+  assert.equal(cells[0], ams);
+  assert.equal(cells.length, 9, "center + 8 unique neighbors");
+
+  // Antimeridian wraparound must produce 9 valid 6-char cells
+  const anti = geohashWithNeighbors(10, 179.999, 6);
+  assert.equal(anti.length, 9);
+  assert.ok(anti.every((h) => /^[0-9b-hjkmnp-z]{6}$/.test(h)));
+
+  // Hour-boundary scan slots: 2 slots within 15m after an hour, 1 slot mid-hour
+  const hourStart = 500_000 * 3600;
+  assert.deepEqual(geoScanSlots(hourStart + 60), [500_000, 499_999]);
+  assert.deepEqual(geoScanSlots(hourStart + 1800), [500_000]);
+  assert.equal(geoTimeSlot(hourStart + 60), 500_000);
+});
+
+test("buildGeoNearbyEvent hides persistent npub/geohash on relays and parseGeoNearbyEvent verifies", () => {
+  const merchant = keypairFromByte(11);
+  const spoofer = keypairFromByte(13);
+  const uri = "bitcoin:tb1qmerchant0000000000000000000000?ark=tark1qmerchantark";
+  const nowSecs = 500_000 * 3600 + 300;
+  const lat = 52.3676;
+  const lon = 4.9041;
+
+  const built = buildGeoNearbyEvent({
+    lat,
+    lon,
+    uri,
+    pubHex: merchant.pubHex,
+    privHex: merchant.privHex,
+    name: "Amsterdam Coffee",
+    picture: "https://coffee.example/logo.png",
+    network: "mutinynet",
+    nowSecs,
+  });
+
+  // Outer event leaks neither merchant pubkey, plaintext geohash, raw coords, nor URI
+  assert.equal(built.event.kind, NEARBY_KIND);
+  assert.notEqual(built.event.pubkey, merchant.pubHex);
+  const raw = JSON.stringify(built.event);
+  assert.equal(raw.includes(merchant.pubHex), false);
+  assert.equal(raw.includes(built.geohash), false);
+  assert.equal(raw.includes("52.3676"), false);
+  assert.equal(raw.includes("4.9041"), false);
+  assert.equal(raw.includes("Amsterdam Coffee"), false);
+  assert.equal(raw.includes("tark1qmerchantark"), false);
+
+  const parsed = parseGeoNearbyEvent(built.event, {
+    geohash: built.geohash,
+    slot: built.slot,
+    expectedNetwork: "mutinynet",
+    nowSecs,
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.pubHex, merchant.pubHex);
+  assert.equal(parsed.name, "Amsterdam Coffee");
+  assert.equal(parsed.picture, "https://coffee.example/logo.png");
+  assert.equal(parsed.uri, uri);
+  assert.equal(parsed.via, "geo");
+  assert.equal(parsed.verified, true);
+
+  // Wrong cell, wrong slot, wrong network, expired, and spoofed proofSig rejected
+  assert.equal(parseGeoNearbyEvent(built.event, { geohash: "u173zm", slot: built.slot, nowSecs }), null);
+  assert.equal(parseGeoNearbyEvent(built.event, { geohash: built.geohash, slot: built.slot - 1, nowSecs }), null);
+  assert.equal(parseGeoNearbyEvent(built.event, { geohash: built.geohash, slot: built.slot, expectedNetwork: "bitcoin", nowSecs }), null);
+  assert.equal(parseGeoNearbyEvent(built.event, { geohash: built.geohash, slot: built.slot, nowSecs: nowSecs + 2_000 }), null);
+
+  const spoofed = buildGeoNearbyEvent({
+    lat,
+    lon,
+    uri,
+    pubHex: merchant.pubHex,
+    privHex: spoofer.privHex,
+    nowSecs,
+  });
+  assert.equal(parseGeoNearbyEvent(spoofed.event, { geohash: spoofed.geohash, slot: spoofed.slot, nowSecs }), null);
+
+  // Clear replacement uses same ephemeral key and empty content
+  const cleared = buildGeoNearbyEvent({
+    geohash: built.geohash,
+    slot: built.slot,
+    ephemeralKey: built.ephemeralKey,
+    clear: true,
+    nowSecs: nowSecs + 10,
+  });
+  assert.equal(cleared.event.pubkey, built.ephemeralKey.pubHex);
+  assert.equal(cleared.channelTag, built.channelTag);
+  assert.equal(cleared.event.content, "");
+  assert.equal(parseGeoNearbyEvent(cleared.event, { geohash: built.geohash, slot: built.slot, nowSecs: nowSecs + 10 }), null);
 });

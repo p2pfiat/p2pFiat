@@ -289,6 +289,10 @@
             <span class="muted">Point the camera at a QR code</span>
           </div>
           <div id="send-nearby" class="nearby-box hidden">
+            <div class="nearby-mode-row">
+              <button id="send-nearby-sound-btn" class="btn small secondary" type="button">🎤 Sound</button>
+              <button id="send-nearby-geo-btn" class="btn small secondary" type="button">📍 Find by Location</button>
+            </div>
             <div id="send-nearby-status" class="nearby-status">Listening for nearby receivers…</div>
             <div id="send-nearby-list" class="nearby-list"></div>
             <div class="nearby-code-row">
@@ -334,11 +338,12 @@
             <button class="btn small" data-copy="unified-uri">Copy URI</button>
           </div>
           <div class="nearby-recv-bar">
-            <button id="recv-nearby-btn" class="btn secondary small" type="button" title="Share your profile and address nearby using sound (no GPS or location leaked)">🔊 Broadcast Nearby</button>
+            <button id="recv-nearby-btn" class="btn secondary small" type="button" title="Share your profile and address nearby using sound (no GPS or location leaked)">🔊 Sound Nearby</button>
+            <button id="recv-geo-btn" class="btn secondary small" type="button" title="Visible to nearby senders by location via a temporary Nostr key">📍 Location Nearby</button>
           </div>
           <div id="recv-nearby-box" class="nearby-box hidden" style="width:100%">
             <div id="recv-nearby-status" class="nearby-status">Broadcasting nearby…</div>
-            <div class="nearby-code-row" style="align-items:center">
+            <div id="recv-nearby-code-row" class="nearby-code-row" style="align-items:center">
               <span class="muted" style="font-size:0.74rem;white-space:nowrap">Backup code:</span>
               <code id="recv-nearby-code" style="flex:1">—</code>
               <button class="btn small" type="button" data-copy="recv-nearby-code">Copy</button>

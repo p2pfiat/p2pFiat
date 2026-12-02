@@ -129,6 +129,11 @@ import {
   publishNearbyEvent,
   fetchNearbyBeacon,
   NEARBY_TTL_SECS,
+  NEARBY_GEO_TTL_SECS,
+  buildGeoNearbyEvent,
+  fetchGeoNearbyBeacons,
+  getBrowserLocation,
+  geoErrorText,
 } from "./nearby-pay.js";
 
 const $ = (id) => document.getElementById(id);
@@ -1837,6 +1842,7 @@ async function renderReceiveQr() {
 }
 
 let nearbyRecv = null;
+let nearbyBroadcastSeq = 0;
 let stopNearbyListen = null;
 let nearbyScanOpen = false;
 const nearbyFoundPeers = new Map();
@@ -1908,10 +1914,28 @@ function renderNearbyPeers({ onSelect } = {}) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "nearby-peer-card";
-    btn.append(makePeerAvatarEl(peer), makePeerInfoEl(peer));
+    const viaTag = document.createElement("span");
+    viaTag.className = "nearby-via-tag";
+    viaTag.textContent = peer.via === "geo" ? "📍 nearby" : "🔊 sound";
+    btn.append(makePeerAvatarEl(peer), makePeerInfoEl(peer), viaTag);
     btn.onclick = () => onSelect?.(peer);
     list.appendChild(btn);
   }
+}
+
+function buildActiveNearbyEvent(cur, uri, id) {
+  const common = {
+    uri,
+    pubHex: id.pubHex,
+    privHex: id.privHex || null,
+    name: nostrProfile?.name || "",
+    picture: nostrProfile?.picture || "",
+    network: appWallet?.info?.network || "mutinynet",
+    ephemeralKey: cur.ephemeralKey,
+  };
+  return cur.mode === "geo"
+    ? buildGeoNearbyEvent({ geohash: cur.geohash, slot: cur.slot, ...common })
+    : buildNearbyEvent(cur.token, common);
 }
 
 function refreshNearbyBeacon() {
@@ -1921,19 +1945,24 @@ function refreshNearbyBeacon() {
   const id = appWallet.authIdentity || appWallet.nostrKey;
   if (!id?.pubHex) return;
   nearbyRecv.lastUri = uri;
-  const built = buildNearbyEvent(nearbyRecv.token, {
-    uri,
-    pubHex: id.pubHex,
-    privHex: id.privHex || null,
-    name: nostrProfile?.name || "",
-    picture: nostrProfile?.picture || "",
-    network: appWallet?.info?.network || "mutinynet",
-    ephemeralKey: nearbyRecv.ephemeralKey,
-  });
+  const built = buildActiveNearbyEvent(nearbyRecv, uri, id);
   publishNearbyEvent(built.event, getNostrRelays()).catch(() => {});
 }
 
+function setNearbyRecvBtnState(id, active, idleLabel, activeLabel) {
+  const btn = $(id);
+  if (!btn) return;
+  btn.disabled = false;
+  btn.textContent = active ? activeLabel : idleLabel;
+  btn.classList.toggle("primary", active);
+  btn.classList.toggle("secondary", !active);
+}
+
 function stopNearbyBroadcast() {
+  nearbyBroadcastSeq++;
+  setNearbyRecvBtnState("recv-nearby-btn", false, "🔊 Sound Nearby", "⏹ Stop Sound");
+  setNearbyRecvBtnState("recv-geo-btn", false, "📍 Location Nearby", "⏹ Stop Location");
+  $("recv-nearby-box")?.classList.add("hidden");
   if (!nearbyRecv) return;
   const cur = nearbyRecv;
   nearbyRecv = null;
@@ -1941,24 +1970,21 @@ function stopNearbyBroadcast() {
   clearTimeout(cur.playTimer);
   clearTimeout(cur.expiryTimer);
   try { cur.audioCtx?.close(); } catch {}
-  const btn = $("recv-nearby-btn");
-  if (btn) {
-    btn.textContent = "🔊 Broadcast Nearby";
-    btn.classList.remove("primary");
-    btn.classList.add("secondary");
-  }
-  $("recv-nearby-box")?.classList.add("hidden");
   try {
-    const clr = buildNearbyEvent(cur.token, { ephemeralKey: cur.ephemeralKey, clear: true });
+    const clr =
+      cur.mode === "geo"
+        ? buildGeoNearbyEvent({ geohash: cur.geohash, slot: cur.slot, ephemeralKey: cur.ephemeralKey, clear: true })
+        : buildNearbyEvent(cur.token, { ephemeralKey: cur.ephemeralKey, clear: true });
     publishNearbyEvent(clr.event, getNostrRelays()).catch(() => {});
   } catch {}
 }
 
 async function startNearbyBroadcast() {
-  if (nearbyRecv) {
+  if (nearbyRecv?.mode === "sound") {
     stopNearbyBroadcast();
     return;
   }
+  stopNearbyBroadcast();
   const uri = buildUnifiedReceiveUri();
   if (!uri) {
     showToast("Address not ready yet", 3000);
@@ -1982,6 +2008,7 @@ async function startNearbyBroadcast() {
     network: appWallet?.info?.network || "mutinynet",
   });
   nearbyRecv = {
+    mode: "sound",
     token,
     ephemeralKey: built.ephemeralKey,
     lastUri: uri,
@@ -1990,12 +2017,8 @@ async function startNearbyBroadcast() {
     audioCtx,
     stopped: false,
   };
-  const btn = $("recv-nearby-btn");
-  if (btn) {
-    btn.textContent = "⏹ Stop Broadcast";
-    btn.classList.remove("secondary");
-    btn.classList.add("primary");
-  }
+  setNearbyRecvBtnState("recv-nearby-btn", true, "🔊 Sound Nearby", "⏹ Stop Sound");
+  $("recv-nearby-code-row")?.classList.remove("hidden");
   if ($("recv-nearby-code")) $("recv-nearby-code").textContent = code;
   if ($("recv-nearby-status")) $("recv-nearby-status").textContent = "🔊 Broadcasting encrypted beacon via sound…";
   $("recv-nearby-box")?.classList.remove("hidden");
@@ -2032,6 +2055,87 @@ async function startNearbyBroadcast() {
       showToast("Pay Nearby broadcast ended (3m timeout)", 4000);
     }
   }, NEARBY_TTL_SECS * 1000);
+}
+
+async function startGeoBroadcast() {
+  if (nearbyRecv?.mode === "geo") {
+    stopNearbyBroadcast();
+    return;
+  }
+  stopNearbyBroadcast();
+  const mySeq = nearbyBroadcastSeq;
+  const uri = buildUnifiedReceiveUri();
+  if (!uri) {
+    showToast("Address not ready yet", 3000);
+    return;
+  }
+  const id = appWallet?.authIdentity || appWallet?.nostrKey;
+  if (!id?.pubHex) {
+    showToast("Wallet not ready", 3000);
+    return;
+  }
+  const btn = $("recv-geo-btn");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Locating…";
+  }
+  $("recv-nearby-code-row")?.classList.add("hidden");
+  if ($("recv-nearby-status")) $("recv-nearby-status").textContent = "📍 Reading your location…";
+  $("recv-nearby-box")?.classList.remove("hidden");
+
+  try {
+    const { lat, lon } = await getBrowserLocation();
+    if (mySeq !== nearbyBroadcastSeq) return;
+    const latestUri = buildUnifiedReceiveUri() || uri;
+    const built = buildGeoNearbyEvent({
+      lat,
+      lon,
+      uri: latestUri,
+      pubHex: id.pubHex,
+      privHex: id.privHex || null,
+      name: nostrProfile?.name || "",
+      picture: nostrProfile?.picture || "",
+      network: appWallet?.info?.network || "mutinynet",
+    });
+    nearbyRecv = {
+      mode: "geo",
+      geohash: built.geohash,
+      slot: built.slot,
+      ephemeralKey: built.ephemeralKey,
+      lastUri: latestUri,
+      playTimer: null,
+      expiryTimer: null,
+      audioCtx: null,
+      stopped: false,
+    };
+    setNearbyRecvBtnState("recv-geo-btn", true, "📍 Location Nearby", "⏹ Stop Location");
+    if ($("recv-nearby-status")) {
+      $("recv-nearby-status").textContent = "📍 Publishing temporary-key beacon for nearby senders…";
+    }
+    publishNearbyEvent(built.event, getNostrRelays())
+      .then((res) => {
+        if (!nearbyRecv || nearbyRecv.ephemeralKey.pubHex !== built.ephemeralKey.pubHex) return;
+        const accepted = res.filter((r) => r.ok).length;
+        if ($("recv-nearby-status")) {
+          $("recv-nearby-status").textContent =
+            accepted > 0
+              ? `📍 Visible nearby (~1 km) via temporary key (${accepted}/${res.length} relays, auto-stops in 15m)`
+              : "⚠ Could not publish beacon to Nostr relays — check connection";
+        }
+      })
+      .catch(() => {});
+
+    nearbyRecv.expiryTimer = setTimeout(() => {
+      if (nearbyRecv?.ephemeralKey?.pubHex === built.ephemeralKey.pubHex) {
+        stopNearbyBroadcast();
+        showToast("Location Nearby broadcast ended (15m timeout)", 4000);
+      }
+    }, NEARBY_GEO_TTL_SECS * 1000);
+  } catch (err) {
+    if (mySeq !== nearbyBroadcastSeq) return;
+    setNearbyRecvBtnState("recv-geo-btn", false, "📍 Location Nearby", "⏹ Stop Location");
+    if ($("recv-nearby-status")) $("recv-nearby-status").textContent = geoErrorText(err);
+  }
 }
 
 function stopNearbyScan() {
@@ -3379,6 +3483,7 @@ async function boot() {
   $("vault-recv-toggle").onclick = () => openReceivePanel("vault");
   $("stable-recv-toggle").onclick = () => openReceivePanel("stable");
   $("recv-nearby-btn").onclick = () => startNearbyBroadcast();
+  $("recv-geo-btn").onclick = () => startGeoBroadcast();
 
   function updateVaultPanelUi() {
     const isToArk = vaultDirection === "vault-to-ark";
@@ -3785,17 +3890,11 @@ async function boot() {
     }
   }
 
-  $("send-nearby-btn").onclick = () => {
-    if (nearbyScanOpen) return stopNearbyScan();
-    stopSendScan?.();
-    nearbyScanOpen = true;
-    nearbyFoundPeers.clear();
-    renderNearbyPeers({ onSelect: selectNearbyPeer });
-    if ($("send-nearby-code")) $("send-nearby-code").value = "";
-    $("send-nearby").classList.remove("hidden");
-    $("send-nearby-btn").textContent = "✕ Stop";
+  function startSoundListen() {
+    stopNearbyListen?.();
+    stopNearbyListen = null;
     if ($("send-nearby-status")) {
-      $("send-nearby-status").textContent = "🎤 Listening for nearby receivers (or enter backup code)…";
+      $("send-nearby-status").textContent = "🎤 Listening for nearby sound (or tap Find by Location / enter code)…";
     }
     stopNearbyListen = startAcousticListen({
       onToken: (tok) => {
@@ -3806,7 +3905,63 @@ async function boot() {
         if ($("send-nearby-status")) $("send-nearby-status").textContent = micErrorText(err);
       },
     });
+  }
+
+  async function scanGeoNearby() {
+    if (!nearbyScanOpen) return;
+    const geoBtn = $("send-nearby-geo-btn");
+    if (geoBtn) {
+      geoBtn.disabled = true;
+      geoBtn.textContent = "Locating…";
+    }
+    if ($("send-nearby-status")) {
+      $("send-nearby-status").textContent = "📍 Reading your location & searching nearby receivers…";
+    }
+    try {
+      const { lat, lon } = await getBrowserLocation();
+      if (!nearbyScanOpen) return;
+      const expectedNetwork = String(appWallet?.info?.network || "mutinynet").toLowerCase();
+      const peers = await fetchGeoNearbyBeacons({
+        lat,
+        lon,
+        relays: getNostrRelays(),
+        expectedNetwork,
+      });
+      if (!nearbyScanOpen) return;
+      for (const peer of peers) nearbyFoundPeers.set(peer.pubHex, peer);
+      renderNearbyPeers({ onSelect: selectNearbyPeer });
+      if ($("send-nearby-status")) {
+        $("send-nearby-status").textContent =
+          peers.length > 0
+            ? `Found ${peers.length} nearby receiver${peers.length === 1 ? "" : "s"} — tap one to pay:`
+            : "No receivers broadcasting by location nearby right now. Still listening via sound or enter code.";
+      }
+    } catch (err) {
+      if (!nearbyScanOpen) return;
+      if ($("send-nearby-status")) $("send-nearby-status").textContent = geoErrorText(err);
+    } finally {
+      if (geoBtn) {
+        geoBtn.disabled = false;
+        geoBtn.textContent = "📍 Find by Location";
+      }
+    }
+  }
+
+  $("send-nearby-btn").onclick = () => {
+    if (nearbyScanOpen) return stopNearbyScan();
+    stopSendScan?.();
+    nearbyScanOpen = true;
+    nearbyFoundPeers.clear();
+    renderNearbyPeers({ onSelect: selectNearbyPeer });
+    if ($("send-nearby-code")) $("send-nearby-code").value = "";
+    $("send-nearby").classList.remove("hidden");
+    $("send-nearby-btn").textContent = "✕ Stop";
+    startSoundListen();
   };
+  $("send-nearby-sound-btn").onclick = () => {
+    if (nearbyScanOpen) startSoundListen();
+  };
+  $("send-nearby-geo-btn").onclick = () => scanGeoNearby();
 
   const findByCode = () => {
     const tok = parseNearbyCode($("send-nearby-code")?.value);
