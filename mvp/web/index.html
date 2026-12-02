@@ -572,14 +572,17 @@
                 </div>
               </div>
               <div class="field">
-                <label>Optional Profile (Display Name &amp; Photo URL — publishes <code>kind: 0</code>)</label>
+                <label>Optional Profile (Display Name &amp; Photo — publishes <code>kind: 0</code>)</label>
                 <div class="copy-row" style="margin-bottom:6px">
                   <input id="nostr-name-input" type="text" placeholder="Display name (optional)" />
                 </div>
                 <div class="copy-row">
-                  <input id="nostr-pic-input" type="text" placeholder="Photo URL https://… (optional)" />
+                  <input id="nostr-pic-input" type="text" placeholder="Photo URL https://… or upload" />
+                  <input id="nostr-pic-file" type="file" accept="image/*" class="hidden" />
+                  <button id="upload-pic-btn" class="btn secondary small" type="button" title="Upload photo to blossom.primal.net &amp; cdn.satellite.earth">📷 Upload</button>
                   <button id="publish-profile-btn" class="btn small">Save</button>
                 </div>
+                <div id="pic-upload-status" class="muted" style="font-size:0.74rem;margin-top:4px"></div>
               </div>
             </div>
 
