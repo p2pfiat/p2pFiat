@@ -42,6 +42,11 @@ test("sortNearbyPeers puts Sound peers first and sorts each group newest first",
   );
 });
 
+test("formatNearbyScanStatus offers Location as a tap while only Sound runs", () => {
+  const soundOnly = formatNearbyScanStatus({ sound: { state: "listening" }, geo: { state: "idle" } });
+  assert.equal(soundOnly, "🎤 Listening · 📍 Tap Location to also search by area");
+});
+
 test("formatNearbyScanStatus reports simultaneous Sound and Location states cleanly", () => {
   const bothActive = formatNearbyScanStatus({
     sound: { state: "listening" },

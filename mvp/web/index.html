@@ -279,10 +279,10 @@
         </div>
         <div class="field">
           <label id="send-addr-label">Recipient (<code>bitcoin:…</code> BIP-21, <code>lntbs…</code> Lightning, <code>tark1…</code> instant, or <code>tb1…</code> L1)</label>
-          <div class="copy-row" style="width:100%">
+          <div class="copy-row send-addr-row" style="width:100%">
             <input id="send-addr-input" type="text" placeholder="bitcoin:…, lntbs…, tark1… or tb1…" autocomplete="off" />
             <button id="send-scan-btn" class="btn secondary small" type="button" title="Scan a QR code with the camera">📷 Scan QR</button>
-            <button id="send-nearby-btn" class="btn secondary small" type="button" title="Find nearby receivers via sound, location, or code">📡 Nearby</button>
+            <button id="send-nearby-btn" class="btn secondary small" type="button" title="Find a nearby receiver by sound, by code, or (on tap) by location">📡 Find receiver nearby</button>
           </div>
           <div id="send-scan" class="qr-scan hidden">
             <video id="send-scan-video" class="qr-scan-video" muted autoplay playsinline></video>
@@ -291,7 +291,7 @@
           <div id="send-nearby" class="nearby-box hidden">
             <div class="nearby-mode-row">
               <button id="send-nearby-sound-btn" class="btn small secondary" type="button">🎤 Sound</button>
-              <button id="send-nearby-geo-btn" class="btn small secondary" type="button">📍 Location</button>
+              <button id="send-nearby-geo-btn" class="btn small secondary" type="button" title="Search receivers by area. The relays can work out your area (about 1 km) from this search.">📍 Location</button>
             </div>
             <div id="send-nearby-status" class="nearby-status">Listening for nearby receivers…</div>
             <div id="send-nearby-list" class="nearby-list"></div>

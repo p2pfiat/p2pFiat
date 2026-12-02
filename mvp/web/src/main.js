@@ -2205,7 +2205,7 @@ function stopNearbyScan() {
     geoBtn.textContent = "📍 Location";
   }
   $("send-nearby")?.classList.add("hidden");
-  if ($("send-nearby-btn")) $("send-nearby-btn").textContent = "📡 Nearby";
+  if ($("send-nearby-btn")) $("send-nearby-btn").textContent = "📡 Find receiver nearby";
 }
 
 function parseBip21Input(raw) {
@@ -4039,8 +4039,8 @@ async function boot() {
     if ($("send-nearby-code")) $("send-nearby-code").value = "";
     $("send-nearby").classList.remove("hidden");
     $("send-nearby-btn").textContent = "✕ Stop";
+    // Sound only: searching by location tells the relays the payer's area, so that takes a tap
     startSoundListen();
-    scanGeoNearby();
   };
   $("send-nearby-sound-btn").onclick = () => {
     if (nearbyScanOpen) startSoundListen();

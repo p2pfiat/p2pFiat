@@ -52,8 +52,12 @@ function formatSoundSegment(sound) {
   }
 }
 
+// Location never starts by itself: its relay query names the payer's area (the tags of a cell and
+// hour can be computed by anyone, a relay included), so the payer chooses it with a tap.
 function formatGeoSegment(geo) {
   switch (geo?.state) {
+    case "idle":
+      return "📍 Tap Location to also search by area";
     case "searching":
       return "📍 Locating…";
     case "found":
