@@ -13,7 +13,9 @@ import {
   encodeBlossomAuthHeader,
   parseBlossomDescriptor,
   uploadToBlossomServers,
+  prepareProfileImageFile,
 } from "../web/src/blossom-upload.js";
+import { mergeProfileContent } from "../web/src/nostr-account.js";
 
 function testAccount(seedByte = 5) {
   const privBytes = new Uint8Array(32).fill(seedByte);
@@ -65,6 +67,13 @@ test("parseBlossomDescriptor validates https URL and SHA-256 integrity", () => {
   assert.throws(() => parseBlossomDescriptor({ url: "http://insecure.example/x.jpg", sha256: hash }, hash), /invalid URL/);
   assert.throws(() => parseBlossomDescriptor({ url: "javascript:alert(1)", sha256: hash }, hash), /invalid URL/);
   assert.throws(() => parseBlossomDescriptor({ url: "https://blossom.primal.net/other.jpg", sha256: "cd".repeat(32) }, hash), /mismatched SHA-256/);
+  // The URL must hold the file's hash and be on a host Pay Nearby cards load photos from
+  assert.throws(() => parseBlossomDescriptor({ url: "https://blossom.primal.net/other.jpg" }, hash), /without the file's SHA-256/);
+  assert.throws(
+    () => parseBlossomDescriptor({ url: `https://some-cdn.example/${hash}.jpg`, sha256: hash }, hash),
+    /host the app does not load photos from \(some-cdn\.example\)/
+  );
+  assert.equal(parseBlossomDescriptor({ url: `https://cdn.satellite.earth/${hash}.jpg` }, hash).url, `https://cdn.satellite.earth/${hash}.jpg`);
 });
 
 test("uploadToBlossomServers uploads to both blossom.primal.net and cdn.satellite.earth", async () => {
@@ -144,4 +153,72 @@ test("uploadToBlossomServers falls back to cdn.satellite.earth on partial failur
       }),
     /mismatched SHA-256.*Quota exceeded/
   );
+});
+
+// A browser stand-in: createImageBitmap, and a canvas whose toBlob yields `out`.
+function fakeEnv({ out = Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]), bitmapFails = false } = {}) {
+  const drawn = [];
+  return {
+    drawn,
+    createImageBitmap: async () => {
+      if (bitmapFails) throw new Error("cannot decode");
+      return { width: 4000, height: 3000, close() {} };
+    },
+    document: {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({ drawImage: (_b, _x, _y, w, h) => drawn.push([w, h]) }),
+        toBlob: (cb, type) => cb(out ? { type, arrayBuffer: async () => out.buffer } : null),
+      }),
+    },
+  };
+}
+
+const photo = (type = "image/jpeg") => ({
+  type,
+  size: 9,
+  // what a phone photo holds: EXIF with a GPS position
+  arrayBuffer: async () => new TextEncoder().encode("EXIF-GPS").buffer,
+});
+
+test("prepareProfileImageFile uploads only the redrawn JPEG, never the original file", async () => {
+  const env = fakeEnv();
+  const res = await prepareProfileImageFile(photo(), { env });
+  assert.equal(res.mimeType, "image/jpeg");
+  assert.deepEqual([...res.bytes], [0xff, 0xd8, 0xff, 0xd9]);
+  assert.deepEqual(env.drawn, [[512, 384]], "scaled to at most 512 px");
+
+  // An animated GIF is redrawn as well (its first frame), not passed through
+  assert.equal((await prepareProfileImageFile(photo("image/gif"), { env: fakeEnv() })).mimeType, "image/jpeg");
+
+  // When the browser cannot redraw it, nothing is returned to upload
+  for (const bad of [fakeEnv({ bitmapFails: true }), fakeEnv({ out: null }), {}]) {
+    await assert.rejects(() => prepareProfileImageFile(photo(), { env: bad }), /was not uploaded/);
+  }
+  await assert.rejects(() => prepareProfileImageFile({ type: "text/plain" }, { env }), /select an image/);
+});
+
+test("mergeProfileContent keeps every profile field the app does not set", () => {
+  const existing = JSON.stringify({
+    name: "alice",
+    display_name: "Alice",
+    about: "Bitcoiner",
+    nip05: "alice@example.com",
+    lud16: "alice@getalby.com",
+    banner: "https://example.com/b.jpg",
+    website: "https://alice.example",
+  });
+  const merged = JSON.parse(mergeProfileContent(existing, { name: "", picture: "https://image.nostr.build/a.jpg" }));
+  assert.deepEqual(merged, { ...JSON.parse(existing), picture: "https://image.nostr.build/a.jpg" });
+
+  const renamed = JSON.parse(mergeProfileContent(existing, { name: "Alice B" }));
+  assert.equal(renamed.name, "Alice B");
+  assert.equal(renamed.display_name, "Alice B");
+  assert.equal(renamed.lud16, "alice@getalby.com");
+  assert.equal(renamed.about, "Bitcoiner");
+
+  // A new profile gets the default about; a broken one is treated as empty but stays non-new
+  assert.equal(JSON.parse(mergeProfileContent("", { name: "Bob" })).about, "p2pFiat self-custody Arkade wallet user");
+  assert.deepEqual(JSON.parse(mergeProfileContent("not json", { name: "Bob" })), { name: "Bob", display_name: "Bob" });
 });

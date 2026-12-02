@@ -5,6 +5,7 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { hex, base64 } from "@scure/base";
 import { computeEventId } from "./offerbook.js";
+import { sanitizePictureUrl } from "./nearby-pay.js";
 
 export const BLOSSOM_AUTH_KIND = 24242;
 export const BLOSSOM_SERVERS = ["https://blossom.primal.net", "https://cdn.satellite.earth"];
@@ -79,6 +80,11 @@ export function encodeBlossomAuthHeader(signedEvent) {
   return `Nostr ${base64.encode(jsonBytes)}`;
 }
 
+/**
+ * The server's answer to an upload. The URL must be https, hold the file's SHA-256 (BUD-02 serves
+ * a blob at `/<sha256>`), and be on a host Pay Nearby cards load photos from: a photo anywhere
+ * else would not show on them.
+ */
 export function parseBlossomDescriptor(json, expectedSha256) {
   const url = String(json?.url || "").trim();
   if (!/^https:\/\/\S+$/i.test(url)) {
@@ -87,6 +93,12 @@ export function parseBlossomDescriptor(json, expectedSha256) {
   const want = String(expectedSha256 || "").trim().toLowerCase();
   if (json?.sha256 && String(json.sha256).trim().toLowerCase() !== want) {
     throw new Error("Blossom server returned mismatched SHA-256");
+  }
+  if (!new URL(url).pathname.toLowerCase().includes(want)) {
+    throw new Error("Blossom server returned a URL without the file's SHA-256");
+  }
+  if (!sanitizePictureUrl(url)) {
+    throw new Error(`Blossom server returned a URL on a host the app does not load photos from (${new URL(url).host})`);
   }
   return {
     url,
@@ -158,44 +170,44 @@ export async function uploadToBlossomServers(
 }
 
 /**
- * Resize an image file in the browser (max `512x512` JPEG) to keep profile avatars small
- * and strip EXIF/GPS metadata. Falls back cleanly for animated GIFs.
+ * Redraw an image file in the browser as a JPEG of at most `512x512`. Drawing it on a canvas
+ * keeps only the pixels, so EXIF data such as the GPS position of a phone photo is gone. A
+ * Blossom upload is public and hard to take back, so the original file is never uploaded: when
+ * the browser cannot redraw the image, this throws. An animated GIF becomes its first frame.
+ * `env` replaces the browser's `createImageBitmap` and `document` (for tests).
  */
-export async function prepareProfileImageFile(file, { maxDim = 512, quality = 0.85 } = {}) {
+export async function prepareProfileImageFile(
+  file,
+  { maxDim = 512, quality = 0.85, env = globalThis } = {}
+) {
   const mime = String(file?.type || "").trim().toLowerCase();
   if (!mime.startsWith("image/")) {
     throw new Error("Please select an image file (JPEG, PNG, WebP, or GIF)");
   }
+  const cannot = "This browser could not process the photo, so it was not uploaded. Try a JPEG or PNG.";
+  if (!env?.document || typeof env.createImageBitmap !== "function") throw new Error(cannot);
 
-  if (mime === "image/gif" && Number(file.size || 0) <= BLOSSOM_MAX_BYTES) {
-    return { bytes: new Uint8Array(await file.arrayBuffer()), mimeType: "image/gif" };
+  let bitmap;
+  try {
+    bitmap = await env.createImageBitmap(file);
+  } catch {
+    throw new Error(cannot);
   }
-
-  if (typeof document !== "undefined" && typeof createImageBitmap === "function") {
-    try {
-      const bitmap = await createImageBitmap(file);
-      try {
-        const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-        const w = Math.max(1, Math.round(bitmap.width * scale));
-        const h = Math.max(1, Math.round(bitmap.height * scale));
-        const canvas = document.createElement("canvas");
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(bitmap, 0, 0, w, h);
-        const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
-        if (blob) {
-          return { bytes: new Uint8Array(await blob.arrayBuffer()), mimeType: "image/jpeg" };
-        }
-      } finally {
-        bitmap.close?.();
-      }
-    } catch {
-      // Fall back to raw file bytes if browser canvas decode fails
-    }
+  try {
+    const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = env.document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error(cannot);
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+    if (!blob) throw new Error(cannot);
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    return { bytes, mimeType: validateImageBytes(bytes, "image/jpeg") };
+  } finally {
+    bitmap.close?.();
   }
-
-  const rawBytes = new Uint8Array(await file.arrayBuffer());
-  const validated = validateImageBytes(rawBytes, mime || "image/jpeg");
-  return { bytes: rawBytes, mimeType: validated };
 }

@@ -422,9 +422,14 @@ export function resetNostrAccount() {
 /**
  * Fetch the latest NIP-01 `kind: 0` metadata profile for `pubkeyHex` across relays.
  */
-export async function fetchNostrProfile(pubkeyHex, relays = DEFAULT_RELAYS, timeoutMs = 3500) {
+/**
+ * The newest `kind: 0` event of `pubkeyHex` on the relays, and how many relays answered (sent it
+ * or said they have none). `answered: 0` means nothing is known, not that there is no profile.
+ */
+export async function fetchLatestProfileEvent(pubkeyHex, relays = DEFAULT_RELAYS, timeoutMs = 3500) {
   const list = withLegacyReadRelays(relays);
   let latestEvent = null;
+  let answered = 0;
 
   await Promise.all(
     list.map(
@@ -462,6 +467,7 @@ export async function fetchNostrProfile(pubkeyHex, relays = DEFAULT_RELAYS, time
                     latestEvent = ev;
                   }
                 } else if (frame[0] === "EOSE") {
+                  answered++;
                   clearTimeout(timer);
                   finish();
                 }
@@ -483,6 +489,11 @@ export async function fetchNostrProfile(pubkeyHex, relays = DEFAULT_RELAYS, time
     )
   );
 
+  return { event: latestEvent, answered };
+}
+
+export async function fetchNostrProfile(pubkeyHex, relays = DEFAULT_RELAYS, timeoutMs = 3500) {
+  const { event: latestEvent } = await fetchLatestProfileEvent(pubkeyHex, relays, timeoutMs);
   if (!latestEvent) return null;
   try {
     const meta = JSON.parse(latestEvent.content || "{}");
@@ -499,25 +510,55 @@ export async function fetchNostrProfile(pubkeyHex, relays = DEFAULT_RELAYS, time
   }
 }
 
+const DEFAULT_ABOUT = "p2pFiat self-custody Arkade wallet user";
+
 /**
- * Sign and publish a NIP-01 `kind: 0` metadata profile event to relays.
+ * The content of a new `kind: 0` event: the current profile (`existingContent`, its JSON) with
+ * only the fields given in `profile` changed. A `kind: 0` event replaces the whole profile, so
+ * every field the app does not set (about, nip05, lud16, banner, website, ...) is copied over.
+ * An empty field in `profile` keeps the current value. Only a new profile gets the default about.
+ */
+export function mergeProfileContent(existingContent, profile = {}) {
+  let base = {};
+  if (existingContent) {
+    try {
+      const parsed = JSON.parse(existingContent);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) base = parsed;
+    } catch {}
+  }
+  const out = { ...base };
+  const name = String(profile.name || "").trim();
+  if (name) {
+    out.name = name;
+    out.display_name = name;
+  }
+  for (const key of ["picture", "about", "nip05"]) {
+    const v = String(profile[key] || "").trim();
+    if (v) out[key] = v;
+  }
+  if (!existingContent && !out.about) out.about = DEFAULT_ABOUT;
+  return JSON.stringify(out);
+}
+
+/**
+ * Sign and publish a NIP-01 `kind: 0` metadata profile event to relays, keeping every field of the
+ * current profile that `profile` does not set. Refuses when no relay could be read: publishing
+ * then could replace a profile the app never saw.
  */
 export async function publishNostrProfile(nostrAccount, profile, relays = DEFAULT_RELAYS, timeoutMs = 4000) {
   const list = Array.isArray(relays) && relays.length > 0 ? relays : DEFAULT_RELAYS;
-  const contentObj = {
-    name: String(profile.name || "").trim(),
-    display_name: String(profile.name || "").trim(),
-    about: String(profile.about || "p2pFiat self-custody Arkade wallet user").trim(),
-  };
-  if (profile.picture) contentObj.picture = String(profile.picture).trim();
-  if (profile.nip05) contentObj.nip05 = String(profile.nip05).trim();
+  const current = await fetchLatestProfileEvent(nostrAccount.pubHex, list);
+  if (!current.event && current.answered === 0) {
+    throw new Error("Could not read your current Nostr profile from any relay, so nothing was changed. Try again.");
+  }
+  const content = mergeProfileContent(current.event?.content || "", profile);
 
   const unsigned = {
     pubkey: nostrAccount.pubHex,
     created_at: Math.floor(Date.now() / 1000),
     kind: 0,
     tags: [],
-    content: JSON.stringify(contentObj),
+    content,
   };
   let signedEvent;
   if (nostrAccount.mode === "nip07" || !nostrAccount.privHex) {
