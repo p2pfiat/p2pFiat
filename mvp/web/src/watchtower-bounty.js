@@ -23,6 +23,54 @@ export function positionBountySats(pos) {
   return Number(bountyForCollateral(pos?.totalCollateralSats));
 }
 
+const outpointOf = (pos) => `${pos?.vtxoTxid}:${Number(pos?.vtxoVout || 0)}`;
+
+/** True when the watchtower confirmed the position's present coin: a roll or renewal makes a new one. */
+export function watchtowerConfirmed(pos, watchtowerPubHex) {
+  const w = pos?.watchtower;
+  return w?.state === "registered" && w.outpoint === outpointOf(pos) && w.pubkey === String(watchtowerPubHex).toLowerCase();
+}
+
+/** Why the watchtower refused the present coin, or null. */
+export function watchtowerRefusal(pos, watchtowerPubHex) {
+  const w = pos?.watchtower;
+  const same = w?.outpoint === outpointOf(pos) && w.pubkey === String(watchtowerPubHex).toLowerCase();
+  return same && w.state === "rejected" ? w.reason || "no reason given" : null;
+}
+
+/** What to store after sending the package. */
+export function watchtowerSent(pos, watchtowerPubHex, now = Date.now()) {
+  const w = pos?.watchtower;
+  const pubkey = String(watchtowerPubHex).toLowerCase();
+  const again = w?.outpoint === outpointOf(pos) && w.pubkey === pubkey;
+  return { outpoint: outpointOf(pos), pubkey, state: again && w.state === "registered" ? "registered" : "sent", at: now, tries: again ? (w.tries || 0) + 1 : 1 };
+}
+
+/** Send (again)? Right away for a new coin; then after 10 minutes, 20, 40, ... up to 6 hours. */
+export function watchtowerSyncDue(pos, watchtowerPubHex, now = Date.now()) {
+  if (watchtowerConfirmed(pos, watchtowerPubHex)) return false;
+  const w = pos?.watchtower;
+  if (!w || w.outpoint !== outpointOf(pos) || w.pubkey !== String(watchtowerPubHex).toLowerCase()) return true;
+  const wait = w.state === "rejected" ? 6 * 3_600_000 : Math.min(600_000 * 2 ** Math.max(0, (w.tries || 1) - 1), 6 * 3_600_000);
+  return now - Number(w.at || 0) >= wait;
+}
+
+/**
+ * The watchtower's answer `msg` from `sender`, applied to the positions: the changed position, or
+ * null when it is not about one of them, its present coin, or the watchtower it was sent to.
+ */
+export function applyWatchtowerReply(positions, msg, sender) {
+  if (msg?.type !== "registered" && msg?.type !== "rejected") return null;
+  const pos = positions[msg.package_id];
+  const w = pos?.watchtower;
+  if (!w || w.pubkey !== String(sender).toLowerCase() || w.outpoint !== outpointOf(pos) || msg.vtxo_outpoint !== w.outpoint) return null;
+  if (w.state === "registered") return null; // an old refusal cannot undo it
+  return {
+    ...pos,
+    watchtower: { ...w, state: msg.type, ...(msg.type === "rejected" ? { reason: String(msg.reason || "").slice(0, 200) } : {}) },
+  };
+}
+
 /** True when the watchtower accepts this position (its bounty meets the minimum). */
 export function watchtowerCanProtect(pos, minBountySats = WATCHTOWER_MIN_BOUNTY_SATS) {
   return positionBountySats(pos) >= minBountySats;

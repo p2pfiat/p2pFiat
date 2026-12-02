@@ -181,6 +181,29 @@ pub fn build_attestation_zap_request(
     Ok(EventBuilder::new(Kind::ZapRequest, "").tags(tags).sign_with_keys(buyer_keys)?)
 }
 
+/// The relays the app sends on by default. A watchtower listens there whatever else it is set to.
+pub const APP_RELAYS: [&str; 5] = [
+    "wss://relay.primal.net",
+    "wss://relay.snort.social",
+    "wss://relay.ditto.pub",
+    "wss://relay.satlantis.io",
+    "wss://relay.nostr.net",
+];
+
+/// The configured relays and the app's.
+pub fn with_app_relays(configured: &[String]) -> Vec<String> {
+    let mut all = configured.to_vec();
+    for r in APP_RELAYS {
+        if !all.iter().any(|x| x.trim_end_matches('/') == r) {
+            all.push(r.to_string());
+        }
+    }
+    all
+}
+
+/// Only a message this fresh gets an answer, and each one once.
+const ANSWER_WITHIN_SECS: u64 = 1_800;
+
 /// Connect a Nostr client using the watchtower's identity and configured relays.
 pub async fn connect_client(keys: Keys, relays: &[String]) -> Result<Client> {
     let client = Client::new(keys);
@@ -233,6 +256,7 @@ pub async fn process_incoming_packages(
                         WatchtowerReply::Rejected {
                             package_id: "faucet".to_string(),
                             reason: format!("{e:#}"),
+                            vtxo_outpoint: String::new(),
                         }
                     }
                 };
@@ -249,9 +273,6 @@ pub async fn process_incoming_packages(
                 data,
             } => {
                 if total_chunks == 0 || total_chunks > 32 || chunk_index >= total_chunks {
-                    continue;
-                }
-                if wt.storage.get(&package_id).is_some() {
                     continue;
                 }
                 let entry = chunk_buf
@@ -271,14 +292,7 @@ pub async fn process_incoming_packages(
                     match serde_json::from_str::<crate::storage::WatchtowerPackage>(&assembled) {
                         Ok(pkg) => Some(Box::new(pkg)),
                         Err(e) => {
-                            log::warn!("invalid chunked package {package_id}: {e:#}");
-                            let reply = WatchtowerReply::Rejected {
-                                package_id,
-                                reason: format!("invalid chunked package JSON: {e}"),
-                            };
-                            let _ = client
-                                .send_private_msg(gift.sender, serde_json::to_string(&reply)?, [])
-                                .await;
+                            log::debug!("invalid chunked package {package_id}: {e:#}");
                             None
                         }
                     }
@@ -288,36 +302,47 @@ pub async fn process_incoming_packages(
 
         let Some(package) = maybe_pkg else { continue };
         let pkg_id = package.id.clone();
-        if wt.storage.get(&pkg_id).is_some() {
-            continue;
-        }
+        let vtxo_outpoint = package.vtxo_outpoint.clone();
         let bounty_sats = package.bounty.amount_sats;
-        let reply = match wt.register_package(*package, now) {
-            Ok(role) => {
-                registered += 1;
+        // relays hand out old messages at every look: answer each once, and only while it is fresh
+        let sent_at = gift.rumor.created_at.as_secs();
+        let answer = now.saturating_sub(sent_at) <= ANSWER_WITHIN_SECS
+            && wt.answered.lock().unwrap().insert(wrap.id.to_hex());
+        let reply = match wt.register_new_package(*package, now) {
+            Ok((role, new)) => {
+                registered += usize::from(new);
                 let role_str = match role {
                     WatchtowerRole::Primary => "primary".to_string(),
                     WatchtowerRole::Backup { csv_blocks } => {
                         format!("backup(csv={csv_blocks})")
                     }
                 };
-                log::info!(
-                    "registered package {pkg_id} via NIP-17 ({role_str}, bounty {bounty_sats} sats)"
-                );
+                if new {
+                    log::info!(
+                        "registered package {pkg_id} ({vtxo_outpoint}) via NIP-17 ({role_str}, bounty {bounty_sats} sats)"
+                    );
+                }
                 WatchtowerReply::Registered {
                     package_id: pkg_id,
                     role: role_str,
                     bounty_sats,
+                    vtxo_outpoint,
                 }
             }
             Err(e) => {
-                log::warn!("rejected package {pkg_id}: {e:#}");
+                if answer {
+                    log::warn!("rejected package {pkg_id} ({vtxo_outpoint}): {e:#}");
+                }
                 WatchtowerReply::Rejected {
                     package_id: pkg_id,
                     reason: format!("{e:#}"),
+                    vtxo_outpoint,
                 }
             }
         };
+        if !answer {
+            continue;
+        }
         let _ = client
             .send_private_msg(gift.sender, serde_json::to_string(&reply)?, [])
             .await;

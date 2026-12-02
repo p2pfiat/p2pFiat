@@ -108,7 +108,7 @@ import {
   saveActivity,
   stampPrices,
 } from "./activity.js";
-import { positionBountySats, watchtowerCanProtect, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
+import { positionBountySats, watchtowerCanProtect, watchtowerConfirmed, watchtowerRefusal, watchtowerSyncDue, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   fetchNostrProfile,
   publishNostrProfile,
@@ -1375,11 +1375,13 @@ function renderPositions() {
       const longPnlSign = longPnlFiat >= 0 ? "+" : "-";
       const rollHint = isOpen ? getRollReason(p, nowSecs) : null;
       const wtStatusHtml = configuredWt
-        ? p.watchtowerRegistered
+        ? watchtowerConfirmed(p, configuredWt)
           ? `<span class="accent-green">🛡 Protected by Watchtower</span>`
           : !watchtowerCanProtect(p)
           ? `<span class="muted" title="The watchtower bounty of this position (${positionBountySats(p).toLocaleString()} sats) is below the watchtower minimum of ${WATCHTOWER_MIN_BOUNTY_SATS.toLocaleString()} sats. Nostracle dispute protection still applies.">⚠ Too small for watchtower protection</span>`
-          : `<button class="link-btn" data-wt-nip17="${p.positionId}">🛡 Sync to Watchtower</button>`
+          : watchtowerRefusal(p, configuredWt)
+          ? `<span class="warn">⚠ Watchtower refused: ${escapeHtml(watchtowerRefusal(p, configuredWt))}</span> <button class="link-btn" data-wt-nip17="${p.positionId}">Try again</button>`
+          : `${p.watchtower?.outpoint === `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}` ? `<span class="muted">🛡 Sent to Watchtower, not confirmed yet</span> ` : ""}<button class="link-btn" data-wt-nip17="${p.positionId}">🛡 Sync to Watchtower</button>`
         : `<button class="link-btn warn" data-setup-wt="1">⚠ No Watchtower — Set up in Settings →</button>`;
       return `
         <div class="pos-item">
@@ -1639,7 +1641,7 @@ function renderPositions() {
       btn.textContent = "Syncing…";
       try {
         const res = await appWallet.registerWithWatchtower(id);
-        showToast(`Synced ${res.unrollHops}-hop pkg (${res.payouts} payouts) to Watchtower via NIP-17`);
+        showToast(`Sent ${res.unrollHops}-hop package to the Watchtower; it confirms within a few minutes`);
         await refresh();
       } catch (e) {
         showToast(`Watchtower sync failed: ${e.message}`, 5000);
@@ -2641,8 +2643,9 @@ async function autoSyncWatchtower() {
     (p) =>
       p.status === "open" &&
       watchtowerCanProtect(p) &&
-      (!p.watchtowerRegistered || p.watchtowerPubkey !== wtPub)
+      watchtowerSyncDue(p, wtPub)
   );
+  appWallet.onWatchtowerReply = () => renderPositions();
   if (pending.length === 0) return;
   wtAutoSyncBusy = true;
   try {
