@@ -325,6 +325,32 @@ export function applyPendingFinalize(data, arkTxid) {
   return p || null;
 }
 
+/** Submitted positions whose tx is no longer queued in `pendingFinalizes` (e.g. legacy/crash gap). */
+export function findOrphanSubmittedPositions(data) {
+  const queuedIds = new Set(Object.values(data?.pendingFinalizes || {}).map((r) => r?.positionId).filter(Boolean));
+  return Object.values(data?.positions || {}).filter(
+    (p) =>
+      p?.status === "submitted" &&
+      p?.vtxoTxid &&
+      !queuedIds.has(p.positionId) &&
+      !data?.pendingFinalizes?.[p.vtxoTxid] &&
+      !data?.pendingFinalizes?.[String(p.vtxoTxid).toLowerCase()]
+  );
+}
+
+/**
+ * Set a submitted position open, if its contract coin (as the indexer reports it) is still there.
+ * A spent coin was refunded or closed meanwhile, and one put onchain is not a position on Arkade
+ * any more. A swept coin counts: it can still be recovered. Returns true when it was set open.
+ */
+export function promoteSubmitted(data, pos, coin) {
+  const p = data.positions?.[pos.positionId];
+  if (p?.status !== "submitted" || p.vtxoTxid !== pos.vtxoTxid) return false;
+  if (!coin || coin.isSpent || coin.isUnrolled) return false;
+  p.status = "open";
+  return true;
+}
+
 /**
  * Wrap a log function so messages matching `match` are printed once, then summarised every
  * `intervalMs` ("…repeated N times") instead of on every repeat. Other messages pass through.
@@ -647,6 +673,14 @@ export async function createLpServer({
     return store.update((d) => applyPendingFinalize(d, arkTxid));
   }
 
+  /** A contract of an open position is closed, not refunded. */
+  function refuseOpenContract(contractTxid) {
+    const live = Object.values(store.read().positions || {}).find(
+      (p) => String(p.vtxoTxid || "").toLowerCase() === contractTxid && p.status === "open"
+    );
+    if (live) throw new RpcError(400, `contract belongs to open position ${live.positionId}; use close`);
+  }
+
   let finalizeRetryBusy = false;
   async function retryPendingFinalizes() {
     if (finalizeRetryBusy) return;
@@ -683,6 +717,20 @@ export async function createLpServer({
             Object.assign(r, { attempts: Number(r.attempts || 0) + 1, lastError: msg });
           });
         }
+      }
+      const orphans = findOrphanSubmittedPositions(store.read());
+      for (const pos of orphans) {
+        try {
+          const r = await indexerProvider.getVtxos({
+            outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }],
+          });
+          const coin = (r?.vtxos || [])[0];
+          if (coin && store.update((d) => promoteSubmitted(d, pos, coin))) {
+            console.log(
+              `  LP recover     : promoted submitted position ${pos.positionId} (${pos.vtxoTxid.slice(0, 14)}...) to open (found on Arkade)`
+            );
+          }
+        } catch {}
       }
     } finally {
       finalizeRetryBusy = false;
@@ -1817,10 +1865,7 @@ export async function createLpServer({
       const contractVout = Number(body.contractVout || 0);
       const userPub = hex.decode(String(body.userPubHex || ""));
       if (userPub.length !== 32) throw new RpcError(400, "userPubHex must be a 32-byte x-only key");
-      const live = Object.values(store.read().positions || {}).find(
-        (p) => String(p.vtxoTxid || "").toLowerCase() === contractTxid && p.status === "open"
-      );
-      if (live) throw new RpcError(400, `contract belongs to open position ${live.positionId}; use close`);
+      refuseOpenContract(contractTxid);
 
       const coinRes = await indexerProvider.getVtxos({ outpoints: [{ txid: contractTxid, vout: contractVout }] });
       const coin = (coinRes?.vtxos || [])[0];
@@ -1898,6 +1943,7 @@ export async function createLpServer({
       const contractTxid = String(body.contractTxid || "").toLowerCase();
       const pend = pendingRefund.get(contractTxid);
       if (!pend) throw new RpcError(404, "unknown pending refund");
+      refuseOpenContract(contractTxid); // it may have been set open since the proposal
       const sub = await arkProvider.submitTx(body.signedArkTxB64, [pend.ckUnsignedB64]);
       const serverCk = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
       const userCkSigned = Transaction.fromPSBT(base64.decode(body.signedCkB64));
