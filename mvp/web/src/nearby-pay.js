@@ -111,9 +111,37 @@ export function isSafeNearbyUri(uri) {
   return SAFE_URI_RE.test(s);
 }
 
+/**
+ * Image hosts a Nearby card may load its photo from. A beacon is written by whoever knows the
+ * code (or, for location, by anyone), so a photo on any other host would tell that host the IP
+ * address of every payer who looks.
+ */
+export const NEARBY_PICTURE_HOSTS = ["nostr.build", "blossom.primal.net", "cdn.satellite.earth"];
+
+/** The photo URL if it is https on an allowed image host (or a subdomain of one), else "". */
 export function sanitizePictureUrl(url) {
   const s = String(url || "").trim();
-  return /^https?:\/\/\S+$/i.test(s) ? s : "";
+  if (!/^https:\/\/\S+$/i.test(s)) return "";
+  let host;
+  try {
+    const u = new URL(s);
+    if (u.username || u.password || u.port) return "";
+    host = u.hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+  return NEARBY_PICTURE_HOSTS.some((h) => host === h || host.endsWith(`.${h}`)) ? s : "";
+}
+
+/**
+ * What payer and receiver compare before paying: the receiver's npub, shortened to its first 14
+ * and last 8 characters (the same form the app shows elsewhere). Anyone who hears the code can
+ * publish a card of their own for it, with the same name and photo, but not with an npub that
+ * matches in about 85 bits, not even ground in advance for a receiver whose npub is known.
+ */
+export function nearbyFingerprint(npub) {
+  const s = String(npub || "");
+  return s.length < 23 ? s : `${s.slice(0, 14)}…${s.slice(-8)}`;
 }
 
 function generateEphemeralKey() {
@@ -593,8 +621,13 @@ export async function fetchGeoNearbyBeacons({
   });
 }
 
-/** Query relays by derived `channelTag`, decrypt, verify, and return the newest matching beacon or null. */
-export async function fetchNearbyBeacon(
+/**
+ * Query relays by the code's derived `channelTag`, decrypt and verify, and return every receiver
+ * that answered: one entry per receiver pubkey (its newest beacon), newest first. More than one
+ * means someone who heard the code published a card of their own; the payer must compare the
+ * npub with the receiver's screen (`nearbyFingerprint`).
+ */
+export async function fetchNearbyBeacons(
   tokenBytes,
   { relays = DEFAULT_RELAYS, expectedNetwork = "", timeoutMs = 4500 } = {}
 ) {
@@ -604,25 +637,25 @@ export async function fetchNearbyBeacon(
   return await new Promise((resolve) => {
     let settled = false;
     let remaining = list.length;
-    let newest = null;
+    const byPub = new Map();
     const sockets = [];
 
-    const finish = (result) => {
+    const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       for (const ws of sockets) {
         try { ws?.close(); } catch {}
       }
-      resolve(result);
+      resolve([...byPub.values()].sort((a, b) => b.createdAt - a.createdAt));
     };
 
     const markDone = () => {
       remaining--;
-      if (remaining <= 0) finish(newest);
+      if (remaining <= 0) finish();
     };
 
-    const timer = setTimeout(() => finish(newest), timeoutMs);
+    const timer = setTimeout(finish, timeoutMs);
 
     for (const relayUrl of list) {
       try {
@@ -630,7 +663,7 @@ export async function fetchNearbyBeacon(
         sockets.push(ws);
         const subId = `nb-${Math.random().toString(16).slice(2, 10)}`;
         ws.onopen = () => {
-          ws.send(JSON.stringify(["REQ", subId, { kinds: [NEARBY_KIND], "#d": [channelTag], limit: 3 }]));
+          ws.send(JSON.stringify(["REQ", subId, { kinds: [NEARBY_KIND], "#d": [channelTag], limit: 20 }]));
         };
         ws.onmessage = (msg) => {
           if (settled) return;
@@ -638,12 +671,10 @@ export async function fetchNearbyBeacon(
             const frame = JSON.parse(String(msg.data));
             if (frame[0] === "EVENT" && frame[2]) {
               const parsed = parseNearbyEvent(frame[2], tokenBytes, { expectedNetwork });
-              if (parsed) {
-                if (!newest || Number(frame[2].created_at || 0) >= Number(newest.createdAt || 0)) {
-                  newest = { ...parsed, createdAt: Number(frame[2].created_at || 0) };
-                }
-                if (parsed.verified) finish(parsed);
-              }
+              if (!parsed) return;
+              const createdAt = Number(frame[2].created_at || 0);
+              const prev = byPub.get(parsed.pubHex);
+              if (!prev || createdAt >= prev.createdAt) byPub.set(parsed.pubHex, { ...parsed, createdAt });
             } else if (frame[0] === "EOSE") {
               markDone();
             }

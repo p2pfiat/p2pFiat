@@ -24,7 +24,10 @@ import {
   geoScanSlots,
   buildGeoNearbyEvent,
   parseGeoNearbyEvent,
+  sanitizePictureUrl,
+  nearbyFingerprint,
 } from "../web/src/nearby-pay.js";
+import { pubkeyHexToNpub } from "../web/src/offerbook.js";
 
 function keypairFromByte(b) {
   const privBytes = new Uint8Array(32).fill(b);
@@ -164,7 +167,7 @@ test("buildNearbyEvent protects receiver privacy and parseNearbyEvent validates 
     pubHex: receiver.pubHex,
     privHex: receiver.privHex,
     name: "Alice Café",
-    picture: "https://example.com/alice.png",
+    picture: "https://image.nostr.build/alice.png",
     network: "mutinynet",
     nowSecs,
   });
@@ -175,7 +178,7 @@ test("buildNearbyEvent protects receiver privacy and parseNearbyEvent validates 
   const rawJson = JSON.stringify(event);
   assert.equal(rawJson.includes(receiver.pubHex), false);
   assert.equal(rawJson.includes("Alice"), false);
-  assert.equal(rawJson.includes("example.com"), false);
+  assert.equal(rawJson.includes("nostr.build"), false);
   assert.equal(rawJson.includes("tb1ptestaddress"), false);
   assert.equal(rawJson.includes("tark1ptestarkaddress"), false);
 
@@ -183,7 +186,7 @@ test("buildNearbyEvent protects receiver privacy and parseNearbyEvent validates 
   assert.ok(parsed);
   assert.equal(parsed.pubHex, receiver.pubHex);
   assert.equal(parsed.name, "Alice Café");
-  assert.equal(parsed.picture, "https://example.com/alice.png");
+  assert.equal(parsed.picture, "https://image.nostr.build/alice.png");
   assert.equal(parsed.uri, uri);
   assert.equal(parsed.network, "mutinynet");
   assert.equal(parsed.verified, true);
@@ -287,7 +290,7 @@ test("buildGeoNearbyEvent hides persistent npub/geohash on relays and parseGeoNe
     pubHex: merchant.pubHex,
     privHex: merchant.privHex,
     name: "Amsterdam Coffee",
-    picture: "https://coffee.example/logo.png",
+    picture: "https://blossom.primal.net/logo.png",
     network: "mutinynet",
     nowSecs,
   });
@@ -312,7 +315,7 @@ test("buildGeoNearbyEvent hides persistent npub/geohash on relays and parseGeoNe
   assert.ok(parsed);
   assert.equal(parsed.pubHex, merchant.pubHex);
   assert.equal(parsed.name, "Amsterdam Coffee");
-  assert.equal(parsed.picture, "https://coffee.example/logo.png");
+  assert.equal(parsed.picture, "https://blossom.primal.net/logo.png");
   assert.equal(parsed.uri, uri);
   assert.equal(parsed.via, "geo");
   assert.equal(parsed.verified, true);
@@ -345,4 +348,69 @@ test("buildGeoNearbyEvent hides persistent npub/geohash on relays and parseGeoNe
   assert.equal(cleared.channelTag, built.channelTag);
   assert.equal(cleared.event.content, "");
   assert.equal(parseGeoNearbyEvent(cleared.event, { geohash: built.geohash, slot: built.slot, nowSecs: nowSecs + 10 }), null);
+});
+
+test("photos load only over https from the allowed image hosts", () => {
+  for (const ok of [
+    "https://image.nostr.build/abc.jpg",
+    "https://nostr.build/i/abc.png",
+    "https://blossom.primal.net/abc",
+    "https://cdn.satellite.earth/abc.webp",
+  ]) {
+    assert.equal(sanitizePictureUrl(ok), ok);
+  }
+  for (const bad of [
+    "http://image.nostr.build/abc.jpg", // not https
+    "https://example.com/a.png", // any other host learns the payer's IP
+    "https://evilnostr.build/a.png", // not a subdomain
+    "https://image.nostr.build.evil.com/a.png",
+    "https://user@image.nostr.build/a.png",
+    "https://image.nostr.build:8443/a.png",
+    "javascript:alert(1)",
+    "",
+  ]) {
+    assert.equal(sanitizePictureUrl(bad), "", bad);
+  }
+});
+
+test("someone who hears the code can answer it, but not with the receiver's npub", () => {
+  const receiver = keypairFromByte(7);
+  const listener = keypairFromByte(11);
+  const token = Uint8Array.from([1, 2, 3, 4, 5]);
+  const nowSecs = 1_800_000_000;
+  const real = buildNearbyEvent(token, {
+    uri: "tark1qreceiver",
+    pubHex: receiver.pubHex,
+    privHex: receiver.privHex,
+    name: "Alice Café",
+    picture: "https://image.nostr.build/alice.png",
+    nowSecs,
+  });
+  // The listener copies name and photo from the real card and signs a card with their own address
+  const seen = parseNearbyEvent(real.event, token, { nowSecs });
+  const fake = buildNearbyEvent(token, {
+    uri: "tark1qlistener",
+    pubHex: listener.pubHex,
+    privHex: listener.privHex,
+    name: seen.name,
+    picture: seen.picture,
+    nowSecs,
+  });
+  const a = parseNearbyEvent(real.event, token, { nowSecs });
+  const b = parseNearbyEvent(fake.event, token, { nowSecs });
+  // Both parse and both are signed: the payer gets two cards (fetchNearbyBeacons keeps both) ...
+  assert.equal(a.verified && b.verified, true);
+  assert.equal(a.name, b.name);
+  assert.equal(a.picture, b.picture);
+  assert.deepEqual(real.event.tags.find((t) => t[0] === "d"), fake.event.tags.find((t) => t[0] === "d"));
+  // ... and only the npub tells them apart: the one the receiver's screen shows
+  assert.notEqual(nearbyFingerprint(a.npub), nearbyFingerprint(b.npub));
+  assert.equal(nearbyFingerprint(a.npub), nearbyFingerprint(pubkeyHexToNpub(receiver.pubHex)));
+});
+
+test("the fingerprint is the npub's first 14 and last 8 characters", () => {
+  const npub = pubkeyHexToNpub(keypairFromByte(7).pubHex);
+  const fp = nearbyFingerprint(npub);
+  assert.equal(fp, `${npub.slice(0, 14)}…${npub.slice(-8)}`);
+  assert.ok(fp.startsWith("npub1"));
 });

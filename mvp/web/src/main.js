@@ -127,7 +127,8 @@ import {
   parseNearbyCode,
   buildNearbyEvent,
   publishNearbyEvent,
-  fetchNearbyBeacon,
+  fetchNearbyBeacons,
+  nearbyFingerprint,
   NEARBY_TTL_SECS,
   NEARBY_GEO_TTL_SECS,
   buildGeoNearbyEvent,
@@ -1876,14 +1877,17 @@ function makePeerInfoEl(peer) {
   top.className = "nearby-peer-name";
   top.textContent = peer.name || "Nearby User";
   if (peer.verified) {
+    // Proves only that this npub signed the address: anyone who heard the code can sign a card
+    // of their own. What identifies the receiver is the npub, checked against their screen.
     const v = document.createElement("span");
     v.className = "nearby-verified";
-    v.textContent = "✓ verified";
+    v.textContent = "✓ signed";
+    v.title = "The address is signed by this npub. Compare the npub with the receiver's screen before paying.";
     top.appendChild(v);
   }
   const np = document.createElement("span");
   np.className = "nearby-peer-npub";
-  np.textContent = shortNpub(peer.npub);
+  np.textContent = nearbyFingerprint(peer.npub);
   wrap.append(top, np);
   return wrap;
 }
@@ -1963,6 +1967,19 @@ function setNearbyRecvBtnState(id, active, idleLabel, activeLabel) {
   btn.classList.toggle("secondary", !active);
 }
 
+/** The receiver's npub as a payer's card shows it, to compare before they pay. */
+function showRecvFingerprint(pubHex) {
+  const el = $("recv-nearby-fp");
+  if (!el) return;
+  el.textContent = "";
+  if (!pubHex) return;
+  const label = document.createElement("span");
+  label.textContent = "Payers must see this npub on your card: ";
+  const fp = document.createElement("code");
+  fp.textContent = nearbyFingerprint(pubkeyHexToNpub(pubHex));
+  el.append(label, fp);
+}
+
 function stopNearbyBroadcast() {
   nearbyBroadcastSeq++;
   setNearbyRecvBtnState("recv-nearby-btn", false, RECV_SOUND_IDLE, RECV_SOUND_ACTIVE);
@@ -2026,6 +2043,7 @@ async function startNearbyBroadcast() {
   $("recv-nearby-code-row")?.classList.remove("hidden");
   if ($("recv-nearby-code")) $("recv-nearby-code").textContent = code;
   if ($("recv-nearby-status")) $("recv-nearby-status").textContent = "🔊 Broadcasting encrypted beacon via sound…";
+  showRecvFingerprint(id.pubHex);
   $("recv-nearby-box")?.classList.remove("hidden");
 
   publishNearbyEvent(built.event, getNostrRelays())
@@ -2086,6 +2104,7 @@ async function startGeoBroadcast() {
   }
   $("recv-nearby-code-row")?.classList.add("hidden");
   if ($("recv-nearby-status")) $("recv-nearby-status").textContent = "📍 Reading your location…";
+  showRecvFingerprint(id.pubHex);
   $("recv-nearby-box")?.classList.remove("hidden");
 
   try {
@@ -3877,9 +3896,9 @@ async function boot() {
     if ($("send-nearby-status")) $("send-nearby-status").textContent = "🔍 Found nearby signal — fetching profile…";
     try {
       const expectedNetwork = String(appWallet?.info?.network || "mutinynet").toLowerCase();
-      const peer = await fetchNearbyBeacon(tokenBytes, { relays: getNostrRelays(), expectedNetwork });
+      const peers = await fetchNearbyBeacons(tokenBytes, { relays: getNostrRelays(), expectedNetwork });
       if (!nearbyScanOpen) return;
-      if (!peer) {
+      if (peers.length === 0) {
         if ($("send-nearby-status")) {
           $("send-nearby-status").textContent = fromCode
             ? "No active receiver found for that code."
@@ -3887,8 +3906,14 @@ async function boot() {
         }
         return;
       }
-      nearbyFoundPeers.set(peer.pubHex, peer);
-      if ($("send-nearby-status")) $("send-nearby-status").textContent = "Select a nearby receiver below:";
+      for (const peer of peers) nearbyFoundPeers.set(peer.pubHex, peer);
+      if ($("send-nearby-status")) {
+        // Anyone who heard the code can answer it with a card of their own, same name and photo
+        $("send-nearby-status").textContent =
+          peers.length > 1
+            ? `⚠ ${peers.length} receivers answered this code and only one is real. Ask the receiver which npub their screen shows and pay only that one.`
+            : "Check that the npub below matches the receiver's screen, then tap to pay:";
+      }
       renderNearbyPeers({ onSelect: selectNearbyPeer });
     } finally {
       nearbyPendingLookups.delete(tHex);
@@ -3938,7 +3963,7 @@ async function boot() {
       if ($("send-nearby-status")) {
         $("send-nearby-status").textContent =
           peers.length > 0
-            ? `Found ${peers.length} nearby receiver${peers.length === 1 ? "" : "s"} — tap one to pay:`
+            ? `Found ${peers.length} receiver${peers.length === 1 ? "" : "s"} by location. Anyone anywhere can post a card for this area: pay only a receiver whose npub you can check on their screen.`
             : "No receivers broadcasting by location nearby right now. Still listening via sound or enter code.";
       }
     } catch (err) {
