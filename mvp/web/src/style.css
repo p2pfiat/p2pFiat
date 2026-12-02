@@ -554,6 +554,10 @@ input[type="number"], input[type="text"], input[type="password"], .select-input 
 .field:last-child { margin-bottom: 0; }
 .field label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 5px; }
 .copy-row { display: flex; gap: 8px; align-items: center; }
+/* Recipient field: the address takes the whole first line, Scan QR and Find receiver nearby share the second */
+.send-addr-row { flex-wrap: wrap; }
+.send-addr-row input { flex: 1 1 100%; min-width: 0; }
+.send-addr-row .btn { flex: 1 1 auto; }
 .copy-row code {
   flex: 1;
   overflow: hidden;
