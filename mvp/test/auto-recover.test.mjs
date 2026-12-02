@@ -5,7 +5,7 @@ import {
   createAutoRecoverer,
   isPermanentRecoveryError,
 } from "../web/src/auto-recover.js";
-import { findOrphanSubmittedPositions } from "../src/lp.mjs";
+import { findOrphanSubmittedPositions, promoteSubmitted } from "../src/lp.mjs";
 
 test("collectRecoveryTargets collects locks, orphan txs, and deduplicates by arkTxid", () => {
   const positions = {
@@ -255,4 +255,20 @@ test("findOrphanSubmittedPositions returns only submitted positions absent from 
     orphans.map((p) => p.positionId),
     ["pos-orphan"]
   );
+});
+
+test("promoteSubmitted opens a submitted position only while its coin is still there", () => {
+  const pos = { positionId: "p1", status: "submitted", vtxoTxid: "aa".repeat(32) };
+  const run = (coin, stored = pos) => {
+    const data = { positions: { p1: { ...stored } } };
+    const done = promoteSubmitted(data, pos, coin);
+    return [done, data.positions.p1.status];
+  };
+  assert.deepEqual(run({ isSpent: false }), [true, "open"]);
+  assert.deepEqual(run({ isSpent: false, isSwept: true }), [true, "open"], "a swept coin can be recovered");
+  assert.deepEqual(run({ isSpent: true }), [false, "submitted"], "refunded or closed meanwhile");
+  assert.deepEqual(run({ isSpent: false, isUnrolled: true }), [false, "submitted"], "onchain");
+  assert.deepEqual(run(undefined), [false, "submitted"], "not final on Arkade");
+  assert.deepEqual(run({ isSpent: false }, { ...pos, status: "closed" }), [false, "closed"]);
+  assert.deepEqual(run({ isSpent: false }, { ...pos, vtxoTxid: "bb".repeat(32) }), [false, "submitted"], "another coin now");
 });
