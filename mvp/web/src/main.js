@@ -98,7 +98,7 @@ import {
   slackOf,
   withFiatSendLock,
 } from "./fiat-send.js";
-import { positionsNeedingAttention, showToFiat, simpleViewHint } from "./simple-view.js";
+import { positionSummary, showToFiat, simpleViewHint } from "./simple-view.js";
 import { pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
 import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
@@ -1342,6 +1342,8 @@ function tickInterest() {
     peggedActive + totalInterestActive + longEquityActive + spendingFiat + vaultFiat,
     activeCurrency
   );
+  const totalSats = Math.round(peggedSatsTotal + longSatsTotal + lastAvailSats + lastVaultSats);
+  if ($("total-sats")) $("total-sats").textContent = `≈ ${totalSats.toLocaleString()} sats`;
   updateWalletView();
 }
 
@@ -1399,6 +1401,24 @@ function updateWalletView() {
   );
   const spot = spots[activeCurrency] || 0;
   const fiatOf = (sats) => (spot > 0 ? fmtFiat((sats / 1e8) * spot) : "");
+  const nowMs = Date.now();
+  const openList = Object.values(positions).filter((p) => p?.status === "open");
+  const sweptIds = openList
+    .filter((p) => contractCoins[p.vtxoTxid]?.swept)
+    .map((p) => p.positionId);
+  const expiringIds = openList
+    .filter((p) => {
+      const coin = contractCoins[p.vtxoTxid];
+      return coin && !coin.swept && !p.onchain && coin.expiresAt.getTime() - nowMs < EXPIRY_WARN_MS;
+    })
+    .map((p) => p.positionId);
+  const { attention, refreshing } = positionSummary(positions, {
+    nowSecs: Math.floor(nowMs / 1000),
+    expiringIds,
+    sweptIds,
+    blockedIds: [...autoRollStatus].filter(([, st]) => st.state === "blocked").map(([id]) => id),
+    stuckTxs: stuckTxs.filter((t) => !t.positionId).length,
+  });
   const hint = simpleViewHint({
     spendingSats: lastAvailSats,
     spendingFiat: fiatOf(lastAvailSats),
@@ -1407,14 +1427,8 @@ function updateWalletView() {
     longs,
     longSats: lastLongSats,
     longFiat: spot > 0 ? fmtFiat(lastLongFiat) : "",
-    attention: positionsNeedingAttention(positions, {
-      nowSecs: Math.floor(Date.now() / 1000),
-      expiringIds: Object.values(positions)
-        .filter((p) => contractCoins[p.vtxoTxid]?.expiresAt.getTime() - Date.now() < EXPIRY_WARN_MS || contractCoins[p.vtxoTxid]?.swept)
-        .map((p) => p.positionId),
-      blockedIds: [...autoRollStatus].filter(([, st]) => st.state === "blocked").map(([id]) => id),
-      stuckTxs: stuckTxs.filter((t) => !t.positionId).length,
-    }),
+    attention,
+    refreshing,
     p2pOrder: !$("my-p2p-order-banner").classList.contains("hidden"),
   });
   const el = $("simple-hint");
@@ -3010,7 +3024,12 @@ function applyCurrencyUi() {
   }`;
   $("open-btn").textContent = isLong ? `Open 2× Long BTC` : `Lock ${activeCurrency} Now`;
   if ($("pegged-label")) $("pegged-label").textContent = `🛡 ${activeCurrency} backed by BTC`;
-  if ($("btn-to-fiat")) $("btn-to-fiat").textContent = `↑ To ${activeCurrency}`;
+  const toFiatBtn = $("btn-to-fiat");
+  if (toFiatBtn) {
+    const lbl = toFiatBtn.querySelector(".bridge-label");
+    if (lbl) lbl.textContent = `To ${activeCurrency}`;
+    else toFiatBtn.textContent = `↑ To ${activeCurrency}`;
+  }
   const longPresets = [2000, 5000, 10000, 25000];
   document.querySelectorAll(".chip[data-usd]").forEach((c, idx) => {
     if (isLong) {
