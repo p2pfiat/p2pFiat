@@ -98,6 +98,7 @@
       <section class="balance-card">
         <div class="balance-label">Total Balance (Self-Custody)</div>
         <div id="total-usd" class="balance-main">$0.00</div>
+        <div id="total-sats" class="balance-sats muted">≈ 0 sats</div>
         <div id="faucet-pending-banner" class="roll-hint hidden" style="margin-bottom:12px;font-size:0.8rem">
           ⏳ <strong>Pending $10.00 free Mutinynet USD backed by BTC…</strong>
         </div>
@@ -126,8 +127,8 @@
 
         <div id="advanced-balance" class="adv hidden">
         <div class="vault-bridge fiat-bridge">
-          <button id="btn-to-sats" class="arrow-pill vertical orange" title="Show your bitcoin and positions">↓ To BTC / Sats</button>
-          <button id="btn-to-fiat" class="arrow-pill vertical hidden" title="Lock BTC into USD/EUR backed by BTC">↑ To USD</button>
+          <button id="btn-to-sats" class="arrow-pill vertical orange" title="Show your bitcoin and positions"><svg class="bridge-arrow" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3v10m0 0-3.5-3.5M8 13l3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="bridge-label">To BTC / Sats</span></button>
+          <button id="btn-to-fiat" class="arrow-pill vertical hidden" title="Lock BTC into USD/EUR backed by BTC"><svg class="bridge-arrow" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 13V3m0 0L4.5 6.5M8 3l3.5 3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="bridge-label">To USD</span></button>
         </div>
 
         <div class="tier-box tier-spending">
@@ -149,8 +150,8 @@
         <div id="spending-drawer-slot" class="drawer-slot"></div>
 
         <div class="vault-bridge">
-          <button id="btn-vault-up" class="arrow-pill vertical" title="Move BTC from Vault (L1) to Spending">↑ To Spending</button>
-          <button id="btn-vault-down" class="arrow-pill vertical" title="Save BTC from Spending to Vault (L1)">↓ To Vault</button>
+          <button id="btn-vault-up" class="arrow-pill vertical" title="Move BTC from Vault (L1) to Spending"><svg class="bridge-arrow" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 13V3m0 0L4.5 6.5M8 3l3.5 3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="bridge-label">To Spending</span></button>
+          <button id="btn-vault-down" class="arrow-pill vertical" title="Save BTC from Spending to Vault (L1)"><svg class="bridge-arrow" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3v10m0 0-3.5-3.5M8 13l3.5-3.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="bridge-label">To Vault</span></button>
         </div>
 
         <div id="bridge-drawer-slot" class="drawer-slot"></div>

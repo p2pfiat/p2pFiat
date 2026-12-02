@@ -114,7 +114,8 @@ body {
   padding: 18px;
 }
 .balance-label { font-size: 0.82rem; color: var(--muted); }
-.balance-main { font-size: 2.3rem; font-weight: 800; margin: 6px 0 14px; letter-spacing: -0.02em; }
+.balance-main { font-size: 2.3rem; font-weight: 800; margin: 6px 0 2px; letter-spacing: -0.02em; }
+.balance-sats { font-size: 0.82rem; font-weight: 600; margin: 0 0 14px; }
 .balance-split {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -274,8 +275,20 @@ body {
   gap: 8px;
   margin: 8px 0;
 }
-/* "To BTC / Sats" and "To USD": equally wide */
-.fiat-bridge .arrow-pill { flex: 0 1 160px; text-align: center; }
+/* Bridge pills ("To BTC / Sats", "To USD", "To Spending", "To Vault"): equally wide with crisp SVG arrows */
+.vault-bridge .arrow-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 0 1 160px;
+  text-align: center;
+}
+.bridge-arrow {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
 .arrow-pill.orange { background: var(--accent); border-color: var(--accent); color: #0b0f17; }
 .arrow-pill.orange:hover { color: #0b0f17; opacity: 0.9; }
 .simple-hint {
@@ -819,7 +832,10 @@ details.pos-closed .pos-item { margin-top: 10px; opacity: 0.85; }
   }
   .balance-main {
     font-size: 2rem;
-    margin: 4px 0 12px;
+    margin: 4px 0 2px;
+  }
+  .balance-sats {
+    margin-bottom: 12px;
   }
   .tier-box {
     padding: 11px 12px;
@@ -828,7 +844,7 @@ details.pos-closed .pos-item { margin-top: 10px; opacity: 0.85; }
     gap: 8px;
   }
   .vault-bridge .arrow-pill {
-    flex: 1 1 0;
+    flex: 0 1 calc(50% - 4px);
     text-align: center;
   }
   .p2p-form-grid {

@@ -11,7 +11,7 @@ import {
   secsLeft,
 } from "../web/src/vtxo-refresh.js";
 import { createCoinReservations } from "../web/src/tx-queue.js";
-import { positionsNeedingAttention } from "../web/src/simple-view.js";
+import { positionSummary, positionsNeedingAttention } from "../web/src/simple-view.js";
 import { sumSpendableVtxos } from "../src/lp.mjs";
 
 const NOW = 1_796_000_000;
@@ -96,9 +96,15 @@ test("LP balance with the SDK's current fields", () => {
   assert.deepEqual(bal, { available: 300, settled: 200, preconfirmed: 100 });
 });
 
-test("a contract coin about to expire needs attention", () => {
+test("a contract coin about to expire counts as refreshing, and a swept/blocked one needs attention", () => {
   const map = { a: { positionId: "a", status: "open", openedAt: NOW - 10, termSecs: DAY } };
-  assert.equal(positionsNeedingAttention(map, { nowSecs: NOW }), 0);
-  assert.equal(positionsNeedingAttention(map, { nowSecs: NOW, expiringIds: ["a"] }), 1);
-  assert.equal(positionsNeedingAttention(map, { nowSecs: NOW, expiringIds: ["a"], blockedIds: ["a"] }), 1, "counted once");
+  assert.deepEqual(positionSummary(map, { nowSecs: NOW }), { attention: 0, refreshing: 0 });
+  assert.deepEqual(positionSummary(map, { nowSecs: NOW, expiringIds: ["a"] }), { attention: 0, refreshing: 1 });
+  assert.deepEqual(positionSummary(map, { nowSecs: NOW, sweptIds: ["a"] }), { attention: 1, refreshing: 0 });
+  assert.equal(positionsNeedingAttention(map, { nowSecs: NOW, sweptIds: ["a"] }), 1);
+  assert.deepEqual(
+    positionSummary(map, { nowSecs: NOW, expiringIds: ["a"], blockedIds: ["a"] }),
+    { attention: 1, refreshing: 0 },
+    "counted once as attention when also blocked"
+  );
 });

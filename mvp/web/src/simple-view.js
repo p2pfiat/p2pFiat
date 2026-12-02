@@ -7,22 +7,40 @@ export function showToFiat({ advanced, spendingSats, vaultSats }) {
 }
 
 /**
- * Open positions that need the user: a lock to recover, an expired term, a blocked auto-roll, or
- * a contract coin that is about to expire on Arkade.
+ * Summarize open/pending positions into:
+ *  - `attention`: real problems the user should act on (pending locks to recover, swept coins,
+ *    blocked auto-rolls, stuck txs, or expired terms without autoRoll).
+ *  - `refreshing`: healthy positions scheduled for a routine automatic VTXO refresh or auto-roll.
+ * A position with a problem is counted only once under `attention`, never under `refreshing`.
  */
-export function positionsNeedingAttention(positions, { nowSecs, blockedIds = [], expiringIds = [], stuckTxs = 0 }) {
-  let n = Number(stuckTxs) || 0;
+export function positionSummary(
+  positions,
+  { nowSecs, blockedIds = [], expiringIds = [], sweptIds = [], stuckTxs = 0 } = {}
+) {
+  let attention = Number(stuckTxs) || 0;
+  let refreshing = 0;
   for (const p of Object.values(positions || {})) {
     if (p?.status === "pending") {
-      if (p.awaitingFinalize) n++;
+      if (p.awaitingFinalize) attention++;
       continue;
     }
     if (p?.status !== "open") continue;
     const start = Number(p.lastRolledAt || p.openedAt || nowSecs);
     const expired = nowSecs >= start + Math.max(60, Number(p.termSecs || 86_400));
-    if (expired || blockedIds.includes(p.positionId) || expiringIds.includes(p.positionId)) n++;
+    const hasProblem =
+      blockedIds.includes(p.positionId) ||
+      sweptIds.includes(p.positionId) ||
+      (expired && !p.autoRoll);
+    const willRefresh = expiringIds.includes(p.positionId) || (expired && p.autoRoll === true);
+    if (hasProblem) attention++;
+    else if (willRefresh) refreshing++;
   }
-  return n;
+  return { attention, refreshing };
+}
+
+/** Open positions that have an actual problem requiring user attention. */
+export function positionsNeedingAttention(positions, opts = {}) {
+  return positionSummary(positions, opts).attention;
 }
 
 /**
@@ -39,12 +57,14 @@ export function simpleViewHint({
   longSats = 0,
   longFiat = "",
   attention = 0,
+  refreshing = 0,
   p2pOrder = false,
 }) {
   const amount = (name, sats, fiat) =>
     `${name} ${Number(sats).toLocaleString("en-US")} sats${fiat ? ` ≈ ${fiat}` : ""}`;
   const parts = [];
   if (attention > 0) parts.push(`⚠ ${attention} position${attention === 1 ? " needs" : "s need"} attention`);
+  if (refreshing > 0) parts.push(`↻ ${refreshing} position${refreshing === 1 ? "" : "s"} will refresh`);
   if (spendingSats > 0) parts.push(amount("Spending wallet", spendingSats, spendingFiat));
   if (vaultSats > 0) parts.push(amount("Vault", vaultSats, vaultFiat));
   if (longs > 0) parts.push(amount("2× Long BTC", longSats, longFiat));
