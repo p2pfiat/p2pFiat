@@ -1403,15 +1403,14 @@ function updateWalletView() {
   const fiatOf = (sats) => (spot > 0 ? fmtFiat((sats / 1e8) * spot) : "");
   const nowMs = Date.now();
   const openList = Object.values(positions).filter((p) => p?.status === "open");
-  const sweptIds = openList
-    .filter((p) => contractCoins[p.vtxoTxid]?.swept)
-    .map((p) => p.positionId);
-  const expiringIds = openList
-    .filter((p) => {
-      const coin = contractCoins[p.vtxoTxid];
-      return coin && !coin.swept && !p.onchain && coin.expiresAt.getTime() - nowMs < EXPIRY_WARN_MS;
-    })
-    .map((p) => p.positionId);
+  // The app renews an expiring coin by itself, except one of the old contract format; one that
+  // already expired, or was swept, needs the user ("Recover" on the card).
+  const coinOf = (p) => contractCoins[p.vtxoTxid];
+  const expiring = (p) => coinOf(p) && !p.onchain && coinOf(p).expiresAt.getTime() - nowMs < EXPIRY_WARN_MS;
+  const coinProblem = (p) =>
+    coinOf(p)?.swept || (expiring(p) && (coinOf(p).expiresAt.getTime() <= nowMs || hasLegacyDisputeLeaf(p)));
+  const sweptIds = openList.filter(coinProblem).map((p) => p.positionId);
+  const expiringIds = openList.filter((p) => expiring(p) && !coinProblem(p)).map((p) => p.positionId);
   const { attention, refreshing } = positionSummary(positions, {
     nowSecs: Math.floor(nowMs / 1000),
     expiringIds,
