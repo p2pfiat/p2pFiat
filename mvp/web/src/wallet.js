@@ -101,7 +101,7 @@ import {
   withdrawIntent,
 } from "./renew.js";
 import { LS_ACTIVITY, loadActivity, recordPositions, saveActivity } from "./activity.js";
-import { bountyForCollateral, positionBountySats, watchtowerCanProtect, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
+import { applyWatchtowerReply, bountyForCollateral, positionBountySats, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   computeDisputeManifestHash,
   buildDisputeLeaves,
@@ -1114,6 +1114,14 @@ export class BrowserP2pFiatWallet {
       this.nip17Peer = new Nip17Peer(this.nostrKey, getNostrRelays(), {
         onRequest: (method, params, senderPubkey) =>
           this._handleP2pMakerRpc(method, params, senderPubkey),
+        onMessage: (msg, sender) => {
+          const map = loadPositions();
+          const pos = applyWatchtowerReply(map, msg, sender);
+          if (!pos) return;
+          map[pos.positionId] = pos;
+          savePositions(map);
+          this.onWatchtowerReply?.(pos);
+        },
       });
     }
     return this.nip17Peer;
@@ -2399,13 +2407,8 @@ export class BrowserP2pFiatWallet {
     if (wtPub) {
       try {
         await this.registerWithWatchtower(pos.positionId, wtPub);
-        pos.watchtowerRegistered = true;
-        pos.watchtowerPubkey = wtPub;
-        map[pos.positionId] = pos;
-        savePositions(map);
-      } catch {
-        pos.watchtowerRegistered = false;
-      }
+        pos = loadPositions()[pos.positionId] || pos;
+      } catch {} // the app sends it again later
     }
     return pos;
   }
@@ -2600,7 +2603,6 @@ export class BrowserP2pFiatWallet {
       lastRollUserSurplusSats: Number(expectedSurplus),
       totalPaidInterestSats: Number(pos.totalPaidInterestSats || 0) + Number(expectedSurplus),
       disputeManifest,
-      watchtowerRegistered: false,
     };
 
     // Co-sign fresh DLC exit payouts + refund tx for the rolled VTXO
@@ -2632,13 +2634,8 @@ export class BrowserP2pFiatWallet {
     if (wtPub) {
       try {
         await this.registerWithWatchtower(positionId, wtPub);
-        rolled.watchtowerRegistered = true;
-        rolled.watchtowerPubkey = wtPub;
-        map[positionId] = rolled;
-        savePositions(map);
-      } catch {
-        rolled.watchtowerRegistered = false;
-      }
+        return loadPositions()[positionId] || rolled;
+      } catch {} // the app sends it again later
     }
     return rolled;
   }
@@ -2823,7 +2820,6 @@ export class BrowserP2pFiatWallet {
       renewedTxid: txid,
       renewedAt: Math.floor(Date.now() / 1000),
       renewCount: Number(pos.renewCount || 0) + 1,
-      watchtowerRegistered: false,
     };
   }
 
@@ -2842,11 +2838,6 @@ export class BrowserP2pFiatWallet {
     if (wtPub) {
       try {
         await this.registerWithWatchtower(positionId, wtPub);
-        const map = loadPositions();
-        if (map[positionId]) {
-          Object.assign(map[positionId], { watchtowerRegistered: true, watchtowerPubkey: wtPub });
-          savePositions(map);
-        }
       } catch {}
     }
     return loadPositions()[positionId];
@@ -3268,7 +3259,7 @@ export class BrowserP2pFiatWallet {
       for (let i = 0; i < totalChunks; i++) {
         const chunkMsg = JSON.stringify({
           type: "register_package_chunk",
-          package_id: pkg.id,
+          package_id: `${pkg.id}@${pkg.vtxo_outpoint}`, // a roll's chunks must not mix with another's
           chunk_index: i,
           total_chunks: totalChunks,
           data: pkgJson.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE),
@@ -3278,17 +3269,19 @@ export class BrowserP2pFiatWallet {
       return lastWrapId;
     };
 
+    const markSent = () => {
+      const map = loadPositions();
+      const pos = map[positionId];
+      if (!pos || `${pos.vtxoTxid}:${pos.vtxoVout}` !== pkg.vtxo_outpoint) return;
+      pos.watchtower = watchtowerSent(pos, targetPub);
+      savePositions(map);
+    };
+    markSent(); // before sending: the answer may be quick
     const wrapId = await sendPayloadTo(targetPub);
     // Also mirror the exit package to any curated backup watchtowers from NIP-51 `p2pfiat-watchtowers`.
     const backups = getBackupWatchtowerPubkeys().filter((pk) => pk !== targetPub.toLowerCase());
     if (backups.length > 0) {
       await Promise.allSettled(backups.map((bpk) => sendPayloadTo(bpk)));
-    }
-    const map = loadPositions();
-    if (map[positionId]) {
-      map[positionId].watchtowerRegistered = true;
-      map[positionId].watchtowerPubkey = targetPub;
-      savePositions(map);
     }
     return { wrapId, targetPub, unrollHops: pkg.unroll_txs.length, payouts: pkg.payouts.length };
   }
