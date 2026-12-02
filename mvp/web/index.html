@@ -282,14 +282,14 @@
           <div class="copy-row send-addr-row" style="width:100%">
             <input id="send-addr-input" type="text" placeholder="bitcoin:…, lntbs…, tark1… or tb1…" autocomplete="off" />
             <button id="send-scan-btn" class="btn secondary small" type="button" title="Scan a QR code with the camera">📷 Scan QR</button>
-            <button id="send-nearby-btn" class="btn secondary small" type="button" title="Find a nearby receiver by sound, by code, or (on tap) by location">📡 Find receiver nearby</button>
+            <button id="send-nearby-btn" class="btn secondary small" type="button" title="Find a nearby receiver by sound, location, or code">📡 Find receiver nearby</button>
           </div>
           <div id="send-scan" class="qr-scan hidden">
             <video id="send-scan-video" class="qr-scan-video" muted autoplay playsinline></video>
             <span class="muted">Point the camera at a QR code</span>
           </div>
           <div id="send-nearby" class="nearby-box hidden">
-            <div class="nearby-mode-row">
+            <div id="send-nearby-mode-row" class="nearby-mode-row hidden">
               <button id="send-nearby-sound-btn" class="btn small secondary" type="button">🎤 Sound</button>
               <button id="send-nearby-geo-btn" class="btn small secondary" type="button" title="Search receivers by area. The relays can work out your area (about 1 km) from this search.">📍 Location</button>
             </div>
@@ -548,6 +548,13 @@
           <div class="action-row">
             <button id="logout-btn" class="btn secondary small">Log out</button>
           </div>
+        </div>
+
+        <div class="field" style="margin:12px 0">
+          <label class="autoroll-toggle" title="When checked, Find receiver nearby immediately listens for sound and searches by location without extra buttons. Uncheck to search by location only when you tap Location (the relays can work out your ~1 km area from a location search).">
+            <input type="checkbox" id="nearby-auto-geo" checked />
+            <span>Auto-search by location on Find receiver nearby</span>
+          </label>
         </div>
 
         <details id="advanced-settings" class="advanced-details">

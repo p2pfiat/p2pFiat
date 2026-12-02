@@ -1,5 +1,22 @@
 /** Pure helpers for combining, prioritizing, and describing parallel Sound + Location scans. */
 
+export const LS_NEARBY_AUTO_GEO = "p2pfiat_nearby_auto_geo";
+
+/** Whether tapping Find receiver nearby also searches by location automatically (on by default). */
+export function isNearbyAutoLocationEnabled(storage = globalThis.localStorage) {
+  try {
+    return storage?.getItem(LS_NEARBY_AUTO_GEO) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function setNearbyAutoLocationEnabled(on, storage = globalThis.localStorage) {
+  try {
+    storage?.setItem(LS_NEARBY_AUTO_GEO, on ? "1" : "0");
+  } catch {}
+}
+
 export function isSoundPeer(peer) {
   return peer?.via !== "geo";
 }
@@ -52,8 +69,8 @@ function formatSoundSegment(sound) {
   }
 }
 
-// Location never starts by itself: its relay query names the payer's area (the tags of a cell and
-// hour can be computed by anyone, a relay included), so the payer chooses it with a tap.
+// When automatic location search is unchecked in Settings, geo stays idle so its relay query
+// (which reveals the ~1 km cell) runs only when the payer taps Location.
 function formatGeoSegment(geo) {
   switch (geo?.state) {
     case "idle":

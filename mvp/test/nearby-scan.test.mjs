@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mergeNearbyPeers, sortNearbyPeers, formatNearbyScanStatus } from "../web/src/nearby-scan.js";
+import {
+  LS_NEARBY_AUTO_GEO,
+  isNearbyAutoLocationEnabled,
+  setNearbyAutoLocationEnabled,
+  mergeNearbyPeers,
+  sortNearbyPeers,
+  formatNearbyScanStatus,
+} from "../web/src/nearby-scan.js";
 
 test("mergeNearbyPeers prioritizes Sound over Location for the same pubHex", () => {
   const map = new Map();
@@ -93,4 +100,31 @@ test("formatNearbyScanStatus reports simultaneous Sound and Location states clea
     code: { state: "error", text: "Enter an 8-character code (e.g. 7K9M-2P4X)." },
   });
   assert.equal(badCode, "Enter an 8-character code (e.g. 7K9M-2P4X). (🎤 Listening · 📍 None by location)");
+});
+test("isNearbyAutoLocationEnabled defaults to true and persists setting cleanly", () => {
+  const data = new Map();
+  const store = {
+    getItem: (k) => (data.has(k) ? data.get(k) : null),
+    setItem: (k, v) => data.set(k, String(v)),
+  };
+  assert.equal(isNearbyAutoLocationEnabled(store), true);
+
+  setNearbyAutoLocationEnabled(false, store);
+  assert.equal(data.get(LS_NEARBY_AUTO_GEO), "0");
+  assert.equal(isNearbyAutoLocationEnabled(store), false);
+
+  setNearbyAutoLocationEnabled(true, store);
+  assert.equal(data.get(LS_NEARBY_AUTO_GEO), "1");
+  assert.equal(isNearbyAutoLocationEnabled(store), true);
+
+  const throwing = {
+    getItem() {
+      throw new Error("storage blocked");
+    },
+    setItem() {
+      throw new Error("storage blocked");
+    },
+  };
+  assert.equal(isNearbyAutoLocationEnabled(throwing), true);
+  assert.doesNotThrow(() => setNearbyAutoLocationEnabled(false, throwing));
 });

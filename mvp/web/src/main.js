@@ -136,7 +136,13 @@ import {
   getBrowserLocation,
   geoErrorText,
 } from "./nearby-pay.js";
-import { mergeNearbyPeers, sortNearbyPeers, formatNearbyScanStatus } from "./nearby-scan.js";
+import {
+  isNearbyAutoLocationEnabled,
+  setNearbyAutoLocationEnabled,
+  mergeNearbyPeers,
+  sortNearbyPeers,
+  formatNearbyScanStatus,
+} from "./nearby-scan.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
 
 const $ = (id) => document.getElementById(id);
@@ -1868,6 +1874,10 @@ function resetNearbyScanState() {
   };
 }
 
+function syncNearbyModeRow() {
+  $("send-nearby-mode-row")?.classList.toggle("hidden", isNearbyAutoLocationEnabled());
+}
+
 function updateNearbyScanStatus() {
   const el = $("send-nearby-status");
   if (!el) return;
@@ -3442,6 +3452,8 @@ function applyCurrencyUi() {
 async function boot() {
   $("relays-input").value = getSavedNostrRelays().join(", ");
   $("relay-topup").checked = isRelayTopUpEnabled();
+  if ($("nearby-auto-geo")) $("nearby-auto-geo").checked = isNearbyAutoLocationEnabled();
+  syncNearbyModeRow();
   $("wt-pubkey-input").value = getWatchtowerPubkey();
   function stopStableAutoReceive() {
     if (stableRecvPollTimer) {
@@ -4039,8 +4051,10 @@ async function boot() {
     if ($("send-nearby-code")) $("send-nearby-code").value = "";
     $("send-nearby").classList.remove("hidden");
     $("send-nearby-btn").textContent = "✕ Stop";
-    // Sound only: searching by location tells the relays the payer's area, so that takes a tap
+    const autoGeo = isNearbyAutoLocationEnabled();
+    syncNearbyModeRow();
     startSoundListen();
+    if (autoGeo) scanGeoNearby();
   };
   $("send-nearby-sound-btn").onclick = () => {
     if (nearbyScanOpen) startSoundListen();
@@ -4630,6 +4644,13 @@ async function boot() {
     setRelayTopUpEnabled($("relay-topup").checked);
     startOrderBookSubscription();
   };
+
+  if ($("nearby-auto-geo")) {
+    $("nearby-auto-geo").onchange = () => {
+      setNearbyAutoLocationEnabled($("nearby-auto-geo").checked);
+      syncNearbyModeRow();
+    };
+  }
 
   $("save-wt-btn").onclick = () => {
     try {
