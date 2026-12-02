@@ -1949,6 +1949,11 @@ function refreshNearbyBeacon() {
   publishNearbyEvent(built.event, getNostrRelays()).catch(() => {});
 }
 
+const RECV_SOUND_IDLE = "🔊 Sound based — local broadcast";
+const RECV_SOUND_ACTIVE = "⏹ Stop local broadcast";
+const RECV_GEO_IDLE = "⚠ Reckless — disclose your location to the whole world";
+const RECV_GEO_ACTIVE = "⏹ Stop location broadcast";
+
 function setNearbyRecvBtnState(id, active, idleLabel, activeLabel) {
   const btn = $(id);
   if (!btn) return;
@@ -1960,8 +1965,8 @@ function setNearbyRecvBtnState(id, active, idleLabel, activeLabel) {
 
 function stopNearbyBroadcast() {
   nearbyBroadcastSeq++;
-  setNearbyRecvBtnState("recv-nearby-btn", false, "🔊 Sound Nearby", "⏹ Stop Sound");
-  setNearbyRecvBtnState("recv-geo-btn", false, "📍 Location Nearby", "⏹ Stop Location");
+  setNearbyRecvBtnState("recv-nearby-btn", false, RECV_SOUND_IDLE, RECV_SOUND_ACTIVE);
+  setNearbyRecvBtnState("recv-geo-btn", false, RECV_GEO_IDLE, RECV_GEO_ACTIVE);
   $("recv-nearby-box")?.classList.add("hidden");
   if (!nearbyRecv) return;
   const cur = nearbyRecv;
@@ -2017,7 +2022,7 @@ async function startNearbyBroadcast() {
     audioCtx,
     stopped: false,
   };
-  setNearbyRecvBtnState("recv-nearby-btn", true, "🔊 Sound Nearby", "⏹ Stop Sound");
+  setNearbyRecvBtnState("recv-nearby-btn", true, RECV_SOUND_IDLE, RECV_SOUND_ACTIVE);
   $("recv-nearby-code-row")?.classList.remove("hidden");
   if ($("recv-nearby-code")) $("recv-nearby-code").textContent = code;
   if ($("recv-nearby-status")) $("recv-nearby-status").textContent = "🔊 Broadcasting encrypted beacon via sound…";
@@ -2108,9 +2113,9 @@ async function startGeoBroadcast() {
       audioCtx: null,
       stopped: false,
     };
-    setNearbyRecvBtnState("recv-geo-btn", true, "📍 Location Nearby", "⏹ Stop Location");
+    setNearbyRecvBtnState("recv-geo-btn", true, RECV_GEO_IDLE, RECV_GEO_ACTIVE);
     if ($("recv-nearby-status")) {
-      $("recv-nearby-status").textContent = "📍 Publishing temporary-key beacon for nearby senders…";
+      $("recv-nearby-status").textContent = "⚠ Publishing temporary-key location beacon for nearby senders…";
     }
     publishNearbyEvent(built.event, getNostrRelays())
       .then((res) => {
@@ -2119,7 +2124,7 @@ async function startGeoBroadcast() {
         if ($("recv-nearby-status")) {
           $("recv-nearby-status").textContent =
             accepted > 0
-              ? `📍 Visible nearby (~1 km) via temporary key (${accepted}/${res.length} relays, auto-stops in 15m)`
+              ? `⚠ Reckless location broadcast active (~1 km, temporary key, ${accepted}/${res.length} relays, auto-stops in 15m)`
               : "⚠ Could not publish beacon to Nostr relays — check connection";
         }
       })
@@ -2133,7 +2138,7 @@ async function startGeoBroadcast() {
     }, NEARBY_GEO_TTL_SECS * 1000);
   } catch (err) {
     if (mySeq !== nearbyBroadcastSeq) return;
-    setNearbyRecvBtnState("recv-geo-btn", false, "📍 Location Nearby", "⏹ Stop Location");
+    setNearbyRecvBtnState("recv-geo-btn", false, RECV_GEO_IDLE, RECV_GEO_ACTIVE);
     if ($("recv-nearby-status")) $("recv-nearby-status").textContent = geoErrorText(err);
   }
 }
