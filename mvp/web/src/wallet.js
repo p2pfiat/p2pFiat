@@ -66,6 +66,7 @@ import {
   contributionOf,
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
+import { assertPreparedRollStillValid } from "./roll-flow.js";
 import { chainHops, FREE_REFRESH_SECS, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
@@ -2453,13 +2454,14 @@ export class BrowserP2pFiatWallet {
     });
   }
 
-  async rollPosition(
+  async prepareRoll(
     positionId,
     { expectedSpot = 0, maxSpotDriftPct = SETTLE_MAX_DRIFT_PCT, relays = [], auto = false } = {}
   ) {
     const map = loadPositions();
     const pos = map[positionId];
     if (!pos) throw new Error("Unknown position");
+    if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
     if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
     const target = {
       url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
@@ -2470,15 +2472,17 @@ export class BrowserP2pFiatWallet {
       relays: Array.isArray(relays) ? relays : [],
     };
 
-    // before the proposal, which is only valid for a minute
-    const liveSpot = await this._independentSpot(pos, expectedSpot);
+    // Fetch independent spot and the LP's roll proposal in parallel before locking the queue
     const termSecs = Number(pos.termSecs || 86_400);
-    const prop = await this.callLp(target, "roll/propose", {
-      positionId,
-      termSecs,
-      manifestVersion: 4,
-      watchtowerPubHex: getWatchtowerPubkey() || undefined,
-    });
+    const [liveSpot, prop] = await Promise.all([
+      this._independentSpot(pos, expectedSpot),
+      this.callLp(target, "roll/propose", {
+        positionId,
+        termSecs,
+        manifestVersion: 4,
+        watchtowerPubHex: getWatchtowerPubkey() || undefined,
+      }),
+    ]);
     checkSpotDrift("roll", prop.rollSpotUsd, liveSpot, maxSpotDriftPct);
     const arkTx = Transaction.fromPSBT(base64.decode(prop.arkTxB64));
     const ck = Transaction.fromPSBT(base64.decode(prop.ckB64));
@@ -2534,13 +2538,65 @@ export class BrowserP2pFiatWallet {
       nowSecs,
       termSecs,
     });
+    this._checkExitSuite(prop.exitSuite, { txid: arkTx.id, totalSats: newTotalSats, lpPubHex, lean: true });
+
+    return {
+      positionId,
+      vtxoTxid: pos.vtxoTxid,
+      vtxoVout: Number(pos.vtxoVout || 0),
+      target,
+      prop,
+      arkTx,
+      ck,
+      settleScript,
+      settleLeafHash,
+      contractPkScript,
+      next,
+      newPkScriptHex,
+      expectedSurplus,
+      nowSecs,
+      newTotalSats,
+      termSecs,
+      newRate,
+      baseRate,
+      carried,
+      auto,
+      preparedAt: Date.now(),
+    };
+  }
+
+  async commitRoll(prepared) {
+    const map = loadPositions();
+    const pos = map[prepared.positionId];
+    assertPreparedRollStillValid(prepared, pos);
+
+    const {
+      positionId,
+      target,
+      prop,
+      arkTx,
+      ck,
+      settleScript,
+      settleLeafHash,
+      contractPkScript,
+      next,
+      newPkScriptHex,
+      expectedSurplus,
+      nowSecs,
+      newTotalSats,
+      termSecs,
+      newRate,
+      baseRate,
+      carried,
+      auto,
+    } = prepared;
+
     const disputeManifest = {
       ...prop.disputeManifest,
       user_manifest_sig_hex: hex.encode(
         schnorrSign(this.userKey, computeDisputeManifestHash(prop.disputeManifest))
       ),
     };
-    this._checkExitSuite(prop.exitSuite, { txid: arkTx.id, totalSats: newTotalSats, lpPubHex, lean: true });
 
     const ckHash = tapscriptSighash(ck, 0, [contractPkScript], [BigInt(pos.totalCollateralSats)], settleScript);
     const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
@@ -2589,6 +2645,7 @@ export class BrowserP2pFiatWallet {
       lastRollUserSurplusSats: Number(expectedSurplus),
       totalPaidInterestSats: Number(pos.totalPaidInterestSats || 0) + Number(expectedSurplus),
       disputeManifest,
+      watchtowerRegistered: false,
     };
 
     // Co-sign fresh DLC exit payouts + refund tx for the rolled VTXO
@@ -2615,15 +2672,25 @@ export class BrowserP2pFiatWallet {
     map[positionId] = rolled;
     savePositions(map);
 
-    // Automatically update keyless Watchtower package via NIP-17 after roll if configured
+    // Sync the new Watchtower package in the background so it never keeps the UI blocked.
     const wtPub = getWatchtowerPubkey();
     if (wtPub) {
-      try {
-        await this.registerWithWatchtower(positionId, wtPub);
-        return loadPositions()[positionId] || rolled;
-      } catch {} // the app sends it again later
+      this.registerWithWatchtower(positionId, wtPub)
+        .then(() => {
+          const latest = loadPositions();
+          if (latest[positionId] && latest[positionId].vtxoTxid === rolled.vtxoTxid) {
+            latest[positionId] = { ...latest[positionId], watchtowerRegistered: true, watchtowerPubkey: wtPub };
+            savePositions(latest);
+          }
+        })
+        .catch(() => {}); // autoSyncWatchtower() retries later
     }
     return rolled;
+  }
+
+  async rollPosition(positionId, opts = {}) {
+    const prepared = await this.prepareRoll(positionId, opts);
+    return this.commitRoll(prepared);
   }
 
   /**

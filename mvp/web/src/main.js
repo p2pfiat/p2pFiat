@@ -77,6 +77,7 @@ import {
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
+import { createRollCoordinator } from "./roll-flow.js";
 import { marginSats, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
@@ -225,6 +226,14 @@ walletTx.onChange(({ running, waiting }) => {
     ? `⏳ ${running || "Waiting"}…${waiting > 0 ? ` (+${waiting} waiting)` : ""} — other transactions wait until this one is done`
     : "";
   pill.hidden = !busy;
+});
+
+const rollFlow = createRollCoordinator({
+  prepare: (id, opts) => appWallet.prepareRoll(id, opts),
+  commit: (prepared) =>
+    runOwnPayoutOp(() => appWallet.commitRoll(prepared), (r) => r?.lastRollUserSurplusSats),
+  runInQueue: (label, fn) => walletTx.run(label, fn),
+  isBusy: () => walletTx.busy(),
 });
 
 // Own payouts (close payouts, yield paid out on a roll) raise the available balance just like
@@ -1509,15 +1518,26 @@ function renderPositions() {
   });
 
   container.querySelectorAll("[data-roll]").forEach((btn) => {
+    const posId = btn.getAttribute("data-roll");
+    if (rollFlow.isPreparing(posId)) {
+      btn.disabled = true;
+      btn.textContent = "Checking LP…";
+    }
     btn.onclick = async () => {
       const id = btn.getAttribute("data-roll");
       if (walletBusyGuard()) return;
+      if (rollFlow.isPreparing(id)) return;
       btn.disabled = true;
-      btn.textContent = "Rolling…";
+      btn.textContent = "Checking LP…";
       try {
-        const rolled = await walletTx.run(`Rolling ${id}`, () =>
-          runOwnPayoutOp(() => appWallet.rollPosition(id), (r) => r?.lastRollUserSurplusSats)
-        );
+        const curPos = loadPositions()[id];
+        const rolled = await rollFlow.run(id, {
+          label: `Rolling ${id}`,
+          opts: { relays: curPos ? positionLpTarget(curPos).relays : [] },
+          onCommitStart: () => {
+            btn.textContent = "Rolling…";
+          },
+        });
         const rCur = (rolled.currency || "USD").toUpperCase();
         const rSym = curSym(rCur);
         const paidSats = Number(rolled.lastRollUserSurplusSats || 0);
@@ -1529,9 +1549,10 @@ function renderPositions() {
         showToast(`Rolled #${rolled.rollCount} at ${rSym}${rolled.openSpotUsd} — ${detail}`, 5500);
         await refresh();
       } catch (e) {
+        if (e?.code === "already-preparing") return;
         showToast(`Roll failed: ${e.message}`, 5000);
         btn.disabled = false;
-        btn.textContent = "Roll";
+        btn.textContent = "Roll Position";
       }
     };
   });
@@ -2546,21 +2567,26 @@ async function checkAutoRolls() {
 
       const pCur = (p.currency || "USD").toUpperCase();
       try {
-        setAutoRollStatus(p, "rolling", "");
         const guard = await fetchGuardSpot(pCur, p);
         renderAutoRollStatus();
         const liveSpot = guard.spot;
         const target = positionLpTarget(p);
-        const rolled = await walletTx.run(`Auto-Roll ${p.positionId}`, () => runOwnPayoutOp(
-          () =>
-            appWallet.rollPosition(p.positionId, {
-              expectedSpot: liveSpot,
-              maxSpotDriftPct: AUTO_ROLL_MAX_DRIFT_PCT,
-              relays: target.relays,
-              auto: true,
-            }),
-          (r) => r?.lastRollUserSurplusSats
-        ));
+        const rolled = await rollFlow.run(p.positionId, {
+          label: `Auto-Roll ${p.positionId}`,
+          opts: {
+            expectedSpot: liveSpot,
+            maxSpotDriftPct: AUTO_ROLL_MAX_DRIFT_PCT,
+            relays: target.relays,
+            auto: true,
+          },
+          skipIfBusyBeforeCommit: true,
+          onCommitStart: () => setAutoRollStatus(p, "rolling", ""),
+        });
+        if (!rolled) {
+          // User started another transaction while checking LP — yield cleanly and retry next check
+          autoRollLastAttempt.delete(p.positionId);
+          continue;
+        }
         autoRollStatus.delete(p.positionId);
         autoRollLastAttempt.delete(p.positionId);
         const rSym = curSym((rolled.currency || pCur).toUpperCase());
@@ -2575,6 +2601,7 @@ async function checkAutoRolls() {
         );
         await refresh();
       } catch (err) {
+        if (err?.code === "already-preparing") continue;
         const reason = describeAutoRollError(err);
         console.warn(`[auto-roll] ${p.positionId} blocked (${reason.kind}):`, err?.message || err);
         setAutoRollStatus(p, "blocked", reason.text);
