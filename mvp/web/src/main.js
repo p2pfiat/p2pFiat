@@ -120,6 +120,16 @@ import {
   loginWithNip07Extension,
   clearAllWalletAuth,
 } from "./nostr-account.js";
+import { playAcousticToken, startAcousticListen, micErrorText } from "./nearby-audio.js";
+import {
+  generateNearbyToken,
+  formatNearbyCode,
+  parseNearbyCode,
+  buildNearbyEvent,
+  publishNearbyEvent,
+  fetchNearbyBeacon,
+  NEARBY_TTL_SECS,
+} from "./nearby-pay.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -1818,10 +1828,218 @@ async function renderReceiveQr() {
   const uri = buildUnifiedReceiveUri();
   const canvas = $("recv-qr-canvas");
   if ($("unified-uri")) $("unified-uri").textContent = uri || "—";
-  if (!canvas || !uri) return;
+  if (canvas && uri) {
+    try {
+      await QRCode.toCanvas(canvas, uri, { width: 192, margin: 1, errorCorrectionLevel: "M" });
+    } catch {}
+  }
+  refreshNearbyBeacon();
+}
+
+let nearbyRecv = null;
+let stopNearbyListen = null;
+let nearbyScanOpen = false;
+const nearbyFoundPeers = new Map();
+const nearbyPendingLookups = new Set();
+
+function makePeerAvatarEl(peer) {
+  const label = (peer.name || "U").trim().charAt(0).toUpperCase() || "U";
+  if (peer.picture) {
+    const img = document.createElement("img");
+    img.className = "nearby-avatar";
+    img.src = peer.picture;
+    img.alt = "";
+    img.onerror = () => {
+      const sp = document.createElement("span");
+      sp.className = "nearby-avatar";
+      sp.textContent = label;
+      img.replaceWith(sp);
+    };
+    return img;
+  }
+  const sp = document.createElement("span");
+  sp.className = "nearby-avatar";
+  sp.textContent = label;
+  return sp;
+}
+
+function makePeerInfoEl(peer) {
+  const wrap = document.createElement("span");
+  wrap.className = "nearby-peer-info";
+  const top = document.createElement("span");
+  top.className = "nearby-peer-name";
+  top.textContent = peer.name || "Nearby User";
+  if (peer.verified) {
+    const v = document.createElement("span");
+    v.className = "nearby-verified";
+    v.textContent = "✓ verified";
+    top.appendChild(v);
+  }
+  const np = document.createElement("span");
+  np.className = "nearby-peer-npub";
+  np.textContent = shortNpub(peer.npub);
+  wrap.append(top, np);
+  return wrap;
+}
+
+function renderSelectedNearbyPeer(peer) {
+  const box = $("send-selected-peer");
+  if (!box) return;
+  box.textContent = "";
+  if (!peer) {
+    box.classList.add("hidden");
+    return;
+  }
+  const clr = document.createElement("button");
+  clr.type = "button";
+  clr.className = "close-x";
+  clr.setAttribute("aria-label", "Clear recipient");
+  clr.textContent = "✕";
+  clr.onclick = () => renderSelectedNearbyPeer(null);
+  box.append(makePeerAvatarEl(peer), makePeerInfoEl(peer), clr);
+  box.classList.remove("hidden");
+}
+
+function renderNearbyPeers({ onSelect } = {}) {
+  const list = $("send-nearby-list");
+  if (!list) return;
+  list.textContent = "";
+  for (const peer of nearbyFoundPeers.values()) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "nearby-peer-card";
+    btn.append(makePeerAvatarEl(peer), makePeerInfoEl(peer));
+    btn.onclick = () => onSelect?.(peer);
+    list.appendChild(btn);
+  }
+}
+
+function refreshNearbyBeacon() {
+  if (!nearbyRecv || nearbyRecv.stopped || !appWallet) return;
+  const uri = buildUnifiedReceiveUri();
+  if (!uri || uri === nearbyRecv.lastUri) return;
+  const id = appWallet.authIdentity || appWallet.nostrKey;
+  if (!id?.pubHex) return;
+  nearbyRecv.lastUri = uri;
+  const built = buildNearbyEvent(nearbyRecv.token, {
+    uri,
+    pubHex: id.pubHex,
+    privHex: id.privHex || null,
+    name: nostrProfile?.name || "",
+    picture: nostrProfile?.picture || "",
+    network: appWallet?.info?.network || "mutinynet",
+    ephemeralKey: nearbyRecv.ephemeralKey,
+  });
+  publishNearbyEvent(built.event, getNostrRelays()).catch(() => {});
+}
+
+function stopNearbyBroadcast() {
+  if (!nearbyRecv) return;
+  const cur = nearbyRecv;
+  nearbyRecv = null;
+  cur.stopped = true;
+  clearTimeout(cur.playTimer);
+  clearTimeout(cur.expiryTimer);
+  try { cur.audioCtx?.close(); } catch {}
+  const btn = $("recv-nearby-btn");
+  if (btn) {
+    btn.textContent = "🔊 Broadcast Nearby";
+    btn.classList.remove("primary");
+    btn.classList.add("secondary");
+  }
+  $("recv-nearby-box")?.classList.add("hidden");
   try {
-    await QRCode.toCanvas(canvas, uri, { width: 192, margin: 1, errorCorrectionLevel: "M" });
+    const clr = buildNearbyEvent(cur.token, { ephemeralKey: cur.ephemeralKey, clear: true });
+    publishNearbyEvent(clr.event, getNostrRelays()).catch(() => {});
   } catch {}
+}
+
+async function startNearbyBroadcast() {
+  if (nearbyRecv) {
+    stopNearbyBroadcast();
+    return;
+  }
+  const uri = buildUnifiedReceiveUri();
+  if (!uri) {
+    showToast("Address not ready yet", 3000);
+    return;
+  }
+  const id = appWallet?.authIdentity || appWallet?.nostrKey;
+  if (!id?.pubHex) {
+    showToast("Wallet not ready", 3000);
+    return;
+  }
+  const token = generateNearbyToken();
+  const code = formatNearbyCode(token);
+  const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
+  const audioCtx = AudioCtx ? new AudioCtx() : null;
+  const built = buildNearbyEvent(token, {
+    uri,
+    pubHex: id.pubHex,
+    privHex: id.privHex || null,
+    name: nostrProfile?.name || "",
+    picture: nostrProfile?.picture || "",
+    network: appWallet?.info?.network || "mutinynet",
+  });
+  nearbyRecv = {
+    token,
+    ephemeralKey: built.ephemeralKey,
+    lastUri: uri,
+    playTimer: null,
+    expiryTimer: null,
+    audioCtx,
+    stopped: false,
+  };
+  const btn = $("recv-nearby-btn");
+  if (btn) {
+    btn.textContent = "⏹ Stop Broadcast";
+    btn.classList.remove("secondary");
+    btn.classList.add("primary");
+  }
+  if ($("recv-nearby-code")) $("recv-nearby-code").textContent = code;
+  if ($("recv-nearby-status")) $("recv-nearby-status").textContent = "🔊 Broadcasting encrypted beacon via sound…";
+  $("recv-nearby-box")?.classList.remove("hidden");
+
+  publishNearbyEvent(built.event, getNostrRelays())
+    .then((res) => {
+      if (!nearbyRecv || nearbyRecv.token !== token) return;
+      const accepted = res.filter((r) => r.ok).length;
+      if ($("recv-nearby-status")) {
+        $("recv-nearby-status").textContent =
+          accepted > 0
+            ? `🔊 Broadcasting nearby via sound (${accepted}/${res.length} relays, auto-stops in 3m)`
+            : "⚠ Could not publish beacon to Nostr relays — check connection";
+      }
+    })
+    .catch(() => {});
+
+  const schedulePlay = (delayMs) => {
+    if (!nearbyRecv || nearbyRecv.stopped) return;
+    nearbyRecv.playTimer = setTimeout(async () => {
+      if (!nearbyRecv || nearbyRecv.stopped || !nearbyRecv.audioCtx) return;
+      try { await playAcousticToken(nearbyRecv.token, nearbyRecv.audioCtx); } catch {}
+      const jitter = Math.round((Math.random() - 0.5) * 500);
+      schedulePlay(2600 + jitter);
+    }, delayMs);
+  };
+  if (audioCtx) {
+    playAcousticToken(token, audioCtx).catch(() => {});
+    schedulePlay(2600);
+  }
+  nearbyRecv.expiryTimer = setTimeout(() => {
+    if (nearbyRecv?.token === token) {
+      stopNearbyBroadcast();
+      showToast("Pay Nearby broadcast ended (3m timeout)", 4000);
+    }
+  }, NEARBY_TTL_SECS * 1000);
+}
+
+function stopNearbyScan() {
+  nearbyScanOpen = false;
+  stopNearbyListen?.();
+  stopNearbyListen = null;
+  $("send-nearby")?.classList.add("hidden");
+  if ($("send-nearby-btn")) $("send-nearby-btn").textContent = "📡 Nearby";
 }
 
 function parseBip21Input(raw) {
@@ -3114,10 +3332,12 @@ async function boot() {
   }
 
   function openReceivePanel(ctx) {
+    stopNearbyScan();
     const panel = $("deposit-panel");
     if (!panel.classList.contains("hidden") && receiveContext === ctx) {
       panel.classList.add("hidden");
       stopStableAutoReceive();
+      stopNearbyBroadcast();
       return;
     }
     receiveContext = ctx;
@@ -3158,6 +3378,7 @@ async function boot() {
   $("deposit-toggle").onclick = () => openReceivePanel("spending");
   $("vault-recv-toggle").onclick = () => openReceivePanel("vault");
   $("stable-recv-toggle").onclick = () => openReceivePanel("stable");
+  $("recv-nearby-btn").onclick = () => startNearbyBroadcast();
 
   function updateVaultPanelUi() {
     const isToArk = vaultDirection === "vault-to-ark";
@@ -3177,6 +3398,8 @@ async function boot() {
     btn.onclick = () => {
       const targetId = btn.getAttribute("data-close-panel");
       if (targetId && $(targetId)) $(targetId).classList.add("hidden");
+      if (targetId === "deposit-panel") stopNearbyBroadcast();
+      if (targetId === "send-panel") stopNearbyScan();
       if (targetId === "orderbook-drawer") renderOrderBook();
     };
   });
@@ -3241,6 +3464,8 @@ async function boot() {
   }
 
   function openVaultPanel(direction) {
+    stopNearbyBroadcast();
+    stopNearbyScan();
     const panel = $("vault-panel");
     if (!panel.classList.contains("hidden") && vaultDirection === direction) {
       panel.classList.add("hidden");
@@ -3498,6 +3723,7 @@ async function boot() {
   let stopSendScan = null;
   const scanBtn = $("send-scan-btn");
   function useScannedText(text) {
+    renderSelectedNearbyPeer(null);
     const amount = $("send-sats-input");
     const info = detectSendMode(text);
     // an amount from an earlier code does not belong to this one
@@ -3512,6 +3738,7 @@ async function boot() {
   }
   scanBtn.classList.toggle("hidden", !navigator.mediaDevices?.getUserMedia);
   scanBtn.onclick = () => {
+    stopNearbyScan();
     if (stopSendScan) return stopSendScan();
     $("send-scan").classList.remove("hidden");
     scanBtn.textContent = "✕ Stop";
@@ -3526,8 +3753,82 @@ async function boot() {
     });
   };
 
+  function selectNearbyPeer(peer) {
+    stopNearbyScan();
+    useScannedText(peer.uri);
+    renderSelectedNearbyPeer(peer);
+    if (!$("send-sats-input").readOnly) $("send-sats-input").focus();
+  }
+
+  async function lookupNearbyToken(tokenBytes, { fromCode = false } = {}) {
+    const tHex = Array.from(tokenBytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    if (!fromCode && nearbyPendingLookups.has(tHex)) return;
+    nearbyPendingLookups.add(tHex);
+    if ($("send-nearby-status")) $("send-nearby-status").textContent = "🔍 Found nearby signal — fetching profile…";
+    try {
+      const expectedNetwork = String(appWallet?.info?.network || "mutinynet").toLowerCase();
+      const peer = await fetchNearbyBeacon(tokenBytes, { relays: getNostrRelays(), expectedNetwork });
+      if (!nearbyScanOpen) return;
+      if (!peer) {
+        if ($("send-nearby-status")) {
+          $("send-nearby-status").textContent = fromCode
+            ? "No active receiver found for that code."
+            : "Signal heard, but no matching beacon found yet — still listening…";
+        }
+        return;
+      }
+      nearbyFoundPeers.set(peer.pubHex, peer);
+      if ($("send-nearby-status")) $("send-nearby-status").textContent = "Select a nearby receiver below:";
+      renderNearbyPeers({ onSelect: selectNearbyPeer });
+    } finally {
+      nearbyPendingLookups.delete(tHex);
+    }
+  }
+
+  $("send-nearby-btn").onclick = () => {
+    if (nearbyScanOpen) return stopNearbyScan();
+    stopSendScan?.();
+    nearbyScanOpen = true;
+    nearbyFoundPeers.clear();
+    renderNearbyPeers({ onSelect: selectNearbyPeer });
+    if ($("send-nearby-code")) $("send-nearby-code").value = "";
+    $("send-nearby").classList.remove("hidden");
+    $("send-nearby-btn").textContent = "✕ Stop";
+    if ($("send-nearby-status")) {
+      $("send-nearby-status").textContent = "🎤 Listening for nearby receivers (or enter backup code)…";
+    }
+    stopNearbyListen = startAcousticListen({
+      onToken: (tok) => {
+        if (nearbyScanOpen) lookupNearbyToken(tok).catch(() => {});
+      },
+      onError: (err) => {
+        if (!nearbyScanOpen) return;
+        if ($("send-nearby-status")) $("send-nearby-status").textContent = micErrorText(err);
+      },
+    });
+  };
+
+  const findByCode = () => {
+    const tok = parseNearbyCode($("send-nearby-code")?.value);
+    if (!tok) {
+      if ($("send-nearby-status")) $("send-nearby-status").textContent = "Enter an 8-character code (e.g. 7K9M-2P4X).";
+      return;
+    }
+    lookupNearbyToken(tok, { fromCode: true }).catch(() => {});
+  };
+  $("send-nearby-code-btn").onclick = findByCode;
+  $("send-nearby-code").onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      findByCode();
+    }
+  };
+
   function openSendPanel(source) {
     stopSendScan?.();
+    stopNearbyScan();
+    stopNearbyBroadcast();
+    renderSelectedNearbyPeer(null);
     const panel = $("send-panel");
     if (!panel.classList.contains("hidden") && sendSource === source) {
       panel.classList.add("hidden");
@@ -3574,8 +3875,15 @@ async function boot() {
   $("send-toggle").onclick = () => openSendPanel("spending");
   $("vault-send-toggle").onclick = () => openSendPanel("vault");
   $("stable-send-toggle").onclick = () => openSendPanel("stable");
-  $("send-cancel-btn").onclick = () => $("send-panel").classList.add("hidden");
-  $("send-addr-input").oninput = updateSendUi;
+  $("send-cancel-btn").onclick = () => {
+    stopNearbyScan();
+    renderSelectedNearbyPeer(null);
+    $("send-panel").classList.add("hidden");
+  };
+  $("send-addr-input").oninput = () => {
+    renderSelectedNearbyPeer(null);
+    updateSendUi();
+  };
   $("send-from-position").onchange = updateSendUi;
   $("send-sats-input").oninput = () => {
     sendIsMax = false;
@@ -3687,6 +3995,8 @@ async function boot() {
       $("send-sats-input").value = "";
       $("send-sats-input").readOnly = false;
       sendIsMax = false;
+      stopNearbyScan();
+      renderSelectedNearbyPeer(null);
       $("send-panel").classList.add("hidden");
       await refresh();
       });
@@ -4445,6 +4755,9 @@ async function boot() {
     if (document.visibilityState === "visible") {
       tickInterest();
       checkAutoRolls();
+    } else {
+      stopNearbyBroadcast();
+      stopNearbyScan();
     }
   });
 }
