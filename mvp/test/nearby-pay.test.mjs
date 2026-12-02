@@ -26,6 +26,8 @@ import {
   parseGeoNearbyEvent,
   sanitizePictureUrl,
   nearbyFingerprint,
+  geoErrorText,
+  getBrowserLocation,
 } from "../web/src/nearby-pay.js";
 import { pubkeyHexToNpub } from "../web/src/offerbook.js";
 
@@ -413,4 +415,120 @@ test("the fingerprint is the npub's first 14 and last 8 characters", () => {
   const fp = nearbyFingerprint(npub);
   assert.equal(fp, `${npub.slice(0, 14)}…${npub.slice(-8)}`);
   assert.ok(fp.startsWith("npub1"));
+});
+
+test("geoErrorText distinguishes HTTPS, Permissions-Policy, site-blocked, OS-blocked, and generic errors", () => {
+  for (const err of [
+    { code: "INSECURE_CONTEXT", message: "Location requires HTTPS (or localhost)" },
+    { code: 1, message: "Only secure origins are allowed" },
+  ]) {
+    const txt = geoErrorText(err);
+    assert.match(txt, /HTTPS/);
+    assert.match(txt, /localhost/);
+  }
+  assert.match(geoErrorText(null, { isSecureContext: false }), /HTTPS/);
+
+  const policyMsg = geoErrorText({
+    code: 1,
+    message: "Geolocation has been disabled in this document by permissions policy",
+  });
+  assert.match(policyMsg, /Permissions-Policy/);
+
+  const siteBlocked = geoErrorText({ code: 1, permissionState: "denied", message: "User denied Geolocation" });
+  assert.match(siteBlocked, /lock\/settings icon/);
+
+  const osBlocked = geoErrorText({ code: 1, permissionState: "granted", message: "User denied Geolocation" });
+  assert.match(osBlocked, /OS Location Services/);
+
+  const genericDenied = geoErrorText({ code: 1, permissionState: null, message: "User denied Geolocation" });
+  assert.doesNotMatch(genericDenied, /\(User denied Geolocation\)/);
+  assert.match(genericDenied, /Allow location in your browser site settings/);
+
+  const customDetail = geoErrorText({ code: 1, permissionState: null, message: "kCLErrorLocationUnknown" });
+  assert.match(customDetail, /\(kCLErrorLocationUnknown\)/);
+
+  assert.match(geoErrorText({ code: 2 }), /OS Location Services/);
+  assert.match(geoErrorText({ code: 3 }), /timed out/);
+  assert.match(geoErrorText({ code: "UNSUPPORTED" }), /not supported/);
+  assert.equal(geoErrorText(new Error("boom")), "boom");
+  assert.match(geoErrorText(null), /Location unavailable/);
+});
+
+test("getBrowserLocation checks secure context, preserves sync invocation, and enriches code 1 errors", async () => {
+  let calledInSecureFalse = false;
+  await assert.rejects(
+    () =>
+      getBrowserLocation({
+        isSecureContext: false,
+        nav: {
+          geolocation: {
+            getCurrentPosition() {
+              calledInSecureFalse = true;
+            },
+          },
+        },
+      }),
+    (err) => err.code === "INSECURE_CONTEXT"
+  );
+  assert.equal(calledInSecureFalse, false);
+
+  await assert.rejects(
+    () => getBrowserLocation({ isSecureContext: true, nav: {} }),
+    (err) => err.code === "UNSUPPORTED"
+  );
+
+  const coords = await getBrowserLocation({
+    isSecureContext: true,
+    nav: {
+      geolocation: {
+        getCurrentPosition(ok) {
+          ok({ coords: { latitude: 52.3676, longitude: 4.9041 } });
+        },
+      },
+    },
+  });
+  assert.deepEqual(coords, { lat: 52.3676, lon: 4.9041 });
+
+  let calledSync = false;
+  const pDenied = getBrowserLocation({
+    isSecureContext: true,
+    nav: {
+      geolocation: {
+        getCurrentPosition(_ok, fail) {
+          calledSync = true;
+          queueMicrotask(() => fail({ code: 1, message: "User denied Geolocation" }));
+        },
+      },
+      permissions: {
+        async query() {
+          return { state: "denied" };
+        },
+      },
+    },
+  });
+  assert.equal(calledSync, true, "getCurrentPosition must run synchronously for Safari user-gesture activation");
+  await assert.rejects(
+    () => pDenied,
+    (err) => err.code === 1 && err.permissionState === "denied"
+  );
+
+  await assert.rejects(
+    () =>
+      getBrowserLocation({
+        isSecureContext: true,
+        nav: {
+          geolocation: {
+            getCurrentPosition(_ok, fail) {
+              fail({ code: 1, message: "User denied Geolocation" });
+            },
+          },
+          permissions: {
+            async query() {
+              throw new Error("permissions unsupported");
+            },
+          },
+        },
+      }),
+    (err) => err.code === 1 && err.permissionState === null
+  );
 });

@@ -494,28 +494,93 @@ export function parseGeoNearbyEvent(
   }
 }
 
-export function geoErrorText(err) {
-  switch (err?.code) {
-    case 1:
-      return "Location permission denied — allow location access or use Sound / code instead.";
-    case 2:
-      return "Location unavailable right now — use Sound or code instead.";
-    case 3:
-      return "Location lookup timed out — try again or use Sound / code.";
-    default:
-      return err?.message || "Location unavailable — use Sound or code instead.";
+const GENERIC_GEO_DENIED_RE = /^(?:user denied geolocation(?: prompt)?|location permission denied)\.?$/i;
+
+/** Query the browser geolocation permission state without hanging on non-compliant implementations. */
+async function queryGeoPermissionState(nav, timeoutMs = 500) {
+  const query = nav?.permissions?.query;
+  if (typeof query !== "function") return null;
+  let timer = null;
+  try {
+    const status = await Promise.race([
+      Promise.resolve(query.call(nav.permissions, { name: "geolocation" })),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+    const state = status?.state;
+    return state === "granted" || state === "prompt" || state === "denied" ? state : null;
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
-export function getBrowserLocation({ timeoutMs = 10_000 } = {}) {
+export function geoErrorText(err, { isSecureContext } = {}) {
+  const msg = String(err?.message || "").trim();
+  if (err?.code === "INSECURE_CONTEXT" || isSecureContext === false || /secure origin|only secure|https/i.test(msg)) {
+    return "Location requires HTTPS (or localhost). Open this app over https:// or use Sound / code instead.";
+  }
+  if (err?.code === "UNSUPPORTED") {
+    return "Geolocation is not supported in this browser — use Sound / code instead.";
+  }
+  switch (err?.code) {
+    case 1: {
+      if (/permissions?[- ]policy|feature[- ]policy/i.test(msg)) {
+        return "Location is blocked by this page's Permissions-Policy header — use Sound / code instead.";
+      }
+      if (err?.permissionState === "denied") {
+        return "Location is blocked for this site. Click the lock/settings icon in the address bar → Location → Allow (then retry), or use Sound / code instead.";
+      }
+      if (err?.permissionState === "granted") {
+        return "Location is allowed for this site, but blocked by your device/OS Location Services. Enable Location for your browser in OS Settings, or use Sound / code instead.";
+      }
+      const detail = msg && !GENERIC_GEO_DENIED_RE.test(msg) ? ` (${msg.slice(0, 120)})` : "";
+      return `Location permission denied${detail}. Allow location in your browser site settings (and OS Location Services) to retry, or use Sound / code instead.`;
+    }
+    case 2:
+      return "Location unavailable right now — check OS Location Services or use Sound / code instead.";
+    case 3:
+      return "Location lookup timed out — try again or use Sound / code instead.";
+    default:
+      return msg || "Location unavailable — use Sound or code instead.";
+  }
+}
+
+export function getBrowserLocation({
+  timeoutMs = 10_000,
+  nav = globalThis.navigator,
+  isSecureContext = globalThis.isSecureContext,
+} = {}) {
   return new Promise((resolve, reject) => {
-    if (!navigator?.geolocation?.getCurrentPosition) {
-      reject(new Error("Geolocation is not supported in this browser"));
+    if (isSecureContext === false) {
+      const err = new Error("Location requires HTTPS (or localhost)");
+      err.code = "INSECURE_CONTEXT";
+      reject(err);
       return;
     }
-    navigator.geolocation.getCurrentPosition(
+    if (!nav?.geolocation?.getCurrentPosition) {
+      const err = new Error("Geolocation is not supported in this browser");
+      err.code = "UNSUPPORTED";
+      reject(err);
+      return;
+    }
+    // Trigger getCurrentPosition synchronously within the click handler so Safari/iOS keeps user-gesture activation.
+    nav.geolocation.getCurrentPosition(
       (pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
-      (err) => reject(err),
+      (err) => {
+        if (err?.code === 1) {
+          queryGeoPermissionState(nav).then((permissionState) => {
+            const wrapped = new Error(err?.message || "Location permission denied");
+            wrapped.code = 1;
+            wrapped.permissionState = permissionState;
+            reject(wrapped);
+          });
+          return;
+        }
+        reject(err);
+      },
       { enableHighAccuracy: false, maximumAge: 60_000, timeout: timeoutMs }
     );
   });
