@@ -16,7 +16,7 @@
           <div class="brand">
             <img src="./favicon.jpg" alt="p2pFiat" class="brand-logo" />
             <h1>p2pFiat</h1>
-            <span class="badge">Mutinynet</span>
+            <span id="network-badge" class="badge">Mutinynet</span>
           </div>
           <div class="topbar-auth">
             <button id="header-nostr-login-btn" class="pill nostr-pill" title="Login with Nostr Extension or nsec">🟣 Login</button>
@@ -30,7 +30,6 @@
               <button id="cur-eur" class="cur-btn" data-cur="EUR">€ EUR</button>
             </div>
             <span id="spot-pill" class="pill">BTC/USD —</span>
-            <span id="ark-status-pill" class="pill muted-pill" title="Arkade server status">Ark: …</span>
           </div>
           <div class="topbar-controls-right">
             <button id="refresh-btn" class="icon-btn" title="Refresh">↻</button>
@@ -96,6 +95,15 @@
       </section>
 
       <div id="wallet-main" style="display:flex;flex-direction:column;gap:14px">
+      <div id="ark-offline-banner" class="ark-offline-banner hidden" role="status">
+        <div id="ark-offline-banner-text">
+          ⚠ <strong>Arkade server unreachable</strong> — cooperative actions on Ark are paused, but your L1 Vault &amp; cached Emergency L1 exits still work.
+        </div>
+        <div class="action-row" style="margin-top:6px">
+          <button id="offline-emergency-l1-btn" class="btn small danger" type="button">⛓ Emergency Exit to L1</button>
+          <button id="offline-open-settings-btn" class="btn small secondary" type="button">Server Settings</button>
+        </div>
+      </div>
       <section class="balance-card">
         <div class="balance-label">Total Balance (Self-Custody)</div>
         <div id="total-usd" class="balance-main">$0.00</div>
@@ -136,6 +144,7 @@
           <div class="tier-info">
             <div class="tier-label">⚡ Spending BTC</div>
             <span class="muted tier-sub">Instant · Arkade &amp; Lightning</span>
+            <div class="tier-status-row"><span id="ark-status-pill" class="pill muted-pill" title="Arkade server status — click for Emergency L1 &amp; Server settings">Ark: …</span></div>
           </div>
           <div class="tier-right">
             <strong id="avail-sats" class="tier-amount">0 sats</strong>
@@ -577,6 +586,26 @@
           </label>
         </div>
 
+        <div id="emergency-l1-box" class="emergency-l1-box">
+          <div class="l1-exit-section-head">
+            <strong>⛓ Emergency Exit to L1</strong>
+            <span id="settings-ark-pill" class="pill muted-pill">Ark: …</span>
+          </div>
+          <div id="settings-emergency-summary" class="muted" style="font-size:0.78rem;line-height:1.45;margin-bottom:8px">
+            Checking cached Arkade items &amp; Vault fee balance…
+          </div>
+          <div class="action-row" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">
+            <button id="settings-exit-spending-btn" class="btn small secondary" type="button">⛓ Exit Spending BTC to L1</button>
+            <button id="settings-exit-positions-btn" class="btn small secondary" type="button">⛓ Exit DLC Positions to L1</button>
+            <button id="export-unroll-cache-btn" class="btn small secondary" type="button" title="Download cached virtual PSBTs and open positions for offline L1 recovery">⬇ Export Exit Cache</button>
+            <button id="import-unroll-cache-btn" class="btn small secondary" type="button" title="Restore an exported offline exit cache JSON">⬆ Import Exit Cache</button>
+            <input id="import-unroll-cache-file" type="file" accept=".json,application/json" class="hidden" />
+          </div>
+          <div class="muted" style="font-size:0.73rem;line-height:1.4">
+            Unrolling from Ark requires a small L1 fee in your Bitcoin Vault (CPFP on pre-signed txs; can be topped up at exit time). Final L1 claims/closes pay fees from the exited coin itself; Watchtower can also front DLC unrolls.
+          </div>
+        </div>
+
         <details id="advanced-settings" class="advanced-details">
           <summary>Advanced (Nostr, Oracles &amp; Network)</summary>
           <div class="advanced-body">
@@ -627,6 +656,25 @@
                 <input id="custom-nostracle-key" type="text" placeholder="Add Nostracle npub1… or 64-hex" />
                 <input id="custom-nostracle-name" type="text" placeholder="Name (optional)" style="max-width:120px" />
                 <button id="add-nostracle-btn" class="btn small">+ Add</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="ark-preset-select">Arkade Server &amp; L1 Explorer</label>
+              <select id="ark-preset-select" class="select-input" style="margin-bottom:6px">
+                <option value="mutinynet">Arkade Mutinynet (Testnet · Default)</option>
+                <option value="mainnet">Arkade Mainnet (experimental: real bitcoin, no LPs yet)</option>
+                <option value="custom">Custom Arkade Server…</option>
+              </select>
+              <div class="copy-row" style="margin-bottom:6px">
+                <input id="ark-url-input" type="url" placeholder="https://mutinynet.arkade.sh" autocomplete="off" />
+              </div>
+              <div class="copy-row">
+                <input id="esplora-url-input" type="url" placeholder="https://mutinynet.com/api" autocomplete="off" />
+                <button id="save-ark-btn" class="btn small" type="button">Test &amp; Save</button>
+              </div>
+              <div id="ark-config-status" class="muted" style="font-size:0.74rem;margin-top:4px;line-height:1.35">
+                Balances, positions, and exit caches are stored per Arkade server.
               </div>
             </div>
 

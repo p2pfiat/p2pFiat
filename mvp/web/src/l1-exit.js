@@ -2,7 +2,7 @@
 // Shared between the browser wallet (wallet.js / main.js) and offline Node unit tests.
 import { DefaultVtxo, SingleKey, Transaction, timelockToSequence } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
-import { hex } from "@scure/base";
+import { hex, base64 } from "@scure/base";
 
 export const EXIT_STEP_VBYTES = 350;
 export const CSV_MARGIN_SECS = 600;
@@ -184,9 +184,10 @@ function pruneOrphanPsbts(state) {
  * Per-account offline cache for VTXO unroll chains, virtual transaction PSBTs, and active
  * Spending L1 exit state so unilateral exits still work when `arkd` is completely unreachable.
  */
-export function createOfflineUnrollStore(storage, userPubHex) {
+export function createOfflineUnrollStore(storage, userPubHex, scope = "") {
   const pub = String(userPubHex || "").trim().toLowerCase();
-  const key = `${LS_UNROLL_CACHE_PREFIX}${pub}`;
+  const s = String(scope || "").trim();
+  const key = s ? `${LS_UNROLL_CACHE_PREFIX}${pub}__${s}` : `${LS_UNROLL_CACHE_PREFIX}${pub}`;
 
   const read = () => {
     if (!storage || !pub) return emptyStoreState();
@@ -320,7 +321,9 @@ export function clearAllUnrollCaches(storage) {
   if (typeof storage.length === "number" && typeof storage.key === "function") {
     for (let i = 0; i < storage.length; i++) {
       const k = storage.key(i);
-      if (k && k.startsWith(LS_UNROLL_CACHE_PREFIX)) keysToRemove.push(k);
+      if (k && (k.startsWith(LS_UNROLL_CACHE_PREFIX) || k.startsWith(`${LS_ARK_INFO_CACHE}__`))) {
+        keysToRemove.push(k);
+      }
     }
   }
   for (const k of keysToRemove) storage.removeItem(k);
@@ -365,11 +368,16 @@ export function toVirtualTxRepository(store) {
   };
 }
 
-export function saveCachedArkInfo(storage, info) {
+function arkInfoCacheKey(scope = "") {
+  const s = String(scope || "").trim();
+  return s ? `${LS_ARK_INFO_CACHE}__${s}` : LS_ARK_INFO_CACHE;
+}
+
+export function saveCachedArkInfo(storage, info, scope = "") {
   if (!storage || !info?.signerPubkey) return;
   try {
     storage.setItem(
-      LS_ARK_INFO_CACHE,
+      arkInfoCacheKey(scope),
       JSON.stringify({
         signerPubkey: info.signerPubkey,
         unilateralExitDelay: Number(info.unilateralExitDelay),
@@ -382,14 +390,218 @@ export function saveCachedArkInfo(storage, info) {
   } catch {}
 }
 
-export function loadCachedArkInfo(storage) {
+export function loadCachedArkInfo(storage, scope = "") {
   if (!storage) return null;
   try {
-    const j = JSON.parse(storage.getItem(LS_ARK_INFO_CACHE) || "null");
+    const j = JSON.parse(storage.getItem(arkInfoCacheKey(scope)) || "null");
     return j?.signerPubkey ? j : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Summarize everything held on the active Arkade server and estimate the Bitcoin Vault (L1) sats
+ * required for CPFP unilateral unrolls, powering the central Emergency Exit to L1 view.
+ */
+export function summarizeEmergencyL1State({
+  arkOnline = true,
+  positions = [],
+  spendingVtxos = [],
+  vaultBalanceSats = 0,
+  feeRateSatVb = 2,
+  positionChains = null,
+} = {}) {
+  const openArkPositions = [];
+  const l1Positions = [];
+  for (const p of Array.isArray(positions) ? positions : []) {
+    if (!p || p.status !== "open") continue;
+    if (p.onchain) l1Positions.push(p);
+    else openArkPositions.push(p);
+  }
+  const activeSpendingVtxos = (Array.isArray(spendingVtxos) ? spendingVtxos : []).filter(
+    (v) => v?.exitState?.stage !== "claimed"
+  );
+
+  const spendingTotalSats = activeSpendingVtxos.reduce((s, v) => s + Number(v?.value || 0), 0);
+  const arkPositionCollateralSats = openArkPositions.reduce(
+    (s, p) => s + Number(p?.totalCollateralSats || 0),
+    0
+  );
+  const unrollingCount =
+    openArkPositions.filter((p) => p?.l1Exit?.stage === "unrolling").length +
+    activeSpendingVtxos.filter((v) => v?.exitState?.stage && v.exitState.stage !== "claimed").length;
+
+  let estimatedHops = 0;
+  for (const v of activeSpendingVtxos) {
+    const hops = nonCommitmentTxids(v?.chain).length;
+    estimatedHops += hops > 0 ? hops : 1;
+  }
+  for (const p of openArkPositions) {
+    const op = p?.vtxoTxid ? `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}` : "";
+    const chain = positionChains instanceof Map ? positionChains.get(op) : positionChains?.[op];
+    const hops = nonCommitmentTxids(chain).length;
+    estimatedHops += hops > 0 ? hops : 1;
+  }
+
+  const estimatedMinFeeSats = estimateUnrollCostSats(estimatedHops, feeRateSatVb);
+  const totalArkItems = openArkPositions.length + activeSpendingVtxos.length;
+  const vaultSats = Math.max(0, Math.round(Number(vaultBalanceSats) || 0));
+
+  return {
+    arkOnline: Boolean(arkOnline),
+    cachedSpendingCount: activeSpendingVtxos.length,
+    spendingTotalSats,
+    openArkPositionsCount: openArkPositions.length,
+    l1PositionsCount: l1Positions.length,
+    arkPositionCollateralSats,
+    unrollingCount,
+    estimatedHops,
+    estimatedMinFeeSats,
+    vaultBalanceSats: vaultSats,
+    needsVaultFunding: totalArkItems > 0 && estimatedMinFeeSats > vaultSats,
+    totalArkItems,
+  };
+}
+
+/** Export all cached offline unroll data and open positions for manual disaster backup. */
+export function exportOfflineUnrollBackup({ store, positions = {}, arkInfo = null, arkUrl = "" } = {}) {
+  return {
+    v: 1,
+    exportedAt: Date.now(),
+    arkUrl: String(arkUrl || ""),
+    arkInfo: arkInfo
+      ? {
+          signerPubkey: arkInfo.signerPubkey || "",
+          unilateralExitDelay: Number(arkInfo.unilateralExitDelay || 0),
+          network: arkInfo.network || "mutinynet",
+          dust: Number(arkInfo.dust || DUST_SATS),
+        }
+      : null,
+    unrollStore: store?.read?.() || emptyStoreState(),
+    openPositions: Object.values(positions || {}).filter((p) => p?.status === "open"),
+  };
+}
+
+/** The id of a virtual transaction stored as base64 PSBT, or null when it does not parse. */
+function psbtTx(psbtB64) {
+  try {
+    return Transaction.fromPSBT(base64.decode(String(psbtB64)), {
+      allowUnknownInputs: true,
+      allowUnknownOutputs: true,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Import an exported offline unroll backup JSON into `store` without clobbering active exit progress.
+ *
+ * A backup file comes from outside, so nothing in it is trusted. An entry is taken only when
+ *  - its coin belongs to this wallet: a Spending coin pays `ownSpendingScriptHex`, a position coin
+ *    pays the contract script of an open position of this wallet (`positionScripts`, outpoint ->
+ *    pkScript hex);
+ *  - the coin's own transaction is in the file (or already cached), parses, has that txid, and its
+ *    output pays that script with the entry's amount;
+ *  - every other step of its unroll chain is there too, each PSBT under its own txid.
+ * Otherwise a file could show coins that are not the user's as an offline balance, or make an exit
+ * broadcast someone else's transactions and pay their fees from the user's Vault.
+ * Only the PSBTs of accepted chains are imported. Returns counts, including `rejected`.
+ */
+export function importOfflineUnrollBackup(store, rawText, { ownSpendingScriptHex = "", positionScripts = null } = {}) {
+  if (!store || typeof store.read !== "function" || typeof store.write !== "function") {
+    throw new Error("Offline unroll store unavailable");
+  }
+  let parsed;
+  try {
+    parsed = typeof rawText === "string" ? JSON.parse(rawText) : rawText;
+  } catch {
+    throw new Error("Invalid backup JSON");
+  }
+  if (!parsed || parsed.v !== 1 || !parsed.unrollStore || typeof parsed.unrollStore !== "object") {
+    throw new Error("Unrecognized offline exit cache backup format");
+  }
+  const inc = parsed.unrollStore;
+  const cur = store.read();
+  const own = String(ownSpendingScriptHex || "").trim().toLowerCase();
+  const scriptOfPosition = (op) => {
+    const v = positionScripts instanceof Map ? positionScripts.get(op) : positionScripts?.[op];
+    return String(v || "").trim().toLowerCase();
+  };
+  const psbtFor = (txid, entry) => {
+    const candidates = [entry?.psbtsByTxid?.[txid], inc.extraPsbts?.[txid], cur.extraPsbts?.[txid]];
+    for (const c of candidates) {
+      if (typeof c !== "string" || !c) continue;
+      const tx = psbtTx(c);
+      if (tx && tx.id === txid) return { psbt: c, tx };
+    }
+    return null;
+  };
+
+  let rejected = 0;
+  const acceptedPsbts = {};
+  const check = (op, entry, expectedScript) => {
+    const m = /^([0-9a-f]{64}):(\d+)$/.exec(String(op));
+    if (!m || !entry || !expectedScript) return false;
+    const [, txid, voutStr] = m;
+    const vout = Number(voutStr);
+    if (String(entry.txid || "").toLowerCase() !== txid || Number(entry.vout || 0) !== vout) return false;
+    if (!Array.isArray(entry.chain)) return false;
+    const coin = psbtFor(txid, entry);
+    if (!coin) return false;
+    const out = coin.tx.getOutput(vout);
+    if (!out?.script || hex.encode(out.script) !== expectedScript) return false;
+    if (Number(entry.value) > 0 && BigInt(out.amount ?? -1n) !== BigInt(Math.round(Number(entry.value)))) return false;
+    const steps = nonCommitmentTxids(entry.chain);
+    if (!steps.includes(txid)) return false;
+    const found = {};
+    for (const stepTxid of steps) {
+      const step = psbtFor(stepTxid, entry);
+      if (!step) return false;
+      found[stepTxid] = step.psbt;
+    }
+    Object.assign(acceptedPsbts, found);
+    return true;
+  };
+  const clean = (entry) => {
+    const { psbtsByTxid, ...rest } = entry;
+    return rest;
+  };
+
+  let spendingImported = 0;
+  let positionsImported = 0;
+  for (const [op, entry] of Object.entries(inc.spending || {})) {
+    if (cur.spending[op]) continue;
+    if (check(op, entry, own)) {
+      cur.spending[op] = clean(entry);
+      spendingImported++;
+    } else {
+      rejected++;
+    }
+  }
+  for (const [op, entry] of Object.entries(inc.positions || {})) {
+    if (cur.positions[op]) continue;
+    if (check(op, entry, scriptOfPosition(op))) {
+      cur.positions[op] = clean(entry);
+      positionsImported++;
+    } else {
+      rejected++;
+    }
+  }
+  // exit progress only for coins this wallet now knows
+  for (const [op, st] of Object.entries(inc.spendingExits || {})) {
+    if (st && typeof st === "object" && !cur.spendingExits[op] && cur.spending[op]) cur.spendingExits[op] = st;
+  }
+  let psbtsImported = 0;
+  for (const [txid, psbt] of Object.entries(acceptedPsbts)) {
+    if (!cur.extraPsbts[txid]) {
+      cur.extraPsbts[txid] = psbt;
+      psbtsImported++;
+    }
+  }
+  store.write(cur);
+  return { spendingImported, positionsImported, psbtsImported, rejected };
 }
 
 /**

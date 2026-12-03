@@ -604,14 +604,15 @@ export async function createLpServer({
       for (const tier of tiers) {
         const bidPrice = Math.round(spotPrice * (1 - tier.spreadBps / 10_000));
         const askPrice = Math.round(spotPrice * (1 + tier.spreadBps / 10_000));
+        // the rail names the network, so wallets on another network do not show this offer
+        const rail = `arkade-${String(info.network || "mutinynet").toLowerCase()}`;
         const dTag =
-          tier.termSecs === 86_400
-            ? `p2pfiat:v1:${pair}:arkade-mutinynet`
-            : `p2pfiat:v1:${pair}:arkade-mutinynet:${tier.termSecs}s`;
+          tier.termSecs === 86_400 ? `p2pfiat:v1:${pair}:${rail}` : `p2pfiat:v1:${pair}:${rail}:${tier.termSecs}s`;
         const event = createSignedOfferEvent(lpKey, {
           lpName,
           pair,
           currency,
+          rail,
           dTag,
           spotPrice,
           spotUsd: spotPrice,
