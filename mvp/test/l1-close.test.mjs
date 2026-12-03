@@ -13,6 +13,7 @@ import {
   computeL1CloseFeeSats,
   finalizeCooperativeL1CloseTx,
   verifyCooperativeL1CloseProposal,
+  publishL1Close,
 } from "../web/src/l1-close.js";
 
 function setupContractFixture() {
@@ -269,4 +270,95 @@ test("adversarial L1 close proposals & forged signatures are rejected", () => {
     () => proposals.take(pos.positionId, { position: pos, txid: built.txid, now: 10_600 }),
     /unknown pending L1 close/i
   );
+});
+
+/** A fully signed cooperative close of the fixture position, as the LP would return it. */
+function signedClose() {
+  const { userKey, lpKey, pos } = setupContractFixture();
+  const feeSats = computeL1CloseFeeSats(2);
+  const built = buildCooperativeL1CloseTx({
+    vtxoTxid: pos.vtxoTxid,
+    vtxoVout: pos.vtxoVout,
+    totalCollateralSats: pos.totalCollateralSats,
+    contractTapTreeHex: pos.contractTapTreeHex,
+    exitScriptHex: pos.exitScriptHex,
+    exitDelaySecs: pos.exitDelaySecs,
+    userPubHex: userKey.pubHex,
+    lpPubHex: lpKey.pubHex,
+    userPayoutSats: 20_000,
+    lpPayoutSats: pos.totalCollateralSats - feeSats - 20_000,
+    minerFeeSats: feeSats,
+  });
+  const fin = finalizeCooperativeL1CloseTx({
+    rawUnsignedTxHex: built.rawUnsignedTxHex,
+    lpSig: schnorrSign(lpKey, built.sighash),
+    userSig: schnorrSign(userKey, built.sighash),
+    exitScript: built.exitScript,
+    exitControlBlock: built.exitControlBlock,
+    userPubXOnly: userKey.pubXOnly,
+    lpPubXOnly: lpKey.pubXOnly,
+    sighash: built.sighash,
+  });
+  return { pos, built, fin };
+}
+
+/** An explorer stand-in: `spentBy` is the txid spending the contract coin, `known` the txids it has. */
+function fakeEsplora({ spentBy = null, known = [], accept = true } = {}) {
+  const posted = [];
+  const esplora = async (path, body) => {
+    if (path === "/tx") {
+      posted.push(body);
+      if (!accept) throw new Error("bad-txns-inputs-missingorspent");
+      return "ok";
+    }
+    if (path.includes("/outspend/")) return spentBy ? { spent: true, txid: spentBy, status: { confirmed: false } } : { spent: false };
+    const m = path.match(/^\/tx\/([0-9a-f]{64})\/status$/);
+    if (m && known.includes(m[1])) return { confirmed: false };
+    throw new Error("Transaction not found");
+  };
+  return { esplora, posted };
+}
+
+test("the app sends the signed L1 close itself and counts it closed only when it is on the network", async () => {
+  const { pos, built, fin } = signedClose();
+  const args = { expectedTxid: built.txid, vtxoTxid: pos.vtxoTxid, vtxoVout: 0 };
+
+  // the user's own broadcast puts it in the mempool
+  const ok = fakeEsplora({ spentBy: built.txid });
+  assert.deepEqual(await publishL1Close({ ...args, rawSignedTxHex: fin.rawSignedTxHex, esplora: ok.esplora }), {
+    txid: built.txid,
+    confirmed: false,
+  });
+  assert.deepEqual(ok.posted, [fin.rawSignedTxHex], "broadcast by the app, not left to the LP");
+
+  // "already known" from the explorer is fine as long as the close is there
+  const known = fakeEsplora({ known: [built.txid], accept: false });
+  assert.equal((await publishL1Close({ ...args, rawSignedTxHex: fin.rawSignedTxHex, esplora: known.esplora })).txid, built.txid);
+
+  // an LP that said "done" but whose close is nowhere: the position stays open
+  const nowhere = fakeEsplora({ accept: false });
+  await assert.rejects(
+    () => publishL1Close({ ...args, rawSignedTxHex: fin.rawSignedTxHex, esplora: nowhere.esplora }),
+    /not on the network: bad-txns/
+  );
+
+  // the coin spent by some other transaction is not this close
+  const other = fakeEsplora({ spentBy: "cd".repeat(32), accept: false });
+  await assert.rejects(
+    () => publishL1Close({ ...args, rawSignedTxHex: fin.rawSignedTxHex, esplora: other.esplora }),
+    /spent by another transaction/
+  );
+
+  // a different or unsigned transaction from the LP is refused before anything is sent
+  const sent = fakeEsplora({ spentBy: built.txid });
+  await assert.rejects(
+    () => publishL1Close({ ...args, expectedTxid: "ef".repeat(32), rawSignedTxHex: fin.rawSignedTxHex, esplora: sent.esplora }),
+    /not the transaction you signed/
+  );
+  await assert.rejects(
+    () => publishL1Close({ ...args, rawSignedTxHex: built.rawUnsignedTxHex, esplora: sent.esplora }),
+    /no signatures/
+  );
+  await assert.rejects(() => publishL1Close({ ...args, rawSignedTxHex: "00", esplora: sent.esplora }), /not a valid transaction/);
+  assert.equal(sent.posted.length, 0);
 });

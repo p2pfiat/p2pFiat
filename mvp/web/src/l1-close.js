@@ -234,3 +234,47 @@ export function finalizeCooperativeL1CloseTx({
     txid: tx.id,
   };
 }
+
+/**
+ * Put a cooperative L1 close on the network from the user's side, instead of taking the LP's word
+ * that it did. The LP holds both signatures once the user has signed: an LP that answers "done"
+ * but keeps the transaction could send it later, when the price has moved its way.
+ *
+ * `rawSignedTxHex` must be the very transaction the user signed (same txid, a witness on its
+ * input). The user broadcasts it; "already known" from the explorer is fine. It counts as closed
+ * only when the explorer shows the contract coin spent by this transaction, or the transaction
+ * itself in the mempool or a block. Otherwise this throws and the position stays open.
+ * `esplora(path, body?)` returns the response text or JSON and throws on an HTTP error.
+ */
+export async function publishL1Close({ rawSignedTxHex, expectedTxid, vtxoTxid, vtxoVout = 0, esplora }) {
+  const want = low(expectedTxid);
+  let tx;
+  try {
+    tx = btc.Transaction.fromRaw(hex.decode(low(rawSignedTxHex)), {
+      allowUnknownInputs: true,
+      allowUnknownOutputs: true,
+    });
+  } catch {
+    throw new Error("The LP's signed L1 close is not a valid transaction");
+  }
+  if (tx.id !== want) throw new Error("The LP's signed L1 close is not the transaction you signed");
+  if (!tx.getInput(0)?.finalScriptWitness?.length) {
+    throw new Error("The LP's signed L1 close has no signatures");
+  }
+
+  let broadcastError = null;
+  try {
+    await esplora("/tx", low(rawSignedTxHex));
+  } catch (err) {
+    broadcastError = err?.message || String(err);
+  }
+
+  const spend = await esplora(`/tx/${low(vtxoTxid)}/outspend/${Number(vtxoVout || 0)}`).catch(() => null);
+  if (spend?.spent && low(spend.txid) === want) return { txid: want, confirmed: Boolean(spend.status?.confirmed) };
+  if (spend?.spent) {
+    throw new Error(`The contract coin was spent by another transaction (${String(spend.txid).slice(0, 12)}…), not by this close`);
+  }
+  const st = await esplora(`/tx/${want}/status`).catch(() => null);
+  if (st && typeof st === "object") return { txid: want, confirmed: Boolean(st.confirmed) };
+  throw new Error(`The L1 close is not on the network${broadcastError ? `: ${broadcastError}` : ""}`);
+}
