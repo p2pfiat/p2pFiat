@@ -1741,6 +1741,24 @@ function renderPositions() {
           })
         : null;
       const outpoint = `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`;
+      const l1DrawerHtml =
+        isOpen && policy.isL1Position && openExitDrawers.has(p.positionId)
+          ? `<div class="l1-exit-drawer">
+               <div class="l1-exit-section">
+                 <div class="l1-exit-section-head">
+                   <strong>⚡ Force Exit DLC on L1 (Nostracles)</strong>
+                   <button class="link-btn" data-check-lp="${p.positionId}" title="Ping LP health now">↻ Check LP</button>
+                 </div>
+                 <div class="muted" style="margin-bottom:4px">
+                   Fallback when the LP is offline or refuses <strong>Close on L1 at Spot</strong>. Pays directly to your Bitcoin Vault.
+                 </div>
+                 <div class="action-row" style="margin-top:6px">
+                   <button class="btn small danger" data-dispute="${p.positionId}" ${policy.canForceExitDlc && !policy.requiresCsvWait ? "" : "disabled"}>⚡ Force Exit DLC on L1 (Nostracles)</button>
+                 </div>
+                 ${policy.blockReason ? `<div class="muted" style="margin-top:4px">${escapeHtml(policy.blockReason)}</div>` : ""}
+               </div>
+             </div>`
+          : "";
       const drawerHtml =
         isOpen && !policy.isL1Position && openExitDrawers.has(p.positionId)
           ? (() => {
@@ -1801,26 +1819,27 @@ function renderPositions() {
       const actionsHtml = isOpen
         ? policy.isL1Position
           ? `<div class="action-row">
-               <button class="btn danger small" data-dispute="${p.positionId}" ${policy.canForceExitDlc && !policy.requiresCsvWait ? "" : "disabled"}>
+               <button class="btn danger small" data-close-l1="${p.positionId}" ${policy.canCoopCloseOnL1 && !policy.requiresCsvWait ? "" : "disabled"}>
                  ${
                    policy.requiresCsvWait
                      ? csvSt?.stage === "waiting_csv"
-                       ? `⏳ Close DLC on L1 (~${formatDurationShort(csvSt.remainingSecs)} CSV)`
+                       ? `⏳ Close on L1 at Spot (~${formatDurationShort(csvSt.remainingSecs)} CSV)`
                        : "⏳ Waiting for L1 confirmation…"
-                     : "⚡ Close DLC on L1 (Nostracles)"
+                     : "Close on L1 at Spot"
                  }
                </button>
                <button class="btn secondary small" data-refresh-l1="${p.positionId}">↻ Refresh L1</button>
              </div>
-             <div class="muted" style="font-size:0.75rem;margin-top:4px">Cooperative L1 close with LP (without Nostracles) coming in Phase 2.</div>
              <div class="wt-footer">
                <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
                  ${wtStatusHtml}
                </div>
                <div style="display:flex;gap:10px;align-items:center">
+                 <button class="link-btn warn" data-toggle-exit="${p.positionId}" title="Force Exit via Nostracles if the LP is offline or refuses Close on L1">⚡ Emergency (Nostracles)</button>
                  <button class="link-btn" data-wt="${p.positionId}">Backup JSON</button>
                </div>
-             </div>`
+             </div>
+             ${l1DrawerHtml}`
           : `<div class="action-row">
                <button class="btn ${rollHint?.urgent || rollHint?.good ? "primary" : "secondary"} small" data-roll="${p.positionId}" ${legacy || !arkOnlineState ? "disabled" : ""}>Roll Position</button>
                <button class="btn danger small" data-close="${p.positionId}" ${legacy || !arkOnlineState ? "disabled" : ""}>Close at Spot</button>
@@ -2002,7 +2021,7 @@ function renderPositions() {
       openExitDrawers.add(id);
       renderPositions();
       const pos = loadPositions()[id];
-      if (pos?.vtxoTxid) {
+      if (pos?.vtxoTxid && !pos.onchain) {
         const op = `${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`;
         await ensureUnrollPlan(op, "position", id);
         if (openExitDrawers.has(id)) renderPositions();
@@ -2073,6 +2092,51 @@ function renderPositions() {
         showToast(`L1 unroll failed: ${e.message}`, 6000);
       }
       renderPositions();
+    };
+  });
+
+  container.querySelectorAll("[data-close-l1]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute("data-close-l1");
+      if (walletBusyGuard()) return;
+      const p = loadPositions()[id];
+      const pCur = (p?.currency || activeCurrency || "USD").toUpperCase();
+      const pSpot = spots[pCur] || p?.openSpotPrice || p?.openSpotUsd || 60_000;
+      const estSats = p
+        ? estimatePositionSats(p, pSpot, computeAccruedInterestUsd(p, Date.now()))
+        : 0;
+      const pNotional = Number(p?.notional ?? p?.notionalUsd ?? 0);
+      const pendingId =
+        estSats > 0
+          ? pendingDeltas.add({
+              deltas: p?.side === "long" ? { long: -estSats, vault: estSats } : { stable: -pNotional, vault: estSats },
+              baseline: currentTierBalances(),
+              sticky: false,
+            })
+          : null;
+      renderPendingDeltas();
+      btn.disabled = true;
+      btn.textContent = "Closing on L1…";
+      try {
+        const closed = await walletTx.run(`Closing ${id} on L1`, () => appWallet.closePositionOnL1(id));
+        closeRefusedMap.delete(id);
+        showToast(
+          `⛓ Closed ${id} cooperatively on L1: ${closed.userPayoutSats.toLocaleString()} sats arriving in Bitcoin Vault (fee ${closed.minerFeeSats} sats)`,
+          7000
+        );
+        await refresh();
+      } catch (e) {
+        closeRefusedMap.set(id, { at: Date.now(), reason: e?.message || "L1 close failed" });
+        openExitDrawers.add(id);
+        showToast(
+          `Close on L1 refused/failed (${e.message}) — ⚡ Force Exit DLC on L1 (Nostracles) is now unlocked below.`,
+          6500
+        );
+        renderPositions();
+      } finally {
+        pendingDeltas.remove(pendingId);
+        renderPendingDeltas();
+      }
     };
   });
 
