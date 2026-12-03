@@ -19,6 +19,7 @@ import {
   resolveIncomingPendingDeltas,
 } from "./pending-deltas.js";
 import { loadBalanceSnapshot, saveBalanceSnapshot } from "./balance-cache.js";
+import { initPwaInstallPrompt } from "./pwa-install.js";
 import {
   createLiveSpotTracker,
   streamPublicSpotFeeds,
@@ -4442,6 +4443,7 @@ function applyCurrencyUi() {
 }
 
 async function boot() {
+  initPwaInstallPrompt({ showToast });
   $("relays-input").value = getSavedNostrRelays().join(", ");
   $("relay-topup").checked = isRelayTopUpEnabled();
   if ($("nearby-auto-geo")) $("nearby-auto-geo").checked = isNearbyAutoLocationEnabled();

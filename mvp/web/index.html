@@ -4,6 +4,10 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#0b0f17" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+    <meta name="apple-mobile-web-app-title" content="p2pFiat" />
     <link rel="icon" type="image/jpeg" href="./favicon.jpg" />
     <link rel="apple-touch-icon" href="./favicon.jpg" />
     <link rel="manifest" href="./manifest.webmanifest" />
@@ -713,6 +717,8 @@
       <footer class="app-footer">
         <span class="muted">p2pFiat · Self-Custody on Arkade</span>
         <div class="footer-links">
+          <button id="footer-install-btn" class="link-btn hidden" type="button">📲 Install App</button>
+          <span id="footer-install-sep" class="muted hidden">·</span>
           <a href="https://github.com/p2pfiat" target="_blank" rel="noopener noreferrer">GitHub</a>
           <span class="muted">·</span>
           <a href="https://x.com/p2pfiat" target="_blank" rel="noopener noreferrer">𝕏 @p2pfiat</a>
@@ -720,6 +726,35 @@
           <a href="https://primal.net/p/npub1p2ppegcr9j875e2d76vzn9za9s3rd6npgvde8d5cwjza8c80en3sj72l43" target="_blank" rel="noopener noreferrer">🟣 p2pFiat on Nostr</a>
         </div>
       </footer>
+
+      <div id="pwa-install-modal" class="pwa-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pwa-install-title">
+        <div class="pwa-modal">
+          <div class="pwa-modal-head">
+            <div class="brand">
+              <img src="./favicon.jpg" alt="p2pFiat" class="brand-logo" />
+              <h2 id="pwa-install-title">Install p2pFiat Web App</h2>
+            </div>
+            <button id="pwa-close-btn" class="close-x" type="button" aria-label="Close">✕</button>
+          </div>
+          <p id="pwa-install-subtitle" class="muted pwa-modal-sub"></p>
+          <div class="pwa-tabs" role="tablist" aria-label="Device platform">
+            <button class="pwa-tab-btn active" type="button" role="tab" aria-selected="true" data-pwa-platform="ios">iPhone / iPad</button>
+            <button class="pwa-tab-btn" type="button" role="tab" aria-selected="false" data-pwa-platform="android">Android</button>
+            <button class="pwa-tab-btn" type="button" role="tab" aria-selected="false" data-pwa-platform="desktop">Desktop</button>
+          </div>
+          <div id="pwa-install-notice" class="roll-hint hidden"></div>
+          <ol id="pwa-install-steps" class="pwa-steps"></ol>
+          <div id="pwa-install-footnote" class="muted pwa-footnote hidden"></div>
+          <div class="pwa-modal-actions">
+            <button id="pwa-native-install-btn" class="btn primary hidden" type="button">📲 Install App</button>
+            <button id="pwa-continue-btn" class="btn secondary" type="button">Continue in browser</button>
+          </div>
+          <label class="pwa-dont-show">
+            <input id="pwa-dont-show-cb" type="checkbox" />
+            <span>Don't show again in this browser</span>
+          </label>
+        </div>
+      </div>
 
       <div id="toast" class="toast hidden"></div>
     </div>
