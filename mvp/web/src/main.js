@@ -162,7 +162,7 @@ import {
   formatNearbyScanStatus,
 } from "./nearby-scan.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
-import { networkBadgeLabel, summarizeArkSwitchWarning, isMainnetNetwork, MAINNET_WARNING } from "./ark-config.js";
+import { networkBadgeLabel, summarizeArkSwitchWarning, isMainnetNetwork, MAINNET_WARNING, inferArkNetwork } from "./ark-config.js";
 import {
   evaluatePositionExitPolicy,
   clearAllUnrollCaches,
@@ -5915,7 +5915,7 @@ async function boot() {
         }
         // real bitcoin and no p2pFiat infrastructure there yet: say so before switching
         const targetNetwork =
-          (probe.ok && probe.network) || (presetId === "mainnet" ? "bitcoin" : "");
+          (probe.ok && probe.network) || inferArkNetwork(rawArk, rawEsp);
         if (isMainnetNetwork(targetNetwork) && !isMainnetNetwork(curCfg.network) && !window.confirm(MAINNET_WARNING)) {
           if (statusEl) statusEl.textContent = "Switch cancelled — staying on current Arkade server.";
           return;
