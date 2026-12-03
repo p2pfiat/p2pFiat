@@ -406,6 +406,7 @@ export async function createLpServer({
   maxNotional = Number(process.env.LP_MAX_NOTIONAL || 100),
   enableWebRtc = process.env.ENABLE_WEBRTC !== "0",
   webrtcIceServers = parseIceServers(process.env.WEBRTC_ICE_SERVERS),
+  webrtcMaxPeers = Number(process.env.WEBRTC_MAX_PEERS || 64),
 } = {}) {
   // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
   const relays = [...configuredRelays];
@@ -2019,7 +2020,7 @@ export async function createLpServer({
   let initialPublish = null;
   if (relays.length > 0) {
     const webrtcConfig = enableWebRtc
-      ? { createPeerConnection: loadNodePeerConnectionFactory(), iceServers: webrtcIceServers }
+      ? { createPeerConnection: loadNodePeerConnectionFactory(), iceServers: webrtcIceServers, maxPeers: webrtcMaxPeers }
       : false;
     nip17Peer = new Nip17Peer(lpKey, relays, {
       onRequest: (method, params, senderPubkey) => handleRpc(method, params, senderPubkey),
@@ -2159,7 +2160,7 @@ export async function createLpServer({
     },
     requestSig: (pub, params) => {
       if (!nip17Peer) throw new Error("no Nostr relays");
-      return nip17Peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS);
+      return nip17Peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS, { direct: false });
     },
     getSpot: async (cur) => (await requireSpot(cur)).price,
     records: (outpoint, oraclePubs) => fetchDisputeRecords(outpoint, [...relays], oraclePubs),

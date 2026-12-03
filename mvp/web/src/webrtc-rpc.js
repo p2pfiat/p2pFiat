@@ -136,7 +136,7 @@ export class WebRtcRpcManager {
     isEnabled = () => true,
     iceServers = DEFAULT_ICE_SERVERS,
     maxPeers = 64,
-    idleTimeoutMs = 300_000,
+    idleTimeoutMs = 120_000,
     gatherTimeoutMs = 1500,
     handshakeTimeoutMs = 10_000,
     retryCooldownMs = 30_000,
@@ -155,7 +155,7 @@ export class WebRtcRpcManager {
     this._isEnabled = isEnabled;
     this.iceServers = parseIceServers(iceServers, DEFAULT_ICE_SERVERS);
     this.maxPeers = Math.max(1, Number(maxPeers || 64));
-    this.idleTimeoutMs = Math.max(1_000, Number(idleTimeoutMs || 300_000));
+    this.idleTimeoutMs = Math.max(1_000, Number(idleTimeoutMs || 120_000));
     this.gatherTimeoutMs = Math.max(50, Number(gatherTimeoutMs || 1500));
     this.handshakeTimeoutMs = Math.max(200, Number(handshakeTimeoutMs || 10_000));
     this.retryCooldownMs = Math.max(0, Number(retryCooldownMs ?? 30_000));

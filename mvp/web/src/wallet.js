@@ -1002,7 +1002,7 @@ export class BrowserP2pFiatWallet {
       const ok = await peer.connect(6_000);
       if (ok === 0) throw new Error("Could not connect to Nostr relays for faucet request");
     }
-    const res = await peer.request(lpPubHex, "faucet", { arkAddress }, 25_000);
+    const res = await peer.request(lpPubHex, "faucet", { arkAddress }, 25_000, { direct: false });
     return { ...res, arkAddress, lpPubHex };
   }
 
@@ -3429,7 +3429,7 @@ export class BrowserP2pFiatWallet {
       leaves: this._disputeLeavesOf(pos),
       controlBlockHex: pos.disputeControlBlockHex,
       oracles,
-      request: (pub, params) => peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS),
+      request: (pub, params) => peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS, { direct: false }),
       partyPubHex: this.userKey.pubHex,
       signParty: (sighash) => schnorrSign(this.userKey, sighash),
     });

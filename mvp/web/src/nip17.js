@@ -563,11 +563,11 @@ export class Nip17Peer {
     return wrap.id;
   }
 
-  async request(recipientPubHex, method, params = {}, timeoutMs = 25_000) {
+  async request(recipientPubHex, method, params = {}, timeoutMs = 25_000, { direct = true } = {}) {
     const reqId = `r-${hex.encode(randomBytes(6))}`;
     const reqObj = { type: "p2pfiat-rpc-req", reqId, method, params };
 
-    if (this.rtc?.hasOpenChannel(recipientPubHex)) {
+    if (direct && this.rtc?.hasOpenChannel(recipientPubHex)) {
       let pend;
       const directPromise = new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -592,7 +592,7 @@ export class Nip17Peer {
     }
     const payload = JSON.stringify(reqObj);
 
-    if (this.rtc?.isEnabled()) {
+    if (direct && this.rtc?.isEnabled()) {
       this.rtc.ensureConnected(recipientPubHex).catch(() => {});
     }
 

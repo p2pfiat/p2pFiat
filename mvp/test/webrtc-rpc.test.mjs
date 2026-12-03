@@ -412,3 +412,49 @@ test("real werift DTLS + SCTP DataChannel loopback via NIP-17 signaling (100% of
     lpPeer.close();
   }
 });
+test("request(..., { direct: false }) stays relay-only without sending WebRTC offers or using open DataChannels", async () => {
+  const aliceKey = randomEvenKey();
+  const bobKey = randomEvenKey();
+  const oracleKey = randomEvenKey();
+  const mock = createMockRtcPairFactory();
+
+  const alice = new WebNip17Peer(aliceKey, ["wss://memory.local"], {
+    webrtc: { createPeerConnection: mock.factory, iceServers: [] },
+  });
+  const oracle = new NodeNip17Peer(oracleKey, ["wss://memory.local"], {
+    onRequest: async (method) => ({ signedBy: "oracle", method }),
+    webrtc: { createPeerConnection: mock.factory, iceServers: [] },
+  });
+  const bob = new NodeNip17Peer(bobKey, ["wss://memory.local"], {
+    onRequest: async (method) => ({ signedBy: "lp", method }),
+    webrtc: { createPeerConnection: mock.factory, iceServers: [] },
+  });
+
+  const bus = createMemoryGiftBus(
+    new Map([
+      [aliceKey.pubHex, alice],
+      [oracleKey.pubHex, oracle],
+      [bobKey.pubHex, bob],
+    ])
+  );
+
+  try {
+    const sig = await alice.request(oracleKey.pubHex, "sign_dispute", { step: 1 }, 5000, { direct: false });
+    assert.equal(sig.signedBy, "oracle");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(mock.instances.length, 0, "direct: false must create zero RTCPeerConnections");
+    assert.equal(alice.isDirectPeer(oracleKey.pubHex), false);
+
+    // Upgrade connection to Bob via normal RPC, then verify { direct: false } still skips Bob's open DataChannel
+    await alice.request(bobKey.pubHex, "health", {}, 5000);
+    await waitUntil(() => alice.isDirectPeer(bobKey.pubHex));
+    const wrapsBefore = bus.length;
+    const relayOnly = await alice.request(bobKey.pubHex, "faucet", {}, 5000, { direct: false });
+    assert.equal(relayOnly.method, "faucet");
+    assert.ok(bus.length > wrapsBefore, "direct: false must bypass open DataChannel and use NIP-17");
+  } finally {
+    alice.close();
+    oracle.close();
+    bob.close();
+  }
+});
