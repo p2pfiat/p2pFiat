@@ -113,6 +113,7 @@ import { csvMaturityStatus } from "../web/src/l1-exit.js";
 
 const ARK_URL = process.env.ARK_URL || "https://mutinynet.arkade.sh";
 const ESPLORA_URL = process.env.ESPLORA_URL || "https://mutinynet.com/api";
+const ENABLE_OFFCHAIN_DISPUTE_V5 = process.env.OFFCHAIN_DISPUTE_V5 === "1";
 const DUST = 350n;
 
 async function esploraFetch(url, body) {
@@ -780,14 +781,16 @@ export async function createLpServer({
     const notional = Number(pos.notional ?? pos.notionalUsd);
     const contractScript = VtxoScript.decode(hex.decode(pos.contractTapTreeHex));
     const userPubXOnly = hex.decode(pos.userPubHex);
+    const userScriptForV5 = buildDefaultArkScript(userPubXOnly, serverXOnly, exitDelaySecs);
     const quorum = pos.oracleQuorum || oracleQuorum;
+    const isV5 = Number(pos.disputeManifest?.manifest_version) >= 5;
     const { vtxoScript, exitClosure, disputeClosure } = buildDlcContractScript(
       userPubXOnly,
       lpKey.pubXOnly,
       serverXOnly,
       exitDelaySecs,
       quorum,
-      { partyLeaves: Number(pos.disputeManifest?.manifest_version) >= 4 }
+      { partyLeaves: Number(pos.disputeManifest?.manifest_version) >= 4, offchainDisputeV5: isV5 }
     );
     if (!disputeClosure || hex.encode(vtxoScript.pkScript) !== hex.encode(contractScript.pkScript)) {
       throw new RpcError(400, "this contract cannot be renewed; close it and lock again");
@@ -807,6 +810,13 @@ export async function createLpServer({
       contractScript,
       disputeClosure,
       endsAt: Number(pos.disputeManifest?.manifest_version) >= 3 ? pos.disputeManifest.ends_at : null,
+      ...(isV5
+        ? {
+            userArkScriptHex: hex.encode(userScriptForV5.pkScript),
+            lpArkScriptHex: hex.encode(lpArkScript.pkScript),
+            arkServerPubkeyHex: hex.encode(serverXOnly),
+          }
+        : {}),
     });
     const now = Math.floor(Date.now() / 1000);
     const exitSuite = buildLpExitSuite({
@@ -899,6 +909,7 @@ export async function createLpServer({
         ],
         network: info.network,
         arkUrl: ARK_URL,
+        offchainDisputeV5: ENABLE_OFFCHAIN_DISPUTE_V5,
         lpPubkey: lpKey.pubHex,
         lpArkAddress: arkAddress,
         // 0: no reliable price
@@ -996,12 +1007,14 @@ export async function createLpServer({
 
       const userPubXOnly = hex.decode(body.userPubHex);
       const posQuorum = quote.oracleQuorum || oracleQuorum;
+      const useV5 = ENABLE_OFFCHAIN_DISPUTE_V5;
       const { vtxoScript: contractScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
         lpKey.pubXOnly,
         serverXOnly,
         exitDelaySecs,
-        posQuorum
+        posQuorum,
+        { offchainDisputeV5: useV5 }
       );
       const disputeControlBlockHex = disputeClosure
         ? hex.encode(
@@ -1091,6 +1104,7 @@ export async function createLpServer({
       const useLeanDisputeMode = Boolean(disputeClosure);
       let disputeManifest = null;
       if (useLeanDisputeMode) {
+        const userArkScript = buildDefaultArkScript(userPubXOnly, serverXOnly, exitDelaySecs);
         disputeManifest = buildDisputeManifest({
           contractId: positionId,
           txid: arkTx.id,
@@ -1105,6 +1119,13 @@ export async function createLpServer({
           contractScript,
           disputeClosure,
           endsAt: openedAt + Number(quote.termSecs || tiers[0].termSecs),
+          ...(useV5
+            ? {
+                userArkScriptHex: hex.encode(userArkScript.pkScript),
+                lpArkScriptHex: hex.encode(lpArkScript.pkScript),
+                arkServerPubkeyHex: hex.encode(serverXOnly),
+              }
+            : {}),
         });
       }
       const liveAnn =
@@ -1530,13 +1551,15 @@ export async function createLpServer({
       const userPubXOnly = hex.decode(pos.userPubHex);
       const userArkScript = buildDefaultArkScript(userPubXOnly, serverXOnly, exitDelaySecs);
       const posQuorum = pos.oracleQuorum || oracleQuorum;
+      const useV5 = ENABLE_OFFCHAIN_DISPUTE_V5;
       // the new term's contract: a roll moves an older one to the rule of two out of three parties
       const { vtxoScript: newScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
         lpKey.pubXOnly,
         serverXOnly,
         exitDelaySecs,
-        posQuorum
+        posQuorum,
+        { offchainDisputeV5: useV5 }
       );
       if (!disputeClosure) throw new RpcError(400, "this contract has no oracles; close it and lock again");
 
@@ -1595,6 +1618,13 @@ export async function createLpServer({
         contractScript: newScript,
         disputeClosure,
         endsAt: rolledAt + termSecs,
+        ...(useV5
+          ? {
+              userArkScriptHex: hex.encode(userArkScript.pkScript),
+              lpArkScriptHex: hex.encode(lpArkScript.pkScript),
+              arkServerPubkeyHex: hex.encode(serverXOnly),
+            }
+          : {}),
       });
       const disputeSpec = buildDisputeSpec(newScript, disputeClosure, posQuorum);
       const primaryOracle = posQuorum?.oracles?.[0];

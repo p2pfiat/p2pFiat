@@ -80,7 +80,7 @@ export function buildWatchtowerBountyScript(bountySpec) {
  * The dispute leaves of a contract, see buildDisputeLeaves. `parties` are the user's and the LP's
  * x-only keys, for contracts that the oracles alone cannot spend.
  */
-export function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySecs, parties = null) {
+export function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySecs, parties = null, serverXOnly = null) {
   if (!Array.isArray(oraclePubsHex) || oraclePubsHex.length < 2) {
     throw new Error("Dispute quorum requires at least 2 oracles");
   }
@@ -88,14 +88,15 @@ export function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySec
   if (!Number.isInteger(k) || k < 2 || k > oraclePubsHex.length) {
     throw new Error(`Invalid quorum threshold ${k} for ${oraclePubsHex.length} oracles`);
   }
-  return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties);
+  return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties, serverXOnly);
 }
 
 /**
  * Build a Design 1 Arkade DLC VtxoScript compatible with live `mutinynet.arkade.sh`
  * (time-based `CSV(unilateralExitDelay)` on the exit leaf, plus the dispute leaves). Unlocking it
  * onchain takes user + LP, user + k oracles or LP + k oracles. `partyLeaves: false` rebuilds
- * contracts from before that, whose dispute leaves hold oracle keys only.
+ * contracts from before that, whose dispute leaves hold oracle keys only. When `offchainDisputeV5`
+ * is true, also adds v5 offchain Ark dispute leaves (`party + k oracles + serverXOnly`).
  */
 export function buildDlcContractScript(
   userPubXOnly,
@@ -103,7 +104,7 @@ export function buildDlcContractScript(
   serverXOnly,
   exitDelaySecs,
   oracleQuorum = null,
-  { partyLeaves = true } = {}
+  { partyLeaves = true, offchainDisputeV5 = false } = {}
 ) {
   const settleClosure = MultisigTapscript.encode({
     pubkeys: [userPubXOnly, lpPubXOnly, serverXOnly],
@@ -119,7 +120,8 @@ export function buildDlcContractScript(
       oracleQuorum.oracles.map((o) => o.pubkey),
       oracleQuorum.threshold,
       exitDelaySecs,
-      partyLeaves ? [userPubXOnly, lpPubXOnly] : null
+      partyLeaves ? [userPubXOnly, lpPubXOnly] : null,
+      offchainDisputeV5 ? serverXOnly : null
     );
     for (const leaf of disputeClosure.allLeaves) {
       leaves.push(leaf.script);
@@ -147,7 +149,11 @@ export function buildDisputeManifest({
   contractScript,
   disputeClosure,
   endsAt = null,
+  userArkScriptHex = null,
+  lpArkScriptHex = null,
+  arkServerPubkeyHex = null,
 }) {
+  const version = endsAt ? disputeClosure.version : 2;
   const fields = {
     contract_id: contractId,
     vtxo_outpoint: `${txid}:0`,
@@ -162,9 +168,16 @@ export function buildDisputeManifest({
     vtxo_pk_script_hex: hex.encode(contractScript.pkScript),
     // v2: commit to every k-of-n subset leaf so any k online oracles can sign a
     // dispute (p2pfiat/p2pFiat#20). dispute_script_hex stays as the primary leaf.
-    // v3 adds the end of the term, v4 is for leaves with a party's key
-    manifest_version: endsAt ? disputeClosure.version : 2,
+    // v3 adds the end of the term, v4 adds party keys, v5 adds Ark offchain dispute leaves
+    manifest_version: version,
     ...(endsAt ? { ends_at: Number(endsAt) } : {}),
+    ...(version >= 5
+      ? {
+          user_ark_script_hex: String(userArkScriptHex || "").toLowerCase(),
+          lp_ark_script_hex: String(lpArkScriptHex || "").toLowerCase(),
+          ark_server_pubkey_hex: String(arkServerPubkeyHex || "").toLowerCase(),
+        }
+      : {}),
     dispute_script_hex: disputeClosure.scriptHex,
     dispute_leaf_hashes_hex: disputeClosure.leafHashesHex,
     user_payout_script_hex: payoutScriptHex(userPubHex),

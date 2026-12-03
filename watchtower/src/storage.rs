@@ -72,16 +72,26 @@ pub struct DisputeManifest {
     pub user_manifest_sig_hex: String,
     pub lp_manifest_sig_hex: String,
     /// `1` (commits to `dispute_script_hex`), `2` (commits to `dispute_leaf_hashes_hex`), `3`
-    /// (v2 plus `ends_at`) or `4` (v3, with a party's key in every dispute leaf).
+    /// (v2 plus `ends_at`), `4` (v3, with a party's key in every dispute leaf), or `5` (v4 plus Ark
+    /// offchain dispute leaves & scripts).
     #[serde(default = "default_manifest_version")]
     pub manifest_version: u8,
-    /// v2 and v3: BIP-341 leaf hashes of every committed k-of-n subset dispute leaf.
+    /// v2..=v5: BIP-341 leaf hashes of every committed k-of-n subset dispute leaf.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dispute_leaf_hashes_hex: Vec<String>,
-    /// v3: unix time at which the term ends. Funding stops there, and the oracles sign for a
+    /// v3..=v5: unix time at which the term ends. Funding stops there, and the oracles sign for a
     /// watchtower only from then on.
     #[serde(default)]
     pub ends_at: u64,
+    /// v5: User DefaultVtxo scriptPubKey hex for offchain Ark dispute payouts.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_ark_script_hex: String,
+    /// v5: LP DefaultVtxo scriptPubKey hex for offchain Ark dispute payouts.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lp_ark_script_hex: String,
+    /// v5: Arkade server x-only pubkey hex included in v5 offchain dispute leaves.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ark_server_pubkey_hex: String,
 }
 
 fn default_manifest_version() -> u8 {

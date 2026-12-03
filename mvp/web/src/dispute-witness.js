@@ -13,15 +13,10 @@ import { hex } from "@scure/base";
  */
 const SIG_OPS = new Set(["CHECKSIG", "CHECKSIGVERIFY", "CHECKSIGADD"]);
 
-export function parseDisputeLeaf(disputeScript) {
-  const ops = btc.Script.decode(disputeScript);
-  const unrecognised = () => new Error("Unrecognised dispute leaf script");
-  if (ops[1] !== "CHECKSEQUENCEVERIFY" || ops[2] !== "DROP") throw unrecognised();
-  // Every 32-byte push must be a key consumed by the signature opcode right after it,
-  // and every signature opcode must consume such a key.
+function parseKeySigList(ops, startIdx, minKeys, unrecognised) {
   const pubkeysHex = [];
   const sigOps = [];
-  for (let i = 3; i < ops.length; i++) {
+  for (let i = startIdx; i < ops.length; i++) {
     const op = ops[i];
     if (op instanceof Uint8Array && op.length === 32) {
       if (!SIG_OPS.has(ops[i + 1])) throw unrecognised();
@@ -31,7 +26,15 @@ export function parseDisputeLeaf(disputeScript) {
       throw unrecognised();
     }
   }
-  if (pubkeysHex.length < 2) throw new Error("Dispute leaf has fewer than 2 oracle keys");
+  if (pubkeysHex.length < minKeys) throw new Error(`Dispute leaf has fewer than ${minKeys} keys`);
+  return { pubkeysHex, sigOps };
+}
+
+export function parseDisputeLeaf(disputeScript) {
+  const ops = btc.Script.decode(disputeScript);
+  const unrecognised = () => new Error("Unrecognised dispute leaf script");
+  if (ops[1] !== "CHECKSEQUENCEVERIFY" || ops[2] !== "DROP") throw unrecognised();
+  const { pubkeysHex, sigOps } = parseKeySigList(ops, 3, 2, unrecognised);
   const last = ops.length - 1;
   if (sigOps.includes("CHECKSIGADD")) {
     // <pk_1> CHECKSIG <pk_i> CHECKSIGADD ... <k> GREATERTHANOREQUAL
@@ -43,6 +46,24 @@ export function parseDisputeLeaf(disputeScript) {
   if (sigOps.slice(0, -1).some((op) => op !== "CHECKSIGVERIFY") || sigOps.at(-1) !== "CHECKSIG") throw unrecognised();
   if (last !== 3 + 2 * pubkeysHex.length - 1) throw unrecognised();
   return { kind: "csvmultisig", pubkeysHex };
+}
+
+/**
+ * Parse a v5 offchain Ark dispute leaf (`<party> CHECKSIGVERIFY <O_1> CHECKSIGVERIFY ... <O_k> CHECKSIGVERIFY <server> CHECKSIG`)
+ * with no CSV timelock. Throws unless syntax, key count (>= 4), and optional trailing `expectedServerPubHex` match.
+ */
+export function parseOffchainDisputeLeaf(disputeScript, expectedServerPubHex = null) {
+  const ops = btc.Script.decode(disputeScript);
+  const unrecognised = () => new Error("Unrecognised offchain Ark dispute leaf script");
+  if (ops.includes("CHECKSEQUENCEVERIFY") || ops.includes("CHECKSIGADD")) throw unrecognised();
+  const { pubkeysHex, sigOps } = parseKeySigList(ops, 0, 4, unrecognised);
+  if (sigOps.slice(0, -1).some((op) => op !== "CHECKSIGVERIFY") || sigOps.at(-1) !== "CHECKSIG") throw unrecognised();
+  if (ops.length !== 2 * pubkeysHex.length) throw unrecognised();
+  const serverPubHex = pubkeysHex.at(-1);
+  if (expectedServerPubHex && serverPubHex !== String(expectedServerPubHex).trim().toLowerCase()) {
+    throw new Error("Offchain dispute leaf does not end with expected Arkade server pubkey");
+  }
+  return { kind: "arkmultisig", pubkeysHex, serverPubHex };
 }
 
 /**
