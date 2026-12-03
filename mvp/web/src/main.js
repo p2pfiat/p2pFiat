@@ -190,6 +190,8 @@ let cachedAccountOwner = "";
 let incomingFundsUnsub = null;
 let incomingRefreshTimer = null;
 let triggerStableAutoCheck = null;
+const knownVtxoOutpoints = new Set();
+let lastWalletTxEndedAtMs = 0;
 
 const pendingDeltas = createPendingDeltaTracker();
 
@@ -423,6 +425,7 @@ function walletBusyGuard() {
 }
 walletTx.onChange(({ running, waiting }) => {
   const busy = running !== null || waiting > 0;
+  if (!busy) lastWalletTxEndedAtMs = Date.now();
   queueMicrotask(() => renderFiatSendPending());
   document.body.classList.toggle("wallet-busy", busy);
   let pill = document.getElementById("wallet-busy-pill");
@@ -826,6 +829,7 @@ async function renderSpendingL1Panel() {
               deltas: { spending: -claimSats, vault: claimSats },
               baseline: currentTierBalances(),
               sticky: true,
+              ttlMs: 3 * 60_000,
             })
           : null;
       renderPendingDeltas();
@@ -833,6 +837,8 @@ async function renderSpendingL1Panel() {
       btn.textContent = "Sweeping…";
       try {
         const res = await appWallet.claimUnrolledSpendingVtxos([op]);
+        pendingDeltas.updateAmount(pendingId, { spending: 0 });
+        renderPendingDeltas();
         showToast(
           `🏦 Swept ${res.outputSats.toLocaleString()} sats to Bitcoin Vault (fee ${res.feeSats} sats, tx ${res.claimTxid.slice(0, 12)}…)`,
           7000
@@ -2363,6 +2369,7 @@ function renderPositions() {
               deltas: p?.side === "long" ? { long: -estSats, vault: estSats } : { stable: -pNotional, vault: estSats },
               baseline: currentTierBalances(),
               sticky: true,
+              ttlMs: 3 * 60_000,
             })
           : null;
       renderPendingDeltas();
@@ -2371,6 +2378,8 @@ function renderPositions() {
       try {
         const closed = await walletTx.run(`Closing ${id} on L1`, () => appWallet.closePositionOnL1(id));
         closeRefusedMap.delete(id);
+        pendingDeltas.updateAmount(pendingId, { stable: 0, long: 0 });
+        renderPendingDeltas();
         showToast(
           `⛓ Closed ${id} cooperatively on L1: ${closed.userPayoutSats.toLocaleString()} sats arriving in Bitcoin Vault (fee ${closed.minerFeeSats} sats)`,
           7000
@@ -2466,6 +2475,7 @@ function renderPositions() {
               deltas: pos.side === "long" ? { long: -estSats, vault: estSats } : { stable: -pNotional, vault: estSats },
               baseline: currentTierBalances(),
               sticky: true,
+              ttlMs: 3 * 60_000,
             })
           : null;
       if (pendingId) renderPendingDeltas();
@@ -2474,8 +2484,9 @@ function renderPositions() {
       btn.textContent = "Signing…";
       try {
         const res = await appWallet.forceDisputeExit(id, spots[cur] || spots.USD || null);
-        if (pendingId && !res?.broadcastTxid) {
-          pendingDeltas.remove(pendingId);
+        if (pendingId) {
+          if (!res?.broadcastTxid) pendingDeltas.remove(pendingId);
+          else pendingDeltas.updateAmount(pendingId, { stable: 0, long: 0 });
           renderPendingDeltas();
         }
         await navigator.clipboard?.writeText(res.rawTxHex).catch(() => {});
@@ -4032,12 +4043,19 @@ async function triggerAutoOnboard(confirmedSats) {
     } else {
       showToast(`+${confirmedSats.toLocaleString()} sats credited to your Available BTC`);
       await refresh();
+      if (lastBoardingTotalSats === 0) {
+        pendingDeltas.remove("incoming-boarding");
+        renderPendingDeltas();
+      }
     }
   } catch (e) {
     autoOnboardFailed = true;
     autoOnboardInFlight = false;
-    pendingDeltas.remove("incoming-boarding");
-    renderPendingDeltas();
+    if (lastBoardingTotalSats > 0) syncBoardingPendingDelta(lastBoardingTotalSats);
+    else {
+      pendingDeltas.remove("incoming-boarding");
+      renderPendingDeltas();
+    }
     setIncomingBanner(
       `<span>⚠ Incoming deposit (+${confirmedSats.toLocaleString()} sats) paused: ${e.message}</span> <button class="link-btn warn" data-retry-onboard="1">Retry</button>`
     );
@@ -4077,13 +4095,20 @@ async function autoSyncWatchtower() {
 async function refresh() {
   if (!appWallet) return;
   try {
-    const [arkSt, addrs, bal, vaultBal, history] = await Promise.all([
+    const [arkSt, addrs, bal, vaultBal, history, vtxos] = await Promise.all([
       appWallet.checkArkStatus(),
       appWallet.getAddresses(),
       appWallet.getBalance(),
       appWallet.getVaultBalance(),
       appWallet.getTransactionHistory(),
+      appWallet.wallet?.getVtxos?.().catch(() => null),
     ]);
+    if (Array.isArray(vtxos)) {
+      knownVtxoOutpoints.clear();
+      for (const v of vtxos) {
+        if (v?.txid) knownVtxoOutpoints.add(`${v.txid}:${Number(v.vout || 0)}`);
+      }
+    }
     updateArkStatusUi(arkSt?.online);
     if (arkSt?.online) {
       appWallet.cacheUnrollDataForWallet().catch(() => {});
@@ -4107,7 +4132,11 @@ async function refresh() {
     const boardingConfirmed = Number(bal.boarding?.confirmed || 0);
     const boardingTotal = Number(bal.boarding?.total || 0);
     syncBoardingPendingDelta(boardingTotal);
-    pendingDeltas.reconcile(currentTierBalances());
+    pendingDeltas.reconcile(currentTierBalances(), Date.now(), {
+      liveArkRefresh: !bal?.offline,
+      boardingTotalSats: boardingTotal,
+      autoOnboardInFlight,
+    });
     renderPendingDeltas();
     tickInterest();
     saveCurrentBalanceSnapshot();
@@ -4205,7 +4234,11 @@ async function refresh() {
     renderPositions();
     renderStuckTxs();
     tickInterest();
-    pendingDeltas.reconcile(currentTierBalances());
+    pendingDeltas.reconcile(currentTierBalances(), Date.now(), {
+      liveArkRefresh: !bal?.offline,
+      boardingTotalSats: boardingTotal,
+      autoOnboardInFlight,
+    });
     renderPendingDeltas();
     saveCurrentBalanceSnapshot();
     refreshContractExpiry();
@@ -4394,7 +4427,11 @@ async function boot() {
           await refresh();
           pendingDeltas.remove("incoming-receive");
           renderPendingDeltas();
+        } else {
+          releaseAutoStabilizeHold();
         }
+      } else {
+        releaseAutoStabilizeHold();
       }
     } catch (e) {
       autoStabilizeInFlightSats = 0;
@@ -4644,6 +4681,8 @@ async function boot() {
         : { spending: -transferAmt, vault: transferAmt },
       baseline: currentTierBalances(),
       sticky: true,
+      ttlMs: isToArk ? 30 * 60_000 : 3 * 60_000,
+      clearWhenNoBoarding: isToArk,
     });
     renderPendingDeltas();
     btn.disabled = true;
@@ -4659,6 +4698,8 @@ async function boot() {
         const txid = await appWallet.moveArkadeToVault(sats, (ev) => {
           if (ev?.type) btn.textContent = `Batch: ${ev.type}`;
         });
+        pendingDeltas.updateAmount(pendingId, { spending: 0 });
+        renderPendingDeltas();
         showToast(`Moved ${sats.toLocaleString()} sats to Bitcoin Vault L1 (${String(txid).slice(0, 10)}…)`, 5500);
       }
       $("vault-sats-input").value = "";
@@ -4737,12 +4778,14 @@ async function boot() {
                 deltas,
                 baseline: currentTierBalances(),
                 sticky: false,
+                ttlMs: 5 * 60_000,
               });
             } else {
               pendingDeltas.upsert(invoiceKey, {
                 deltas,
                 baseline: currentTierBalances(),
                 sticky: true,
+                ttlMs: 5 * 60_000,
               });
             }
             renderPendingDeltas();
@@ -4766,6 +4809,8 @@ async function boot() {
             } else {
               showToast(`⚡ Received +${sats.toLocaleString()} sats via Lightning!`);
               await refresh();
+              pendingDeltas.remove(invoiceKey);
+              renderPendingDeltas();
             }
           }
         });
@@ -5971,6 +6016,7 @@ async function boot() {
       }
     } catch {}
     stopIncomingFundsListener();
+    knownVtxoOutpoints.clear();
     pendingDeltas.clearAll();
     renderPendingDeltas();
     clearAllUnrollCaches(localStorage);
@@ -6123,18 +6169,48 @@ async function boot() {
       .notifyIncomingFunds((funds) => {
         if (!funds) return;
         if (funds.type === "utxo") {
-          const incomingSats = (funds.coins || []).reduce((s, c) => s + Number(c?.value || 0), 0);
+          const coins = Array.isArray(funds.coins) ? funds.coins : [];
+          const incomingSats = coins.reduce((s, c) => s + Number(c?.value || 0), 0);
+          const hasUnconfirmed = coins.some((c) => !c?.status?.confirmed);
           if (incomingSats > 0) {
-            syncBoardingPendingDelta(incomingSats);
+            if (!autoOnboardInFlight && hasUnconfirmed) {
+              syncBoardingPendingDelta(incomingSats);
+            }
             scheduleIncomingRefresh(300);
           }
           return;
         }
         if (funds.type === "vtxo") {
-          const added = (funds.newVtxos || []).reduce((s, v) => s + Number(v?.value || 0), 0);
-          const spent = (funds.spentVtxos || []).reduce((s, v) => s + Number(v?.value || 0), 0);
+          const newVtxos = Array.isArray(funds.newVtxos) ? funds.newVtxos : [];
+          const spentVtxos = Array.isArray(funds.spentVtxos) ? funds.spentVtxos : [];
+          const outpointOf = (v) => (v?.txid ? `${v.txid}:${Number(v.vout || 0)}` : "");
+          const unseenNew =
+            knownVtxoOutpoints.size > 0
+              ? newVtxos.filter((v) => {
+                  const op = outpointOf(v);
+                  return op && !knownVtxoOutpoints.has(op);
+                })
+              : newVtxos;
+          for (const v of unseenNew) {
+            const op = outpointOf(v);
+            if (op) knownVtxoOutpoints.add(op);
+          }
+          for (const v of spentVtxos) {
+            const op = outpointOf(v);
+            if (op) knownVtxoOutpoints.delete(op);
+          }
+          const added = unseenNew.reduce((s, v) => s + Number(v?.value || 0), 0);
+          const spent = spentVtxos.reduce((s, v) => s + Number(v?.value || 0), 0);
+          if (unseenNew.length === 0) {
+            if (spent > 0) scheduleIncomingRefresh(250);
+            return;
+          }
           const netSats = added - spent;
           if (ownPayoutOpsInFlight > 0 || walletTx.busy()) return;
+          if (!isStableAutoReceiveActive() && Date.now() - lastWalletTxEndedAtMs < 4_000) {
+            scheduleIncomingRefresh(200);
+            return;
+          }
           if (netSats > 0) {
             if (isStableAutoReceiveActive()) {
               const deltas = resolveIncomingPendingDeltas({
@@ -6148,6 +6224,7 @@ async function boot() {
                   deltas,
                   baseline: currentTierBalances(),
                   sticky: false,
+                  ttlMs: 60_000,
                 });
                 renderCachedBalancesToDom();
                 renderPendingDeltas();
@@ -6158,7 +6235,9 @@ async function boot() {
             pendingDeltas.upsert("incoming-receive", {
               deltas: { spending: netSats },
               baseline: currentTierBalances(),
-              sticky: true,
+              sticky: false,
+              clearOnArkRefresh: true,
+              ttlMs: 15_000,
             });
             renderPendingDeltas();
             scheduleIncomingRefresh(200);

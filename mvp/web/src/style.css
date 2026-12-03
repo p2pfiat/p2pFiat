@@ -1137,6 +1137,8 @@ body.wallet-busy [data-recover-tx] {
   font-size: 0.8rem;
 }
 .spending-vtxo-item:last-child { margin-bottom: 0; }
+.tier-status-row { margin-top: 4px; }
+.tier-status-row #ark-status-pill { font-size: 0.68rem; padding: 2px 7px; }
 #ark-status-pill { cursor: pointer; }
 .ark-offline-banner {
   padding: 10px 12px;

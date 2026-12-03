@@ -177,3 +177,86 @@ test("end-to-end Receive in USD pending handoff keeps spending at 0 and never do
   assert.deepEqual(tracker.totals(), { stable: 0, spending: 0, vault: 0, long: 0 });
   assert.equal(tracker.size(), 0);
 });
+
+test("clearOnArkRefresh clears delayed SSE pending delta on live refresh even when balance equals baseline", () => {
+  const tracker = createPendingDeltaTracker({ maxTtlMs: 30 * 60_000 });
+  const base = { stable: 0, spending: 20_000, vault: 0, long: 0 };
+
+  tracker.upsert("incoming-receive", {
+    deltas: { spending: 10_000 },
+    baseline: base,
+    sticky: false,
+    clearOnArkRefresh: true,
+    ttlMs: 15_000,
+    nowMs: 1_000,
+  });
+
+  // Offline cached refresh must NOT prematurely clear it
+  tracker.reconcile(base, 2_000, { liveArkRefresh: false });
+  assert.deepEqual(tracker.totals(), { stable: 0, spending: 10_000, vault: 0, long: 0 });
+
+  // Live Arkade refresh clears it immediately even if spending === baseline (delayed SSE bug)
+  tracker.reconcile(base, 3_000, { liveArkRefresh: true });
+  assert.deepEqual(tracker.totals(), { stable: 0, spending: 0, vault: 0, long: 0 });
+  assert.equal(tracker.size(), 0);
+});
+
+test("per-entry ttlMs expires short-lived entries without dropping longer ones", () => {
+  const tracker = createPendingDeltaTracker({ maxTtlMs: 30 * 60_000 });
+  tracker.upsert("short", { deltas: { spending: 5_000 }, ttlMs: 15_000, nowMs: 1_000 });
+  tracker.upsert("long", { deltas: { vault: 25_000 }, sticky: true, ttlMs: 3 * 60_000, nowMs: 1_000 });
+
+  tracker.reconcile({}, 20_000, { liveArkRefresh: false });
+  assert.deepEqual(tracker.totals(), { stable: 0, spending: 0, vault: 25_000, long: 0 });
+  assert.equal(tracker.size(), 1);
+});
+
+test("clearWhenNoBoarding clears Vault->Spending pending leg once boarding drops back to 0", () => {
+  const tracker = createPendingDeltaTracker();
+  const base = { stable: 0, spending: 10_000, vault: 30_000, long: 0 };
+
+  const id = tracker.add({
+    deltas: { vault: -15_000, spending: 15_000 },
+    baseline: base,
+    sticky: true,
+    clearWhenNoBoarding: true,
+    nowMs: 1_000,
+  });
+  assert.ok(id);
+
+  // Vault tx broadcast + seen as boarding -> both legs still pending
+  tracker.reconcile({ stable: 0, spending: 10_000, vault: 15_000, long: 0 }, 5_000, {
+    liveArkRefresh: true,
+    boardingTotalSats: 15_000,
+    autoOnboardInFlight: false,
+  });
+  assert.deepEqual(tracker.totals(), { stable: 0, spending: 15_000, vault: 0, long: 0 });
+
+  // While autoOnboardInFlight is still true, keep spending pending
+  tracker.reconcile({ stable: 0, spending: 10_000, vault: 15_000, long: 0 }, 10_000, {
+    liveArkRefresh: true,
+    boardingTotalSats: 0,
+    autoOnboardInFlight: true,
+  });
+  assert.deepEqual(tracker.totals(), { stable: 0, spending: 15_000, vault: 0, long: 0 });
+
+  // Boarding finished & auto-onboard done; even if user spent simultaneously (cur <= base), spending clears!
+  tracker.reconcile({ stable: 0, spending: 8_000, vault: 15_000, long: 0 }, 15_000, {
+    liveArkRefresh: true,
+    boardingTotalSats: 0,
+    autoOnboardInFlight: false,
+  });
+  assert.deepEqual(tracker.totals(), { stable: 0, spending: 0, vault: 0, long: 0 });
+  assert.equal(tracker.size(), 0);
+});
+
+test("updateAmount drops settled spending leg while keeping vault leg pending", () => {
+  const tracker = createPendingDeltaTracker();
+  const id = tracker.add({
+    deltas: { spending: -20_000, vault: 20_000 },
+    baseline: { stable: 0, spending: 20_000, vault: 0, long: 0 },
+    sticky: true,
+  });
+  tracker.updateAmount(id, { spending: 0 });
+  assert.deepEqual(tracker.totals(), { stable: 0, spending: 0, vault: 20_000, long: 0 });
+});
