@@ -30,6 +30,7 @@
               <button id="cur-eur" class="cur-btn" data-cur="EUR">€ EUR</button>
             </div>
             <span id="spot-pill" class="pill">BTC/USD —</span>
+            <span id="ark-status-pill" class="pill muted-pill" title="Arkade server status">Ark: …</span>
           </div>
           <div class="topbar-controls-right">
             <button id="refresh-btn" class="icon-btn" title="Refresh">↻</button>
@@ -143,6 +144,7 @@
             <div class="mini-actions">
               <button id="deposit-toggle" class="arrow-pill">Receive</button>
               <button id="send-toggle" class="arrow-pill">Send</button>
+              <button id="spending-l1-exit-toggle" class="arrow-pill warn hidden" title="Ark offline or unilateral exit from Ark to Bitcoin Vault (L1)">⛓ Exit Ark (L1)</button>
             </div>
           </div>
         </div>
@@ -267,6 +269,24 @@
           <button id="vault-cancel-btn" class="btn secondary">Cancel</button>
           <button id="vault-submit-btn" class="btn primary">Transfer Now</button>
         </div>
+        <div id="vault-unilateral-row" class="muted hidden" style="margin-top:10px;font-size:0.78rem">
+          Ark offline or refusing cooperative offboard?
+          <button id="open-spending-l1-btn" class="link-btn warn">⛓ Unilateral Exit from Ark (L1) →</button>
+        </div>
+      </section>
+
+      <section id="spending-l1-exit-panel" class="card hidden">
+        <div class="card-head">
+          <h2>⛓ Exit Spending from Ark (L1)</h2>
+          <div class="head-right">
+            <span id="spending-l1-ark-pill" class="pill muted-pill">Ark: —</span>
+            <button class="close-x" data-close-panel="spending-l1-exit-panel" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <p class="muted" style="font-size:0.8rem;margin:0 0 10px">
+          Unroll Spending VTXOs onto Bitcoin L1 without the Arkade server, wait out the L1 exit delay, then sweep directly into your Bitcoin Vault.
+        </p>
+        <div id="spending-l1-list"></div>
       </section>
 
       <section id="send-panel" class="card hidden">

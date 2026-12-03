@@ -1,0 +1,450 @@
+// Pure L1 exit (Exit from Ark) vs DLC dispute exit (Exit from DLC) logic and offline caching.
+// Shared between the browser wallet (wallet.js / main.js) and offline Node unit tests.
+import { DefaultVtxo, SingleKey, Transaction, timelockToSequence } from "@arkade-os/sdk";
+import * as btc from "@scure/btc-signer";
+import { hex } from "@scure/base";
+
+export const EXIT_STEP_VBYTES = 350;
+export const CSV_MARGIN_SECS = 600;
+export const SPENDING_SWEEP_VBYTES_PER_IN = 110;
+export const SPENDING_SWEEP_OVERHEAD_VBYTES = 60;
+export const DUST_SATS = 350;
+
+export const LS_UNROLL_CACHE_PREFIX = "p2pfiat_unroll_cache_v1_";
+export const LS_ARK_INFO_CACHE = "p2pfiat_ark_info_v1";
+
+/** Unique non-commitment txids from an Arkade indexer chain array. */
+export function nonCommitmentTxids(chain) {
+  if (!Array.isArray(chain)) return [];
+  const ids = [];
+  const seen = new Set();
+  for (const t of chain) {
+    if (!t?.txid) continue;
+    if (String(t.type || "").toLowerCase().includes("commitment")) continue;
+    if (!seen.has(t.txid)) {
+      seen.add(t.txid);
+      ids.push(t.txid);
+    }
+  }
+  return ids;
+}
+
+/** Estimate total L1 CPFP unroll fee in sats for `unconfirmedHops` at `feeRateSatVb`. */
+export function estimateUnrollCostSats(unconfirmedHops, feeRateSatVb = 2) {
+  const hops = Math.max(0, Number(unconfirmedHops) || 0);
+  const rate = Math.max(1, Number(feeRateSatVb) || 1);
+  return Math.ceil(hops * EXIT_STEP_VBYTES * rate);
+}
+
+/**
+ * Evaluate whether an onchain VTXO's BIP-68 CSV relative timelock has matured.
+ * Matches `mvp/src/lp-exit.mjs`: uses chain tip median time + safety margin.
+ */
+export function csvMaturityStatus({
+  confirmed,
+  blockTime,
+  tipMedianTime,
+  exitDelaySecs,
+  marginSecs = CSV_MARGIN_SECS,
+}) {
+  if (!confirmed) {
+    return { ready: false, stage: "unconfirmed", remainingSecs: null, unlockAt: null };
+  }
+  const unlockAt = Number(blockTime || 0) + Number(exitDelaySecs || 0) + Number(marginSecs || 0);
+  const now = Number(tipMedianTime || 0);
+  const remainingSecs = Math.max(0, unlockAt - now);
+  return {
+    ready: remainingSecs === 0,
+    stage: remainingSecs === 0 ? "ready" : "waiting_csv",
+    remainingSecs,
+    unlockAt,
+  };
+}
+
+/**
+ * Detect other open offchain DLC positions whose ancestor tree shares a non-commitment transaction
+ * with `targetChain`. Unrolling exposes shared ancestors and can break sibling exits after ~68 min.
+ */
+export function findHarmedSiblings(targetOutpoint, targetChain, openPositions, chainByOutpoint) {
+  const steps = new Set(nonCommitmentTxids(targetChain));
+  const harmedPositions = [];
+  let unknownCount = 0;
+
+  for (const p of Array.isArray(openPositions) ? openPositions : []) {
+    if (!p || p.status !== "open" || p.onchain) continue;
+    const op = `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`;
+    if (op === targetOutpoint || steps.has(p.vtxoTxid)) continue;
+
+    const rawChain =
+      chainByOutpoint instanceof Map ? chainByOutpoint.get(op) : chainByOutpoint?.[op];
+    const ancestors = nonCommitmentTxids(rawChain);
+    if (ancestors.length === 0) {
+      unknownCount++;
+      continue;
+    }
+    if (ancestors.some((txid) => steps.has(txid))) {
+      harmedPositions.push({
+        positionId: p.positionId,
+        vtxoTxid: p.vtxoTxid,
+        collateralSats: Number(p.totalCollateralSats || 0),
+        notional: Number(p.notional ?? p.notionalUsd ?? 0),
+        currency: String(p.currency || "USD").toUpperCase(),
+      });
+    }
+  }
+
+  return { harmedPositions, unknownCount };
+}
+
+/**
+ * Compute per-position availability for Ark exit vs DLC exit paths.
+ * Enforces: Exit from Ark is always possible offchain; Force Exit from DLC requires LP offline/refusal.
+ */
+export function evaluatePositionExitPolicy({
+  pos,
+  arkOnline = true,
+  lpState = "unknown",
+  closeRefused = false,
+  legacy = false,
+  csvReady = false,
+}) {
+  const isL1Position = Boolean(pos?.onchain);
+  const hasDispute = Boolean(pos?.disputeScriptHex);
+  const canExitArk = !isL1Position;
+  const arkOnlineWarning = canExitArk && arkOnline !== false;
+  const canCoopCloseOnArk = !isL1Position && !legacy && arkOnline !== false;
+  const canRollOrRenew = !isL1Position && !legacy;
+
+  if (isL1Position) {
+    const requiresCsvWait = !csvReady;
+    return {
+      isL1Position,
+      canExitArk,
+      arkOnlineWarning,
+      canCoopCloseOnArk,
+      canRollOrRenew,
+      canForceExitDlc: hasDispute,
+      requiresArkExitFirst: false,
+      requiresCsvWait,
+      phase2Note: true,
+      blockReason: !hasDispute
+        ? "Legacy position has no Nostracle dispute path."
+        : requiresCsvWait
+          ? "Waiting for L1 exit delay (CSV) before the Nostracle payout can confirm."
+          : null,
+    };
+  }
+
+  const lpAllowsForce = Boolean(legacy) || lpState === "offline" || Boolean(closeRefused);
+  return {
+    isL1Position,
+    canExitArk,
+    arkOnlineWarning,
+    canCoopCloseOnArk,
+    canRollOrRenew,
+    canForceExitDlc: hasDispute && lpAllowsForce,
+    requiresArkExitFirst: true,
+    requiresCsvWait: false,
+    phase2Note: false,
+    blockReason: !hasDispute
+      ? "Legacy position has no Nostracle dispute path."
+      : !lpAllowsForce
+        ? "LP is online — use Close at Spot first. Force Exit unlocks automatically if Close fails or LP goes offline."
+        : null,
+  };
+}
+
+function emptyStoreState() {
+  return { updatedAt: 0, spending: {}, positions: {}, spendingExits: {}, extraPsbts: {} };
+}
+
+function pruneOrphanPsbts(state) {
+  const keep = new Set();
+  for (const bucket of [state.spending, state.positions]) {
+    for (const entry of Object.values(bucket || {})) {
+      for (const txid of nonCommitmentTxids(entry?.chain)) keep.add(txid);
+    }
+  }
+  for (const txid of Object.keys(state.extraPsbts || {})) {
+    if (!keep.has(txid)) delete state.extraPsbts[txid];
+  }
+}
+
+/**
+ * Per-account offline cache for VTXO unroll chains, virtual transaction PSBTs, and active
+ * Spending L1 exit state so unilateral exits still work when `arkd` is completely unreachable.
+ */
+export function createOfflineUnrollStore(storage, userPubHex) {
+  const pub = String(userPubHex || "").trim().toLowerCase();
+  const key = `${LS_UNROLL_CACHE_PREFIX}${pub}`;
+
+  const read = () => {
+    if (!storage || !pub) return emptyStoreState();
+    try {
+      const parsed = JSON.parse(storage.getItem(key) || "null");
+      if (!parsed || typeof parsed !== "object") return emptyStoreState();
+      return {
+        updatedAt: Number(parsed.updatedAt || 0),
+        spending: parsed.spending || {},
+        positions: parsed.positions || {},
+        spendingExits: parsed.spendingExits || {},
+        extraPsbts: parsed.extraPsbts || {},
+      };
+    } catch {
+      return emptyStoreState();
+    }
+  };
+
+  const write = (data) => {
+    if (!storage || !pub) return;
+    storage.setItem(key, JSON.stringify({ ...data, updatedAt: Date.now() }));
+  };
+
+  const upsertBucket = (bucketName, entry) => {
+    if (!entry?.outpoint) return;
+    const s = read();
+    const { psbtsByTxid, ...rest } = entry;
+    if (psbtsByTxid && typeof psbtsByTxid === "object") {
+      Object.assign(s.extraPsbts, psbtsByTxid);
+    }
+    s[bucketName][entry.outpoint] = rest;
+    write(s);
+  };
+
+  return {
+    key,
+    read,
+    write,
+    upsertSpending(entry) {
+      upsertBucket("spending", entry);
+    },
+    upsertPosition(entry) {
+      upsertBucket("positions", entry);
+    },
+    getSpending(outpoint) {
+      return read().spending[outpoint] || null;
+    },
+    getPosition(outpoint) {
+      return read().positions[outpoint] || null;
+    },
+    getSpendingExit(outpoint) {
+      return read().spendingExits[outpoint] || null;
+    },
+    setSpendingExit(outpoint, patch) {
+      if (!outpoint) return null;
+      const s = read();
+      const prev = s.spendingExits[outpoint] || {};
+      const next = { ...prev, ...patch, outpoint, updatedAt: Date.now() };
+      s.spendingExits[outpoint] = next;
+      write(s);
+      return next;
+    },
+    listSpending() {
+      const s = read();
+      const out = { ...s.spending };
+      // Keep any spending VTXO that has an active/unclaimed L1 exit so refreshes don't hide it.
+      for (const [op, st] of Object.entries(s.spendingExits)) {
+        if (!out[op] && st?.vtxo) out[op] = st.vtxo;
+      }
+      return Object.values(out);
+    },
+    pruneSpending(liveOutpoints) {
+      const live = new Set(liveOutpoints || []);
+      const s = read();
+      let changed = false;
+      for (const op of Object.keys(s.spending)) {
+        if (live.has(op)) continue;
+        const exitSt = s.spendingExits[op];
+        if (exitSt && exitSt.stage !== "claimed") continue;
+        delete s.spending[op];
+        changed = true;
+      }
+      if (changed) {
+        pruneOrphanPsbts(s);
+        write(s);
+      }
+    },
+    prunePositions(openOutpoints) {
+      const open = new Set(openOutpoints || []);
+      const s = read();
+      let changed = false;
+      for (const op of Object.keys(s.positions)) {
+        if (!open.has(op)) {
+          delete s.positions[op];
+          changed = true;
+        }
+      }
+      if (changed) {
+        pruneOrphanPsbts(s);
+        write(s);
+      }
+    },
+    clear() {
+      if (storage && pub) storage.removeItem(key);
+    },
+  };
+}
+
+/** Wipe all accounts' offline unroll caches and cached Ark server info (on logout/reset). */
+export function clearAllUnrollCaches(storage) {
+  if (!storage) return;
+  const keysToRemove = [LS_ARK_INFO_CACHE];
+  if (typeof storage.length === "number" && typeof storage.key === "function") {
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i);
+      if (k && k.startsWith(LS_UNROLL_CACHE_PREFIX)) keysToRemove.push(k);
+    }
+  }
+  for (const k of keysToRemove) storage.removeItem(k);
+}
+
+/**
+ * Expose an `@arkade-os/sdk` `VirtualTxRepository` backed by our offline unroll store so
+ * `Unroll.Session` can resolve cached virtual PSBTs without contacting the Arkade indexer.
+ */
+export function toVirtualTxRepository(store) {
+  return {
+    version: 1,
+    async getVirtualTx(txid) {
+      const s = store.read();
+      const findIn = (map) => {
+        for (const item of Object.values(map || {})) {
+          if (item?.psbtsByTxid?.[txid]) return item.psbtsByTxid[txid];
+        }
+        return null;
+      };
+      const psbt = s.extraPsbts?.[txid] || findIn(s.positions) || findIn(s.spending) || null;
+      return psbt ? { txid, psbt, expiresAt: null, type: 0, spends: [] } : null;
+    },
+    async upsertVirtualTxs(txs) {
+      if (!Array.isArray(txs) || txs.length === 0) return;
+      const s = store.read();
+      for (const t of txs) {
+        if (t?.txid && t?.psbt) s.extraPsbts[t.txid] = t.psbt;
+      }
+      store.write(s);
+    },
+    async clear() {},
+    async setBranch() {},
+    async getBranch() {
+      return [];
+    },
+    async hasBranch() {
+      return false;
+    },
+    async pruneForSpentVtxo() {},
+    async [Symbol.asyncDispose]() {},
+  };
+}
+
+export function saveCachedArkInfo(storage, info) {
+  if (!storage || !info?.signerPubkey) return;
+  try {
+    storage.setItem(
+      LS_ARK_INFO_CACHE,
+      JSON.stringify({
+        signerPubkey: info.signerPubkey,
+        unilateralExitDelay: Number(info.unilateralExitDelay),
+        network: info.network || "mutinynet",
+        dust: Number(info.dust || DUST_SATS),
+        checkpointTapscript: info.checkpointTapscript || "",
+        cachedAt: Date.now(),
+      })
+    );
+  } catch {}
+}
+
+export function loadCachedArkInfo(storage) {
+  if (!storage) return null;
+  try {
+    const j = JSON.parse(storage.getItem(LS_ARK_INFO_CACHE) || "null");
+    return j?.signerPubkey ? j : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build and sign an L1 sweep transaction claiming confirmed unrolled DefaultVtxo coins via their
+ * unilateral CSV Tapscript exit leaf, paying directly to `destAddress` (the Bitcoin Vault).
+ */
+export async function buildSpendingCsvSweepTx({
+  coins,
+  userKey,
+  serverXOnly,
+  exitDelaySecs,
+  destAddress,
+  feeRateSatVb = 2,
+  network = btc.TEST_NETWORK,
+}) {
+  if (!Array.isArray(coins) || coins.length === 0) {
+    throw new Error("No unrolled Spending coins selected to claim");
+  }
+  if (!userKey?.privHex || !userKey?.pubXOnly) {
+    throw new Error("Missing user signing key");
+  }
+  if (!(serverXOnly instanceof Uint8Array) || serverXOnly.length !== 32) {
+    throw new Error("Missing Arkade server x-only pubkey");
+  }
+  if (!destAddress) throw new Error("Missing destination Bitcoin Vault address");
+  try {
+    btc.Address(network).decode(destAddress);
+  } catch {
+    throw new Error("Destination address does not match the active Bitcoin network");
+  }
+
+  const delayBig = BigInt(exitDelaySecs);
+  const userArkScript = new DefaultVtxo.Script({
+    pubKey: userKey.pubXOnly,
+    serverPubKey: serverXOnly,
+    csvTimelock: { type: "seconds", value: delayBig },
+  });
+  const exitLeaf = userArkScript.exit();
+  const csvSequence = timelockToSequence({ type: "seconds", value: delayBig });
+
+  let totalIn = 0n;
+  for (const c of coins) {
+    const val = BigInt(c.value || 0);
+    if (val <= 0n || !c.txid) throw new Error("Invalid VTXO coin entry");
+    totalIn += val;
+  }
+
+  const vbytes = SPENDING_SWEEP_OVERHEAD_VBYTES + coins.length * SPENDING_SWEEP_VBYTES_PER_IN;
+  const feeSats = BigInt(Math.ceil(vbytes * Math.max(1, Number(feeRateSatVb) || 1)));
+  const outputSats = totalIn - feeSats;
+  if (outputSats < BigInt(DUST_SATS)) {
+    throw new Error(
+      `Claim output (${outputSats} sats after ~${feeSats} sat fee) is below dust (${DUST_SATS} sats)`
+    );
+  }
+
+  const tx = new Transaction({ version: 2 });
+  for (const c of coins) {
+    tx.addInput({
+      txid: c.txid,
+      index: Number(c.vout || 0),
+      sequence: csvSequence,
+      tapLeafScript: [exitLeaf],
+      witnessUtxo: {
+        amount: BigInt(c.value),
+        script: userArkScript.pkScript,
+      },
+      sighashType: btc.SigHash.DEFAULT,
+    });
+  }
+  tx.addOutputAddress(destAddress, outputSats, network);
+
+  const identity = SingleKey.fromHex(hex.encode(hex.decode(userKey.privHex)));
+  const signed = await identity.sign(tx);
+  signed.finalize();
+
+  return {
+    rawTxHex: signed.hex,
+    txid: signed.id,
+    inputSats: Number(totalIn),
+    outputSats: Number(outputSats),
+    feeSats: Number(feeSats),
+    csvSequence,
+    exitLeaf,
+  };
+}

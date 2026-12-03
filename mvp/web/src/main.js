@@ -144,10 +144,17 @@ import {
   formatNearbyScanStatus,
 } from "./nearby-scan.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
+import { evaluatePositionExitPolicy, clearAllUnrollCaches } from "./l1-exit.js";
 
 const $ = (id) => document.getElementById(id);
 
 let appWallet = null;
+let arkOnlineState = true;
+const lpOnlineMap = new Map(); // lpPubkeyHex -> { online, checkedAt }
+const closeRefusedMap = new Map(); // positionId -> { at, reason }
+const openExitDrawers = new Set(); // positionIds with inline Emergency / L1 drawer open
+const unrollPlanCache = new Map(); // outpoint -> planUnroll result (or { error })
+const l1CsvCache = new Map(); // txid -> csvMaturityStatus result
 let activeCurrency = "USD";
 let longChartMode = "btc"; // "btc" = payout in sats, "fiat" = its value in activeCurrency
 let activeSide = "short"; // "short" (USD/EUR backed by BTC) | "long" (2x Long BTC)
@@ -432,6 +439,216 @@ function lpLinkHtml(p) {
   const pk = String(p?.lpPubkey || p?.lpPubHex || "").trim().toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(pk)) return name ? `<span class="muted">(${name})</span>` : "";
   return `<a class="muted lp-link" href="https://primal.net/p/${pubkeyHexToNpub(pk)}" target="_blank" rel="noopener noreferrer" title="${name || "LP"} on Nostr: status and maintenance notes">(${name || "LP"} ↗)</a>`;
+}
+
+function positionLpState(p) {
+  const pk = String(p?.lpPubkey || p?.lpPubHex || "").trim().toLowerCase();
+  const recorded = pk ? lpOnlineMap.get(pk) : null;
+  if (recorded) return recorded.online ? "online" : "offline";
+  if (pk && orderBook?.getOffers?.().some((o) => String(o?.pubkey || "").toLowerCase() === pk)) {
+    return "online";
+  }
+  return "unknown";
+}
+
+function lpStateBadgeHtml(p) {
+  const st = positionLpState(p);
+  const refused = closeRefusedMap.has(p.positionId);
+  if (refused) return `<span class="lp-state-tag offline" title="Close at Spot failed or was refused">⚠ Close refused</span>`;
+  if (st === "online") return `<span class="lp-state-tag online" title="LP reachable">● LP online</span>`;
+  if (st === "offline") return `<span class="lp-state-tag offline" title="LP unreachable / offline">● LP offline</span>`;
+  return `<span class="lp-state-tag unknown" title="LP status not yet checked">○ LP unknown</span>`;
+}
+
+function formatDurationShort(secs) {
+  const s = Math.max(0, Math.round(Number(secs || 0)));
+  if (s < 60) return `${s}s`;
+  const m = Math.ceil(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
+}
+
+function updateArkStatusUi(online) {
+  arkOnlineState = Boolean(online);
+  for (const id of ["ark-status-pill", "spending-l1-ark-pill"]) {
+    const el = $(id);
+    if (!el) continue;
+    el.textContent = arkOnlineState ? "● Ark online" : "● Ark offline";
+    el.className = `pill ${arkOnlineState ? "ok" : "err"}`;
+  }
+  const hasActiveSpendingExit = appWallet
+    ?.listCachedSpendingVtxos?.()
+    .some((v) => v?.exitState && v.exitState.stage !== "claimed");
+  const toggleBtn = $("spending-l1-exit-toggle");
+  if (toggleBtn) {
+    toggleBtn.classList.toggle("hidden", arkOnlineState && !hasActiveSpendingExit);
+  }
+}
+
+async function ensureUnrollPlan(outpoint, kind, positionId = null, force = false) {
+  if (!appWallet) return null;
+  if (!force && unrollPlanCache.has(outpoint)) return unrollPlanCache.get(outpoint);
+  try {
+    const plan = await appWallet.planUnroll({ outpoint, kind, positionId });
+    unrollPlanCache.set(outpoint, plan);
+    return plan;
+  } catch (e) {
+    const errObj = { error: e?.message || "Failed to load L1 unroll plan" };
+    unrollPlanCache.set(outpoint, errObj);
+    return errObj;
+  }
+}
+
+async function renderSpendingL1Panel() {
+  const listEl = $("spending-l1-list");
+  if (!listEl || !appWallet) return;
+  const vtxos = appWallet.listCachedSpendingVtxos();
+  if (vtxos.length === 0) {
+    listEl.innerHTML = `<div class="empty">${
+      arkOnlineState
+        ? "No cached Spending VTXOs yet. Receiving or syncing Spending BTC caches unroll data automatically."
+        : "Ark is offline and no cached Spending VTXOs were saved in this browser."
+    }</div>`;
+    return;
+  }
+
+  listEl.innerHTML = vtxos
+    .map((v) => {
+      const st = v.exitState || null;
+      const plan = unrollPlanCache.get(v.outpoint);
+      const csv = l1CsvCache.get(v.txid);
+      const stage = st?.stage || (plan?.alreadyConfirmed ? (csv?.ready ? "ready" : "waiting_csv") : "on_ark");
+      let statusLine = "On Ark (cached for offline L1 unroll)";
+      if (stage === "claimed") statusLine = `✓ Claimed to Vault (${escapeHtml((st?.claimTxid || "").slice(0, 12))}…)`;
+      else if (stage === "waiting_csv" || plan?.alreadyConfirmed) {
+        statusLine = csv?.ready
+          ? "✓ Confirmed on L1 & exit delay passed — ready to sweep to Bitcoin Vault"
+          : csv?.stage === "waiting_csv"
+            ? `⏳ Confirmed on L1 — exit delay: ~${formatDurationShort(csv.remainingSecs)} remaining`
+            : "⏳ Waiting for L1 confirmation of Spending coin…";
+      } else if (stage === "unrolling") {
+        statusLine = `⏳ Unrolling to L1 (step ${Number(st?.stepsDone || 0)})${st?.waitingConfirm ? " — waiting for L1 block…" : ""}`;
+      }
+
+      const planHtml = plan?.error
+        ? `<div class="muted">⚠ ${escapeHtml(plan.error)}</div>`
+        : plan
+          ? `<div class="muted">Hops: ${plan.unconfirmedHops}/${plan.totalHops} unconfirmed · Est. L1 fee: ~${plan.estimatedFeeSats.toLocaleString()} sats · Vault: ${plan.bumperBalanceSats.toLocaleString()} sats</div>` +
+            (!plan.sufficientFunds
+              ? `<div class="l1-sibling-warn">⚠ Insufficient Vault L1 sats (${plan.bumperBalanceSats} &lt; ${plan.estimatedFeeSats} sats). Deposit to <code>${escapeHtml(plan.bumperAddress)}</code> first.</div>`
+              : "") +
+            (plan.harmedPositions?.length
+              ? `<div class="l1-sibling-warn">⚠ Unrolling this coin shares ancestors with open position(s): ${plan.harmedPositions.map((h) => `<code>${escapeHtml(h.positionId)}</code>`).join(", ")}. Their L1 exits may break after ~68 min unless also exited.</div>`
+              : "")
+          : `<div class="muted">Checking L1 hops &amp; Vault fees…</div>`;
+
+      const canUnroll = stage !== "claimed" && !plan?.alreadyConfirmed && stage !== "waiting_csv";
+      const canClaim = stage !== "claimed" && (plan?.alreadyConfirmed || stage === "waiting_csv") && Boolean(csv?.ready);
+      const canRecheck = stage !== "claimed" && !canClaim;
+      return `
+        <div class="spending-vtxo-item">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px">
+            <strong>${Number(v.value || 0).toLocaleString()} sats</strong>
+            <code class="muted">${escapeHtml(v.txid.slice(0, 12))}…:${v.vout}</code>
+          </div>
+          <div style="margin-bottom:6px">${statusLine}</div>
+          ${planHtml}
+          <div class="action-row" style="margin-top:8px">
+            ${canUnroll ? `<button class="btn small danger" data-sp-unroll="${escapeHtml(v.outpoint)}">${stage === "unrolling" ? "↻ Next Unroll Step" : "⛓ Exit Ark (Unroll to L1)"}</button>` : ""}
+            ${canRecheck ? `<button class="btn small secondary" data-sp-check="${escapeHtml(v.outpoint)}">↻ Refresh Status</button>` : ""}
+            ${canClaim ? `<button class="btn small primary" data-sp-claim="${escapeHtml(v.outpoint)}">🏦 Claim to Bitcoin Vault</button>` : ""}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  listEl.querySelectorAll("[data-sp-unroll]").forEach((btn) => {
+    btn.onclick = async () => {
+      const op = btn.getAttribute("data-sp-unroll");
+      btn.disabled = true;
+      btn.textContent = "Unrolling…";
+      try {
+        const res = await appWallet.executeUnrollStep({ outpoint: op, kind: "spending" });
+        await ensureUnrollPlan(op, "spending", null, true);
+        if (res.done) {
+          const [txid] = op.split(":");
+          const csv = await appWallet.getCsvStatus(txid);
+          l1CsvCache.set(txid, csv);
+          showToast("✓ Spending coin is onchain! Waiting for CSV delay before claiming to Vault.", 6500);
+        } else if (res.waitingConfirm) {
+          showToast("⏳ Unroll step is in mempool — wait 1 Mutinynet block and click Next Step.", 6000);
+        } else {
+          showToast(`⛓ Broadcast unroll step ${res.stepsDone} (${(res.txid || "").slice(0, 12)}…)`, 5500);
+        }
+        updateArkStatusUi(arkOnlineState);
+        await renderSpendingL1Panel();
+      } catch (e) {
+        showToast(`Unroll failed: ${e.message}`, 6000);
+        await renderSpendingL1Panel();
+      }
+    };
+  });
+
+  listEl.querySelectorAll("[data-sp-check]").forEach((btn) => {
+    btn.onclick = async () => {
+      const op = btn.getAttribute("data-sp-check");
+      btn.disabled = true;
+      await ensureUnrollPlan(op, "spending", null, true);
+      const [txid] = op.split(":");
+      const csv = await appWallet.getCsvStatus(txid).catch(() => null);
+      if (csv) l1CsvCache.set(txid, csv);
+      await renderSpendingL1Panel();
+    };
+  });
+
+  listEl.querySelectorAll("[data-sp-claim]").forEach((btn) => {
+    btn.onclick = async () => {
+      const op = btn.getAttribute("data-sp-claim");
+      btn.disabled = true;
+      btn.textContent = "Sweeping…";
+      try {
+        const res = await appWallet.claimUnrolledSpendingVtxos([op]);
+        showToast(
+          `🏦 Swept ${res.outputSats.toLocaleString()} sats to Bitcoin Vault (fee ${res.feeSats} sats, tx ${res.claimTxid.slice(0, 12)}…)`,
+          7000
+        );
+        updateArkStatusUi(arkOnlineState);
+        await refresh();
+        await renderSpendingL1Panel();
+      } catch (e) {
+        showToast(`Claim failed: ${e.message}`, 6000);
+        await renderSpendingL1Panel();
+      }
+    };
+  });
+}
+
+async function openSpendingL1ExitPanel() {
+  const panel = $("spending-l1-exit-panel");
+  if (!panel) return;
+  $("deposit-panel")?.classList.add("hidden");
+  $("send-panel")?.classList.add("hidden");
+  $("vault-panel")?.classList.add("hidden");
+  const slot = $("spending-drawer-slot");
+  if (slot) slot.appendChild(panel);
+  panel.classList.remove("hidden");
+  reveal(panel);
+  await renderSpendingL1Panel();
+  // Hydrate plans and CSV checks in background and re-render once populated.
+  const vtxos = appWallet?.listCachedSpendingVtxos() || [];
+  await Promise.all(
+    vtxos.map(async (v) => {
+      const plan = await ensureUnrollPlan(v.outpoint, "spending");
+      if (plan?.alreadyConfirmed || v.exitState?.stage === "waiting_csv") {
+        const csv = await appWallet.getCsvStatus(v.txid).catch(() => null);
+        if (csv) l1CsvCache.set(v.txid, csv);
+      }
+    })
+  );
+  if (!panel.classList.contains("hidden")) await renderSpendingL1Panel();
 }
 
 function offerKeyOf(o) {
@@ -1510,11 +1727,126 @@ function renderPositions() {
           ? `<span class="warn">⚠ Watchtower refused: ${escapeHtml(watchtowerRefusal(p, configuredWt))}</span> <button class="link-btn" data-wt-nip17="${p.positionId}">Try again</button>`
           : `${p.watchtower?.outpoint === `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}` ? `<span class="muted">🛡 Sent to Watchtower, not confirmed yet</span> ` : ""}<button class="link-btn" data-wt-nip17="${p.positionId}">🛡 Sync to Watchtower</button>`
         : `<button class="link-btn warn" data-setup-wt="1">⚠ No Watchtower — Set up in Settings →</button>`;
+      const legacy = hasLegacyDisputeLeaf(p);
+      const csvSt = p.onchain ? l1CsvCache.get(p.vtxoTxid) : null;
+      const lpState = positionLpState(p);
+      const policy = isOpen
+        ? evaluatePositionExitPolicy({
+            pos: p,
+            arkOnline: arkOnlineState,
+            lpState,
+            closeRefused: closeRefusedMap.has(p.positionId),
+            legacy,
+            csvReady: Boolean(csvSt?.ready),
+          })
+        : null;
+      const outpoint = `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`;
+      const drawerHtml =
+        isOpen && !policy.isL1Position && openExitDrawers.has(p.positionId)
+          ? (() => {
+              const plan = unrollPlanCache.get(outpoint);
+              const exitSt = p.l1Exit || null;
+              const planBody = !plan
+                ? `<div class="muted">Checking unroll hops, Vault L1 fees &amp; sibling positions…</div>`
+                : plan.error
+                  ? `<div class="muted">⚠ ${escapeHtml(plan.error)}</div>`
+                  : `<div class="muted">Hops: ${plan.unconfirmedHops}/${plan.totalHops} unconfirmed · Est. L1 fee: ~${plan.estimatedFeeSats.toLocaleString()} sats · Vault: ${plan.bumperBalanceSats.toLocaleString()} sats</div>` +
+                    (!plan.sufficientFunds
+                      ? `<div class="l1-sibling-warn">⚠ Insufficient Vault L1 sats (${plan.bumperBalanceSats} &lt; ${plan.estimatedFeeSats} sats). Fund Vault <code>${escapeHtml(plan.bumperAddress)}</code> first.</div>`
+                      : "") +
+                    (plan.harmedPositions?.length
+                      ? `<div class="l1-sibling-warn">⚠ Unrolling shares ancestors with open position(s): ${plan.harmedPositions.map((h) => `<code>${escapeHtml(h.positionId)}</code>`).join(", ")}. Those sibling L1 exits may break after ~68 min unless also exited.</div>`
+                      : "") +
+                    (plan.unknownSiblings > 0
+                      ? `<div class="muted">ℹ ${plan.unknownSiblings} other open position(s) had uncached chains and could not be checked offline.</div>`
+                      : "");
+              const unrollLabel =
+                exitSt?.stage === "unrolling"
+                  ? exitSt.waitingConfirm
+                    ? `↻ Check Confirmation &amp; Continue (step ${Number(exitSt.stepsDone || 0)})`
+                    : `↻ Next Unroll Step (${Number(exitSt.stepsDone || 0)} done)`
+                  : "⛓ Exit from Ark (Unroll to L1)";
+              return `
+                <div class="l1-exit-drawer">
+                  <div class="l1-exit-section">
+                    <div class="l1-exit-section-head">
+                      <strong>1. ⛓ Exit from Ark (Unroll to Bitcoin L1)</strong>
+                      <span class="pill ${arkOnlineState ? "muted-pill" : "err"}">${arkOnlineState ? "Ark online" : "Ark offline"}</span>
+                    </div>
+                    <div class="muted" style="margin-bottom:4px">
+                      Moves this DLC coin onto Bitcoin L1 as an <strong>L1 Position</strong> (no Arkade expiry; Roll/Renew disabled).
+                      ${policy.arkOnlineWarning ? "<em>Ark is online — Close at Spot + To Vault avoids L1 fees.</em>" : ""}
+                    </div>
+                    ${planBody}
+                    <div class="action-row" style="margin-top:6px">
+                      <button class="btn small secondary" data-unroll-pos="${p.positionId}">${unrollLabel}</button>
+                    </div>
+                  </div>
+                  <div class="l1-exit-section">
+                    <div class="l1-exit-section-head">
+                      <strong>2. ⚡ Force Exit from DLC (Nostracles)</strong>
+                      <button class="link-btn" data-check-lp="${p.positionId}" title="Ping LP health now">↻ Check LP</button>
+                    </div>
+                    <div class="muted" style="margin-bottom:4px">
+                      V4 Nostracle disputes settle on Bitcoin L1 after Step 1 confirms and the L1 exit delay passes.
+                    </div>
+                    <div class="action-row" style="margin-top:6px">
+                      <button class="btn small danger" data-dispute="${p.positionId}" ${policy.canForceExitDlc ? "" : "disabled"}>⚡ Force Exit DLC (Nostracles)</button>
+                    </div>
+                    ${policy.blockReason ? `<div class="muted" style="margin-top:4px">${escapeHtml(policy.blockReason)}</div>` : ""}
+                  </div>
+                </div>`;
+            })()
+          : "";
+      const actionsHtml = isOpen
+        ? policy.isL1Position
+          ? `<div class="action-row">
+               <button class="btn danger small" data-dispute="${p.positionId}" ${policy.canForceExitDlc && !policy.requiresCsvWait ? "" : "disabled"}>
+                 ${
+                   policy.requiresCsvWait
+                     ? csvSt?.stage === "waiting_csv"
+                       ? `⏳ Close DLC on L1 (~${formatDurationShort(csvSt.remainingSecs)} CSV)`
+                       : "⏳ Waiting for L1 confirmation…"
+                     : "⚡ Close DLC on L1 (Nostracles)"
+                 }
+               </button>
+               <button class="btn secondary small" data-refresh-l1="${p.positionId}">↻ Refresh L1</button>
+             </div>
+             <div class="muted" style="font-size:0.75rem;margin-top:4px">Cooperative L1 close with LP (without Nostracles) coming in Phase 2.</div>
+             <div class="wt-footer">
+               <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+                 ${wtStatusHtml}
+               </div>
+               <div style="display:flex;gap:10px;align-items:center">
+                 <button class="link-btn" data-wt="${p.positionId}">Backup JSON</button>
+               </div>
+             </div>`
+          : `<div class="action-row">
+               <button class="btn ${rollHint?.urgent || rollHint?.good ? "primary" : "secondary"} small" data-roll="${p.positionId}" ${legacy || !arkOnlineState ? "disabled" : ""}>Roll Position</button>
+               <button class="btn danger small" data-close="${p.positionId}" ${legacy || !arkOnlineState ? "disabled" : ""}>Close at Spot</button>
+             </div>
+             ${!arkOnlineState ? `<div class="autoroll-status warn">⚠ Arkade server offline — Roll &amp; Close at Spot paused. Use <strong>⚡ Emergency / L1</strong> below to unroll to L1.</div>` : ""}
+             <div class="wt-footer">
+               <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+                 ${wtStatusHtml}
+                 ${legacy ? "" : `<label class="autoroll-toggle" title="Automatically roll when 50% of the contract term has elapsed (while wallet is open, with ±2% spot verification)">
+                   <input type="checkbox" data-autoroll="${p.positionId}" ${p.autoRoll ? "checked" : ""} />
+                   <span>Auto-Roll (50%)</span>
+                 </label>`}
+               </div>
+               <div style="display:flex;gap:10px;align-items:center">
+                 <button class="link-btn warn" data-toggle-exit="${p.positionId}" title="Exit from Ark (Unroll to L1) or Force Exit DLC via Nostracles">⚡ Emergency / L1${p.l1Exit?.stage === "unrolling" ? " (unrolling)" : ""}</button>
+                 <button class="link-btn" data-wt="${p.positionId}">Backup JSON</button>
+               </div>
+             </div>
+             ${drawerHtml}
+             <div data-autoroll-status="${p.positionId}" class="autoroll-status" hidden></div>`
+        : "";
       return `
         <div class="pos-item">
           <div class="pos-top">
-            <strong>${isLong ? `🚀 2× Long BTC (${fmtFiat(pNotional, pCur)} margin)` : `${fmtFiat(pNotional, pCur)} ${pCur} Peg`} ${lpLinkHtml(p)}</strong>
-            <span class="pill ${isOpen ? "ok" : "muted-pill"}">${p.status}</span>
+            <strong>${isLong ? `🚀 2× Long BTC (${fmtFiat(pNotional, pCur)} margin)` : `${fmtFiat(pNotional, pCur)} ${pCur} Peg`} ${lpLinkHtml(p)}${isOpen ? lpStateBadgeHtml(p) : ""}</strong>
+            <span class="pill ${isOpen ? (p.onchain ? "l1-pill" : "ok") : "muted-pill"}">${isOpen && p.onchain ? "⛓ L1" : p.status}</span>
           </div>
           <div class="pos-meta">
             ID: <code>${p.positionId}</code>${p.rollCount ? ` · <span class="accent-green">Rolled ${p.rollCount}×</span>` : ""} · ${isLong ? "Funding" : "Yield"}: <span class="${yieldBps >= 0 ? "accent-green" : "accent-red"}">${fmtYield(yieldBps)}</span><br/>
@@ -1548,41 +1880,16 @@ function renderPositions() {
             ${positionTxLinksHtml(p)}${isOpen ? positionOraclesHtml(p) + contractExpiryHtml(p) : ""}
           </div>
           ${
-            isOpen && rollHint
+            isOpen && !p.onchain && rollHint
               ? `<div class="roll-hint ${rollHint.good ? "good" : ""}">${rollHint.text}</div>`
               : ""
           }
           ${
-            isOpen && hasLegacyDisputeLeaf(p)
+            isOpen && legacy
               ? `<div class="autoroll-status warn">⚠ ${LEGACY_POSITION_TEXT}</div>`
               : ""
           }
-          ${
-            isOpen
-              ? `<div class="action-row">
-                   <button class="btn ${rollHint?.urgent || rollHint?.good ? "primary" : "secondary"} small" data-roll="${p.positionId}" ${hasLegacyDisputeLeaf(p) ? "disabled" : ""}>Roll Position</button>
-                   <button class="btn danger small" data-close="${p.positionId}" ${hasLegacyDisputeLeaf(p) ? "disabled" : ""}>Close at Spot</button>
-                 </div>
-                 <div class="wt-footer">
-                   <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-                     ${wtStatusHtml}
-                     ${hasLegacyDisputeLeaf(p) ? "" : `<label class="autoroll-toggle" title="Automatically roll when 50% of the contract term has elapsed (while wallet is open, with ±2% spot verification)">
-                       <input type="checkbox" data-autoroll="${p.positionId}" ${p.autoRoll ? "checked" : ""} />
-                       <span>Auto-Roll (50%)</span>
-                     </label>`}
-                   </div>
-                   <div style="display:flex;gap:10px;align-items:center">
-                     ${
-                       p.disputeScriptHex
-                         ? `<button class="link-btn warn" data-dispute="${p.positionId}" title="Emergency mid-term exit via k-of-n Nostracles if LP is offline">⚡ Force Exit</button>`
-                         : ""
-                     }
-                     <button class="link-btn" data-wt="${p.positionId}">Backup JSON</button>
-                   </div>
-                 </div>
-                 <div data-autoroll-status="${p.positionId}" class="autoroll-status" hidden></div>`
-              : ""
-          }
+          ${actionsHtml}
         </div>`;
   };
   // Active positions grouped by kind (collapsible); closed ones at the bottom.
@@ -1684,31 +1991,133 @@ function renderPositions() {
     };
   });
 
+  container.querySelectorAll("[data-toggle-exit]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute("data-toggle-exit");
+      if (openExitDrawers.has(id)) {
+        openExitDrawers.delete(id);
+        renderPositions();
+        return;
+      }
+      openExitDrawers.add(id);
+      renderPositions();
+      const pos = loadPositions()[id];
+      if (pos?.vtxoTxid) {
+        const op = `${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`;
+        await ensureUnrollPlan(op, "position", id);
+        if (openExitDrawers.has(id)) renderPositions();
+      }
+    };
+  });
+
+  container.querySelectorAll("[data-check-lp]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute("data-check-lp");
+      const pos = loadPositions()[id];
+      if (!pos) return;
+      const pk = String(pos.lpPubkey || pos.lpPubHex || "").toLowerCase();
+      btn.disabled = true;
+      btn.textContent = "Checking…";
+      try {
+        await appWallet.fetchLpHealth(positionLpTarget(pos));
+        if (pk) lpOnlineMap.set(pk, { online: true, checkedAt: Date.now() });
+        showToast("● LP is online — use Close at Spot for instant offchain close.", 4500);
+      } catch {
+        if (pk) lpOnlineMap.set(pk, { online: false, checkedAt: Date.now() });
+        showToast("● LP is offline — ⚡ Force Exit DLC (Nostracles) is now unlocked.", 5000);
+      }
+      renderPositions();
+    };
+  });
+
+  container.querySelectorAll("[data-unroll-pos]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute("data-unroll-pos");
+      const pos = loadPositions()[id];
+      if (!pos) return;
+      const op = `${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`;
+      const plan = await ensureUnrollPlan(op, "position", id);
+      if (plan && !plan.error && !plan.alreadyConfirmed) {
+        if (!plan.sufficientFunds) {
+          showToast(
+            `Need ~${plan.estimatedFeeSats} sats in Bitcoin Vault (${plan.bumperAddress}) to pay L1 unroll fees`,
+            6500
+          );
+          return;
+        }
+        const siblingMsg = plan.harmedPositions?.length
+          ? `\n\n⚠ WARNING: Unrolling this contract shares ancestors with ${plan.harmedPositions.map((h) => h.positionId).join(", ")}. Those sibling positions may lose their L1 exit after ~68 min unless also exited!`
+          : "";
+        if (pos.l1Exit?.stage !== "unrolling") {
+          const ok = window.confirm(
+            `Exit ${id} from Ark onto Bitcoin L1?\n\n• Hops: ${plan.unconfirmedHops}/${plan.totalHops} unconfirmed\n• Est. L1 fee (from Bitcoin Vault): ~${plan.estimatedFeeSats.toLocaleString()} sats\n• The DLC contract remains intact as an L1 Position (Roll/Renew disabled; Ark expiry removed).${siblingMsg}`
+          );
+          if (!ok) return;
+        }
+      }
+      btn.disabled = true;
+      btn.textContent = "Unrolling…";
+      try {
+        const res = await appWallet.executeUnrollStep({ outpoint: op, kind: "position", positionId: id });
+        await ensureUnrollPlan(op, "position", id, true);
+        if (res.done) {
+          const csv = await appWallet.getCsvStatus(pos.vtxoTxid, pos.exitDelaySecs).catch(() => null);
+          if (csv) l1CsvCache.set(pos.vtxoTxid, csv);
+          showToast(`⛓ ${id} is now confirmed on Bitcoin L1 (L1 Position).`, 6500);
+        } else if (res.waitingConfirm) {
+          showToast("⏳ Unroll step is in mempool — wait 1 Mutinynet block, then click Check Confirmation.", 6000);
+        } else {
+          showToast(`⛓ Broadcast unroll step ${res.stepsDone} (${(res.txid || "").slice(0, 12)}…)`, 5500);
+        }
+      } catch (e) {
+        showToast(`L1 unroll failed: ${e.message}`, 6000);
+      }
+      renderPositions();
+    };
+  });
+
+  container.querySelectorAll("[data-refresh-l1]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute("data-refresh-l1");
+      const pos = loadPositions()[id];
+      if (!pos) return;
+      btn.disabled = true;
+      await appWallet.checkOnchainContracts().catch(() => {});
+      const csv = await appWallet.getCsvStatus(pos.vtxoTxid, pos.exitDelaySecs).catch(() => null);
+      if (csv) l1CsvCache.set(pos.vtxoTxid, csv);
+      renderPositions();
+    };
+  });
+
   container.querySelectorAll("[data-dispute]").forEach((btn) => {
     btn.onclick = async () => {
       const id = btn.getAttribute("data-dispute");
-      const ok = window.confirm(
-        "Request an emergency mid-term On-Demand Dispute exit from the k-of-n Nostracle quorum via NIP-17?\n\nOnly needed if the LP is offline."
-      );
-      if (!ok) return;
+      const pos = loadPositions()[id];
+      const msg = pos?.onchain
+        ? "Close this L1 Position via the k-of-n Nostracle quorum (pays out to your Bitcoin Vault)?"
+        : "Sign a forced DLC dispute exit with k-of-n Nostracles via NIP-17?\n\nNote: For current v4 contracts, the signed payout settles on Bitcoin L1 after Step 1 (Exit from Ark) + CSV delay.";
+      if (!window.confirm(msg)) return;
       btn.disabled = true;
+      const origLabel = btn.textContent;
       btn.textContent = "Signing…";
       try {
-        const pos = loadPositions()[id];
         const cur = (pos?.currency || activeCurrency || "USD").toUpperCase();
         const res = await appWallet.forceDisputeExit(id, spots[cur] || spots.USD || null);
         await navigator.clipboard?.writeText(res.rawTxHex).catch(() => {});
         showToast(
           res.broadcastTxid
             ? `⚡ ${res.signedCount}/${res.totalOracles} Nostracles signed! Broadcasted: ${res.broadcastTxid.slice(0, 14)}…`
-            : `⚡ ${res.signedCount}/${res.totalOracles} Nostracles signed! Payout: ${res.userPayoutSats.toLocaleString()} sats (signed tx copied)`,
-          7000
+            : res.broadcastError
+              ? `⚡ ${res.signedCount}/${res.totalOracles} signed (copied). Broadcast deferred: ${res.broadcastError}`
+              : `⚡ ${res.signedCount}/${res.totalOracles} signed! Payout: ${res.userPayoutSats.toLocaleString()} sats (unroll to L1 first to broadcast; raw tx copied)`,
+          8000
         );
+        await appWallet.checkOnchainContracts().catch(() => {});
+        renderPositions();
       } catch (e) {
         showToast(`Dispute exit failed: ${e.message}`, 6000);
-      } finally {
         btn.disabled = false;
-        btn.textContent = "⚡ Force Exit";
+        btn.textContent = origLabel;
       }
     };
   });
@@ -1764,12 +2173,20 @@ function renderPositions() {
         const closed = await walletTx.run(`Closing ${id}`, () =>
           runOwnPayoutOp(() => appWallet.closePosition(id), (r) => r?.userPayoutSats)
         );
+        closeRefusedMap.delete(id);
         showToast(`Closed ${id}: received ${closed.userPayoutSats} sats at $${closed.closeSpotUsd}`);
         await refresh();
       } catch (e) {
-        showToast(`Close failed: ${e.message}`, 5000);
-        btn.disabled = false;
-        btn.textContent = "Close at Spot";
+        closeRefusedMap.set(id, { at: Date.now(), reason: e?.message || "Close failed" });
+        openExitDrawers.add(id);
+        showToast(`Close refused/failed (${e.message}) — ⚡ Force Exit DLC is now unlocked in Emergency / L1.`, 6500);
+        renderPositions();
+        const pos = loadPositions()[id];
+        if (pos?.vtxoTxid) {
+          ensureUnrollPlan(`${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`, "position", id).then(() => {
+            if (openExitDrawers.has(id)) renderPositions();
+          });
+        }
       } finally {
         pendingDeltas.remove(pendingId);
         renderPendingDeltas();
@@ -2595,12 +3012,21 @@ let contractCoins = {};
 let contractExpiryAt = 0;
 async function refreshContractExpiry() {
   if (!appWallet) return;
-  const missing = Object.values(loadPositions()).some((p) => p.status === "open" && p.vtxoTxid && !contractCoins[p.vtxoTxid]);
-  if (Date.now() - contractExpiryAt < (missing ? 30_000 : 10 * 60_000)) return;
+  const openList = Object.values(loadPositions()).filter((p) => p.status === "open" && p.vtxoTxid);
+  const missing = openList.some((p) => !p.onchain && !contractCoins[p.vtxoTxid]);
+  const hasL1 = openList.some((p) => p.onchain || p.l1Exit?.stage === "unrolling");
+  if (Date.now() - contractExpiryAt < (missing || hasL1 ? 30_000 : 10 * 60_000)) return;
   contractExpiryAt = Date.now();
   try {
     contractCoins = await appWallet.contractCoins();
     await appWallet.checkOnchainContracts().catch(() => {});
+    const updatedOpen = Object.values(loadPositions()).filter((p) => p.status === "open" && p.onchain && p.vtxoTxid);
+    await Promise.all(
+      updatedOpen.map(async (p) => {
+        const csv = await appWallet.getCsvStatus(p.vtxoTxid, p.exitDelaySecs).catch(() => null);
+        if (csv) l1CsvCache.set(p.vtxoTxid, csv);
+      })
+    );
     renderPositions();
     renderStuckTxs();
   } catch {} // next time
@@ -2610,7 +3036,13 @@ const EXPIRY_WARN_MS = 2 * 86_400_000;
 
 function contractExpiryHtml(p) {
   if (p.onchain) {
-    return `<br/><span class="accent-red">This contract is onchain: the LP or a watchtower is settling it. Your share arrives in the Bitcoin Vault.</span>`;
+    const csv = l1CsvCache.get(p.vtxoTxid);
+    const csvTxt = csv?.ready
+      ? ` · <span class="accent-green">✓ CSV delay passed — ready to close on L1</span>`
+      : csv?.stage === "waiting_csv"
+        ? ` · ⏳ CSV exit delay: ~${formatDurationShort(csv.remainingSecs)} remaining`
+        : " · ⏳ Checking L1 CSV delay…";
+    return `<br/><span style="color:var(--accent)">⛓ Active Bitcoin L1 Position (no Arkade expiry; Roll/Renew disabled)${csvTxt}</span>`;
   }
   const coin = contractCoins[p.vtxoTxid];
   if (!coin) return "";
@@ -3214,12 +3646,17 @@ async function autoSyncWatchtower() {
 async function refresh() {
   if (!appWallet) return;
   try {
-    const [addrs, bal, vaultBal, history] = await Promise.all([
+    const [arkSt, addrs, bal, vaultBal, history] = await Promise.all([
+      appWallet.checkArkStatus(),
       appWallet.getAddresses(),
       appWallet.getBalance(),
       appWallet.getVaultBalance(),
       appWallet.getTransactionHistory(),
     ]);
+    updateArkStatusUi(arkSt?.online);
+    if (arkSt?.online) {
+      appWallet.cacheUnrollDataForWallet().catch(() => {});
+    }
     const activity = loadActivity();
     if (recordPositions(activity, loadPositions())) saveActivity(activity);
     renderHistory(history);
@@ -3300,6 +3737,7 @@ async function refresh() {
         $("spot-pill").textContent = `BTC ${curSym()}${shownSpot.toLocaleString()}`;
         $("lp-status").textContent = `${health.lpName || selected.lpName}${selected.preferNip17 ? " (NIP-17)" : ""}: ${Number(health.arkBalance?.available || 0).toLocaleString()} sats`;
         $("lp-status").className = "pill ok";
+        if (selected?.pubkey) lpOnlineMap.set(selected.pubkey.toLowerCase(), { online: true, checkedAt: Date.now() });
         lpOk = true;
         const lpSyncKey = `${appWallet.userKey?.pubHex || ""}:${selected.pubkey || selected.url}`;
         if (!syncedLpKeys.has(lpSyncKey)) {
@@ -3323,6 +3761,7 @@ async function refresh() {
       } catch {
         $("lp-status").textContent = `${selected.lpName} offline`;
         $("lp-status").className = "pill err";
+        if (selected?.pubkey) lpOnlineMap.set(selected.pubkey.toLowerCase(), { online: false, checkedAt: Date.now() });
       }
     }
 
@@ -3337,7 +3776,10 @@ async function refresh() {
     refreshContractExpiry();
     autoSyncWatchtower();
     triggerAutoRecovery();
-    $("open-btn").disabled = !lpOk;
+    $("open-btn").disabled = !lpOk || !arkOnlineState;
+    if (!$("spending-l1-exit-panel")?.classList.contains("hidden")) {
+      renderSpendingL1Panel();
+    }
   } catch (e) {
     showToast(`Sync error: ${e.message}`, 4500);
   }
@@ -3521,6 +3963,7 @@ async function boot() {
     receiveContext = ctx;
     $("send-panel").classList.add("hidden");
     $("vault-panel").classList.add("hidden");
+    $("spending-l1-exit-panel")?.classList.add("hidden");
     const isVault = ctx === "vault";
     const isStable = ctx === "stable";
     $("recv-heading").textContent = isVault
@@ -3567,11 +4010,19 @@ async function boot() {
     $("vault-dir-note").textContent = isToArk
       ? `Available in Vault (L1): ${lastVaultSats.toLocaleString()} sats. Moves to Arkade Spending (auto-credited after 1 block).`
       : `Available in Spending (Arkade): ${lastAvailSats.toLocaleString()} sats. Offboards to your pure L1 Bitcoin Vault (0 timelock).`;
+    $("vault-unilateral-row")?.classList.toggle("hidden", isToArk);
     const sats = Number($("vault-sats-input").value || 0);
     const sp = spots[activeCurrency] || spots.USD || 0;
     $("vault-fiat-est").textContent =
       sats > 0 && sp > 0 ? `≈ ${fmtFiat((sats / 1e8) * sp, activeCurrency)}` : "";
   }
+
+  $("open-spending-l1-btn")?.addEventListener("click", () => openSpendingL1ExitPanel());
+  $("spending-l1-exit-toggle")?.addEventListener("click", () => {
+    const panel = $("spending-l1-exit-panel");
+    if (panel && !panel.classList.contains("hidden")) panel.classList.add("hidden");
+    else openSpendingL1ExitPanel();
+  });
 
   document.querySelectorAll("[data-close-panel]").forEach((btn) => {
     btn.onclick = () => {
@@ -3655,6 +4106,7 @@ async function boot() {
     $("vault-sats-input").value = "";
     $("deposit-panel").classList.add("hidden");
     $("send-panel").classList.add("hidden");
+    $("spending-l1-exit-panel")?.classList.add("hidden");
     const bridgeSlot = $("bridge-drawer-slot");
     if (bridgeSlot) bridgeSlot.appendChild(panel);
     panel.classList.remove("hidden");
@@ -4092,6 +4544,7 @@ async function boot() {
     sendIsMax = false;
     $("deposit-panel").classList.add("hidden");
     $("vault-panel").classList.add("hidden");
+    $("spending-l1-exit-panel")?.classList.add("hidden");
     stopStableAutoReceive();
     const isVault = source === "vault";
     const isStable = source === "stable";
@@ -4791,6 +5244,7 @@ async function boot() {
     } catch {}
     pendingDeltas.clearAll();
     renderPendingDeltas();
+    clearAllUnrollCaches(localStorage);
     clearAllWalletAuth();
     showToast("Logged out — returning to sign-in…");
     setTimeout(() => location.reload(), 400);

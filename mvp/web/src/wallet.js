@@ -6,6 +6,8 @@
 import {
   Wallet,
   SingleKey,
+  OnchainWallet,
+  Unroll,
   Ramps,
   RestArkProvider,
   RestIndexerProvider,
@@ -127,6 +129,18 @@ import {
   deriveArkadePrivKeyHexFromNsec,
   deriveVaultPrivKeyHexFromNsec,
 } from "./nostr-account.js";
+import {
+  nonCommitmentTxids,
+  estimateUnrollCostSats,
+  csvMaturityStatus,
+  findHarmedSiblings,
+  createOfflineUnrollStore,
+  clearAllUnrollCaches,
+  toVirtualTxRepository,
+  saveCachedArkInfo,
+  loadCachedArkInfo,
+  buildSpendingCsvSweepTx,
+} from "./l1-exit.js";
 
 export const ARK_URL = "https://mutinynet.arkade.sh";
 export const ESPLORA_URL = "https://mutinynet.com/api";
@@ -672,6 +686,7 @@ export async function restoreFromBackupKey(nsecOrHex) {
   logoutNip07Extension();
   localStorage.removeItem(LS_POSITIONS);
   localStorage.removeItem(LS_ACTIVITY);
+  clearAllUnrollCaches(localStorage);
   const nostrAccount = importNostrAccount(nsecOrHex);
   const cloudSeed = await tryDecryptCloudWalletSeedWithNsec(nostrAccount, getNostrRelays());
   const effectiveSeed = cloudSeed || nostrAccount.privHex;
@@ -688,6 +703,7 @@ export function createFreshNostrWallet() {
   logoutNip07Extension();
   localStorage.removeItem(LS_POSITIONS);
   localStorage.removeItem(LS_ACTIVITY);
+  clearAllUnrollCaches(localStorage);
   const nostrAccount = resetNostrAccount();
   const derivedArkHex = deriveArkadePrivKeyHexFromNsec(nostrAccount.privHex);
   localStorage.setItem(LS_KEY, derivedArkHex);
@@ -721,21 +737,40 @@ export class BrowserP2pFiatWallet {
     const arkProvider = new RestArkProvider(ARK_URL);
     const indexerProvider = new RestIndexerProvider(ARK_URL);
     const onchainProvider = new EsploraProvider(ESPLORA_URL);
-    const info = await arkProvider.getInfo();
+
+    let info;
+    let arkOnline = false;
+    try {
+      info = await arkProvider.getInfo();
+      arkOnline = Boolean(info?.signerPubkey);
+      if (arkOnline) saveCachedArkInfo(localStorage, info);
+    } catch (err) {
+      const cached = loadCachedArkInfo(localStorage);
+      if (!cached) throw err;
+      info = cached;
+      arkOnline = false;
+    }
     const serverXOnly = toXOnly(hex.decode(info.signerPubkey));
     const exitDelaySecs = BigInt(info.unilateralExitDelay);
 
-    const wallet = await Wallet.create({
-      identity: SingleKey.fromHex(userKey.privHex),
-      arkProvider,
-      indexerProvider,
-      onchainProvider,
-      settlementConfig: false,
-      storage: {
-        walletRepository: new InMemoryWalletRepository(),
-        contractRepository: new InMemoryContractRepository(),
-      },
-    });
+    let wallet = null;
+    if (arkOnline) {
+      try {
+        wallet = await Wallet.create({
+          identity: SingleKey.fromHex(userKey.privHex),
+          arkProvider,
+          indexerProvider,
+          onchainProvider,
+          settlementConfig: false,
+          storage: {
+            walletRepository: new InMemoryWalletRepository(),
+            contractRepository: new InMemoryContractRepository(),
+          },
+        });
+      } catch {
+        arkOnline = false;
+      }
+    }
     const userArkScript = new DefaultVtxo.Script({
       pubKey: userKey.pubXOnly,
       serverPubKey: serverXOnly,
@@ -749,12 +784,15 @@ export class BrowserP2pFiatWallet {
       authIdentity: identity,
       isLegacySeparateKey,
       wallet,
+      arkOnline,
       arkProvider,
       indexerProvider,
+      esploraProvider: onchainProvider,
       info,
       serverXOnly,
       exitDelaySecs,
       userArkScript,
+      unrollStore: createOfflineUnrollStore(localStorage, userKey.pubHex),
     });
   }
 
@@ -766,10 +804,56 @@ export class BrowserP2pFiatWallet {
     this._coins = createCoinReservations();
   }
 
+  /** Probe live Arkade server status and lazily initialize the SDK Wallet if it comes back online. */
+  async checkArkStatus() {
+    try {
+      const info = await Promise.race([
+        this.arkProvider.getInfo(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Arkade timeout")), 6_000)),
+      ]);
+      if (!info?.signerPubkey) throw new Error("Invalid Arkade info");
+      this.info = info;
+      this.serverXOnly = toXOnly(hex.decode(info.signerPubkey));
+      this.exitDelaySecs = BigInt(info.unilateralExitDelay);
+      saveCachedArkInfo(localStorage, info);
+      if (!this.wallet) {
+        this.wallet = await Wallet.create({
+          identity: SingleKey.fromHex(this.userKey.privHex),
+          arkProvider: this.arkProvider,
+          indexerProvider: this.indexerProvider,
+          onchainProvider: this.esploraProvider,
+          settlementConfig: false,
+          storage: {
+            walletRepository: new InMemoryWalletRepository(),
+            contractRepository: new InMemoryContractRepository(),
+          },
+        });
+      }
+      this.arkOnline = true;
+      return { online: true, info };
+    } catch (err) {
+      this.arkOnline = false;
+      return { online: false, error: err?.message || "Arkade unreachable" };
+    }
+  }
+
   async getAddresses() {
+    const offlineArkAddress = this.userArkScript
+      ? this.userArkScript.address("tark", this.serverXOnly).encode()
+      : "";
+    let arkAddress = offlineArkAddress;
+    let boardingAddress = "";
+    if (this.wallet && this.arkOnline !== false) {
+      try {
+        arkAddress = (await this.wallet.getAddress()) || offlineArkAddress;
+        boardingAddress = (await this.wallet.getBoardingAddress()) || "";
+      } catch {
+        // Keep deterministic offline Ark address when server is unreachable.
+      }
+    }
     return {
-      arkAddress: await this.wallet.getAddress(),
-      boardingAddress: await this.wallet.getBoardingAddress(),
+      arkAddress,
+      boardingAddress,
       vaultAddress: this.vaultPayment.address,
     };
   }
@@ -878,7 +962,27 @@ export class BrowserP2pFiatWallet {
   }
 
   async getBalance() {
-    return this.wallet.getBalance();
+    if (this.wallet && this.arkOnline !== false) {
+      try {
+        return await this.wallet.getBalance();
+      } catch {
+        // Fall through to cached offline VTXOs if Arkade fails.
+      }
+    }
+    const cached = (this.unrollStore?.listSpending() || []).filter((v) => {
+      const ex = this.unrollStore?.getSpendingExit(v.outpoint);
+      return ex?.stage !== "claimed";
+    });
+    const avail = cached.reduce((s, v) => s + Number(v.value || 0), 0);
+    return {
+      available: avail,
+      settled: 0,
+      preconfirmed: avail,
+      recoverable: 0,
+      total: avail,
+      boarding: { confirmed: 0, unconfirmed: 0, total: 0 },
+      offline: true,
+    };
   }
 
   async onboard(onEvent) {
@@ -890,7 +994,7 @@ export class BrowserP2pFiatWallet {
    * Returns the reason, or null when nothing was needed. Coins in use are not touched.
    */
   async refreshCoins() {
-    if (this._coins.size() > 0) return null;
+    if (!this.wallet || this.arkOnline === false || this._coins.size() > 0) return null;
     const coins = await this.wallet.getVtxos();
     const plan = refreshPlan(coins, { maxHops: await chainHops(this.indexerProvider, coins) });
     if (!plan) return null;
@@ -905,6 +1009,7 @@ export class BrowserP2pFiatWallet {
    * free, and once per coin: a coin's chain never changes.
    */
   async contractCoins() {
+    if (this.arkOnline === false) return {};
     const open = Object.values(loadPositions()).filter((p) => p.status === "open" && p.vtxoTxid);
     const out = {};
     for (let i = 0; i < open.length; i += 20) {
@@ -937,51 +1042,84 @@ export class BrowserP2pFiatWallet {
   }
 
   /**
-   * Contracts that went onchain: the LP may force an exit once the term has ended, and so may a
-   * watchtower. Marks the ones that settled as closed; true when something changed.
+   * Contracts that went onchain (via user L1 exit, LP, or watchtower). Works both online and offline
+   * via Esplora so L1 positions still transition cleanly even when Arkade is down.
    */
   async checkOnchainContracts() {
     const open = Object.values(loadPositions()).filter((p) => p.status === "open" && p.vtxoTxid);
-    let changed = false;
-    for (let i = 0; i < open.length; i += 20) {
-      const part = open.slice(i, i + 20);
-      const r = await this.indexerProvider.getVtxos({
-        outpoints: part.map((p) => ({ txid: p.vtxoTxid, vout: Number(p.vtxoVout || 0) })),
-      });
-      for (const coin of (r?.vtxos || []).filter((v) => v.isUnrolled)) {
-        const pos = part.find((p) => p.vtxoTxid === coin.txid);
-        if (!pos) continue;
-        const get = async (path) => {
-          const res = await fetch(`${ESPLORA_URL}${path}`);
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          return res.json();
-        };
-        const spend = await get(`/tx/${coin.txid}/outspend/${coin.vout}`);
-        const tx = spend.spent && spend.status?.confirmed ? await get(`/tx/${spend.txid}`) : null;
-        const map = loadPositions();
-        const cur = map[pos.positionId];
-        if (!cur || cur.status !== "open" || cur.vtxoTxid !== coin.txid) continue;
-        if (!tx) {
-          if (cur.onchain) continue;
-          cur.onchain = true;
-        } else {
-          const paid = (script) =>
-            tx.vout.filter((o) => o.scriptpubkey === script).reduce((sum, o) => sum + Number(o.value), 0);
-          const mine = hex.encode(this.exitPayment.script);
-          const isUser = String(cur.userPubHex || "").toLowerCase() === this.userKey.pubHex.toLowerCase();
-          const other = payoutScriptHex(isUser ? cur.lpPubHex || cur.lpPubkey : cur.userPubHex);
-          Object.assign(cur, {
-            status: "closed",
-            settledOnchain: true,
-            closedAt: Number(spend.status.block_time) || Math.floor(Date.now() / 1000),
-            closeTxid: spend.txid,
-            userPayoutSats: paid(isUser ? mine : other),
-            lpPayoutSats: paid(isUser ? other : mine),
+    const get = async (path) => {
+      const res = await fetch(`${ESPLORA_URL}${path}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    };
+    const confirmedMap = new Map();
+
+    if (this.arkOnline !== false) {
+      for (let i = 0; i < open.length; i += 20) {
+        const part = open.slice(i, i + 20);
+        try {
+          const r = await this.indexerProvider.getVtxos({
+            outpoints: part.map((p) => ({ txid: p.vtxoTxid, vout: Number(p.vtxoVout || 0) })),
           });
-        }
-        savePositions(map);
-        changed = true;
+          for (const v of (r?.vtxos || []).filter((x) => x.isUnrolled)) {
+            confirmedMap.set(`${v.txid}:${Number(v.vout || 0)}`, null);
+          }
+        } catch {}
       }
+    }
+
+    // Direct Esplora status check when Ark is offline or user has an active L1 position / unroll.
+    for (const p of open) {
+      const op = `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`;
+      if (!confirmedMap.has(op) && (this.arkOnline === false || p.onchain || p.l1Exit?.stage === "unrolling")) {
+        try {
+          const st = await get(`/tx/${p.vtxoTxid}/status`);
+          if (st?.confirmed) confirmedMap.set(op, Number(st.block_time || 0));
+        } catch {}
+      }
+    }
+
+    let changed = false;
+    for (const pos of open) {
+      const vout = Number(pos.vtxoVout || 0);
+      const op = `${pos.vtxoTxid}:${vout}`;
+      if (!confirmedMap.has(op)) continue;
+      let blockTime = confirmedMap.get(op);
+      if (blockTime === null) {
+        const st = await get(`/tx/${pos.vtxoTxid}/status`).catch(() => null);
+        blockTime = st?.confirmed ? Number(st.block_time || 0) : 0;
+      }
+      const spend = await get(`/tx/${pos.vtxoTxid}/outspend/${vout}`);
+      const tx = spend.spent && spend.status?.confirmed ? await get(`/tx/${spend.txid}`) : null;
+      const map = loadPositions();
+      const cur = map[pos.positionId];
+      if (!cur || cur.status !== "open" || cur.vtxoTxid !== pos.vtxoTxid) continue;
+      if (!tx) {
+        const nextBlockTime = blockTime || cur.onchainBlockTime || 0;
+        const needExitUpdate = cur.l1Exit?.stage === "unrolling";
+        if (cur.onchain && (!nextBlockTime || cur.onchainBlockTime === nextBlockTime) && !needExitUpdate) continue;
+        cur.onchain = true;
+        if (nextBlockTime) cur.onchainBlockTime = nextBlockTime;
+        if (cur.l1Exit) {
+          cur.l1Exit = { ...cur.l1Exit, stage: "waiting_csv", confirmedAt: cur.l1Exit.confirmedAt || Date.now() };
+        }
+      } else {
+        const paid = (script) =>
+          tx.vout.filter((o) => o.scriptpubkey === script).reduce((sum, o) => sum + Number(o.value), 0);
+        const mine = hex.encode(this.exitPayment.script);
+        const isUser = String(cur.userPubHex || "").toLowerCase() === this.userKey.pubHex.toLowerCase();
+        const other = payoutScriptHex(isUser ? cur.lpPubHex || cur.lpPubkey : cur.userPubHex);
+        Object.assign(cur, {
+          status: "closed",
+          settledOnchain: true,
+          closedAt: Number(spend.status.block_time) || Math.floor(Date.now() / 1000),
+          closeTxid: spend.txid,
+          userPayoutSats: paid(isUser ? mine : other),
+          lpPayoutSats: paid(isUser ? other : mine),
+        });
+      }
+      savePositions(map);
+      changed = true;
     }
     return changed;
   }
@@ -1025,6 +1163,7 @@ export class BrowserP2pFiatWallet {
   }
 
   async getTransactionHistory() {
+    if (!this.wallet || this.arkOnline === false) return [];
     try {
       return (await this.wallet.getTransactionHistory()) || [];
     } catch {
@@ -1751,6 +1890,7 @@ export class BrowserP2pFiatWallet {
    * locks, so they leave the balances and can be recovered.
    */
   async verifyOpenPositionsOnArkade() {
+    if (this.arkOnline === false) return { reverted: 0 };
     const map = loadPositions();
     const open = Object.values(map).filter((p) => p?.status === "open" && p?.vtxoTxid);
     let reverted = 0;
@@ -1852,6 +1992,7 @@ export class BrowserP2pFiatWallet {
    * also locks the wallet never recorded. Returns [{ arkTxid, coin, positionId|null }].
    */
   async findStuckTransactions() {
+    if (this.arkOnline === false) return [];
     const r = await this.indexerProvider.getVtxos({
       scripts: [hex.encode(this.userArkScript.pkScript)],
       spentOnly: true,
@@ -1999,6 +2140,7 @@ export class BrowserP2pFiatWallet {
   }
 
   async reconcilePendingPositions() {
+    if (this.arkOnline === false) return { promotedCount: 0, droppedCount: 0 };
     const map = loadPositions();
     const pendingEntries = Object.values(map).filter((p) => p?.status === "pending" && p?.vtxoTxid);
     if (pendingEntries.length === 0) return { promotedCount: 0, droppedCount: 0 };
@@ -2936,6 +3078,7 @@ export class BrowserP2pFiatWallet {
 
   /** Finish renewals interrupted by a closed tab or a lost connection. */
   async settleRenewals() {
+    if (this.arkOnline === false) return 0;
     let renewed = 0;
     for (const p of Object.values(loadPositions())) {
       if (p?.pendingPayout) {
@@ -3452,13 +3595,18 @@ export class BrowserP2pFiatWallet {
     }
 
     let broadcastTxid = null;
+    let broadcastError = null;
     try {
       const st = await this.esploraProvider.getTxStatus(pos.vtxoTxid);
       if (st?.confirmed) {
         const res = await fetch(`${ESPLORA_URL}/tx`, { method: "POST", body: rawTxHex });
-        if (res.ok) broadcastTxid = (await res.text()).trim();
+        const txt = await res.text();
+        if (res.ok) broadcastTxid = txt.trim();
+        else broadcastError = txt.slice(0, 200) || `HTTP ${res.status}`;
       }
-    } catch {}
+    } catch (e) {
+      broadcastError = e?.message || null;
+    }
 
     pos.lastDisputeTxHex = rawTxHex;
     if (broadcastTxid) pos.disputeBroadcastTxid = broadcastTxid;
@@ -3476,6 +3624,387 @@ export class BrowserP2pFiatWallet {
       spotPrice: liveSpot,
       rawTxHex,
       broadcastTxid,
+      broadcastError,
+    };
+  }
+
+  /** Fetch `{ chain, psbtsByTxid }` from the live Arkade indexer for offline unroll readiness. */
+  async _fetchChainAndPsbts(txid, vout = 0) {
+    const resp = await this.indexerProvider.getVtxoChain({ txid, vout: Number(vout || 0) });
+    const chain = resp?.txs?.length ? resp.txs : resp?.chain || [];
+    const ids = nonCommitmentTxids(chain);
+    const psbtsByTxid = {};
+    if (ids.length > 0) {
+      const vtxResp = await this.indexerProvider.getVirtualTxs(ids);
+      const txs = vtxResp?.txs || [];
+      for (let i = 0; i < txs.length; i++) {
+        const psbtB64 = txs[i];
+        if (!psbtB64) continue;
+        try {
+          const parsed = Transaction.fromPSBT(base64.decode(psbtB64), {
+            allowUnknownInputs: true,
+            allowUnknownOutputs: true,
+          });
+          psbtsByTxid[parsed.id] = psbtB64;
+        } catch {
+          if (ids[i]) psbtsByTxid[ids[i]] = psbtB64;
+        }
+      }
+    }
+    return { chain, psbtsByTxid };
+  }
+
+  /**
+   * Proactively cache VTXO dependency chains and virtual PSBTs for Spending coins and open
+   * positions so `Exit from Ark (Unroll to L1)` still works if the Arkade server disappears.
+   */
+  async cacheUnrollDataForWallet() {
+    if (!this.wallet || this.arkOnline === false || !this.unrollStore) return { cached: 0 };
+    if (this._cacheSyncInFlight) return { cached: 0 };
+    this._cacheSyncInFlight = true;
+    let cached = 0;
+    try {
+      const liveCoins = (await this.wallet.getVtxos().catch(() => []))
+        .filter((v) => v && !v.isSpent && !v.isSwept && !v.isUnrolled);
+      const liveOps = [];
+      for (const coin of liveCoins) {
+        const op = `${coin.txid}:${Number(coin.vout || 0)}`;
+        liveOps.push(op);
+        const existing = this.unrollStore.getSpending(op);
+        if (existing?.chain?.length) continue;
+        try {
+          const { chain, psbtsByTxid } = await this._fetchChainAndPsbts(coin.txid, coin.vout);
+          this.unrollStore.upsertSpending({
+            outpoint: op,
+            txid: coin.txid,
+            vout: Number(coin.vout || 0),
+            value: Number(coin.value || 0),
+            kind: "spending",
+            chain,
+            psbtsByTxid,
+            cachedAt: Date.now(),
+          });
+          cached++;
+        } catch {}
+      }
+      this.unrollStore.pruneSpending(liveOps);
+
+      const openPos = Object.values(loadPositions()).filter((p) => p?.status === "open" && p.vtxoTxid);
+      const openOps = [];
+      for (const p of openPos) {
+        const op = `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`;
+        openOps.push(op);
+        if (p.onchain) continue;
+        const existing = this.unrollStore.getPosition(op);
+        if (existing?.chain?.length) continue;
+        try {
+          const { chain, psbtsByTxid } = await this._fetchChainAndPsbts(p.vtxoTxid, p.vtxoVout);
+          this.unrollStore.upsertPosition({
+            outpoint: op,
+            txid: p.vtxoTxid,
+            vout: Number(p.vtxoVout || 0),
+            value: Number(p.totalCollateralSats || 0),
+            kind: "position",
+            positionId: p.positionId,
+            chain,
+            psbtsByTxid,
+            cachedAt: Date.now(),
+          });
+          cached++;
+        } catch {}
+      }
+      this.unrollStore.prunePositions(openOps);
+      return { cached };
+    } finally {
+      this._cacheSyncInFlight = false;
+    }
+  }
+
+  /** Return all cached/active Spending VTXOs along with any saved L1 unroll/claim progress. */
+  listCachedSpendingVtxos() {
+    if (!this.unrollStore) return [];
+    return this.unrollStore.listSpending().map((entry) => ({
+      ...entry,
+      exitState: this.unrollStore.getSpendingExit(entry.outpoint),
+    }));
+  }
+
+  /** Create an SDK AnchorBumper funded from Bitcoin Vault (`vaultKey`, or `userKey` exit proceeds). */
+  async getVaultBumper() {
+    const netName = String(this.info?.network || "mutinynet").toLowerCase();
+    const vaultBumper = await OnchainWallet.create(
+      SingleKey.fromHex(this.vaultKey.privHex),
+      netName,
+      this.esploraProvider
+    );
+    const vaultBal = Number(await vaultBumper.getBalance().catch(() => 0));
+    if (vaultBal > 0) {
+      return { bumper: vaultBumper, balanceSats: vaultBal, address: this.vaultPayment.address };
+    }
+    const exitBumper = await OnchainWallet.create(
+      SingleKey.fromHex(this.userKey.privHex),
+      netName,
+      this.esploraProvider
+    );
+    const exitBal = Number(await exitBumper.getBalance().catch(() => 0));
+    if (exitBal > 0) {
+      return { bumper: exitBumper, balanceSats: exitBal, address: this.exitPayment.address };
+    }
+    return { bumper: vaultBumper, balanceSats: 0, address: this.vaultPayment.address };
+  }
+
+  async _resolveUnrollChain(outpoint, kind, positionId) {
+    const [txid, voutStr] = String(outpoint).split(":");
+    const vout = Number(voutStr || 0);
+    const cached =
+      kind === "spending" ? this.unrollStore?.getSpending(outpoint) : this.unrollStore?.getPosition(outpoint);
+    if (cached?.chain?.length) {
+      return { entry: cached, hasOfflineCache: true };
+    }
+    if (this.arkOnline === false) {
+      throw new Error("Arkade server is offline and no cached unroll chain exists for this coin");
+    }
+    const { chain, psbtsByTxid } = await this._fetchChainAndPsbts(txid, vout);
+    const entry = {
+      outpoint,
+      txid,
+      vout,
+      value: 0,
+      kind,
+      ...(positionId ? { positionId } : {}),
+      chain,
+      psbtsByTxid,
+      cachedAt: Date.now(),
+    };
+    if (kind === "spending") this.unrollStore?.upsertSpending(entry);
+    else this.unrollStore?.upsertPosition(entry);
+    return { entry, hasOfflineCache: true };
+  }
+
+  /**
+   * Inspect L1 unroll cost, Vault fee coverage, confirmed hops, and sibling-contract risks before
+   * broadcasting any Bitcoin L1 transactions.
+   */
+  async planUnroll({ outpoint, kind = "position", positionId = null }) {
+    const { entry, hasOfflineCache } = await this._resolveUnrollChain(outpoint, kind, positionId);
+    const ids = nonCommitmentTxids(entry.chain);
+    const statuses = await Promise.all(
+      ids.map(async (id) => {
+        try {
+          return { id, ...(await this.esploraProvider.getTxStatus(id)) };
+        } catch {
+          return { id, confirmed: false };
+        }
+      })
+    );
+    const targetSt = statuses.find((s) => s.id === entry.txid);
+    const unconfirmedHops = statuses.filter((s) => !s.confirmed).length;
+    const feeRate = Math.max(1, Number(await this.esploraProvider.getFeeRate().catch(() => 2)) || 2);
+    const estimatedFeeSats = estimateUnrollCostSats(unconfirmedHops, feeRate);
+    const { balanceSats, address } = await this.getVaultBumper();
+
+    const positions = Object.values(loadPositions());
+    const chainByOutpoint = new Map();
+    for (const p of positions) {
+      if (p?.status !== "open" || !p.vtxoTxid || p.onchain) continue;
+      const op = `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`;
+      const c = this.unrollStore?.getPosition(op);
+      if (c?.chain?.length) chainByOutpoint.set(op, c.chain);
+      else if (this.arkOnline !== false) {
+        try {
+          const { chain, psbtsByTxid } = await this._fetchChainAndPsbts(p.vtxoTxid, p.vtxoVout);
+          chainByOutpoint.set(op, chain);
+          this.unrollStore?.upsertPosition({
+            outpoint: op,
+            txid: p.vtxoTxid,
+            vout: Number(p.vtxoVout || 0),
+            value: Number(p.totalCollateralSats || 0),
+            kind: "position",
+            positionId: p.positionId,
+            chain,
+            psbtsByTxid,
+            cachedAt: Date.now(),
+          });
+        } catch {}
+      }
+    }
+    const { harmedPositions, unknownCount } = findHarmedSiblings(
+      outpoint,
+      entry.chain,
+      positions,
+      chainByOutpoint
+    );
+
+    return {
+      outpoint,
+      kind,
+      alreadyConfirmed: Boolean(targetSt?.confirmed),
+      confirmedBlockTime: targetSt?.confirmed ? Number(targetSt.block_time || 0) : 0,
+      totalHops: ids.length,
+      unconfirmedHops,
+      feeRate,
+      estimatedFeeSats,
+      bumperBalanceSats: balanceSats,
+      bumperAddress: address,
+      sufficientFunds: Boolean(targetSt?.confirmed) || balanceSats >= estimatedFeeSats,
+      harmedPositions,
+      unknownSiblings: unknownCount,
+      hasOfflineCache,
+    };
+  }
+
+  /**
+   * Execute one non-blocking unroll step via `Unroll.Session`, using cached virtual PSBTs first so
+   * exits succeed even when Arkade is offline.
+   */
+  async executeUnrollStep({ outpoint, kind = "position", positionId = null }) {
+    const { entry } = await this._resolveUnrollChain(outpoint, kind, positionId);
+    const { bumper } = await this.getVaultBumper();
+    const repo = this.unrollStore ? toVirtualTxRepository(this.unrollStore) : undefined;
+    const session = new Unroll.Session(
+      { txid: entry.txid, vout: entry.vout, chain: entry.chain },
+      bumper,
+      this.esploraProvider,
+      this.indexerProvider,
+      repo
+    );
+
+    const step = await session.next();
+    // Note: never await step.do() on StepType.WAIT, because SDK doWait() polls infinitely until block confirmation.
+    if (step.type === Unroll.StepType.UNROLL || step.type === Unroll.StepType.DONE) {
+      await step.do();
+    }
+
+    const stepTxid = step.tx?.id || step.txid || null;
+    const done = step.type === Unroll.StepType.DONE;
+    const prevSteps =
+      kind === "position" && positionId
+        ? Number(loadPositions()[positionId]?.l1Exit?.stepsDone || 0)
+        : Number(this.unrollStore?.getSpendingExit(outpoint)?.stepsDone || 0);
+    const nextSteps = step.type === Unroll.StepType.UNROLL ? prevSteps + 1 : prevSteps;
+    const stage = done ? "waiting_csv" : "unrolling";
+
+    if (kind === "position" && positionId) {
+      const map = loadPositions();
+      const pos = map[positionId];
+      if (pos) {
+        pos.l1Exit = {
+          ...(pos.l1Exit || {}),
+          stage,
+          stepsDone: nextSteps,
+          lastTxid: stepTxid || pos.l1Exit?.lastTxid || null,
+          waitingConfirm: step.type === Unroll.StepType.WAIT,
+          updatedAt: Date.now(),
+        };
+        if (done) {
+          pos.onchain = true;
+          const st = await this.esploraProvider.getTxStatus(entry.txid).catch(() => null);
+          if (st?.confirmed && st.block_time) pos.onchainBlockTime = Number(st.block_time);
+        }
+        savePositions(map);
+      }
+    } else if (this.unrollStore) {
+      this.unrollStore.setSpendingExit(outpoint, {
+        stage,
+        stepsDone: nextSteps,
+        lastTxid: stepTxid,
+        waitingConfirm: step.type === Unroll.StepType.WAIT,
+        vtxo: entry,
+      });
+    }
+
+    return {
+      stepType: step.type,
+      txid: stepTxid,
+      stage,
+      stepsDone: nextSteps,
+      waitingConfirm: step.type === Unroll.StepType.WAIT,
+      done,
+    };
+  }
+
+  /** Check L1 confirmation + BIP-68 CSV maturity for a confirmed contract or Spending VTXO. */
+  async getCsvStatus(txid, exitDelaySecs = Number(this.exitDelaySecs || 512)) {
+    const get = async (path) => {
+      const res = await fetch(`${ESPLORA_URL}${path}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    };
+    const st = await get(`/tx/${txid}/status`).catch(() => null);
+    if (!st?.confirmed) {
+      return csvMaturityStatus({ confirmed: false, blockTime: 0, tipMedianTime: 0, exitDelaySecs });
+    }
+    const tipHash = (await (await fetch(`${ESPLORA_URL}/blocks/tip/hash`)).text()).trim();
+    const tipBlock = await get(`/block/${tipHash}`);
+    return csvMaturityStatus({
+      confirmed: true,
+      blockTime: Number(st.block_time || 0),
+      tipMedianTime: Number(tipBlock.mediantime || Math.floor(Date.now() / 1000)),
+      exitDelaySecs,
+    });
+  }
+
+  /**
+   * Sweep matured unrolled Spending VTXOs into the pure L1 Bitcoin Vault via DefaultVtxo CSV leaf
+   * (100% independent of `arkd`, works when Arkade is completely offline).
+   */
+  async claimUnrolledSpendingVtxos(outpoints) {
+    const list = Array.isArray(outpoints) ? outpoints : [outpoints];
+    const cachedMap = new Map(this.listCachedSpendingVtxos().map((v) => [v.outpoint, v]));
+    const coins = [];
+    for (const op of list) {
+      const entry = cachedMap.get(op) || this.unrollStore?.getSpending(op);
+      if (!entry?.txid || !(Number(entry.value) > 0)) {
+        throw new Error(`Missing cached coin details for ${op}`);
+      }
+      const csv = await this.getCsvStatus(entry.txid, Number(this.exitDelaySecs || 512));
+      if (!csv.ready) {
+        const mins = csv.remainingSecs == null ? "?" : Math.ceil(csv.remainingSecs / 60);
+        throw new Error(
+          csv.stage === "unconfirmed"
+            ? `${op.slice(0, 10)}… is not confirmed on L1 yet`
+            : `CSV timelock not elapsed yet (~${mins} min remaining)`
+        );
+      }
+      const spendRes = await fetch(`${ESPLORA_URL}/tx/${entry.txid}/outspend/${entry.vout}`);
+      if (spendRes.ok) {
+        const spend = await spendRes.json();
+        if (spend?.spent) {
+          this.unrollStore?.setSpendingExit(op, { stage: "claimed", claimTxid: spend.txid || null });
+          throw new Error(`${op.slice(0, 10)}… was already spent onchain (${(spend.txid || "").slice(0, 12)}…)`);
+        }
+      }
+      coins.push({ txid: entry.txid, vout: entry.vout, value: entry.value });
+    }
+
+    const feeRate = Math.max(1, Number(await this.esploraProvider.getFeeRate().catch(() => 2)) || 2);
+    const built = await buildSpendingCsvSweepTx({
+      coins,
+      userKey: this.userKey,
+      serverXOnly: this.serverXOnly,
+      exitDelaySecs: Number(this.exitDelaySecs || 512),
+      destAddress: this.vaultPayment.address,
+      feeRateSatVb: feeRate,
+      network: btc.TEST_NETWORK,
+    });
+
+    const res = await fetch(`${ESPLORA_URL}/tx`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: built.rawTxHex,
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`Broadcast failed: ${text || res.status}`);
+    const claimTxid = text.trim() || built.txid;
+
+    for (const op of list) {
+      this.unrollStore?.setSpendingExit(op, { stage: "claimed", claimTxid });
+    }
+    return {
+      claimTxid,
+      inputSats: built.inputSats,
+      outputSats: built.outputSats,
+      feeSats: built.feeSats,
     };
   }
 }
