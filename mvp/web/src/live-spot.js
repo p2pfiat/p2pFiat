@@ -9,6 +9,12 @@ import { computeEventId, withLegacyReadRelays } from "./offerbook.js";
 import { medianOf, parseFeedSpot, spotFeedsFor, GUARD_SOURCE_TIMEOUT_MS } from "./autoroll.js";
 
 export const NOSTRACLE_SPOT_MAX_AGE_SECS = 2 * 3600;
+/**
+ * A Nostracle price goes before the public feeds only while it is this fresh. Nostracles attest
+ * once an hour by default, so an older one can be a few percent off the market, and `spots` sets
+ * amounts (a fiat send, Receive in USD/EUR, a forced exit's price), not only the header.
+ */
+export const NOSTRACLE_SPOT_FRESH_SECS = 10 * 60;
 export const PUBLIC_SPOT_MAX_AGE_MS = 5 * 60_000;
 export const LP_SPOT_MAX_AGE_MS = 10 * 60_000;
 
@@ -106,6 +112,16 @@ function verifyNostrEventIntegrity(ev) {
 }
 
 /**
+ * The time a Nostracle price is for: the maturity in its event id (`btcusd-1796320800`), when
+ * there is one. A social note (kind 1) can be published long after the attestation whose price it
+ * repeats, so its `created_at` would make an old price look fresh. Returns 0 when unknown.
+ */
+export function priceTimeOfEventId(eventId) {
+  const m = /-(\d{9,11})$/.exec(String(eventId || "").trim());
+  return m ? Number(m[1]) : 0;
+}
+
+/**
  * Parse and verify a Nostracle spot price event (`kind: 89` kormir attestation or structured
  * `kind: 1` social price note) from an approved Nostracle pubkey. Returns `null` if invalid,
  * unapproved, expired, or unparseable.
@@ -143,7 +159,10 @@ export function parseNostraclePriceEvent(
       if (!Number.isFinite(price) || price <= 0) return null;
       const currency = inferAttestationCurrency(tags, att.eventId);
       if (!currency) return null;
-      return { pubkey, currency, price, createdAt, kind: 89 };
+      const at = priceTimeOfEventId(att.eventId);
+      const priceAt = at > 0 && at <= createdAt + 300 ? Math.min(at, createdAt) : createdAt;
+      if (nowSecs - priceAt > maxAgeSecs) return null;
+      return { pubkey, currency, price, createdAt: priceAt, kind: 89 };
     } catch {
       return null;
     }
@@ -155,7 +174,11 @@ export function parseNostraclePriceEvent(
   const price = Number(tagVal(tags, "price"));
   if (!unit || pair !== `BTC/${unit}`) return null;
   if (!Number.isFinite(price) || price <= 0) return null;
-  return { pubkey, currency: unit, price, createdAt, kind: 1 };
+  // the note repeats the price of the attestation in its `event_id` tag: date it by that
+  const at = priceTimeOfEventId(tagVal(tags, "event_id"));
+  const priceAt = at > 0 && at <= createdAt + 300 ? Math.min(at, createdAt) : createdAt;
+  if (nowSecs - priceAt > maxAgeSecs) return null;
+  return { pubkey, currency: unit, price, createdAt: priceAt, kind: 1 };
 }
 
 function fmtAgeShort(secs) {
@@ -176,6 +199,7 @@ function fmtAgeShort(secs) {
  */
 export function createLiveSpotTracker({
   nostracleMaxAgeSecs = NOSTRACLE_SPOT_MAX_AGE_SECS,
+  nostracleFreshSecs = NOSTRACLE_SPOT_FRESH_SECS,
   publicMaxAgeMs = PUBLIC_SPOT_MAX_AGE_MS,
   lpMaxAgeMs = LP_SPOT_MAX_AGE_MS,
 } = {}) {
@@ -200,33 +224,41 @@ export function createLiveSpotTracker({
     if (!st) return { price: 0, source: "none", count: 0, tooltip: "Loading BTC spot…" };
 
     const nowSecs = Math.floor(nowMs / 1000);
-    const nostraclePrices = [];
-    let latestAtSecs = 0;
+    // Order: fresh Nostracles, public feeds, the LP, older Nostracles, the cache
+    const fresh = [];
+    const stale = [];
+    let freshAt = 0;
+    let staleAt = 0;
     for (const [pk, entry] of st.nostracles.entries()) {
-      if (nowSecs - entry.createdAt > nostracleMaxAgeSecs) {
+      const age = nowSecs - entry.createdAt;
+      if (age > nostracleMaxAgeSecs) {
         st.nostracles.delete(pk);
         continue;
       }
-      if (entry.price > 0) {
-        nostraclePrices.push(entry.price);
-        if (entry.createdAt > latestAtSecs) latestAtSecs = entry.createdAt;
+      if (!(entry.price > 0)) continue;
+      if (age <= nostracleFreshSecs) {
+        fresh.push(entry.price);
+        if (entry.createdAt > freshAt) freshAt = entry.createdAt;
+      } else {
+        stale.push(entry.price);
+        if (entry.createdAt > staleAt) staleAt = entry.createdAt;
       }
     }
-    if (nostraclePrices.length > 0) {
-      const price = Math.round(medianOf(nostraclePrices));
+    const fromNostracles = (prices, latestAtSecs, note) => {
+      const count = prices.length;
       const age = fmtAgeShort(nowSecs - latestAtSecs);
-      const count = nostraclePrices.length;
       return {
-        price,
+        price: Math.round(medianOf(prices)),
         source: "nostracle",
         count,
         latestAtSecs,
         tooltip:
-          count === 1
+          (count === 1
             ? `Nostracle (1 oracle · ${age} — refining as more arrive)`
-            : `Nostracles (${count}-oracle median · ${age})`,
+            : `Nostracles (${count}-oracle median · ${age})`) + note,
       };
-    }
+    };
+    if (fresh.length > 0) return fromNostracles(fresh, freshAt, "");
 
     const publicPrices = [];
     const publicNames = [];
@@ -247,7 +279,7 @@ export function createLiveSpotTracker({
         source: "public",
         count: publicPrices.length,
         sources: publicNames,
-        tooltip: `${publicNames.join(" + ")} (GUI only — Nostracles take over when available)`,
+        tooltip: `${publicNames.join(" + ")} (Nostracles take over when one has attested in the last ${Math.round(nostracleFreshSecs / 60)} min)`,
       };
     }
 
@@ -258,6 +290,10 @@ export function createLiveSpotTracker({
         count: 1,
         tooltip: "LP quote fallback (GUI — awaiting Nostracles)",
       };
+    }
+
+    if (stale.length > 0) {
+      return fromNostracles(stale, staleAt, " — no fresher price available");
     }
 
     if (st.cache.price > 0) {

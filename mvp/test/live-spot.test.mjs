@@ -12,6 +12,7 @@ import {
   parseNostraclePriceEvent,
   createLiveSpotTracker,
   streamPublicSpotFeeds,
+  priceTimeOfEventId,
 } from "../web/src/live-spot.js";
 
 const enc = new TextEncoder();
@@ -268,4 +269,41 @@ test("streamPublicSpotFeeds emits first fast feed immediately without waiting fo
   assert.equal(all.length, 2);
   assert.equal(seen.length, 2);
   assert.deepEqual(seen[1], { name: "SlowFeed", currency: "USD", price: 94_600 });
+});
+
+test("a price note is dated by the attestation it repeats, not by when it was posted", () => {
+  const oracle = makeKeypair(91);
+  const nowSecs = 1_796_325_780;
+  // seen live: posted 13 minutes ago, repeating the price of the attestation 83 minutes ago
+  const note = signNostrEvent(oracle, {
+    kind: 1,
+    created_at: nowSecs - 13 * 60,
+    tags: [["pair", "BTC/USD"], ["price", "52760"], ["unit", "USD"], ["event_id", "btcusd-1796320800"]],
+    content: "BTC/USD: 52760 USD",
+  });
+  const parsed = parseNostraclePriceEvent(note, [oracle.pubHex], { nowSecs });
+  assert.equal(parsed.price, 52_760);
+  assert.equal(parsed.createdAt, 1_796_320_800);
+  assert.equal(priceTimeOfEventId("btcusd-1796320800"), 1_796_320_800);
+  assert.equal(priceTimeOfEventId("btcusd"), 0);
+  // a note whose attestation is older than the maximum age is dropped
+  assert.equal(parseNostraclePriceEvent(note, [oracle.pubHex], { nowSecs, maxAgeSecs: 3600 }), null);
+});
+
+test("only a fresh Nostracle price goes before the public feeds; an older one comes last but one", () => {
+  const tracker = createLiveSpotTracker({ publicMaxAgeMs: 60_000, lpMaxAgeMs: 60_000 });
+  const t0 = 1_796_325_780_000;
+  const nowSecs = Math.floor(t0 / 1000);
+  // 83 minutes old, as seen live: BTC had fallen 2.3% since
+  tracker.recordNostracle({ pubkey: "o1", currency: "USD", price: 52_760, createdAt: nowSecs - 83 * 60, kind: 1 }, t0);
+  assert.equal(tracker.getSpot("USD", t0).source, "nostracle", "nothing fresher yet: the old price is better than none");
+  tracker.recordLp({ currency: "USD", price: 51_600 }, t0);
+  assert.equal(tracker.getSpot("USD", t0).source, "lp");
+  tracker.recordPublic({ name: "Coinbase", currency: "USD", price: 51_567 }, t0);
+  const pub = tracker.getSpot("USD", t0);
+  assert.deepEqual([pub.source, pub.price], ["public", 51_567]);
+  // a Nostracle that attested 5 minutes ago takes over again
+  tracker.recordNostracle({ pubkey: "o2", currency: "USD", price: 51_540, createdAt: nowSecs - 300, kind: 89 }, t0);
+  const fresh = tracker.getSpot("USD", t0);
+  assert.deepEqual([fresh.source, fresh.price, fresh.count], ["nostracle", 51_540, 1]);
 });
