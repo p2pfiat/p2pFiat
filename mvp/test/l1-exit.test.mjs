@@ -10,8 +10,13 @@ import {
   csvMaturityStatus,
   estimateUnrollCostSats,
   evaluatePositionExitPolicy,
+  exportOfflineUnrollBackup,
   findHarmedSiblings,
+  importOfflineUnrollBackup,
+  loadCachedArkInfo,
   nonCommitmentTxids,
+  saveCachedArkInfo,
+  summarizeEmergencyL1State,
   toVirtualTxRepository,
   buildSpendingCsvSweepTx,
 } from "../web/src/l1-exit.js";
@@ -318,4 +323,111 @@ test("Unroll.Session reaches DONE offline when Arkade indexer throws", async () 
   const step = await session.next();
   assert.equal(step.type, Unroll.StepType.DONE);
   await step.do();
+});
+
+test("scoped unroll stores & cached ArkInfo isolate servers and clearAllUnrollCaches wipes both", () => {
+  const storage = makeMemoryStorage();
+  const userPub = "aa".repeat(32);
+
+  const sMutiny = createOfflineUnrollStore(storage, userPub);
+  const sMain = createOfflineUnrollStore(storage, userPub, "arkade_computer");
+
+  sMutiny.upsertSpending({
+    outpoint: `${"11".repeat(32)}:0`,
+    txid: "11".repeat(32),
+    vout: 0,
+    value: 5_000,
+    chain: [{ txid: "11".repeat(32), type: "ARK" }],
+  });
+  assert.equal(sMutiny.listSpending().length, 1);
+  assert.equal(sMain.listSpending().length, 0);
+
+  saveCachedArkInfo(storage, { signerPubkey: "02" + "aa".repeat(32), unilateralExitDelay: 512, network: "mutinynet" });
+  saveCachedArkInfo(
+    storage,
+    { signerPubkey: "03" + "bb".repeat(32), unilateralExitDelay: 1024, network: "bitcoin" },
+    "arkade_computer"
+  );
+  assert.equal(loadCachedArkInfo(storage).network, "mutinynet");
+  assert.equal(loadCachedArkInfo(storage, "arkade_computer").network, "bitcoin");
+
+  clearAllUnrollCaches(storage);
+  assert.equal(sMutiny.listSpending().length, 0);
+  assert.equal(sMain.listSpending().length, 0);
+  assert.equal(loadCachedArkInfo(storage), null);
+  assert.equal(loadCachedArkInfo(storage, "arkade_computer"), null);
+});
+
+test("summarizeEmergencyL1State estimates L1 unroll fees & export/import restores offline exit cache", () => {
+  const storage = makeMemoryStorage();
+  const storeA = createOfflineUnrollStore(storage, "11".repeat(32), "arkade_computer");
+  storeA.upsertSpending({
+    outpoint: `${"aa".repeat(32)}:0`,
+    txid: "aa".repeat(32),
+    vout: 0,
+    value: 25_000,
+    chain: [
+      { txid: "99".repeat(32), type: "COMMITMENT" },
+      { txid: "aa".repeat(32), type: "ARK" },
+      { txid: "bb".repeat(32), type: "ARK" },
+    ],
+    psbtsByTxid: { ["aa".repeat(32)]: "psbtA" },
+  });
+  storeA.setSpendingExit(`${"aa".repeat(32)}:0`, { stage: "waiting_csv", stepsDone: 1 });
+
+  const openPos = {
+    positionId: "pos-1",
+    status: "open",
+    onchain: false,
+    vtxoTxid: "cc".repeat(32),
+    vtxoVout: 0,
+    totalCollateralSats: 40_000,
+  };
+  const posChains = new Map([
+    [
+      `${"cc".repeat(32)}:0`,
+      [
+        { txid: "dd".repeat(32), type: "ARK" },
+        { txid: "cc".repeat(32), type: "ARK" },
+      ],
+    ],
+  ]);
+
+  const summary = summarizeEmergencyL1State({
+    arkOnline: false,
+    positions: [openPos, { positionId: "pos-closed", status: "closed", totalCollateralSats: 10_000 }],
+    spendingVtxos: [{ outpoint: `${"aa".repeat(32)}:0`, value: 25_000, chain: storeA.getSpending(`${"aa".repeat(32)}:0`).chain }],
+    vaultBalanceSats: 1_000,
+    feeRateSatVb: 2,
+    positionChains: posChains,
+  });
+
+  assert.equal(summary.arkOnline, false);
+  assert.equal(summary.cachedSpendingCount, 1);
+  assert.equal(summary.spendingTotalSats, 25_000);
+  assert.equal(summary.openArkPositionsCount, 1);
+  assert.equal(summary.arkPositionCollateralSats, 40_000);
+  assert.equal(summary.estimatedHops, 4);
+  assert.equal(summary.estimatedMinFeeSats, estimateUnrollCostSats(4, 2));
+  assert.equal(summary.needsVaultFunding, true);
+
+  const backup = exportOfflineUnrollBackup({
+    store: storeA,
+    positions: { [openPos.positionId]: openPos },
+    arkInfo: { signerPubkey: "02" + "aa".repeat(32), unilateralExitDelay: 512, network: "bitcoin" },
+    arkUrl: "https://arkade.computer",
+  });
+  assert.equal(backup.v, 1);
+  assert.equal(backup.openPositions.length, 1);
+
+  const storeB = createOfflineUnrollStore(makeMemoryStorage(), "11".repeat(32), "arkade_computer");
+  // Existing spendingExit progress in storeB must NOT be overwritten
+  storeB.setSpendingExit(`${"aa".repeat(32)}:0`, { stage: "unrolling", stepsDone: 2 });
+  const res = importOfflineUnrollBackup(storeB, JSON.stringify(backup));
+  assert.equal(res.spendingImported, 1);
+  assert.equal(res.psbtsImported, 1);
+  assert.equal(storeB.getSpendingExit(`${"aa".repeat(32)}:0`).stage, "unrolling");
+
+  assert.throws(() => importOfflineUnrollBackup(storeB, "{bad"), /Invalid backup JSON/i);
+  assert.throws(() => importOfflineUnrollBackup(storeB, JSON.stringify({ v: 2 })), /Unrecognized/i);
 });

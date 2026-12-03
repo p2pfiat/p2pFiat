@@ -145,10 +145,43 @@ import {
   buildSpendingCsvSweepTx,
 } from "./l1-exit.js";
 import { verifyCooperativeL1CloseProposal, publishL1Close } from "./l1-close.js";
-import { clearBalanceSnapshot } from "./balance-cache.js";
+import { clearAllBalanceSnapshots } from "./balance-cache.js";
+import {
+  DEFAULT_ARK_URL,
+  DEFAULT_ESPLORA_URL,
+  ARK_SERVER_PRESETS,
+  loadArkServerConfig,
+  saveArkServerConfig,
+  arkServerScopeKey,
+  scopedStorageKey,
+  btcNetworkFor,
+  arkAddressPrefixFor,
+  probeArkServer,
+} from "./ark-config.js";
 
-export const ARK_URL = "https://mutinynet.arkade.sh";
-export const ESPLORA_URL = "https://mutinynet.com/api";
+export const ARK_URL = DEFAULT_ARK_URL;
+export const ESPLORA_URL = DEFAULT_ESPLORA_URL;
+export { ARK_SERVER_PRESETS, probeArkServer };
+
+export function getArkServerConfig() {
+  return loadArkServerConfig(localStorage);
+}
+
+export function setArkServerConfig(cfg) {
+  return saveArkServerConfig(localStorage, cfg);
+}
+
+export function getArkUrl() {
+  return getArkServerConfig().arkUrl;
+}
+
+export function getEsploraUrl() {
+  return getArkServerConfig().esploraUrl;
+}
+
+export function getArkScope() {
+  return arkServerScopeKey(getArkUrl());
+}
 const LEGACY_DEV_WATCHTOWER_PUBKEY =
   "08d19fed75e500fa6763db118b951a906c3ad7dfa98ace6d1c2c5bebde6e282d";
 export const DEFAULT_WATCHTOWER_PUBKEY =
@@ -181,7 +214,7 @@ function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySecs, part
   return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties, serverXOnly);
 }
 
-function buildWatchtowerBountyScript(bountySpec) {
+function buildWatchtowerBountyScript(bountySpec, network = btc.TEST_NETWORK) {
   const numsXOnly = hex.decode(NUMS_INTERNAL_KEY_HEX);
   const primaryLeaf = btc.Script.encode([hex.decode(bountySpec.primary_pubkey), "CHECKSIG"]);
   const backupPubs = bountySpec.backup_pubkeys || [];
@@ -198,7 +231,7 @@ function buildWatchtowerBountyScript(bountySpec) {
     ];
     tree = leaves.reduce((acc, leaf) => [acc, leaf]);
   }
-  const p2tr = btc.p2tr(numsXOnly, tree, btc.TEST_NETWORK, true);
+  const p2tr = btc.p2tr(numsXOnly, tree, network, true);
   return { pkScript: p2tr.script, pkScriptHex: hex.encode(p2tr.script) };
 }
 
@@ -515,16 +548,35 @@ export function removeCustomNostracle(pubHex) {
 const POSITIONS_BACKUP_D_TAG = "p2pfiat-positions-backup-v1";
 let _posBackupTimer = null;
 
+function positionsStorageKey() {
+  return scopedStorageKey(LS_POSITIONS, getArkUrl());
+}
+
+function clearAllPositionBuckets() {
+  const keys = [LS_POSITIONS];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(`${LS_POSITIONS}__`)) keys.push(k);
+    }
+  } catch {}
+  for (const k of keys) {
+    try {
+      localStorage.removeItem(k);
+    } catch {}
+  }
+}
+
 export function loadPositions() {
   try {
-    return JSON.parse(localStorage.getItem(LS_POSITIONS) || "{}");
+    return JSON.parse(localStorage.getItem(positionsStorageKey()) || "{}");
   } catch {
     return {};
   }
 }
 
 export function savePositions(map, { skipNostrBackup = false } = {}) {
-  localStorage.setItem(LS_POSITIONS, JSON.stringify(map));
+  localStorage.setItem(positionsStorageKey(), JSON.stringify(map));
   // a roll overwrites the previous transaction and price in the position, so log them now
   const activity = loadActivity();
   if (recordPositions(activity, map)) saveActivity(activity);
@@ -689,9 +741,9 @@ export function importPrivKeyHex(privHex) {
  */
 export async function restoreFromBackupKey(nsecOrHex) {
   logoutNip07Extension();
-  localStorage.removeItem(LS_POSITIONS);
+  clearAllPositionBuckets();
   localStorage.removeItem(LS_ACTIVITY);
-  clearBalanceSnapshot(localStorage);
+  clearAllBalanceSnapshots(localStorage);
   clearAllUnrollCaches(localStorage);
   const nostrAccount = importNostrAccount(nsecOrHex);
   const cloudSeed = await tryDecryptCloudWalletSeedWithNsec(nostrAccount, getNostrRelays());
@@ -707,9 +759,9 @@ export async function restoreFromBackupKey(nsecOrHex) {
  */
 export function createFreshNostrWallet() {
   logoutNip07Extension();
-  localStorage.removeItem(LS_POSITIONS);
+  clearAllPositionBuckets();
   localStorage.removeItem(LS_ACTIVITY);
-  clearBalanceSnapshot(localStorage);
+  clearAllBalanceSnapshots(localStorage);
   clearAllUnrollCaches(localStorage);
   const nostrAccount = resetNostrAccount();
   const derivedArkHex = deriveArkadePrivKeyHexFromNsec(nostrAccount.privHex);
@@ -730,6 +782,11 @@ async function postJson(url, body) {
 
 export class BrowserP2pFiatWallet {
   static async create() {
+    const serverCfg = getArkServerConfig();
+    const arkUrl = serverCfg.arkUrl;
+    const esploraUrl = serverCfg.esploraUrl;
+    const arkScope = arkServerScopeKey(arkUrl);
+
     const identity = getActiveIdentity();
     const seedHex = identity.walletSeedHex;
     const derivedArkHex = deriveArkadePrivKeyHexFromNsec(seedHex);
@@ -740,23 +797,24 @@ export class BrowserP2pFiatWallet {
     const userKey = keyFromHex(privHex);
     const vaultKey = keyFromHex(deriveVaultPrivKeyHexFromNsec(seedHex));
     const nostrKey = identity.rpcKey;
-    const vaultPayment = btc.p2tr(vaultKey.pubXOnly, undefined, btc.TEST_NETWORK);
-    const arkProvider = new RestArkProvider(ARK_URL);
-    const indexerProvider = new RestIndexerProvider(ARK_URL);
-    const onchainProvider = new EsploraProvider(ESPLORA_URL);
+    const arkProvider = new RestArkProvider(arkUrl);
+    const indexerProvider = new RestIndexerProvider(arkUrl);
+    const onchainProvider = new EsploraProvider(esploraUrl);
 
     let info;
     let arkOnline = false;
     try {
       info = await arkProvider.getInfo();
       arkOnline = Boolean(info?.signerPubkey);
-      if (arkOnline) saveCachedArkInfo(localStorage, info);
+      if (arkOnline) saveCachedArkInfo(localStorage, info, arkScope);
     } catch (err) {
-      const cached = loadCachedArkInfo(localStorage);
+      const cached = loadCachedArkInfo(localStorage, arkScope);
       if (!cached) throw err;
       info = cached;
       arkOnline = false;
     }
+    const btcNet = btcNetworkFor(info.network || serverCfg.network, btc);
+    const vaultPayment = btc.p2tr(vaultKey.pubXOnly, undefined, btcNet);
     const serverXOnly = toXOnly(hex.decode(info.signerPubkey));
     const exitDelaySecs = BigInt(info.unilateralExitDelay);
 
@@ -792,6 +850,10 @@ export class BrowserP2pFiatWallet {
       isLegacySeparateKey,
       wallet,
       arkOnline,
+      arkUrl,
+      esploraUrl,
+      arkScope,
+      btcNet,
       arkProvider,
       indexerProvider,
       esploraProvider: onchainProvider,
@@ -799,14 +861,16 @@ export class BrowserP2pFiatWallet {
       serverXOnly,
       exitDelaySecs,
       userArkScript,
-      unrollStore: createOfflineUnrollStore(localStorage, userKey.pubHex),
+      unrollStore: createOfflineUnrollStore(localStorage, userKey.pubHex, arkScope),
     });
   }
 
   constructor(deps) {
     Object.assign(this, deps);
     // where a forced exit pays this user (the manifest's user_payout_script)
-    this.exitPayment = btc.p2tr(this.userKey.pubXOnly, undefined, btc.TEST_NETWORK);
+    const net = this.btcNet || btcNetworkFor(this.info?.network || getArkServerConfig().network, btc);
+    this.btcNet = net;
+    this.exitPayment = btc.p2tr(this.userKey.pubXOnly, undefined, net);
     // Coins picked for a transaction in progress; never picked twice (see tx-queue.js).
     this._coins = createCoinReservations();
   }
@@ -820,9 +884,10 @@ export class BrowserP2pFiatWallet {
       ]);
       if (!info?.signerPubkey) throw new Error("Invalid Arkade info");
       this.info = info;
+      this.btcNet = btcNetworkFor(info.network || getArkServerConfig().network, btc);
       this.serverXOnly = toXOnly(hex.decode(info.signerPubkey));
       this.exitDelaySecs = BigInt(info.unilateralExitDelay);
-      saveCachedArkInfo(localStorage, info);
+      saveCachedArkInfo(localStorage, info, this.arkScope || getArkScope());
       if (!this.wallet) {
         this.wallet = await Wallet.create({
           identity: SingleKey.fromHex(this.userKey.privHex),
@@ -845,8 +910,9 @@ export class BrowserP2pFiatWallet {
   }
 
   async getAddresses() {
+    const hrp = arkAddressPrefixFor(this.info?.network || getArkServerConfig().network);
     const offlineArkAddress = this.userArkScript
-      ? this.userArkScript.address("tark", this.serverXOnly).encode()
+      ? this.userArkScript.address(hrp, this.serverXOnly).encode()
       : "";
     let arkAddress = offlineArkAddress;
     let boardingAddress = "";
@@ -867,9 +933,10 @@ export class BrowserP2pFiatWallet {
 
   async getVaultBalance() {
     const address = this.vaultPayment.address;
+    const esploraUrl = this.esploraUrl || getEsploraUrl();
     try {
       const at = async (payment, payout) => {
-        const r = await fetch(`${ESPLORA_URL}/address/${payment.address}/utxo`);
+        const r = await fetch(`${esploraUrl}/address/${payment.address}/utxo`);
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return (await r.json()).map((u) => ({ ...u, payout }));
       };
@@ -935,10 +1002,11 @@ export class BrowserP2pFiatWallet {
         tapInternalKey: (u.payout ? this.userKey : this.vaultKey).pubXOnly,
       });
     }
-    tx.addOutputAddress(destAddress.trim(), BigInt(sendAmt), btc.TEST_NETWORK);
+    const btcNet = this.btcNet || btcNetworkFor(this.info?.network || getArkServerConfig().network, btc);
+    tx.addOutputAddress(destAddress.trim(), BigInt(sendAmt), btcNet);
     const change = totalIn - sendAmt - fee;
     if (!isMax && change >= DUST) {
-      tx.addOutputAddress(this.vaultPayment.address, BigInt(change), btc.TEST_NETWORK);
+      tx.addOutputAddress(this.vaultPayment.address, BigInt(change), btcNet);
     }
 
     for (const [payout, key] of [[false, this.vaultKey], [true, this.userKey]]) {
@@ -947,7 +1015,7 @@ export class BrowserP2pFiatWallet {
     tx.finalize();
     const rawHex = hex.encode(tx.extract());
 
-    const res = await fetch(`${ESPLORA_URL}/tx`, {
+    const res = await fetch(`${this.esploraUrl || getEsploraUrl()}/tx`, {
       method: "POST",
       headers: { "Content-Type": "text/plain" },
       body: rawHex,
@@ -1054,8 +1122,9 @@ export class BrowserP2pFiatWallet {
    */
   async checkOnchainContracts() {
     const open = Object.values(loadPositions()).filter((p) => p.status === "open" && p.vtxoTxid);
+    const esploraUrl = this.esploraUrl || getEsploraUrl();
     const get = async (path) => {
-      const res = await fetch(`${ESPLORA_URL}${path}`);
+      const res = await fetch(`${esploraUrl}${path}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.json();
     };
@@ -1570,7 +1639,7 @@ export class BrowserP2pFiatWallet {
           backup_pubkeys: [],
           backup_csv: 4,
         };
-        const bountyScript = buildWatchtowerBountyScript(bountySpec);
+        const bountyScript = buildWatchtowerBountyScript(bountySpec, this.btcNet || btc.TEST_NETWORK);
         const [exitCtrlObj] = contractScript.findLeaf(hex.encode(exitClosure.script));
         const exitCtrlHex = hex.encode(btc.TaprootControlBlock.encode(exitCtrlObj));
         const csvSequence = (1 << 22) | Number(BigInt(this.exitDelaySecs) / 512n);
@@ -3390,8 +3459,9 @@ export class BrowserP2pFiatWallet {
     });
 
     const userSig = schnorrSign(this.userKey, verified.sighash);
+    const esploraUrl = this.esploraUrl || getEsploraUrl();
     const esplora = async (path, body) => {
-      const r = await fetch(`${ESPLORA_URL}${path}`, body ? { method: "POST", body } : undefined);
+      const r = await fetch(`${esploraUrl}${path}`, body ? { method: "POST", body } : undefined);
       const text = await r.text();
       if (!r.ok) throw new Error(text.slice(0, 200) || `HTTP ${r.status}`);
       try {
@@ -3497,7 +3567,7 @@ export class BrowserP2pFiatWallet {
       vtxo_outpoint: `${pos.vtxoTxid}:${pos.vtxoVout}`,
       vtxo_amount_sats: pos.totalCollateralSats,
       vtxo_pk_script: pos.contractPkScriptHex,
-      ark_indexer_url: ARK_URL,
+      ark_indexer_url: this.arkUrl || getArkUrl(),
       unroll_txs: ordered.map((id) => rawByTxid.get(id)),
       exit_script: pos.exitScriptHex,
       exit_control_block: suite.exit_control_block || "",
@@ -3730,7 +3800,7 @@ export class BrowserP2pFiatWallet {
     try {
       const st = await this.esploraProvider.getTxStatus(pos.vtxoTxid);
       if (st?.confirmed) {
-        const res = await fetch(`${ESPLORA_URL}/tx`, { method: "POST", body: rawTxHex });
+        const res = await fetch(`${this.esploraUrl || getEsploraUrl()}/tx`, { method: "POST", body: rawTxHex });
         const txt = await res.text();
         if (res.ok) broadcastTxid = txt.trim();
         else broadcastError = txt.slice(0, 200) || `HTTP ${res.status}`;
@@ -4176,8 +4246,9 @@ export class BrowserP2pFiatWallet {
 
   /** Check L1 confirmation + BIP-68 CSV maturity for a confirmed contract or Spending VTXO. */
   async getCsvStatus(txid, exitDelaySecs = Number(this.exitDelaySecs || 512)) {
+    const esploraUrl = this.esploraUrl || getEsploraUrl();
     const get = async (path) => {
-      const res = await fetch(`${ESPLORA_URL}${path}`);
+      const res = await fetch(`${esploraUrl}${path}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.json();
     };
@@ -4185,7 +4256,7 @@ export class BrowserP2pFiatWallet {
     if (!st?.confirmed) {
       return csvMaturityStatus({ confirmed: false, blockTime: 0, tipMedianTime: 0, exitDelaySecs });
     }
-    const tipHash = (await (await fetch(`${ESPLORA_URL}/blocks/tip/hash`)).text()).trim();
+    const tipHash = (await (await fetch(`${esploraUrl}/blocks/tip/hash`)).text()).trim();
     const tipBlock = await get(`/block/${tipHash}`);
     return csvMaturityStatus({
       confirmed: true,
@@ -4217,7 +4288,8 @@ export class BrowserP2pFiatWallet {
             : `CSV timelock not elapsed yet (~${mins} min remaining)`
         );
       }
-      const spendRes = await fetch(`${ESPLORA_URL}/tx/${entry.txid}/outspend/${entry.vout}`);
+      const esploraUrl = this.esploraUrl || getEsploraUrl();
+      const spendRes = await fetch(`${esploraUrl}/tx/${entry.txid}/outspend/${entry.vout}`);
       if (spendRes.ok) {
         const spend = await spendRes.json();
         if (spend?.spent) {
@@ -4228,6 +4300,7 @@ export class BrowserP2pFiatWallet {
       coins.push({ txid: entry.txid, vout: entry.vout, value: entry.value });
     }
 
+    const esploraUrl = this.esploraUrl || getEsploraUrl();
     const feeRate = Math.max(1, Number(await this.esploraProvider.getFeeRate().catch(() => 2)) || 2);
     const built = await buildSpendingCsvSweepTx({
       coins,
@@ -4236,10 +4309,10 @@ export class BrowserP2pFiatWallet {
       exitDelaySecs: Number(this.exitDelaySecs || 512),
       destAddress: this.vaultPayment.address,
       feeRateSatVb: feeRate,
-      network: btc.TEST_NETWORK,
+      network: this.btcNet || btc.TEST_NETWORK,
     });
 
-    const res = await fetch(`${ESPLORA_URL}/tx`, {
+    const res = await fetch(`${esploraUrl}/tx`, {
       method: "POST",
       headers: { "Content-Type": "text/plain" },
       body: built.rawTxHex,

@@ -40,6 +40,11 @@ import {
 } from "./autoroll.js";
 import {
   BrowserP2pFiatWallet,
+  ARK_SERVER_PRESETS,
+  getArkServerConfig,
+  setArkServerConfig,
+  getArkScope,
+  probeArkServer,
   getLpUrl,
   getNostrRelays,
   getSavedNostrRelays,
@@ -150,7 +155,14 @@ import {
   formatNearbyScanStatus,
 } from "./nearby-scan.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
-import { evaluatePositionExitPolicy, clearAllUnrollCaches } from "./l1-exit.js";
+import { networkBadgeLabel, summarizeArkSwitchWarning } from "./ark-config.js";
+import {
+  evaluatePositionExitPolicy,
+  clearAllUnrollCaches,
+  summarizeEmergencyL1State,
+  exportOfflineUnrollBackup,
+  importOfflineUnrollBackup,
+} from "./l1-exit.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -211,14 +223,18 @@ function currentAccountOwner() {
 
 function saveCurrentBalanceSnapshot() {
   if (!hasStoredAccount()) return;
-  saveBalanceSnapshot(localStorage, {
-    owner: currentAccountOwner(),
-    availSats: lastAvailSats,
-    vaultSats: lastVaultSats,
-    vaultUnconfirmedSats: lastVaultUnconfirmedSats,
-    spots: { USD: spots.USD || 0, EUR: spots.EUR || 0 },
-    currency: activeCurrency,
-  });
+  saveBalanceSnapshot(
+    localStorage,
+    {
+      owner: currentAccountOwner(),
+      availSats: lastAvailSats,
+      vaultSats: lastVaultSats,
+      vaultUnconfirmedSats: lastVaultUnconfirmedSats,
+      spots: { USD: spots.USD || 0, EUR: spots.EUR || 0 },
+      currency: activeCurrency,
+    },
+    getArkScope()
+  );
 }
 
 function renderCachedBalancesToDom() {
@@ -587,9 +603,86 @@ function formatDurationShort(secs) {
   return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
 }
 
+function renderEmergencyL1Summary() {
+  const cfg = getArkServerConfig();
+  const netName = appWallet?.info?.network || cfg.network;
+  const badge = $("network-badge");
+  if (badge) badge.textContent = networkBadgeLabel(netName, cfg.arkUrl);
+
+  const positions = Object.values(loadPositions());
+  const spendingVtxos = appWallet?.listCachedSpendingVtxos?.() || [];
+  const positionChains = new Map();
+  if (appWallet?.unrollStore) {
+    for (const p of positions) {
+      if (!p || p.status !== "open" || !p.vtxoTxid || p.onchain) continue;
+      const op = `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`;
+      const cached = appWallet.unrollStore.getPosition(op);
+      if (cached?.chain) positionChains.set(op, cached.chain);
+    }
+  }
+  const summary = summarizeEmergencyL1State({
+    arkOnline: arkOnlineState,
+    positions,
+    spendingVtxos,
+    vaultBalanceSats: lastVaultSats,
+    positionChains,
+  });
+
+  const banner = $("ark-offline-banner");
+  const bannerText = $("ark-offline-banner-text");
+  if (banner) {
+    banner.classList.toggle("hidden", arkOnlineState);
+    if (!arkOnlineState && bannerText) {
+      bannerText.innerHTML =
+        `⚠ <strong>Arkade (${escapeHtml(cfg.arkUrl)}) unreachable</strong> — cooperative actions on Ark are paused. ` +
+        `Cached here: <strong>${summary.cachedSpendingCount}</strong> Spending coin(s) (${summary.spendingTotalSats.toLocaleString()} sats) &amp; ` +
+        `<strong>${summary.openArkPositionsCount}</strong> open DLC(s) on Ark` +
+        (summary.needsVaultFunding
+          ? `. Need ~${summary.estimatedMinFeeSats.toLocaleString()} L1 sats in Vault to unroll (Vault: ${summary.vaultBalanceSats.toLocaleString()} sats).`
+          : ".");
+    }
+  }
+
+  const box = $("emergency-l1-box");
+  if (box) box.classList.toggle("offline", !arkOnlineState);
+
+  const el = $("settings-emergency-summary");
+  if (el) {
+    const feeLine =
+      summary.totalArkItems > 0
+        ? `Est. L1 unroll fee: ~<strong>${summary.estimatedMinFeeSats.toLocaleString()} sats</strong> · Vault: <strong>${summary.vaultBalanceSats.toLocaleString()} sats</strong>` +
+          (summary.needsVaultFunding && lastVaultAddr
+            ? `<div class="l1-sibling-warn" style="margin-top:5px">⚠ Top up Bitcoin Vault (<code>${escapeHtml(lastVaultAddr)}</code>) before unrolling, or use Watchtower for DLCs.</div>`
+            : "")
+        : `Vault balance: <strong>${summary.vaultBalanceSats.toLocaleString()} sats</strong> (no unconfirmed Ark exit needed right now).`;
+    el.innerHTML =
+      `Server: <code>${escapeHtml(cfg.arkUrl)}</code><br/>` +
+      `Cached on Ark: <strong>${summary.cachedSpendingCount}</strong> Spending coin(s) (${summary.spendingTotalSats.toLocaleString()} sats) · ` +
+      `<strong>${summary.openArkPositionsCount}</strong> open DLC(s)` +
+      (summary.l1PositionsCount > 0 ? ` · <strong>${summary.l1PositionsCount}</strong> L1 Position(s)` : "") +
+      (summary.unrollingCount > 0 ? ` · <span class="warn">${summary.unrollingCount} exiting now</span>` : "") +
+      `<br/>${feeLine}`;
+  }
+
+  const spBtn = $("settings-exit-spending-btn");
+  if (spBtn) {
+    spBtn.textContent =
+      summary.cachedSpendingCount > 0
+        ? `⛓ Exit Spending BTC to L1 (${summary.cachedSpendingCount})`
+        : "⛓ Exit Spending BTC to L1";
+  }
+  const posBtn = $("settings-exit-positions-btn");
+  if (posBtn) {
+    posBtn.textContent =
+      summary.openArkPositionsCount + summary.l1PositionsCount > 0
+        ? `⛓ Exit DLC Positions to L1 (${summary.openArkPositionsCount + summary.l1PositionsCount})`
+        : "⛓ Exit DLC Positions to L1";
+  }
+}
+
 function updateArkStatusUi(online) {
   arkOnlineState = Boolean(online);
-  for (const id of ["ark-status-pill", "spending-l1-ark-pill"]) {
+  for (const id of ["ark-status-pill", "spending-l1-ark-pill", "settings-ark-pill"]) {
     const el = $(id);
     if (!el) continue;
     el.textContent = arkOnlineState ? "● Ark online" : "● Ark offline";
@@ -602,6 +695,7 @@ function updateArkStatusUi(online) {
   if (toggleBtn) {
     toggleBtn.classList.toggle("hidden", arkOnlineState && !hasActiveSpendingExit);
   }
+  renderEmergencyL1Summary();
 }
 
 async function ensureUnrollPlan(outpoint, kind, positionId = null, force = false) {
@@ -3196,7 +3290,7 @@ async function priceRecentTxs() {
 }
 
 function isMainnetNet() {
-  const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
+  const net = String(appWallet?.info?.network || getArkServerConfig().network || "mutinynet").toLowerCase();
   return net === "bitcoin" || net === "mainnet";
 }
 
@@ -4121,6 +4215,7 @@ async function refresh() {
     if (!$("spending-l1-exit-panel")?.classList.contains("hidden")) {
       renderSpendingL1Panel();
     }
+    renderEmergencyL1Summary();
   } catch (e) {
     showToast(`Sync error: ${e.message}`, 4500);
   }
@@ -4238,6 +4333,14 @@ async function boot() {
   if ($("nearby-auto-geo")) $("nearby-auto-geo").checked = isNearbyAutoLocationEnabled();
   syncNearbyModeRow();
   $("wt-pubkey-input").value = getWatchtowerPubkey();
+  const initialArkCfg = getArkServerConfig();
+  if ($("ark-preset-select")) $("ark-preset-select").value = initialArkCfg.presetId || "custom";
+  if ($("ark-url-input")) $("ark-url-input").value = initialArkCfg.arkUrl;
+  if ($("esplora-url-input")) $("esplora-url-input").value = initialArkCfg.esploraUrl;
+  if ($("network-badge")) {
+    $("network-badge").textContent = networkBadgeLabel(initialArkCfg.network, initialArkCfg.arkUrl);
+  }
+  renderEmergencyL1Summary();
   // a check is between its start and its finally (stableRecvBusy is also cleared by stopping)
   let stableRecvChecking = false;
   function stopStableAutoReceive() {
@@ -5171,14 +5274,102 @@ async function boot() {
       btn.textContent = "Send Now";
     }
   };
+  const openSettingsAt = ({ expandAdvanced = false, focusId = null, scrollTarget = null } = {}) => {
+    const panel = $("settings-panel");
+    if (!panel) return;
+    panel.classList.remove("hidden");
+    if (expandAdvanced && $("advanced-settings")) {
+      $("advanced-settings").open = true;
+      refreshNostracleReputation();
+    }
+    renderEmergencyL1Summary();
+    (scrollTarget ? $(scrollTarget) : panel)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (focusId) $(focusId)?.focus();
+  };
+
   $("settings-btn").onclick = () => {
     const panel = $("settings-panel");
     const willOpen = panel.classList.contains("hidden");
     panel.classList.toggle("hidden");
     if (willOpen) {
+      renderEmergencyL1Summary();
       panel.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   };
+  if ($("ark-status-pill")) {
+    $("ark-status-pill").onclick = () => openSettingsAt({ scrollTarget: "emergency-l1-box" });
+  }
+  if ($("offline-emergency-l1-btn")) {
+    $("offline-emergency-l1-btn").onclick = () => openSettingsAt({ scrollTarget: "emergency-l1-box" });
+  }
+  if ($("offline-open-settings-btn")) {
+    $("offline-open-settings-btn").onclick = () =>
+      openSettingsAt({ expandAdvanced: true, focusId: "ark-url-input", scrollTarget: "ark-url-input" });
+  }
+  if ($("settings-exit-spending-btn")) {
+    $("settings-exit-spending-btn").onclick = async () => {
+      $("settings-panel")?.classList.add("hidden");
+      await openSpendingL1ExitPanel();
+      $("spending-l1-exit-panel")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    };
+  }
+  if ($("settings-exit-positions-btn")) {
+    $("settings-exit-positions-btn").onclick = async () => {
+      $("settings-panel")?.classList.add("hidden");
+      const openArkPos = Object.values(loadPositions()).filter((p) => p?.status === "open" && !p.onchain);
+      if (openArkPos[0]?.positionId) openExitDrawers.add(openArkPos[0].positionId);
+      setSectionOpen("positions-body", true);
+      reveal($("positions-card"));
+      renderPositions();
+      $("positions-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (openArkPos[0]?.vtxoTxid) {
+        const op = `${openArkPos[0].vtxoTxid}:${Number(openArkPos[0].vtxoVout || 0)}`;
+        await ensureUnrollPlan(op, "position", openArkPos[0].positionId);
+        renderPositions();
+      }
+    };
+  }
+  if ($("export-unroll-cache-btn")) {
+    $("export-unroll-cache-btn").onclick = () => {
+      const cfg = getArkServerConfig();
+      const pkg = exportOfflineUnrollBackup({
+        store: appWallet?.unrollStore,
+        positions: loadPositions(),
+        arkInfo: appWallet?.info || null,
+        arkUrl: cfg.arkUrl,
+      });
+      const blob = new Blob([JSON.stringify(pkg, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `p2pfiat-emergency-l1-${getArkScope() || "mutinynet"}.json`;
+      a.click();
+      showToast(
+        `Exported offline exit cache (${Object.keys(pkg.unrollStore?.spending || {}).length} Spending, ${pkg.openPositions.length} open DLCs)`,
+        5000
+      );
+    };
+  }
+  if ($("import-unroll-cache-btn") && $("import-unroll-cache-file")) {
+    $("import-unroll-cache-btn").onclick = () => $("import-unroll-cache-file")?.click();
+    $("import-unroll-cache-file").onchange = async (ev) => {
+      const file = ev.target?.files?.[0];
+      ev.target.value = "";
+      if (!file) return;
+      try {
+        if (!appWallet?.unrollStore) throw new Error("Wallet is not initialized yet");
+        const txt = await file.text();
+        const res = importOfflineUnrollBackup(appWallet.unrollStore, txt);
+        renderEmergencyL1Summary();
+        updateArkStatusUi(arkOnlineState);
+        showToast(
+          `Imported exit cache: +${res.spendingImported} Spending, +${res.positionsImported} positions, +${res.psbtsImported} virtual txs`,
+          5500
+        );
+      } catch (e) {
+        showToast(`Import failed: ${e.message}`, 5000);
+      }
+    };
+  }
   $("nostr-pill").onclick = () => {
     const panel = $("settings-panel");
     panel.classList.remove("hidden");
@@ -5535,6 +5726,90 @@ async function boot() {
     }
   };
 
+  if ($("ark-preset-select")) {
+    $("ark-preset-select").onchange = () => {
+      const id = $("ark-preset-select").value;
+      const preset = ARK_SERVER_PRESETS[id];
+      if (preset) {
+        $("ark-url-input").value = preset.arkUrl;
+        $("esplora-url-input").value = preset.esploraUrl;
+        if ($("ark-config-status")) {
+          $("ark-config-status").textContent = `Preset selected: ${preset.label}. Click Test & Save to switch.`;
+        }
+      } else if ($("ark-config-status")) {
+        $("ark-config-status").textContent = "Enter custom https:// (or localhost http://) Arkade & Esplora URLs.";
+      }
+    };
+  }
+  const syncCustomArkPreset = () => {
+    const arkVal = ($("ark-url-input")?.value || "").trim().replace(/\/+$/, "");
+    const espVal = ($("esplora-url-input")?.value || "").trim().replace(/\/+$/, "");
+    const match = Object.entries(ARK_SERVER_PRESETS).find(
+      ([, p]) => p.arkUrl === arkVal && p.esploraUrl === espVal
+    );
+    if ($("ark-preset-select")) $("ark-preset-select").value = match ? match[0] : "custom";
+  };
+  if ($("ark-url-input")) $("ark-url-input").oninput = syncCustomArkPreset;
+  if ($("esplora-url-input")) $("esplora-url-input").oninput = syncCustomArkPreset;
+  if ($("save-ark-btn")) {
+    $("save-ark-btn").onclick = async () => {
+      const btn = $("save-ark-btn");
+      const statusEl = $("ark-config-status");
+      const presetId = $("ark-preset-select")?.value || "custom";
+      const rawArk = $("ark-url-input")?.value || "";
+      const rawEsp = $("esplora-url-input")?.value || "";
+      const curCfg = getArkServerConfig();
+      btn.disabled = true;
+      btn.textContent = "Testing…";
+      if (statusEl) statusEl.textContent = "Checking Arkade /v1/info…";
+      try {
+        const probe = await probeArkServer(rawArk);
+        if (!probe.ok) {
+          const forceSave = window.confirm(
+            `Could not reach ${probe.arkUrl || rawArk} (${probe.error}).\n\nSave and switch to this Arkade server anyway?`
+          );
+          if (!forceSave) {
+            if (statusEl) statusEl.textContent = `Probe failed: ${probe.error}`;
+            return;
+          }
+        }
+        const openCount = Object.values(loadPositions()).filter((p) => p?.status === "open").length;
+        const switchWarn = summarizeArkSwitchWarning({
+          currentArkUrl: curCfg.arkUrl,
+          nextArkUrl: probe.arkUrl || rawArk,
+          openPositionsCount: openCount,
+          spendingSats: lastAvailSats,
+        });
+        if (switchWarn && !window.confirm(switchWarn)) {
+          if (statusEl) statusEl.textContent = "Switch cancelled — staying on current Arkade server.";
+          return;
+        }
+        const saved = setArkServerConfig({
+          presetId,
+          arkUrl: rawArk,
+          esploraUrl: rawEsp,
+          network: probe.ok ? probe.network : undefined,
+        });
+        if ($("ark-preset-select")) $("ark-preset-select").value = saved.presetId;
+        if ($("ark-url-input")) $("ark-url-input").value = saved.arkUrl;
+        if ($("esplora-url-input")) $("esplora-url-input").value = saved.esploraUrl;
+        if (statusEl) {
+          statusEl.textContent = probe.ok
+            ? `Connected (${saved.network}). Reloading wallet…`
+            : `Saved ${saved.arkUrl}. Reloading wallet…`;
+        }
+        showToast(`Switched Arkade server to ${saved.arkUrl} — reloading…`, 3500);
+        setTimeout(() => location.reload(), 450);
+      } catch (e) {
+        if (statusEl) statusEl.textContent = e.message;
+        showToast(e.message, 4500);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Test & Save";
+      }
+    };
+  }
+
   $("save-relays-btn").onclick = () => {
     try {
       const saved = setNostrRelays($("relays-input").value);
@@ -5818,7 +6093,7 @@ async function boot() {
   } catch {
     cachedAccountOwner = "";
   }
-  const snap = loadBalanceSnapshot(localStorage, cachedAccountOwner);
+  const snap = loadBalanceSnapshot(localStorage, cachedAccountOwner, getArkScope());
   if (snap) {
     if (snap.currency === "EUR" || snap.currency === "USD") {
       activeCurrency = snap.currency;
@@ -5833,8 +6108,16 @@ async function boot() {
   }
   renderPositions();
   tickInterest();
+  renderEmergencyL1Summary();
 
-  appWallet = await BrowserP2pFiatWallet.create();
+  try {
+    appWallet = await BrowserP2pFiatWallet.create();
+  } catch (err) {
+    updateArkStatusUi(false);
+    showToast(`Could not reach Arkade (${err?.message || "offline"}) — check Settings → Server Settings`, 7000);
+    return;
+  }
+  updateArkStatusUi(appWallet.arkOnline !== false);
   if (typeof appWallet?.wallet?.notifyIncomingFunds === "function") {
     appWallet.wallet
       .notifyIncomingFunds((funds) => {

@@ -1137,3 +1137,24 @@ body.wallet-busy [data-recover-tx] {
   font-size: 0.8rem;
 }
 .spending-vtxo-item:last-child { margin-bottom: 0; }
+#ark-status-pill { cursor: pointer; }
+.ark-offline-banner {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  color: #fecaca;
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+.emergency-l1-box {
+  margin: 12px 0;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--card-border);
+}
+.emergency-l1-box.offline {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.08);
+}

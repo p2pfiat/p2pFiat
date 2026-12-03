@@ -184,9 +184,10 @@ function pruneOrphanPsbts(state) {
  * Per-account offline cache for VTXO unroll chains, virtual transaction PSBTs, and active
  * Spending L1 exit state so unilateral exits still work when `arkd` is completely unreachable.
  */
-export function createOfflineUnrollStore(storage, userPubHex) {
+export function createOfflineUnrollStore(storage, userPubHex, scope = "") {
   const pub = String(userPubHex || "").trim().toLowerCase();
-  const key = `${LS_UNROLL_CACHE_PREFIX}${pub}`;
+  const s = String(scope || "").trim();
+  const key = s ? `${LS_UNROLL_CACHE_PREFIX}${pub}__${s}` : `${LS_UNROLL_CACHE_PREFIX}${pub}`;
 
   const read = () => {
     if (!storage || !pub) return emptyStoreState();
@@ -320,7 +321,9 @@ export function clearAllUnrollCaches(storage) {
   if (typeof storage.length === "number" && typeof storage.key === "function") {
     for (let i = 0; i < storage.length; i++) {
       const k = storage.key(i);
-      if (k && k.startsWith(LS_UNROLL_CACHE_PREFIX)) keysToRemove.push(k);
+      if (k && (k.startsWith(LS_UNROLL_CACHE_PREFIX) || k.startsWith(`${LS_ARK_INFO_CACHE}__`))) {
+        keysToRemove.push(k);
+      }
     }
   }
   for (const k of keysToRemove) storage.removeItem(k);
@@ -365,11 +368,16 @@ export function toVirtualTxRepository(store) {
   };
 }
 
-export function saveCachedArkInfo(storage, info) {
+function arkInfoCacheKey(scope = "") {
+  const s = String(scope || "").trim();
+  return s ? `${LS_ARK_INFO_CACHE}__${s}` : LS_ARK_INFO_CACHE;
+}
+
+export function saveCachedArkInfo(storage, info, scope = "") {
   if (!storage || !info?.signerPubkey) return;
   try {
     storage.setItem(
-      LS_ARK_INFO_CACHE,
+      arkInfoCacheKey(scope),
       JSON.stringify({
         signerPubkey: info.signerPubkey,
         unilateralExitDelay: Number(info.unilateralExitDelay),
@@ -382,14 +390,142 @@ export function saveCachedArkInfo(storage, info) {
   } catch {}
 }
 
-export function loadCachedArkInfo(storage) {
+export function loadCachedArkInfo(storage, scope = "") {
   if (!storage) return null;
   try {
-    const j = JSON.parse(storage.getItem(LS_ARK_INFO_CACHE) || "null");
+    const j = JSON.parse(storage.getItem(arkInfoCacheKey(scope)) || "null");
     return j?.signerPubkey ? j : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Summarize everything held on the active Arkade server and estimate the Bitcoin Vault (L1) sats
+ * required for CPFP unilateral unrolls, powering the central Emergency Exit to L1 view.
+ */
+export function summarizeEmergencyL1State({
+  arkOnline = true,
+  positions = [],
+  spendingVtxos = [],
+  vaultBalanceSats = 0,
+  feeRateSatVb = 2,
+  positionChains = null,
+} = {}) {
+  const openArkPositions = [];
+  const l1Positions = [];
+  for (const p of Array.isArray(positions) ? positions : []) {
+    if (!p || p.status !== "open") continue;
+    if (p.onchain) l1Positions.push(p);
+    else openArkPositions.push(p);
+  }
+  const activeSpendingVtxos = (Array.isArray(spendingVtxos) ? spendingVtxos : []).filter(
+    (v) => v?.exitState?.stage !== "claimed"
+  );
+
+  const spendingTotalSats = activeSpendingVtxos.reduce((s, v) => s + Number(v?.value || 0), 0);
+  const arkPositionCollateralSats = openArkPositions.reduce(
+    (s, p) => s + Number(p?.totalCollateralSats || 0),
+    0
+  );
+  const unrollingCount =
+    openArkPositions.filter((p) => p?.l1Exit?.stage === "unrolling").length +
+    activeSpendingVtxos.filter((v) => v?.exitState?.stage && v.exitState.stage !== "claimed").length;
+
+  let estimatedHops = 0;
+  for (const v of activeSpendingVtxos) {
+    const hops = nonCommitmentTxids(v?.chain).length;
+    estimatedHops += hops > 0 ? hops : 1;
+  }
+  for (const p of openArkPositions) {
+    const op = p?.vtxoTxid ? `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}` : "";
+    const chain = positionChains instanceof Map ? positionChains.get(op) : positionChains?.[op];
+    const hops = nonCommitmentTxids(chain).length;
+    estimatedHops += hops > 0 ? hops : 1;
+  }
+
+  const estimatedMinFeeSats = estimateUnrollCostSats(estimatedHops, feeRateSatVb);
+  const totalArkItems = openArkPositions.length + activeSpendingVtxos.length;
+  const vaultSats = Math.max(0, Math.round(Number(vaultBalanceSats) || 0));
+
+  return {
+    arkOnline: Boolean(arkOnline),
+    cachedSpendingCount: activeSpendingVtxos.length,
+    spendingTotalSats,
+    openArkPositionsCount: openArkPositions.length,
+    l1PositionsCount: l1Positions.length,
+    arkPositionCollateralSats,
+    unrollingCount,
+    estimatedHops,
+    estimatedMinFeeSats,
+    vaultBalanceSats: vaultSats,
+    needsVaultFunding: totalArkItems > 0 && estimatedMinFeeSats > vaultSats,
+    totalArkItems,
+  };
+}
+
+/** Export all cached offline unroll data and open positions for manual disaster backup. */
+export function exportOfflineUnrollBackup({ store, positions = {}, arkInfo = null, arkUrl = "" } = {}) {
+  return {
+    v: 1,
+    exportedAt: Date.now(),
+    arkUrl: String(arkUrl || ""),
+    arkInfo: arkInfo
+      ? {
+          signerPubkey: arkInfo.signerPubkey || "",
+          unilateralExitDelay: Number(arkInfo.unilateralExitDelay || 0),
+          network: arkInfo.network || "mutinynet",
+          dust: Number(arkInfo.dust || DUST_SATS),
+        }
+      : null,
+    unrollStore: store?.read?.() || emptyStoreState(),
+    openPositions: Object.values(positions || {}).filter((p) => p?.status === "open"),
+  };
+}
+
+/** Import an exported offline unroll backup JSON into `store` without clobbering active exit progress. */
+export function importOfflineUnrollBackup(store, rawText) {
+  if (!store || typeof store.read !== "function" || typeof store.write !== "function") {
+    throw new Error("Offline unroll store unavailable");
+  }
+  let parsed;
+  try {
+    parsed = typeof rawText === "string" ? JSON.parse(rawText) : rawText;
+  } catch {
+    throw new Error("Invalid backup JSON");
+  }
+  if (!parsed || parsed.v !== 1 || !parsed.unrollStore || typeof parsed.unrollStore !== "object") {
+    throw new Error("Unrecognized offline exit cache backup format");
+  }
+  const inc = parsed.unrollStore;
+  const cur = store.read();
+  let spendingImported = 0;
+  let positionsImported = 0;
+  let psbtsImported = 0;
+
+  for (const [op, entry] of Object.entries(inc.spending || {})) {
+    if (entry && !cur.spending[op]) {
+      cur.spending[op] = entry;
+      spendingImported++;
+    }
+  }
+  for (const [op, entry] of Object.entries(inc.positions || {})) {
+    if (entry && !cur.positions[op]) {
+      cur.positions[op] = entry;
+      positionsImported++;
+    }
+  }
+  for (const [op, st] of Object.entries(inc.spendingExits || {})) {
+    if (st && !cur.spendingExits[op]) cur.spendingExits[op] = st;
+  }
+  for (const [txid, psbt] of Object.entries(inc.extraPsbts || {})) {
+    if (typeof psbt === "string" && psbt && !cur.extraPsbts[txid]) {
+      cur.extraPsbts[txid] = psbt;
+      psbtsImported++;
+    }
+  }
+  store.write(cur);
+  return { spendingImported, positionsImported, psbtsImported };
 }
 
 /**
