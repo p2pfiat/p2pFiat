@@ -214,6 +214,8 @@ test("v5 offchain dispute collects Round-2 fallback sigs on (arkTx, ck), co-sign
     assert.equal(params.miner_fee_sats, 0);
     assert.equal(params.manifest_version, 5);
     assert.ok(params.party_ark_sig_hex && params.party_ck_sig_hex);
+    // Arkade's checkpoint leaf, which the Nostracle needs to rebuild the checkpoint output
+    assert.equal(params.checkpoint_tapscript_hex, hex.encode(fx.checkpointTapscript.script));
 
     const oKey = fx.oraclesByPub.get(pk);
     return {
