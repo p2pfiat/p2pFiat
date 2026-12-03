@@ -11,6 +11,7 @@
  */
 
 import "./style.css";
+import { hex } from "@scure/base";
 import QRCode from "qrcode";
 import {
   createPendingDeltaTracker,
@@ -155,7 +156,7 @@ import {
   formatNearbyScanStatus,
 } from "./nearby-scan.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
-import { networkBadgeLabel, summarizeArkSwitchWarning } from "./ark-config.js";
+import { networkBadgeLabel, summarizeArkSwitchWarning, isMainnetNetwork, MAINNET_WARNING } from "./ark-config.js";
 import {
   evaluatePositionExitPolicy,
   clearAllUnrollCaches,
@@ -4367,6 +4368,8 @@ async function boot() {
   syncNearbyModeRow();
   $("wt-pubkey-input").value = getWatchtowerPubkey();
   const initialArkCfg = getArkServerConfig();
+  // offers of another network (Mutinynet LPs on a mainnet wallet, say) cannot be traded here
+  orderBook.setNetwork(initialArkCfg.network);
   if ($("ark-preset-select")) $("ark-preset-select").value = initialArkCfg.presetId || "custom";
   if ($("ark-url-input")) $("ark-url-input").value = initialArkCfg.arkUrl;
   if ($("esplora-url-input")) $("esplora-url-input").value = initialArkCfg.esploraUrl;
@@ -5403,12 +5406,22 @@ async function boot() {
       try {
         if (!appWallet?.unrollStore) throw new Error("Wallet is not initialized yet");
         const txt = await file.text();
-        const res = importOfflineUnrollBackup(appWallet.unrollStore, txt);
+        // only coins of this wallet: its own Spending script, or an open position's contract
+        const positionScripts = new Map(
+          Object.values(loadPositions())
+            .filter((p) => p?.status === "open" && p.vtxoTxid && p.contractPkScriptHex)
+            .map((p) => [`${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`, p.contractPkScriptHex])
+        );
+        const res = importOfflineUnrollBackup(appWallet.unrollStore, txt, {
+          ownSpendingScriptHex: hex.encode(appWallet.userArkScript.pkScript),
+          positionScripts,
+        });
         renderEmergencyL1Summary();
         updateArkStatusUi(arkOnlineState);
         showToast(
-          `Imported exit cache: +${res.spendingImported} Spending, +${res.positionsImported} positions, +${res.psbtsImported} virtual txs`,
-          5500
+          `Imported exit cache: +${res.spendingImported} Spending, +${res.positionsImported} positions, +${res.psbtsImported} virtual txs` +
+            (res.rejected > 0 ? `; ${res.rejected} entr${res.rejected === 1 ? "y" : "ies"} skipped (not this wallet's coins, or incomplete)` : ""),
+          6500
         );
       } catch (e) {
         showToast(`Import failed: ${e.message}`, 5000);
@@ -5818,6 +5831,13 @@ async function boot() {
             return;
           }
         }
+        // real bitcoin and no p2pFiat infrastructure there yet: say so before switching
+        const targetNetwork =
+          (probe.ok && probe.network) || (presetId === "mainnet" ? "bitcoin" : "");
+        if (isMainnetNetwork(targetNetwork) && !isMainnetNetwork(curCfg.network) && !window.confirm(MAINNET_WARNING)) {
+          if (statusEl) statusEl.textContent = "Switch cancelled — staying on current Arkade server.";
+          return;
+        }
         const openCount = Object.values(loadPositions()).filter((p) => p?.status === "open").length;
         const switchWarn = summarizeArkSwitchWarning({
           currentArkUrl: curCfg.arkUrl,
@@ -6158,6 +6178,8 @@ async function boot() {
 
   try {
     appWallet = await BrowserP2pFiatWallet.create();
+    // the server's own word on its network beats the saved setting
+    if (appWallet?.info?.network) orderBook.setNetwork(appWallet.info.network);
   } catch (err) {
     updateArkStatusUi(false);
     showToast(`Could not reach Arkade (${err?.message || "offline"}) — check Settings → Server Settings`, 7000);

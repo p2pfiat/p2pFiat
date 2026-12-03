@@ -2,7 +2,7 @@
 // Shared between the browser wallet (wallet.js / main.js) and offline Node unit tests.
 import { DefaultVtxo, SingleKey, Transaction, timelockToSequence } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
-import { hex } from "@scure/base";
+import { hex, base64 } from "@scure/base";
 
 export const EXIT_STEP_VBYTES = 350;
 export const CSV_MARGIN_SECS = 600;
@@ -483,8 +483,33 @@ export function exportOfflineUnrollBackup({ store, positions = {}, arkInfo = nul
   };
 }
 
-/** Import an exported offline unroll backup JSON into `store` without clobbering active exit progress. */
-export function importOfflineUnrollBackup(store, rawText) {
+/** The id of a virtual transaction stored as base64 PSBT, or null when it does not parse. */
+function psbtTx(psbtB64) {
+  try {
+    return Transaction.fromPSBT(base64.decode(String(psbtB64)), {
+      allowUnknownInputs: true,
+      allowUnknownOutputs: true,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Import an exported offline unroll backup JSON into `store` without clobbering active exit progress.
+ *
+ * A backup file comes from outside, so nothing in it is trusted. An entry is taken only when
+ *  - its coin belongs to this wallet: a Spending coin pays `ownSpendingScriptHex`, a position coin
+ *    pays the contract script of an open position of this wallet (`positionScripts`, outpoint ->
+ *    pkScript hex);
+ *  - the coin's own transaction is in the file (or already cached), parses, has that txid, and its
+ *    output pays that script with the entry's amount;
+ *  - every other step of its unroll chain is there too, each PSBT under its own txid.
+ * Otherwise a file could show coins that are not the user's as an offline balance, or make an exit
+ * broadcast someone else's transactions and pay their fees from the user's Vault.
+ * Only the PSBTs of accepted chains are imported. Returns counts, including `rejected`.
+ */
+export function importOfflineUnrollBackup(store, rawText, { ownSpendingScriptHex = "", positionScripts = null } = {}) {
   if (!store || typeof store.read !== "function" || typeof store.write !== "function") {
     throw new Error("Offline unroll store unavailable");
   }
@@ -499,33 +524,84 @@ export function importOfflineUnrollBackup(store, rawText) {
   }
   const inc = parsed.unrollStore;
   const cur = store.read();
+  const own = String(ownSpendingScriptHex || "").trim().toLowerCase();
+  const scriptOfPosition = (op) => {
+    const v = positionScripts instanceof Map ? positionScripts.get(op) : positionScripts?.[op];
+    return String(v || "").trim().toLowerCase();
+  };
+  const psbtFor = (txid, entry) => {
+    const candidates = [entry?.psbtsByTxid?.[txid], inc.extraPsbts?.[txid], cur.extraPsbts?.[txid]];
+    for (const c of candidates) {
+      if (typeof c !== "string" || !c) continue;
+      const tx = psbtTx(c);
+      if (tx && tx.id === txid) return { psbt: c, tx };
+    }
+    return null;
+  };
+
+  let rejected = 0;
+  const acceptedPsbts = {};
+  const check = (op, entry, expectedScript) => {
+    const m = /^([0-9a-f]{64}):(\d+)$/.exec(String(op));
+    if (!m || !entry || !expectedScript) return false;
+    const [, txid, voutStr] = m;
+    const vout = Number(voutStr);
+    if (String(entry.txid || "").toLowerCase() !== txid || Number(entry.vout || 0) !== vout) return false;
+    if (!Array.isArray(entry.chain)) return false;
+    const coin = psbtFor(txid, entry);
+    if (!coin) return false;
+    const out = coin.tx.getOutput(vout);
+    if (!out?.script || hex.encode(out.script) !== expectedScript) return false;
+    if (Number(entry.value) > 0 && BigInt(out.amount ?? -1n) !== BigInt(Math.round(Number(entry.value)))) return false;
+    const steps = nonCommitmentTxids(entry.chain);
+    if (!steps.includes(txid)) return false;
+    const found = {};
+    for (const stepTxid of steps) {
+      const step = psbtFor(stepTxid, entry);
+      if (!step) return false;
+      found[stepTxid] = step.psbt;
+    }
+    Object.assign(acceptedPsbts, found);
+    return true;
+  };
+  const clean = (entry) => {
+    const { psbtsByTxid, ...rest } = entry;
+    return rest;
+  };
+
   let spendingImported = 0;
   let positionsImported = 0;
-  let psbtsImported = 0;
-
   for (const [op, entry] of Object.entries(inc.spending || {})) {
-    if (entry && !cur.spending[op]) {
-      cur.spending[op] = entry;
+    if (cur.spending[op]) continue;
+    if (check(op, entry, own)) {
+      cur.spending[op] = clean(entry);
       spendingImported++;
+    } else {
+      rejected++;
     }
   }
   for (const [op, entry] of Object.entries(inc.positions || {})) {
-    if (entry && !cur.positions[op]) {
-      cur.positions[op] = entry;
+    if (cur.positions[op]) continue;
+    if (check(op, entry, scriptOfPosition(op))) {
+      cur.positions[op] = clean(entry);
       positionsImported++;
+    } else {
+      rejected++;
     }
   }
+  // exit progress only for coins this wallet now knows
   for (const [op, st] of Object.entries(inc.spendingExits || {})) {
-    if (st && !cur.spendingExits[op]) cur.spendingExits[op] = st;
+    if (st && typeof st === "object" && !cur.spendingExits[op] && cur.spending[op]) cur.spendingExits[op] = st;
   }
-  for (const [txid, psbt] of Object.entries(inc.extraPsbts || {})) {
-    if (typeof psbt === "string" && psbt && !cur.extraPsbts[txid]) {
+  let psbtsImported = 0;
+  for (const [txid, psbt] of Object.entries(acceptedPsbts)) {
+    if (!cur.extraPsbts[txid]) {
       cur.extraPsbts[txid] = psbt;
       psbtsImported++;
     }
   }
   store.write(cur);
-  return { spendingImported, positionsImported, psbtsImported };
+  return { spendingImported, positionsImported, psbtsImported, rejected };
 }
 
 /**

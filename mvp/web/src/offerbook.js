@@ -340,6 +340,18 @@ export function noLiveOfferText({ answered = false, lastSeen = null, nowSecs = M
   return `No live LP offers on Nostr relays — ${lastSeen.lpName || "last LP"} last seen ${ago}`;
 }
 
+/**
+ * The network an offer trades on: its `network` field (P2P offers), else its rail
+ * (`arkade-<network>`, LP offers), else Mutinynet, the only network LPs have published on so far.
+ */
+export function offerNetwork(offer) {
+  const explicit = String(offer?.network || "").trim().toLowerCase();
+  if (explicit) return explicit;
+  const rail = String(offer?.rail || "").trim().toLowerCase();
+  if (rail.startsWith("arkade-") && rail.length > 7) return rail.slice(7);
+  return "mutinynet";
+}
+
 export class LocalOrderBook {
   constructor() {
     this.offers = new Map();
@@ -348,6 +360,14 @@ export class LocalOrderBook {
     this.lastSeen = new Map();
     // True once at least one relay finished sending its stored offers (EOSE).
     this.relaysAnswered = false;
+    // Only offers for this network are shown and traded (null: all)
+    this.network = null;
+  }
+
+  /** Show only offers for the wallet's network (`mutinynet`, `bitcoin`, ...). */
+  setNetwork(network) {
+    const n = String(network || "").trim().toLowerCase();
+    this.network = n || null;
   }
 
   /** The most recently seen LP (from any signed offer, even an expired one), or null. */
@@ -474,6 +494,7 @@ export class LocalOrderBook {
     const list = [];
     for (const rawOffer of this.offers.values()) {
       if (pair && rawOffer.pair !== pair) continue;
+      if (this.network && offerNetwork(rawOffer) !== this.network) continue;
       const ver = this.verifications.get(rawOffer.pubkey) || null;
       const pofVerified = ver !== null;
       const verifiedLiquiditySats = ver ? ver.verifiedLiquiditySats : null;

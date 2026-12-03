@@ -16,7 +16,7 @@ export const ARK_SERVER_PRESETS = {
   },
   mainnet: {
     id: "mainnet",
-    label: "Arkade Mainnet (Bitcoin L1)",
+    label: "Arkade Mainnet (experimental: real bitcoin, no LPs yet)",
     arkUrl: "https://arkade.computer",
     esploraUrl: "https://mempool.space/api",
     network: "bitcoin",
@@ -163,6 +163,23 @@ export function saveArkServerConfig(storage, cfg = {}) {
   }
   return saved;
 }
+
+/** The network is Bitcoin mainnet: real money. */
+export function isMainnetNetwork(network) {
+  const n = String(network || "").trim().toLowerCase();
+  return n === "bitcoin" || n === "mainnet";
+}
+
+/**
+ * The warning before switching to Bitcoin mainnet. p2pFiat runs its LPs, Nostracles and watchtower
+ * on Mutinynet only, and its forced exits are not yet proven live: on mainnet a user can hold and
+ * send bitcoin, but cannot open a position, and may not be able to get funds out by force.
+ */
+export const MAINNET_WARNING =
+  "Bitcoin mainnet is experimental in p2pFiat and uses real bitcoin.\n\n" +
+  "There are no LPs, Nostracles or watchtower on mainnet yet: you cannot open a USD/EUR position there, " +
+  "and the emergency exits are not yet proven live.\n\n" +
+  "Only continue with amounts you can afford to lose.";
 
 /** Warn the user before switching away from an Arkade server that holds open DLCs or Spending sats. */
 export function summarizeArkSwitchWarning({
