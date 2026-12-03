@@ -10,16 +10,19 @@
 // v4 (`p2pfiat/dispute-manifest/v4`) is v3 for contracts whose dispute leaves hold a party's key next
 // to the oracles': unlocking always takes two of three parties (user, LP, oracle majority). The
 // party signs the payout transaction itself, so no separate consent is needed.
-import { CSVMultisigTapscript, VtxoScript } from "@arkade-os/sdk";
+// v5 (`p2pfiat/dispute-manifest/v5`) extends v4 with Ark offchain dispute leaves (`party + k oracles + server`,
+// no CSV) and binds `user_ark_script_hex`, `lp_ark_script_hex`, and `ark_server_pubkey_hex`.
+import { CSVMultisigTapscript, MultisigTapscript, VtxoScript } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
 import { hex } from "@scure/base";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { parseDisputeLeaf } from "./dispute-witness.js";
+import { parseDisputeLeaf, parseOffchainDisputeLeaf } from "./dispute-witness.js";
 
 export const MANIFEST_TAG_V1 = "p2pfiat/dispute-manifest/v1";
 export const MANIFEST_TAG_V2 = "p2pfiat/dispute-manifest/v2";
 export const MANIFEST_TAG_V3 = "p2pfiat/dispute-manifest/v3";
 export const MANIFEST_TAG_V4 = "p2pfiat/dispute-manifest/v4";
+export const MANIFEST_TAG_V5 = "p2pfiat/dispute-manifest/v5";
 export const EXIT_CONSENT_TAG = "p2pfiat/exit-consent/v1";
 
 const enc = new TextEncoder();
@@ -62,28 +65,31 @@ export function disputeLeafHashesHex(scripts) {
  */
 export function computeDisputeManifestHash(m) {
   const version = Number(m.manifest_version);
-  const multi = version >= 2 && version <= 4;
+  const multi = version >= 2 && version <= 5;
   const disputeField = multi
     ? [...(m.dispute_leaf_hashes_hex || [])].map((h) => String(h).trim().toLowerCase()).sort().join(",")
     : String(m.dispute_script_hex).trim().toLowerCase();
+  const low = (v) => String(v ?? "").trim().toLowerCase();
   const canonical = [
     String(m.contract_id).trim(),
-    String(m.vtxo_outpoint).trim().toLowerCase(),
+    low(m.vtxo_outpoint),
     String(m.currency).trim().toUpperCase(),
-    String(m.side || "short").trim().toLowerCase(),
+    low(m.side || "short"),
     String(Number(m.total_collateral_sats)),
     String(Math.round(Number(m.notional_fiat) * 100)),
     String(Number(m.opened_at)),
     String(Math.round(Number(m.funding_rate_bps_per_day) * 100)),
-    String(m.user_pubkey_hex).trim().toLowerCase(),
-    String(m.lp_pubkey_hex).trim().toLowerCase(),
-    String(m.vtxo_pk_script_hex).trim().toLowerCase(),
+    low(m.user_pubkey_hex),
+    low(m.lp_pubkey_hex),
+    low(m.vtxo_pk_script_hex),
     disputeField,
-    String(m.user_payout_script_hex).trim().toLowerCase(),
-    String(m.lp_payout_script_hex).trim().toLowerCase(),
-    ...(version === 3 || version === 4 ? [String(Number(m.ends_at))] : []),
+    low(m.user_payout_script_hex),
+    low(m.lp_payout_script_hex),
+    ...(version >= 3 ? [String(Number(m.ends_at))] : []),
+    ...(version >= 5 ? [low(m.user_ark_script_hex), low(m.lp_ark_script_hex), low(m.ark_server_pubkey_hex)] : []),
   ].join("|");
-  const tag = { 2: MANIFEST_TAG_V2, 3: MANIFEST_TAG_V3, 4: MANIFEST_TAG_V4 }[version] || MANIFEST_TAG_V1;
+  const tag =
+    { 2: MANIFEST_TAG_V2, 3: MANIFEST_TAG_V3, 4: MANIFEST_TAG_V4, 5: MANIFEST_TAG_V5 }[version] || MANIFEST_TAG_V1;
   return taggedHash(tag, enc.encode(canonical));
 }
 
@@ -116,65 +122,109 @@ function kCombinations(items, k, start = 0) {
  * per party, with that key first: the oracles alone cannot spend the contract. Without, the older
  * leaves with oracle keys only.
  */
-export function buildDisputeLeaves(oraclePubsHex, threshold, exitDelaySecs, parties = null) {
+export function buildDisputeLeaves(oraclePubsHex, threshold, exitDelaySecs, parties = null, serverXOnly = null) {
   const normalized = oraclePubsHex.map((p) => p.trim().toLowerCase());
   const partyKeys = parties ? parties.map((p) => hex.encode(p)) : [null];
-  const allLeaves = partyKeys.flatMap((party) =>
+  const l1Leaves = partyKeys.flatMap((party) =>
     kCombinations(normalized, threshold).map((oracles) => {
       const { script } = CSVMultisigTapscript.encode({
         timelock: { type: "seconds", value: BigInt(exitDelaySecs) },
         pubkeys: [...(party ? [party] : []), ...oracles].map((p) => hex.decode(p)),
       });
-      return { script, scriptHex: hex.encode(script), oraclePubsHex: oracles, partyPubHex: party };
+      return { mode: "l1", script, scriptHex: hex.encode(script), oraclePubsHex: oracles, partyPubHex: party };
     })
   );
-  const primary = allLeaves[0];
+  const serverPubHex = parties && serverXOnly ? hex.encode(serverXOnly) : null;
+  const arkLeaves = serverPubHex
+    ? partyKeys.flatMap((party) =>
+        kCombinations(normalized, threshold).map((oracles) => {
+          const { script } = MultisigTapscript.encode({
+            pubkeys: [party, ...oracles, serverPubHex].map((p) => hex.decode(p)),
+          });
+          return {
+            mode: "ark",
+            script,
+            scriptHex: hex.encode(script),
+            oraclePubsHex: oracles,
+            partyPubHex: party,
+            serverPubHex,
+          };
+        })
+      )
+    : [];
+  const allLeaves = [...l1Leaves, ...arkLeaves];
+  const primary = l1Leaves[0];
   return {
     script: primary.script,
     scriptHex: primary.scriptHex,
     oraclePubsHex: primary.oraclePubsHex,
     allOraclePubsHex: normalized,
     allLeaves,
+    arkLeaves,
     /** Sorted BIP-341 leaf hashes of every leaf: the manifest's commitment. */
     leafHashesHex: disputeLeafHashesHex(allLeaves.map((l) => l.script)),
     threshold,
     csvSequence: (1 << 22) | Number(BigInt(exitDelaySecs) / 512n),
-    version: parties ? 4 : 3,
+    version: parties ? (serverPubHex ? 5 : 4) : 3,
   };
 }
 
 /**
- * Read the contract's real dispute leaves from its encoded taptree: every CSVMultisig leaf
- * with exactly `threshold` quorum oracles, and before them at most one other key: a party's (v4).
+ * Read the contract's real dispute leaves from its encoded taptree:
+ *  - L1 CSVMultisig leaves (`mode: "l1"`): `k` oracles, preceded by at most 1 party key (v4/v5);
+ *  - Ark offchain Multisig leaves (`mode: "ark"`): `[party, ...k oracles, server]` (v5).
  * The tree must produce `pkScriptHex`, so a stored tree that does not match the contract is refused.
- * Returns `[{ scriptHex, script, pubkeysHex, partyPubHex, controlBlockHex, leafHashHex }]` in tree
- * order; `pubkeysHex` are the oracles.
  */
-export function disputeLeavesFromTapTree({ tapTreeHex, pkScriptHex, oracleQuorum }) {
+export function disputeLeavesFromTapTree({ tapTreeHex, pkScriptHex, oracleQuorum, serverPubHex = null }) {
   const vtxoScript = VtxoScript.decode(hex.decode(tapTreeHex));
   if (hex.encode(vtxoScript.pkScript) !== String(pkScriptHex).toLowerCase()) {
     throw new Error("Stored contract taptree does not match the contract's pkScript");
   }
   const quorum = new Set((oracleQuorum?.oracles || []).map((o) => String(o.pubkey).toLowerCase()));
   const k = Number(oracleQuorum?.threshold);
+  const expectedSrv = serverPubHex ? String(serverPubHex).trim().toLowerCase() : null;
   const leaves = [];
-  // `.scripts` holds the raw leaf scripts (`.leaves` are [controlBlock, script||version] pairs)
   for (const script of vtxoScript.scripts) {
-    let parsed;
+    let parsedL1 = null;
     try {
-      parsed = parseDisputeLeaf(script);
-    } catch {
-      continue; // settle / exit / other leaves
+      parsedL1 = parseDisputeLeaf(script);
+    } catch {}
+    if (parsedL1) {
+      const keys = [...parsedL1.pubkeysHex];
+      const partyPubHex = keys.length === k + 1 && !quorum.has(keys[0]) ? keys.shift() : null;
+      if (keys.length === k && keys.every((pk) => quorum.has(pk))) {
+        const [ctrl] = vtxoScript.findLeaf(hex.encode(script));
+        leaves.push({
+          mode: "l1",
+          script,
+          scriptHex: hex.encode(script),
+          pubkeysHex: keys,
+          partyPubHex,
+          controlBlockHex: hex.encode(btc.TaprootControlBlock.encode(ctrl)),
+          leafHashHex: disputeLeafHashHex(script),
+        });
+      }
+      continue;
     }
-    const keys = [...parsed.pubkeysHex];
+
+    if (!expectedSrv) continue;
+    let parsedArk = null;
+    try {
+      parsedArk = parseOffchainDisputeLeaf(script, expectedSrv);
+    } catch {
+      continue;
+    }
+    const keys = parsedArk.pubkeysHex.slice(0, -1); // drop trailing server key
     const partyPubHex = keys.length === k + 1 && !quorum.has(keys[0]) ? keys.shift() : null;
-    if (keys.length !== k || !keys.every((pk) => quorum.has(pk))) continue;
+    if (!partyPubHex || keys.length !== k || !keys.every((pk) => quorum.has(pk))) continue;
     const [ctrl] = vtxoScript.findLeaf(hex.encode(script));
     leaves.push({
+      mode: "ark",
       script,
       scriptHex: hex.encode(script),
       pubkeysHex: keys,
       partyPubHex,
+      serverPubHex: parsedArk.serverPubHex,
       controlBlockHex: hex.encode(btc.TaprootControlBlock.encode(ctrl)),
       leafHashHex: disputeLeafHashHex(script),
     });

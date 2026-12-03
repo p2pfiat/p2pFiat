@@ -1,8 +1,9 @@
 // The forced exit of a contract coin: the payout transaction and the oracles' signatures on it.
 // Shared by the wallet and the LP, so both build exactly the same transaction. It is fixed by the
 // manifest, the time and the price: a Nostracle that signed one for a coin refuses every other.
+import { Transaction, buildOffchainTx, VtxoScript } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
-import { hex } from "@scure/base";
+import { hex, base64 } from "@scure/base";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { buildDisputeWitnessSigs, parseDisputeLeaf } from "./dispute-witness.js";
 import { disputeLeafHashHex, manifestAccrued, planDisputeRound1, planDisputeRound2 } from "./dispute-manifest.js";
@@ -16,8 +17,7 @@ export const DISPUTE_MINER_FEE_SATS = 350n;
  */
 export const DISPUTE_RPC_TIMEOUT_MS = 180_000;
 
-/** The unsigned payout transaction of `manifest` at `spot`, and the `sign_dispute` parameters. */
-export function buildDisputeTx(manifest, { disputeTimestamp, spot, csvSequence }) {
+function computeDisputeSplit(manifest, { disputeTimestamp, spot, minerFeeSats }) {
   const price = Number(spot);
   if (!Number.isFinite(price) || price <= 0) {
     throw new Error("Live BTC spot price unavailable for dispute calculation");
@@ -25,7 +25,6 @@ export function buildDisputeTx(manifest, { disputeTimestamp, spot, csvSequence }
   const total = BigInt(manifest.total_collateral_sats);
   const notional = Number(manifest.notional_fiat);
   const accrued = manifestAccrued(manifest, disputeTimestamp);
-  const minerFeeSats = total > DUST * 2n + DISPUTE_MINER_FEE_SATS ? DISPUTE_MINER_FEE_SATS : 0n;
   const distributable = total - minerFeeSats;
   const clampSats = (fiat) => {
     const raw = BigInt(Math.round((Math.max(0.01, fiat) / price) * 1e8));
@@ -37,15 +36,12 @@ export function buildDisputeTx(manifest, { disputeTimestamp, spot, csvSequence }
     ? distributable - clampSats(Math.max(0.01, notional - accrued))
     : clampSats(Math.max(0.01, notional + accrued));
   const lpSats = distributable - userSats;
+  return { total, userSats, lpSats };
+}
 
-  const [txid, vout] = String(manifest.vtxo_outpoint).split(":");
-  const tx = new btc.Transaction({ version: 2, lockTime: 0 });
-  tx.addInput({ txid, index: Number(vout || 0), sequence: csvSequence });
-  tx.addOutput({ script: hex.decode(manifest.user_payout_script_hex), amount: userSats });
-  tx.addOutput({ script: hex.decode(manifest.lp_payout_script_hex), amount: lpSats });
-
+function baseDisputeParams(manifest, disputeTimestamp, minerFeeSats) {
   const version = Number(manifest.manifest_version || 1);
-  const params = {
+  return {
     contract_id: manifest.contract_id,
     vtxo_outpoint: manifest.vtxo_outpoint,
     currency: manifest.currency,
@@ -62,7 +58,6 @@ export function buildDisputeTx(manifest, { disputeTimestamp, spot, csvSequence }
     lp_pubkey_hex: manifest.lp_pubkey_hex,
     user_manifest_sig_hex: manifest.user_manifest_sig_hex,
     lp_manifest_sig_hex: manifest.lp_manifest_sig_hex,
-    raw_tx_hex: hex.encode(tx.toBytes(true, false)),
     vtxo_pk_script_hex: manifest.vtxo_pk_script_hex,
     user_payout_script_hex: manifest.user_payout_script_hex,
     lp_payout_script_hex: manifest.lp_payout_script_hex,
@@ -70,6 +65,31 @@ export function buildDisputeTx(manifest, { disputeTimestamp, spot, csvSequence }
       ? { manifest_version: version, dispute_leaf_hashes_hex: manifest.dispute_leaf_hashes_hex }
       : {}),
     ...(version >= 3 ? { ends_at: Number(manifest.ends_at) } : {}),
+    ...(version >= 5
+      ? {
+          user_ark_script_hex: manifest.user_ark_script_hex,
+          lp_ark_script_hex: manifest.lp_ark_script_hex,
+          ark_server_pubkey_hex: manifest.ark_server_pubkey_hex,
+        }
+      : {}),
+  };
+}
+
+/** The unsigned payout transaction of `manifest` at `spot`, and the `sign_dispute` parameters. */
+export function buildDisputeTx(manifest, { disputeTimestamp, spot, csvSequence }) {
+  const total = BigInt(manifest.total_collateral_sats);
+  const minerFeeSats = total > DUST * 2n + DISPUTE_MINER_FEE_SATS ? DISPUTE_MINER_FEE_SATS : 0n;
+  const { userSats, lpSats } = computeDisputeSplit(manifest, { disputeTimestamp, spot, minerFeeSats });
+
+  const [txid, vout] = String(manifest.vtxo_outpoint).split(":");
+  const tx = new btc.Transaction({ version: 2, lockTime: 0 });
+  tx.addInput({ txid, index: Number(vout || 0), sequence: csvSequence });
+  tx.addOutput({ script: hex.decode(manifest.user_payout_script_hex), amount: userSats });
+  tx.addOutput({ script: hex.decode(manifest.lp_payout_script_hex), amount: lpSats });
+
+  const params = {
+    ...baseDisputeParams(manifest, disputeTimestamp, minerFeeSats),
+    raw_tx_hex: hex.encode(tx.toBytes(true, false)),
   };
   const pkScript = hex.decode(manifest.vtxo_pk_script_hex);
   const leafSighash = (leafScript) =>
@@ -142,10 +162,11 @@ export async function collectDisputeSigs({ manifest, built, leaves = [], control
 
   const multi = Number(manifest.manifest_version || 1) >= 2;
   const committed = new Set((manifest.dispute_leaf_hashes_hex || []).map((h) => String(h).toLowerCase()));
+  const l1Leaves = leaves.filter((l) => l.mode !== "ark");
   let primary;
   let usable;
   if (v4) {
-    usable = leaves.filter((l) => committed.has(l.leafHashHex) && l.partyPubHex === party);
+    usable = l1Leaves.filter((l) => committed.has(l.leafHashHex) && l.partyPubHex === party);
     if (usable.length === 0) throw new Error("the contract has no dispute path for this party");
     primary = usable[0];
   } else {
@@ -156,7 +177,7 @@ export async function collectDisputeSigs({ manifest, built, leaves = [], control
       pubkeysHex: parseDisputeLeaf(primaryScript).pubkeysHex,
       leafHashHex: disputeLeafHashHex(primaryScript),
     };
-    usable = multi ? leaves.filter((l) => committed.has(l.leafHashHex)) : [primary];
+    usable = multi ? l1Leaves.filter((l) => committed.has(l.leafHashHex)) : [primary];
   }
 
   // Round 1. v1: every oracle signs the primary leaf. v2/v3: each signs a committed leaf with its
@@ -220,4 +241,288 @@ export function finalizeDisputeTx(built, leaf, sigsByOracle) {
   const { sigs } = buildDisputeWitnessSigs(leaf.script, sigsByOracle);
   built.tx.updateInput(0, { finalScriptWitness: [...sigs, leaf.script, hex.decode(leaf.controlBlockHex)] });
   return hex.encode(built.tx.toBytes(true, true));
+}
+
+/**
+ * Build an unsigned v5 Ark offchain dispute pair `(arkTx, ck)` paying directly to both parties'
+ * Ark Spending scripts with 0 miner fee, along with the BIP-342 sighashes for `leaf`.
+ */
+export function buildOffchainDisputeTx(
+  manifest,
+  { disputeTimestamp, spot, leaf, tapTreeHex, checkpointTapscript }
+) {
+  if (Number(manifest?.manifest_version) !== 5) {
+    throw new Error("Offchain Ark dispute requires a v5 manifest");
+  }
+  if (!manifest.user_ark_script_hex || !manifest.lp_ark_script_hex || !manifest.ark_server_pubkey_hex) {
+    throw new Error("v5 manifest lacks Ark payout scripts or server key");
+  }
+  if (!checkpointTapscript) throw new Error("Missing Ark checkpoint tapscript");
+
+  const minerFeeSats = 0n;
+  const { total, userSats, lpSats } = computeDisputeSplit(manifest, {
+    disputeTimestamp,
+    spot,
+    minerFeeSats,
+  });
+  const [txid, vout] = String(manifest.vtxo_outpoint).split(":");
+  const vtxoScript = VtxoScript.decode(hex.decode(tapTreeHex));
+  const tapLeafScript = vtxoScript.findLeaf(leaf.scriptHex);
+
+  const { arkTx, checkpoints } = buildOffchainTx(
+    [
+      {
+        txid,
+        vout: Number(vout || 0),
+        value: Number(total),
+        tapLeafScript,
+        tapTree: vtxoScript.encode(),
+      },
+    ],
+    [
+      { script: hex.decode(manifest.user_ark_script_hex), amount: userSats },
+      { script: hex.decode(manifest.lp_ark_script_hex), amount: lpSats },
+    ],
+    checkpointTapscript
+  );
+  const ck = checkpoints[0];
+  const pkScript = hex.decode(manifest.vtxo_pk_script_hex);
+  const ckSighash = ck.preimageWitnessV1(0, [pkScript], btc.SigHash.DEFAULT, [total], -1, leaf.script, 0xc0);
+  const arkSighash = arkTx.preimageWitnessV1(
+    0,
+    [ck.getOutput(0).script],
+    btc.SigHash.DEFAULT,
+    [ck.getOutput(0).amount],
+    -1,
+    leaf.script,
+    0xc0
+  );
+  const ckUnsignedB64 = base64.encode(ck.toPSBT());
+  const arkTxPsbtB64 = base64.encode(arkTx.toPSBT());
+
+  const params = {
+    ...baseDisputeParams(manifest, disputeTimestamp, minerFeeSats),
+    dispute_mode: "ark",
+    dispute_script_hex: leaf.scriptHex,
+    raw_tx_hex: hex.encode(arkTx.toBytes(true, false)),
+    raw_ck_tx_hex: hex.encode(ck.toBytes(true, false)),
+    ark_tx_psbt_b64: arkTxPsbtB64,
+    ck_tx_psbt_b64: ckUnsignedB64,
+    ark_sighash_hex: hex.encode(arkSighash),
+    ck_sighash_hex: hex.encode(ckSighash),
+  };
+
+  return {
+    arkTx,
+    ck,
+    ckUnsignedB64,
+    arkTxPsbtB64,
+    arkSighash,
+    ckSighash,
+    userSats,
+    lpSats,
+    params,
+  };
+}
+
+/**
+ * Collect Nostracle BIP-340 Schnorr signatures on both `arkTx` and `ck` for a v5 offchain dispute.
+ * Automatically handles Round-2 subset fallback if an oracle in the primary Ark leaf is offline.
+ */
+export async function collectOffchainDisputeSigs({
+  manifest,
+  disputeTimestamp,
+  spot,
+  tapTreeHex,
+  checkpointTapscript,
+  leaves = [],
+  oracles,
+  request,
+  partyPubHex,
+  signParty,
+  oneByOne = false,
+}) {
+  const errors = [];
+  const party = String(partyPubHex || "").toLowerCase();
+  const committed = new Set((manifest.dispute_leaf_hashes_hex || []).map((h) => String(h).toLowerCase()));
+  const usable = leaves.filter(
+    (l) => l.mode === "ark" && committed.has(l.leafHashHex) && l.partyPubHex === party
+  );
+  if (usable.length === 0) throw new Error("Contract has no v5 Ark offchain dispute path for this party");
+  const primary = usable[0];
+
+  const builtByLeaf = new Map();
+  const buildForLeaf = (leaf) => {
+    if (!builtByLeaf.has(leaf.leafHashHex)) {
+      const built = buildOffchainDisputeTx(manifest, {
+        disputeTimestamp,
+        spot,
+        leaf,
+        tapTreeHex,
+        checkpointTapscript,
+      });
+      const partyArkSig = signParty(built.arkSighash, leaf.script);
+      const partyCkSig = signParty(built.ckSighash, leaf.script);
+      const pubBytes = hex.decode(party);
+      if (
+        !partyArkSig ||
+        !partyCkSig ||
+        !schnorr.verify(partyArkSig, built.arkSighash, pubBytes) ||
+        !schnorr.verify(partyCkSig, built.ckSighash, pubBytes)
+      ) {
+        throw new Error("Invalid party signature for v5 Ark offchain dispute leaf");
+      }
+      builtByLeaf.set(leaf.leafHashHex, { built, partyArkSig, partyCkSig });
+    }
+    return builtByLeaf.get(leaf.leafHashHex);
+  };
+
+  let locked = false;
+  const ask = async (leaf, pub) => {
+    const o = oracles.find((x) => x.pubkey.toLowerCase() === pub) || { pubkey: pub };
+    try {
+      const { built, partyArkSig, partyCkSig } = buildForLeaf(leaf);
+      const res = await request(o.pubkey, {
+        ...built.params,
+        party_ark_sig_hex: hex.encode(partyArkSig),
+        party_ck_sig_hex: hex.encode(partyCkSig),
+      });
+      const arkHex = String(res?.ark_signature_hex || "").trim().toLowerCase();
+      const ckHex = String(res?.ck_signature_hex || "").trim().toLowerCase();
+      if (arkHex.length !== 128 || ckHex.length !== 128) {
+        throw new Error("missing ark_signature_hex or ck_signature_hex");
+      }
+      const arkSig = hex.decode(arkHex);
+      const ckSig = hex.decode(ckHex);
+      const oraclePub = hex.decode(pub);
+      if (!schnorr.verify(arkSig, built.arkSighash, oraclePub)) {
+        throw new Error("invalid BIP-340 ark_signature_hex");
+      }
+      if (!schnorr.verify(ckSig, built.ckSighash, oraclePub)) {
+        throw new Error("invalid BIP-340 ck_signature_hex");
+      }
+      return { arkSig, ckSig };
+    } catch (err) {
+      if (/already signed for dispute tx/i.test(err.message)) locked = true;
+      errors.push(`${o.name || pub.slice(0, 8)}: ${err.message}`);
+      return null;
+    }
+  };
+
+  const signLeaf = async (leaf, pubs) => {
+    const sigs = new Map();
+    if (oneByOne) {
+      for (const pub of [...pubs].sort()) {
+        if (locked) break;
+        const pair = await ask(leaf, pub);
+        if (pair) sigs.set(pub, pair);
+      }
+    } else {
+      await Promise.all(
+        pubs.map(async (pub) => {
+          const pair = await ask(leaf, pub);
+          if (pair) sigs.set(pub, pair);
+        })
+      );
+    }
+    return sigs;
+  };
+
+  const pubs = oracles.map((o) => o.pubkey.toLowerCase());
+  const round1 = planDisputeRound1(primary, usable, pubs);
+  const sigsByLeaf = new Map();
+  if (oneByOne) {
+    const order = round1
+      .flatMap((r) => r.pubkeysHex.map((pub) => ({ pub, leaf: r.leaf })))
+      .sort((a, b) => (a.pub < b.pub ? -1 : 1));
+    for (const { pub, leaf } of order) {
+      if (locked) break;
+      const got = await signLeaf(leaf, [pub]);
+      const have = sigsByLeaf.get(leaf.leafHashHex) || new Map();
+      for (const [k, v] of got) have.set(k, v);
+      sigsByLeaf.set(leaf.leafHashHex, have);
+    }
+  } else {
+    await Promise.all(
+      round1.map(async ({ leaf, pubkeysHex }) => {
+        sigsByLeaf.set(leaf.leafHashHex, await signLeaf(leaf, pubkeysHex));
+      })
+    );
+  }
+
+  const signedAny = [...sigsByLeaf.values()].some((m) => m.size > 0);
+  let chosenLeaf = primary;
+  let oracleSigsByPub = sigsByLeaf.get(primary.leafHashHex) || new Map();
+  const plan = planDisputeRound2(primary, usable, sigsByLeaf);
+  if (plan) {
+    chosenLeaf = plan.leaf;
+    oracleSigsByPub = plan.have;
+    if (plan.missing.length > 0) {
+      locked = false;
+      for (const [pub, pair] of await signLeaf(chosenLeaf, plan.missing)) {
+        oracleSigsByPub.set(pub, pair);
+      }
+    }
+  }
+  const { built, partyArkSig, partyCkSig } = buildForLeaf(chosenLeaf);
+  return {
+    leaf: chosenLeaf,
+    built,
+    partyArkSig,
+    partyCkSig,
+    oracleSigsByPub,
+    errors,
+    signedAny,
+    lockedElsewhere: locked && !signedAny,
+    usedFallbackLeaf: chosenLeaf.leafHashHex !== primary.leafHashHex,
+  };
+}
+
+/**
+ * Attach verified party + k oracle `tapScriptSig`s to both `arkTx` and `ck` PSBTs so the user
+ * can submit them to `arkProvider.submitTx(...)` and merge Arkade's server checkpoint signature.
+ */
+export function attachOffchainDisputeSigs({
+  built,
+  leaf,
+  partyPubHex,
+  partyArkSig,
+  partyCkSig,
+  oracleSigsByPub,
+}) {
+  const leafHash = hex.decode(disputeLeafHashHex(leaf.script));
+  const party = String(partyPubHex || "").toLowerCase();
+  const partyXOnly = hex.decode(party);
+
+  const attachAll = (psbtTx, sigFor) => {
+    const existing = psbtTx.getInput(0).tapScriptSig ? [...psbtTx.getInput(0).tapScriptSig] : [];
+    const pushSig = (pubXOnly, sig) => {
+      if (!(sig instanceof Uint8Array) || sig.length !== 64) {
+        throw new Error(`Missing 64-byte signature for key ${hex.encode(pubXOnly).slice(0, 8)}`);
+      }
+      existing.push([{ pubKey: pubXOnly, leafHash }, sig]);
+    };
+    pushSig(partyXOnly, sigFor(party));
+    for (const oPubHex of leaf.pubkeysHex) {
+      const oSig = oracleSigsByPub.get(oPubHex);
+      pushSig(hex.decode(oPubHex), oSig ? sigFor(oPubHex, oSig) : null);
+    }
+    psbtTx.updateInput(0, { tapScriptSig: existing });
+    return psbtTx;
+  };
+
+  const signedArkTx = attachAll(
+    Transaction.fromPSBT(base64.decode(built.arkTxPsbtB64)),
+    (pk, pair) => (pk === party ? partyArkSig : pair?.arkSig)
+  );
+  const signedCk = attachAll(
+    Transaction.fromPSBT(base64.decode(built.ckUnsignedB64)),
+    (pk, pair) => (pk === party ? partyCkSig : pair?.ckSig)
+  );
+
+  return {
+    signedArkTx,
+    signedCk,
+    ckUnsignedB64: built.ckUnsignedB64,
+  };
 }

@@ -1806,10 +1806,18 @@ function renderPositions() {
                       <button class="link-btn" data-check-lp="${p.positionId}" title="Ping LP health now">↻ Check LP</button>
                     </div>
                     <div class="muted" style="margin-bottom:4px">
-                      V4 Nostracle disputes settle on Bitcoin L1 after Step 1 confirms and the L1 exit delay passes.
+                      ${
+                        !policy.requiresArkExitFirst
+                          ? "Contract v5 settles offchain directly on Ark (0 L1 fee, outputs stay in Spending BTC)."
+                          : "V4 Nostracle disputes settle on Bitcoin L1 after Step 1 confirms and the L1 exit delay passes."
+                      }
                     </div>
                     <div class="action-row" style="margin-top:6px">
-                      <button class="btn small danger" data-dispute="${p.positionId}" ${policy.canForceExitDlc ? "" : "disabled"}>⚡ Force Exit DLC (Nostracles)</button>
+                      ${
+                        !policy.requiresArkExitFirst
+                          ? `<button class="btn small danger" data-dispute-ark="${p.positionId}" ${policy.canForceExitDlcOnArk ? "" : "disabled"}>⚡ Force Exit DLC on Ark (Nostracles)</button>`
+                          : `<button class="btn small danger" data-dispute="${p.positionId}" ${policy.canForceExitDlc ? "" : "disabled"}>⚡ Force Exit DLC (Nostracles)</button>`
+                      }
                     </div>
                     ${policy.blockReason ? `<div class="muted" style="margin-top:4px">${escapeHtml(policy.blockReason)}</div>` : ""}
                   </div>
@@ -2150,6 +2158,36 @@ function renderPositions() {
       const csv = await appWallet.getCsvStatus(pos.vtxoTxid, pos.exitDelaySecs).catch(() => null);
       if (csv) l1CsvCache.set(pos.vtxoTxid, csv);
       renderPositions();
+    };
+  });
+
+  container.querySelectorAll("[data-dispute-ark]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute("data-dispute-ark");
+      const pos = loadPositions()[id];
+      if (!window.confirm("Force close this v5 DLC directly on Ark via k-of-n Nostracles (0 L1 fee, pays into Spending BTC)?")) return;
+      btn.disabled = true;
+      const origLabel = btn.textContent;
+      btn.textContent = "Settling on Ark…";
+      try {
+        const cur = (pos?.currency || activeCurrency || "USD").toUpperCase();
+        const res = await walletTx.run(`Force closing ${id} on Ark`, () =>
+          appWallet.forceOffchainDisputeExit(id, spots[cur] || spots.USD || null)
+        );
+        closeRefusedMap.delete(id);
+        showToast(
+          `⚡ ${res.signedCount}/${res.totalOracles} Nostracles settled ${id} offchain on Ark: +${res.userPayoutSats.toLocaleString()} sats in Spending BTC`,
+          7000
+        );
+        await refresh();
+      } catch (e) {
+        showToast(
+          `Offchain Nostracle exit failed (${e.message}) — you can still Exit from Ark to L1 in Step 1 using the same locked price.`,
+          7500
+        );
+        btn.disabled = false;
+        btn.textContent = origLabel;
+      }
     };
   });
 

@@ -116,6 +116,9 @@ import {
   buildDisputeTx,
   collectDisputeSigs,
   finalizeDisputeTx,
+  buildOffchainDisputeTx,
+  collectOffchainDisputeSigs,
+  attachOffchainDisputeSigs,
   oraclesSigned,
   DISPUTE_RPC_TIMEOUT_MS,
 } from "./dispute-exit.js";
@@ -170,11 +173,11 @@ const enc = new TextEncoder();
 const NUMS_INTERNAL_KEY_HEX =
   "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 
-function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySecs, parties) {
+function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySecs, parties, serverXOnly = null) {
   if (!Array.isArray(oraclePubsHex) || oraclePubsHex.length < 2) return null;
   const k = Number(threshold);
   if (!Number.isInteger(k) || k < 2 || k > oraclePubsHex.length) return null;
-  return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties);
+  return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties, serverXOnly);
 }
 
 function buildWatchtowerBountyScript(bountySpec) {
@@ -2353,10 +2356,12 @@ export class BrowserP2pFiatWallet {
     const userCk = Transaction.fromPSBT(base64.decode(prop.userCkB64));
     // Rebuild the contract from our own key and the quoted oracles; nothing the LP sends is trusted
     const lpPubHex = String(prop.lpPubHex || prop.disputeManifest?.lp_pubkey_hex || "").toLowerCase();
+    const isV5 = Number(prop.disputeManifest?.manifest_version) >= 5;
     const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
       this.userKey.pubXOnly,
       hex.decode(lpPubHex),
-      q.oracleQuorum
+      q.oracleQuorum,
+      { offchainDisputeV5: isV5 }
     );
     const contractPkHex = hex.encode(contractScript.pkScript);
     for (const [what, got, want] of [
@@ -2408,6 +2413,7 @@ export class BrowserP2pFiatWallet {
         leafHashesHex: disputeClosure.leafHashesHex,
         nowSecs: Math.floor(Date.now() / 1000),
         termSecs: Number(q.termSecs || 86_400),
+        ...(isV5 ? { version: 5, ...this._manifestArkExpected(lpPubHex) } : {}),
       });
       preSignedManifest = {
         ...prop.disputeManifest,
@@ -2574,7 +2580,20 @@ export class BrowserP2pFiatWallet {
    * The contract between a user and an LP (or P2P maker), from their keys and the oracles. Unlocking
    * it onchain takes two of three: the user, the LP, a majority of the oracles.
    */
-  _buildContract(userPubXOnly, lpPubXOnly, quorum) {
+  _manifestArkExpected(lpPubHex) {
+    const lpArk = new DefaultVtxo.Script({
+      pubKey: hex.decode(String(lpPubHex || "").toLowerCase()),
+      serverPubKey: this.serverXOnly,
+      csvTimelock: { type: "seconds", value: this.exitDelaySecs },
+    });
+    return {
+      userArkScriptHex: hex.encode(this.userArkScript.pkScript),
+      lpArkScriptHex: hex.encode(lpArk.pkScript),
+      arkServerPubkeyHex: hex.encode(this.serverXOnly),
+    };
+  }
+
+  _buildContract(userPubXOnly, lpPubXOnly, quorum, { offchainDisputeV5 = false } = {}) {
     const settleClosure = MultisigTapscript.encode({ pubkeys: [userPubXOnly, lpPubXOnly, this.serverXOnly] });
     const exitClosure = CSVMultisigTapscript.encode({
       timelock: { type: "seconds", value: BigInt(this.exitDelaySecs) },
@@ -2586,7 +2605,8 @@ export class BrowserP2pFiatWallet {
             quorum.oracles.map((o) => o.pubkey),
             quorum.threshold,
             this.exitDelaySecs,
-            [userPubXOnly, lpPubXOnly]
+            [userPubXOnly, lpPubXOnly],
+            offchainDisputeV5 ? this.serverXOnly : null
           )
         : null;
     const leaves = [settleClosure.script, exitClosure.script];
@@ -2667,7 +2687,10 @@ export class BrowserP2pFiatWallet {
     // The contract of the new term, built here from our own key and the same oracles: an older
     // contract moves to one that the oracles alone cannot spend
     const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
-    const next = this._buildContract(this.userKey.pubXOnly, hex.decode(lpPubHex), pos.oracleQuorum);
+    const isV5 = Number(prop.disputeManifest?.manifest_version) >= 5;
+    const next = this._buildContract(this.userKey.pubXOnly, hex.decode(lpPubHex), pos.oracleQuorum, {
+      offchainDisputeV5: isV5,
+    });
     if (!next.disputeClosure) throw new Error("This contract has no oracles; close it and lock again");
     const newPkScriptHex = hex.encode(next.contractScript.pkScript);
     if (
@@ -2711,6 +2734,7 @@ export class BrowserP2pFiatWallet {
       leafHashesHex: next.disputeClosure.leafHashesHex,
       nowSecs,
       termSecs,
+      ...(isV5 ? { version: 5, ...this._manifestArkExpected(lpPubHex) } : {}),
     });
     this._checkExitSuite(prop.exitSuite, { txid: arkTx.id, totalSats: newTotalSats, lpPubHex, lean: true });
 
@@ -3011,6 +3035,7 @@ export class BrowserP2pFiatWallet {
       ...(Number(pos.disputeManifest?.manifest_version) >= 3
         ? { endsAt: Number(pos.disputeManifest.ends_at), version: Number(pos.disputeManifest.manifest_version) }
         : {}),
+      ...(Number(pos.disputeManifest?.manifest_version) >= 5 ? this._manifestArkExpected(lpPubHex) : {}),
     });
     const suite = papers.exitSuite;
     if (pos.exitSuite?.refund && !suite?.refund?.tx_hex) throw new Error("LP sent no refund transaction — refusing to sign");
@@ -3605,6 +3630,7 @@ export class BrowserP2pFiatWallet {
         tapTreeHex: pos.contractTapTreeHex,
         pkScriptHex: pos.contractPkScriptHex,
         oracleQuorum: pos.oracleQuorum,
+        serverPubHex: this.serverXOnly ? hex.encode(this.serverXOnly) : null,
       });
     } catch (err) {
       console.warn(`dispute leaves for ${pos.positionId}: ${err.message}`);
@@ -3727,6 +3753,126 @@ export class BrowserP2pFiatWallet {
       rawTxHex,
       broadcastTxid,
       broadcastError,
+    };
+  }
+
+  /**
+   * Contract v5: Emergency Force Exit from DLC directly on Arkade via Nostracles (0 L1 fee, no unroll).
+   * Collects BIP-340 Schnorr signatures on both `(arkTx, ck)` over NIP-17 and submits to Arkade.
+   */
+  async forceOffchainDisputeExit(positionId, spotPrice = null) {
+    const map = loadPositions();
+    const pos = map[positionId];
+    if (!pos) throw new Error("Unknown position");
+    if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
+    if (pos.onchain) throw new Error("Position is already on Bitcoin L1 — use L1 close instead");
+    if (this.arkOnline === false) throw new Error("Arkade server is offline — exit from Ark to L1 first");
+    const manifest = pos.disputeManifest;
+    if (Number(manifest?.manifest_version) < 5) {
+      throw new Error("This contract is v4 or older — Nostracle disputes settle on L1 after Exit from Ark");
+    }
+    if (!manifest?.user_manifest_sig_hex || !manifest?.lp_manifest_sig_hex) {
+      throw new Error("Position lacks a 2-party signed dispute manifest");
+    }
+    if (!this.info?.checkpointTapscript) {
+      throw new Error("Missing Arkade checkpointTapscript");
+    }
+
+    const pending = pos.pendingDispute;
+    const disputeTimestamp = pending ? Number(pending.disputeTimestamp) : Math.floor(Date.now() / 1000);
+    const liveSpot = pending ? Number(pending.spot) : Number(spotPrice || pos.openSpotPrice || pos.openSpotUsd);
+    if (!Number.isFinite(liveSpot) || liveSpot <= 0) {
+      throw new Error("Live BTC spot price unavailable for offchain dispute exit");
+    }
+    if (!pending) {
+      pos.pendingDispute = { disputeTimestamp, spot: liveSpot, at: Date.now() };
+      map[positionId] = pos;
+      savePositions(map);
+    }
+
+    const peer = this.getNip17Peer();
+    if (peer.sockets.size === 0) {
+      const ok = await peer.connect();
+      if (ok === 0) throw new Error("Could not connect to Nostr relays for dispute RPC");
+    }
+    const oracles = pos.oracleQuorum?.oracles || [];
+    const threshold = Number(pos.oracleQuorum?.threshold || 2);
+    const checkpointTapscript = CSVMultisigTapscript.decode(hex.decode(this.info.checkpointTapscript));
+
+    const {
+      leaf,
+      built,
+      partyArkSig,
+      partyCkSig,
+      oracleSigsByPub,
+      errors,
+      signedAny,
+      usedFallbackLeaf,
+    } = await collectOffchainDisputeSigs({
+      manifest,
+      disputeTimestamp,
+      spot: liveSpot,
+      tapTreeHex: pos.contractTapTreeHex,
+      checkpointTapscript,
+      leaves: this._disputeLeavesOf(pos),
+      oracles,
+      request: (pub, params) => peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS),
+      partyPubHex: this.userKey.pubHex,
+      signParty: (sighash) => schnorrSign(this.userKey, sighash),
+    });
+
+    if (!signedAny) {
+      const fresh = loadPositions();
+      if (fresh[positionId]) {
+        delete fresh[positionId].pendingDispute;
+        savePositions(fresh);
+      }
+    }
+    if (oracleSigsByPub.size < threshold) {
+      throw new Error(
+        `Only ${oracleSigsByPub.size}/${threshold} Nostracles signed offchain Ark dispute (${errors.join("; ")})`
+      );
+    }
+
+    const { signedArkTx, signedCk, ckUnsignedB64 } = attachOffchainDisputeSigs({
+      built,
+      leaf,
+      partyPubHex: this.userKey.pubHex,
+      partyArkSig,
+      partyCkSig,
+      oracleSigsByPub,
+    });
+
+    const sub = await this.arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [ckUnsignedB64]);
+    const serverCk = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
+    const finalCk = combineTapscriptSigs(signedCk, serverCk);
+    await this.arkProvider.finalizeTx(sub.arkTxid, [base64.encode(finalCk.toPSBT())]);
+
+    const closedAt = Math.floor(Date.now() / 1000);
+    const closed = {
+      ...pos,
+      status: "closed",
+      settledOffchainDispute: true,
+      closedAt,
+      closeSpotUsd: liveSpot,
+      accruedInterestUsd: accruedFiat(pos, closedAt),
+      closeTxid: sub.arkTxid,
+      userPayoutSats: Number(built.userSats),
+      lpPayoutSats: Number(built.lpSats),
+    };
+    const latest = loadPositions();
+    latest[positionId] = closed;
+    savePositions(latest);
+
+    return {
+      closeTxid: sub.arkTxid,
+      signedCount: oracleSigsByPub.size,
+      threshold,
+      totalOracles: oracles.length,
+      usedFallbackLeaf,
+      userPayoutSats: Number(built.userSats),
+      lpPayoutSats: Number(built.lpSats),
+      spotPrice: liveSpot,
     };
   }
 

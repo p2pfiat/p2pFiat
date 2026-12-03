@@ -79,6 +79,11 @@ export function checkManifest(m, expected) {
   same("dispute leaves", leaves(m.dispute_leaf_hashes_hex), leaves(expected.leafHashesHex));
   same("user payout address", m.user_payout_script_hex, payoutScriptHex(expected.userPubHex));
   same("LP payout address", m.lp_payout_script_hex, payoutScriptHex(expected.lpPubHex));
+  if (version >= 5) {
+    same("user Ark script", m.user_ark_script_hex, expected.userArkScriptHex);
+    same("LP Ark script", m.lp_ark_script_hex, expected.lpArkScriptHex);
+    same("Ark server key", m.ark_server_pubkey_hex, expected.arkServerPubkeyHex);
+  }
   if (!manifestSigValid(m, m.lp_manifest_sig_hex, expected.lpPubHex)) {
     throw new Error("LP dispute manifest signature is invalid — refusing to sign");
   }

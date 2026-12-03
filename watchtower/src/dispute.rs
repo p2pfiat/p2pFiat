@@ -44,14 +44,15 @@ const MANIFEST_TAG: &[u8] = b"p2pfiat/dispute-manifest/v1";
 const MANIFEST_TAG_V2: &[u8] = b"p2pfiat/dispute-manifest/v2";
 const MANIFEST_TAG_V3: &[u8] = b"p2pfiat/dispute-manifest/v3";
 const MANIFEST_TAG_V4: &[u8] = b"p2pfiat/dispute-manifest/v4";
+const MANIFEST_TAG_V5: &[u8] = b"p2pfiat/dispute-manifest/v5";
 
 /// Deterministic BIP-340 tagged hash of a Contract Manifest, matching
 /// `nostracle::dispute::compute_manifest_hash` and `mvp/web/src/dispute-manifest.js`:
-/// v1 over `dispute_script_hex`, v2 over the sorted, comma-joined committed leaf hashes, v3 and v4
-/// over those and `ends_at`. Every dispute leaf of a v4 contract holds the user's or the LP's key
-/// next to the oracles', so a watchtower cannot settle it with the oracles.
+/// v1 over `dispute_script_hex`, v2..v5 over the sorted, comma-joined committed leaf hashes, v3..v5
+/// also over `ends_at`, and v5 over `user_ark_script_hex`, `lp_ark_script_hex`, and
+/// `ark_server_pubkey_hex`.
 pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
-    let (tag, dispute_field) = if matches!(m.manifest_version, 2..=4) {
+    let (tag, dispute_field) = if matches!(m.manifest_version, 2..=5) {
         let mut hashes: Vec<String> = m
             .dispute_leaf_hashes_hex
             .iter()
@@ -59,6 +60,7 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
             .collect();
         hashes.sort();
         let tag = match m.manifest_version {
+            5 => MANIFEST_TAG_V5,
             4 => MANIFEST_TAG_V4,
             3 => MANIFEST_TAG_V3,
             _ => MANIFEST_TAG_V2,
@@ -89,6 +91,14 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
     if m.manifest_version >= 3 {
         canonical.push_str(&format!("|{}", m.ends_at));
     }
+    if m.manifest_version >= 5 {
+        canonical.push_str(&format!(
+            "|{}|{}|{}",
+            m.user_ark_script_hex.trim().to_lowercase(),
+            m.lp_ark_script_hex.trim().to_lowercase(),
+            m.ark_server_pubkey_hex.trim().to_lowercase(),
+        ));
+    }
     let tag_hash = sha256::Hash::hash(tag);
     let mut preimage = Vec::with_capacity(64 + canonical.len());
     preimage.extend_from_slice(tag_hash.as_byte_array());
@@ -100,10 +110,18 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
 /// Cryptographically verify BOTH User and LP BIP-340 signatures on a `DisputeManifest`.
 pub fn verify_dispute_manifest(m: &DisputeManifest) -> Result<()> {
     ensure!(
-        matches!(m.manifest_version, 1..=4),
+        matches!(m.manifest_version, 1..=5),
         "unsupported manifest_version {}",
         m.manifest_version
     );
+    if m.manifest_version >= 5 {
+        ensure!(
+            !m.user_ark_script_hex.trim().is_empty()
+                && !m.lp_ark_script_hex.trim().is_empty()
+                && !m.ark_server_pubkey_hex.trim().is_empty(),
+            "v5 manifest requires user_ark_script_hex, lp_ark_script_hex, and ark_server_pubkey_hex"
+        );
+    }
     let secp = Secp256k1::verification_only();
     let digest = compute_manifest_hash(m);
     let msg = Message::from_digest(digest);
@@ -661,6 +679,9 @@ mod tests {
             manifest_version: 1,
             dispute_leaf_hashes_hex: Vec::new(),
             ends_at: 0,
+            user_ark_script_hex: String::new(),
+            lp_ark_script_hex: String::new(),
+            ark_server_pubkey_hex: String::new(),
         };
         let digest = compute_manifest_hash(&manifest);
         let msg = Message::from_digest(digest);
@@ -852,6 +873,9 @@ mod tests {
             manifest_version: 2,
             dispute_leaf_hashes_hex: hashes,
             ends_at: 0,
+            user_ark_script_hex: String::new(),
+            lp_ark_script_hex: String::new(),
+            ark_server_pubkey_hex: String::new(),
         };
         let msg = Message::from_digest(compute_manifest_hash(&manifest));
         manifest.user_manifest_sig_hex = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &user_kp).serialize());
@@ -1118,22 +1142,35 @@ mod tests {
             manifest_version: 2,
             dispute_leaf_hashes_hex: vec!["bb".repeat(32), "aa".repeat(32), "CC".repeat(32)],
             ends_at: 0,
+            user_ark_script_hex: String::new(),
+            lp_ark_script_hex: String::new(),
+            ark_server_pubkey_hex: String::new(),
+        };
+        let v3 = DisputeManifest { manifest_version: 3, ends_at: 1_795_086_400, ..m.clone() };
+        let v4 = DisputeManifest { manifest_version: 4, ..v3.clone() };
+        let v5 = DisputeManifest {
+            manifest_version: 5,
+            user_ark_script_hex: format!("5120{}", "66".repeat(32)),
+            lp_ark_script_hex: format!("5120{}", "77".repeat(32)),
+            ark_server_pubkey_hex: "88".repeat(32),
+            ..v4.clone()
         };
         assert_eq!(
             hex::encode(compute_manifest_hash(&m)),
             "362770732e8595c4c6c159e5aa17b142188bbd8e1ed09f7fde9547b801005116"
         );
-        // v3, shared with nostracle and `mvp/test/dispute-manifest-v3.test.mjs`
-        let v3 = DisputeManifest { manifest_version: 3, ends_at: 1_795_086_400, ..m };
         assert_eq!(
             hex::encode(compute_manifest_hash(&v3)),
             "6078b3619c7b26760c3d6b545af5d9d3586c8d1624d7402674d72f4e0cf6e281"
         );
-        // v4, shared with nostracle and `mvp/test/two-of-three.test.mjs`
-        let v4 = DisputeManifest { manifest_version: 4, ..v3 };
         assert_eq!(
             hex::encode(compute_manifest_hash(&v4)),
             "f0ad3dc1ff9de0156c0ebe1b5610967fc5e2930c3563ecce34406b33743d01bf"
+        );
+        // v5, shared with `mvp/test/offchain-dispute-v5.test.mjs`
+        assert_eq!(
+            hex::encode(compute_manifest_hash(&v5)),
+            "dc4f75b389beb2c65faf244513a7a7d22573c5159625998c0fbfcbee31535341"
         );
     }
 

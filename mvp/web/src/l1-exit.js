@@ -110,6 +110,7 @@ export function evaluatePositionExitPolicy({
 }) {
   const isL1Position = Boolean(pos?.onchain);
   const hasDispute = Boolean(pos?.disputeScriptHex);
+  const hasOffchainDispute = Number(pos?.disputeManifest?.manifest_version || 0) >= 5;
   const canExitArk = !isL1Position;
   const arkOnlineWarning = canExitArk && arkOnline !== false;
   const canCoopCloseOnArk = !isL1Position && !legacy && arkOnline !== false;
@@ -128,6 +129,7 @@ export function evaluatePositionExitPolicy({
       canCoopCloseOnL1,
       canRollOrRenew,
       canForceExitDlc: hasDispute && lpAllowsForce,
+      canForceExitDlcOnArk: false,
       requiresArkExitFirst: false,
       requiresCsvWait,
       phase2Note: false,
@@ -141,6 +143,7 @@ export function evaluatePositionExitPolicy({
     };
   }
 
+  const canForceExitDlcOnArk = hasDispute && hasOffchainDispute && arkOnline !== false && lpAllowsForce;
   return {
     isL1Position,
     canExitArk,
@@ -149,7 +152,8 @@ export function evaluatePositionExitPolicy({
     canCoopCloseOnL1: false,
     canRollOrRenew,
     canForceExitDlc: hasDispute && lpAllowsForce,
-    requiresArkExitFirst: true,
+    canForceExitDlcOnArk,
+    requiresArkExitFirst: !hasOffchainDispute || arkOnline === false,
     requiresCsvWait: false,
     phase2Note: false,
     blockReason: !hasDispute
