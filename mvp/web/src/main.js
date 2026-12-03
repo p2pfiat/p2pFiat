@@ -185,6 +185,18 @@ function displayedAvailSats() {
   return Math.max(0, lastAvailSats - autoStabilizeInFlightSats);
 }
 
+/**
+ * Show held incoming sats in Spending again and drop their "pending" in USD/EUR. Receive in USD/EUR
+ * hides them from Spending while it locks them; when it stops before that happens (the panel closed,
+ * or a check never ran), nothing else would put them back until the page reloads.
+ */
+function releaseAutoStabilizeHold() {
+  autoStabilizeInFlightSats = 0;
+  pendingDeltas.remove("incoming-receive");
+  renderCachedBalancesToDom();
+  renderPendingDeltas();
+}
+
 function isStableAutoReceiveActive() {
   return receiveContext === "stable" && !$("deposit-panel")?.classList.contains("hidden");
 }
@@ -4226,12 +4238,16 @@ async function boot() {
   if ($("nearby-auto-geo")) $("nearby-auto-geo").checked = isNearbyAutoLocationEnabled();
   syncNearbyModeRow();
   $("wt-pubkey-input").value = getWatchtowerPubkey();
+  // a check is between its start and its finally (stableRecvBusy is also cleared by stopping)
+  let stableRecvChecking = false;
   function stopStableAutoReceive() {
     if (stableRecvPollTimer) {
       clearInterval(stableRecvPollTimer);
       stableRecvPollTimer = null;
     }
     stableRecvBusy = false;
+    // a running check releases them itself when it ends
+    if (!stableRecvChecking) releaseAutoStabilizeHold();
   }
 
   async function checkStableAutoReceiveNow() {
@@ -4242,6 +4258,7 @@ async function boot() {
     const banner = $("stable-recv-banner");
     const cur = activeCurrency;
     stableRecvBusy = true;
+    stableRecvChecking = true;
     try {
       if (ownPayoutOpsInFlight > 0 || walletTx.busy()) return; // another transaction runs
       const bal = await appWallet.getBalance();
@@ -4283,8 +4300,16 @@ async function boot() {
       banner.innerHTML = `⚠ Auto-Stabilize paused: ${escapeHtml(e.message)} (your sats are safe in Spending BTC).`;
       await refresh().catch(() => {});
     } finally {
-      autoStabilizeInFlightSats = 0;
+      stableRecvChecking = false;
       stableRecvBusy = false;
+      const stillReceiving = !$("deposit-panel").classList.contains("hidden") && receiveContext === "stable";
+      if (!stillReceiving) {
+        releaseAutoStabilizeHold();
+      } else if (autoStabilizeInFlightSats > 0) {
+        // nothing was locked this time (another transaction ran, or too little): show it again
+        autoStabilizeInFlightSats = 0;
+        renderCachedBalancesToDom();
+      }
     }
   }
   triggerStableAutoCheck = checkStableAutoReceiveNow;
