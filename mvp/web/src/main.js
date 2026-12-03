@@ -18,6 +18,7 @@ import {
   resolveIncomingPendingDeltas,
 } from "./pending-deltas.js";
 import { loadBalanceSnapshot, saveBalanceSnapshot } from "./balance-cache.js";
+import { initPwaInstallPrompt } from "./pwa-install.js";
 import {
   AUTO_ROLL_MAX_DRIFT_PCT,
   AUTO_ROLL_RETRY_MS,
@@ -4233,6 +4234,7 @@ function applyCurrencyUi() {
 }
 
 async function boot() {
+  initPwaInstallPrompt({ showToast });
   $("relays-input").value = getSavedNostrRelays().join(", ");
   $("relay-topup").checked = isRelayTopUpEnabled();
   if ($("nearby-auto-geo")) $("nearby-auto-geo").checked = isNearbyAutoLocationEnabled();
