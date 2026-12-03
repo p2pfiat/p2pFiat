@@ -71,6 +71,8 @@ import {
   publishOfferToRelays,
 } from "./offerbook.mjs";
 import { Nip17Peer } from "./nip17.mjs";
+import { loadNodePeerConnectionFactory } from "./webrtc-node.mjs";
+import { parseIceServers } from "../web/src/webrtc-rpc.js";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { checkOpenProposal, checkUserOpenSigs, createProposals, OPEN_TTL_MS, QUOTE_TTL_SECS } from "./proposals.mjs";
 import { createForcedExits } from "./lp-exit.mjs";
@@ -402,6 +404,9 @@ export async function createLpServer({
   logStartup = false,
   publishStatusNotes = false,
   maxNotional = Number(process.env.LP_MAX_NOTIONAL || 100),
+  enableWebRtc = process.env.ENABLE_WEBRTC !== "0",
+  webrtcIceServers = parseIceServers(process.env.WEBRTC_ICE_SERVERS),
+  webrtcMaxPeers = Number(process.env.WEBRTC_MAX_PEERS || 64),
 } = {}) {
   // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
   const relays = [...configuredRelays];
@@ -876,6 +881,7 @@ export async function createLpServer({
           ...(enableHttp ? ["http"] : []),
           ...(relays.length > 0 ? ["nostr-nip17"] : []),
         ],
+        webrtc: Boolean(nip17Peer?.rtc?.isEnabled()),
         network: info.network,
         arkUrl: ARK_URL,
         lpPubkey: lpKey.pubHex,
@@ -2013,8 +2019,12 @@ export async function createLpServer({
   let publishTimer = null;
   let initialPublish = null;
   if (relays.length > 0) {
+    const webrtcConfig = enableWebRtc
+      ? { createPeerConnection: loadNodePeerConnectionFactory(), iceServers: webrtcIceServers, maxPeers: webrtcMaxPeers }
+      : false;
     nip17Peer = new Nip17Peer(lpKey, relays, {
       onRequest: (method, params, senderPubkey) => handleRpc(method, params, senderPubkey),
+      webrtc: webrtcConfig,
     });
     nip17Connected = await nip17Peer.connect();
     initialPublish = await buildAndPublishOffer().catch((err) => ({
@@ -2150,7 +2160,7 @@ export async function createLpServer({
     },
     requestSig: (pub, params) => {
       if (!nip17Peer) throw new Error("no Nostr relays");
-      return nip17Peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS);
+      return nip17Peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS, { direct: false });
     },
     getSpot: async (cur) => (await requireSpot(cur)).price,
     records: (outpoint, oraclePubs) => fetchDisputeRecords(outpoint, [...relays], oraclePubs),
@@ -2325,6 +2335,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
       console.log(`  Offer error    : ${lp.initialPublish.error} (retrying in the background)`);
     }
     console.log(`  NIP-17 P2P RPC : listening on ${lp.nip17Connected}/${relays.length} relays`);
+    if (lp.nip17Peer?.rtc?.isEnabled()) {
+      console.log("  WebRTC P2P     : enabled (Nostr NIP-17 signaling, 0 incoming ports)");
+    }
     // "Back online" note, so wallets stop showing the last maintenance note. Retried (every
     // minute, up to 10 times) when no relay accepted it, and the outcome is always logged.
     const announceOnline = async (attempt = 1) => {

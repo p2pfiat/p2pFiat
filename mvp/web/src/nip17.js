@@ -9,6 +9,7 @@ import { hmac } from "@noble/hashes/hmac.js";
 import { extract as hkdfExtract, expand as hkdfExpand } from "@noble/hashes/hkdf.js";
 import { hex, base64 } from "@scure/base";
 import { computeEventId, DEFAULT_RELAYS } from "./offerbook.js";
+import { WebRtcRpcManager, RTC_OFFER_TYPE, RTC_ANSWER_TYPE } from "./webrtc-rpc.js";
 
 export const KIND_DM_RUMOR = 14;
 export const KIND_SEAL = 13;
@@ -293,7 +294,7 @@ export const STORED_WRAPS_LIMIT = 50;
 export const MAX_REQUEST_AGE_SECS = 300;
 
 export class Nip17Peer {
-  constructor(myKey, relays = DEFAULT_RELAYS, { onRequest, onMessage } = {}) {
+  constructor(myKey, relays = DEFAULT_RELAYS, { onRequest, onMessage, webrtc } = {}) {
     this.myKey = myKey;
     this.relays = [...relays];
     this.onRequest = onRequest || null;
@@ -306,6 +307,29 @@ export class Nip17Peer {
     this.closed = false;
     this._healthTimer = null;
     this._onVisibility = null;
+    const rtcCfg = webrtc && typeof webrtc === "object" ? webrtc : {};
+    const hasPcFactory =
+      typeof rtcCfg.createPeerConnection === "function" ||
+      typeof globalThis.RTCPeerConnection === "function";
+    this.rtc =
+      webrtc !== false && hasPcFactory
+        ? new WebRtcRpcManager({
+            ...rtcCfg,
+            myPubHex: myKey?.pubHex,
+            sendSignal: (peerPubHex, contentStr) => this.sendWrapped(peerPubHex, contentStr),
+            onRpcRequest: (msg, senderPubkey, replyFn) =>
+              this._handleRpcRequest(msg, senderPubkey, replyFn),
+            onRpcResponse: (msg, senderPubkey) => this._handleRpcResponse(msg, senderPubkey),
+          })
+        : null;
+  }
+
+  isDirectPeer(pubHex) {
+    return Boolean(this.rtc?.hasOpenChannel(pubHex));
+  }
+
+  getDirectPeers() {
+    return this.rtc ? this.rtc.getOpenPeers() : [];
   }
 
   _openCount() {
@@ -469,13 +493,10 @@ export class Nip17Peer {
       return;
     }
 
-    if (msg?.type === "p2pfiat-rpc-res" && msg.reqId && this.pendingReqs.has(msg.reqId)) {
-      const pend = this.pendingReqs.get(msg.reqId);
-      if (pend.expectedPeer && pend.expectedPeer !== unwrapped.senderPubkey) return;
-      this.pendingReqs.delete(msg.reqId);
-      clearTimeout(pend.timer);
-      if (msg.ok) pend.resolve(msg.result);
-      else pend.reject(new Error(msg.error || "NIP-17 RPC error"));
+    if (this._handleRpcResponse(msg, unwrapped.senderPubkey)) return;
+
+    if (msg?.type === RTC_OFFER_TYPE || msg?.type === RTC_ANSWER_TYPE) {
+      this.rtc?.handleSignal(msg, unwrapped.senderPubkey, unwrapped.rumor?.created_at).catch(() => {});
       return;
     }
 
@@ -489,22 +510,41 @@ export class Nip17Peer {
     if (msg?.type === "p2pfiat-rpc-req" && msg.reqId && msg.method && this.onRequest) {
       const age = Date.now() / 1000 - Number(unwrapped.rumor?.created_at || 0);
       if (!(age <= MAX_REQUEST_AGE_SECS)) return;
-      let reply;
-      try {
-        const result = await this.onRequest(msg.method, msg.params || {}, unwrapped.senderPubkey);
-        reply = { type: "p2pfiat-rpc-res", reqId: msg.reqId, ok: true, result };
-      } catch (err) {
-        reply = {
-          type: "p2pfiat-rpc-res",
-          reqId: msg.reqId,
-          ok: false,
-          error: err?.message || String(err),
-        };
-      }
-      try {
-        await this.sendWrapped(unwrapped.senderPubkey, JSON.stringify(reply));
-      } catch {}
+      await this._handleRpcRequest(msg, unwrapped.senderPubkey, async (reply) => {
+        try {
+          await this.sendWrapped(unwrapped.senderPubkey, JSON.stringify(reply));
+        } catch {}
+      });
     }
+  }
+
+  _handleRpcResponse(msg, senderPubkey) {
+    if (msg?.type !== "p2pfiat-rpc-res" || !msg.reqId || !this.pendingReqs.has(msg.reqId)) return false;
+    const pend = this.pendingReqs.get(msg.reqId);
+    const sender = String(senderPubkey || "").toLowerCase();
+    if (pend.expectedPeer && String(pend.expectedPeer).toLowerCase() !== sender) return false;
+    this.pendingReqs.delete(msg.reqId);
+    clearTimeout(pend.timer);
+    if (msg.ok) pend.resolve(msg.result);
+    else pend.reject(new Error(msg.error || "NIP-17 RPC error"));
+    return true;
+  }
+
+  async _handleRpcRequest(msg, senderPubkey, sendReplyFn) {
+    if (msg?.type !== "p2pfiat-rpc-req" || !msg.reqId || !msg.method || !this.onRequest) return;
+    let reply;
+    try {
+      const result = await this.onRequest(msg.method, msg.params || {}, senderPubkey);
+      reply = { type: "p2pfiat-rpc-res", reqId: msg.reqId, ok: true, result };
+    } catch (err) {
+      reply = {
+        type: "p2pfiat-rpc-res",
+        reqId: msg.reqId,
+        ok: false,
+        error: err?.message || String(err),
+      };
+    }
+    await sendReplyFn(reply);
   }
 
   async sendWrapped(recipientPubHex, contentStr) {
@@ -523,15 +563,38 @@ export class Nip17Peer {
     return wrap.id;
   }
 
-  async request(recipientPubHex, method, params = {}, timeoutMs = 25_000) {
+  async request(recipientPubHex, method, params = {}, timeoutMs = 25_000, { direct = true } = {}) {
+    const reqId = `r-${hex.encode(randomBytes(6))}`;
+    const reqObj = { type: "p2pfiat-rpc-req", reqId, method, params };
+
+    if (direct && this.rtc?.hasOpenChannel(recipientPubHex)) {
+      let pend;
+      const directPromise = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingReqs.delete(reqId);
+          reject(new Error(`WebRTC RPC timeout for ${method}`));
+        }, timeoutMs);
+        pend = { resolve, reject, timer, expectedPeer: recipientPubHex };
+        this.pendingReqs.set(reqId, pend);
+      });
+      if (this.rtc.sendJson(recipientPubHex, reqObj)) {
+        return directPromise;
+      }
+      clearTimeout(pend.timer);
+      this.pendingReqs.delete(reqId);
+    }
+
     if (this._openCount() < Math.min(2, this.relays.length)) {
       await this.connect(4000);
     }
     if (this._openCount() === 0) {
       throw new Error("Could not connect to any Nostr relay for NIP-17 RPC");
     }
-    const reqId = `r-${hex.encode(randomBytes(6))}`;
-    const payload = JSON.stringify({ type: "p2pfiat-rpc-req", reqId, method, params });
+    const payload = JSON.stringify(reqObj);
+
+    if (direct && this.rtc?.isEnabled()) {
+      this.rtc.ensureConnected(recipientPubHex).catch(() => {});
+    }
 
     return new Promise((resolve, reject) => {
       let retryTimer = null;
@@ -579,6 +642,7 @@ export class Nip17Peer {
 
   close() {
     this.closed = true;
+    this.rtc?.close();
     if (this._healthTimer) {
       clearInterval(this._healthTimer);
       this._healthTimer = null;
