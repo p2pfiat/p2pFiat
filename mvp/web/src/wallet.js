@@ -1071,12 +1071,25 @@ export class BrowserP2pFiatWallet {
     // Direct Esplora status check when Ark is offline or user has an active L1 position / unroll.
     for (const p of open) {
       const op = `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`;
-      if (!confirmedMap.has(op) && (this.arkOnline === false || p.onchain || p.l1Exit?.stage === "unrolling")) {
-        try {
-          const st = await get(`/tx/${p.vtxoTxid}/status`);
-          if (st?.confirmed) confirmedMap.set(op, Number(st.block_time || 0));
-        } catch {}
+      if (confirmedMap.has(op)) continue;
+      const active = Boolean(p.onchain || p.l1Exit?.stage === "unrolling");
+      if (!active && this.arkOnline !== false) continue;
+      // A confirmed coin stays confirmed: only its spend (below) still needs looking at
+      if (p.onchain && p.onchainBlockTime) {
+        confirmedMap.set(op, Number(p.onchainBlockTime));
+        continue;
       }
+      // Offline, a coin nobody is moving onchain rarely changes: look at it every 10 minutes, not
+      // on every refresh, so many positions do not run into the explorer's rate limit
+      if (!active) {
+        this._offlineCheckedAt ||= new Map();
+        if (Date.now() - (this._offlineCheckedAt.get(op) || 0) < OFFLINE_STATUS_EVERY_MS) continue;
+        this._offlineCheckedAt.set(op, Date.now());
+      }
+      try {
+        const st = await get(`/tx/${p.vtxoTxid}/status`);
+        if (st?.confirmed) confirmedMap.set(op, Number(st.block_time || 0));
+      } catch {}
     }
 
     let changed = false;
@@ -4007,4 +4020,68 @@ export class BrowserP2pFiatWallet {
       feeSats: built.feeSats,
     };
   }
+}
+
+/**
+ * What an action says when it needs the Arkade server and the server cannot be reached: the
+ * wallet started from cached server info, or a request failed for lack of a connection.
+ */
+/** How often, with Arkade offline, the explorer is asked about a coin nobody is moving onchain. */
+export const OFFLINE_STATUS_EVERY_MS = 10 * 60_000;
+
+export const ARK_OFFLINE_MESSAGE =
+  "The Arkade server cannot be reached right now, so this has to wait until it is back. Your funds are safe: under Emergency / L1 you can still take them to Bitcoin.";
+
+/** Actions that cannot work without the Arkade server (onchain and oracle paths are not here). */
+export const ARK_ACTIONS = [
+  "moveVaultToArkade",
+  "moveArkadeToVault",
+  "onboard",
+  "sendArk",
+  "createLightningInvoice",
+  "payLightningInvoice",
+  "requestMutinynetFaucet",
+  "recoverStuckLock",
+  "recoverStuckTx",
+  "refundOrphanContract",
+  "openPosition",
+  "prepareRoll",
+  "commitRoll",
+  "rollPosition",
+  "renewPosition",
+  "recoverPayout",
+  "closePosition",
+];
+
+// How browsers word a request that never reached the server (Chrome, Firefox, Safari, Node)
+const NO_CONNECTION_RE = /failed to fetch|networkerror|load failed|fetch failed|network request failed/i;
+
+/**
+ * Before an Arkade action, check the server again if the wallet knows it as offline; after one
+ * fails for lack of a connection, check whether the server is gone. Either way the user gets
+ * ARK_OFFLINE_MESSAGE instead of a bare "Failed to fetch" or "cannot read properties of null".
+ * Any other error is passed on unchanged.
+ */
+function requireArk(name, fn) {
+  return async function (...args) {
+    if (this.arkOnline === false || !this.wallet) {
+      const st = await this.checkArkStatus();
+      if (!st?.online) throw new Error(ARK_OFFLINE_MESSAGE);
+    }
+    try {
+      return await fn.apply(this, args);
+    } catch (err) {
+      if (NO_CONNECTION_RE.test(String(err?.message || ""))) {
+        const st = await this.checkArkStatus().catch(() => null);
+        if (!st?.online) throw new Error(ARK_OFFLINE_MESSAGE);
+      }
+      throw err;
+    }
+  };
+}
+
+for (const name of ARK_ACTIONS) {
+  const fn = BrowserP2pFiatWallet.prototype[name];
+  if (typeof fn !== "function") throw new Error(`ARK_ACTIONS names an unknown method: ${name}`);
+  BrowserP2pFiatWallet.prototype[name] = requireArk(name, fn);
 }
