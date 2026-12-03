@@ -53,10 +53,13 @@ test("arkServerScopeKey keeps Mutinynet default unscoped and isolates other Arka
   assert.equal(arkServerScopeKey("https://mutinynet.arkade.sh/"), "");
   assert.equal(scopedStorageKey("p2pfiat_user_positions", DEFAULT_ARK_URL), "p2pfiat_user_positions");
 
-  const mainnetScope = arkServerScopeKey(ARK_SERVER_PRESETS.mainnet.arkUrl);
+  assert.deepEqual(Object.keys(ARK_SERVER_PRESETS), ["mutinynet"]);
+  assert.equal(ARK_SERVER_PRESETS.mainnet, undefined);
+
+  const mainnetScope = arkServerScopeKey("https://arkade.computer");
   assert.equal(mainnetScope, "arkade_computer");
   assert.equal(
-    scopedStorageKey("p2pfiat_user_positions", ARK_SERVER_PRESETS.mainnet.arkUrl),
+    scopedStorageKey("p2pfiat_user_positions", "https://arkade.computer"),
     "p2pfiat_user_positions__arkade_computer"
   );
 
@@ -90,12 +93,23 @@ test("loadArkServerConfig & saveArkServerConfig handle presets, custom URLs, and
   });
 
   const savedMain = saveArkServerConfig(storage, {
-    presetId: "mainnet",
-    arkUrl: ARK_SERVER_PRESETS.mainnet.arkUrl,
-    esploraUrl: ARK_SERVER_PRESETS.mainnet.esploraUrl,
+    presetId: "custom",
+    arkUrl: "https://arkade.computer",
+    esploraUrl: "https://mempool.space/api",
   });
-  assert.equal(savedMain.presetId, "mainnet");
+  assert.equal(savedMain.presetId, "custom");
   assert.equal(savedMain.network, "bitcoin");
+  assert.deepEqual(loadArkServerConfig(storage), savedMain);
+
+  // Legacy saved config referencing the removed `mainnet` preset ID resolves safely to `custom`.
+  storage.setItem(
+    LS_ARK_SERVER_CONFIG,
+    JSON.stringify({
+      presetId: "mainnet",
+      arkUrl: "https://arkade.computer",
+      esploraUrl: "https://mempool.space/api",
+    })
+  );
   assert.deepEqual(loadArkServerConfig(storage), savedMain);
 
   const savedCustom = saveArkServerConfig(storage, {

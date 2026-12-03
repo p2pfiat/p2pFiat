@@ -14,14 +14,6 @@ export const ARK_SERVER_PRESETS = {
     network: "mutinynet",
     badge: "Mutinynet",
   },
-  mainnet: {
-    id: "mainnet",
-    label: "Arkade Mainnet (experimental: real bitcoin, no LPs yet)",
-    arkUrl: "https://arkade.computer",
-    esploraUrl: "https://mempool.space/api",
-    network: "bitcoin",
-    badge: "Mainnet",
-  },
 };
 
 /**
@@ -99,7 +91,7 @@ export function networkBadgeLabel(networkName, arkUrl = DEFAULT_ARK_URL) {
   }
 }
 
-function inferNetwork(arkUrl, esploraUrl, explicitNetwork, presetId) {
+export function inferArkNetwork(arkUrl, esploraUrl, explicitNetwork, presetId) {
   if (explicitNetwork) return String(explicitNetwork).trim().toLowerCase();
   if (presetId && ARK_SERVER_PRESETS[presetId]) return ARK_SERVER_PRESETS[presetId].network;
   const esp = String(esploraUrl || "").toLowerCase();
@@ -141,7 +133,7 @@ export function loadArkServerConfig(storage) {
     const arkUrl = normalizeServerUrl(parsed.arkUrl);
     const esploraUrl = normalizeServerUrl(parsed.esploraUrl);
     const presetId = matchPresetId(arkUrl, esploraUrl, parsed.presetId);
-    const network = inferNetwork(arkUrl, esploraUrl, parsed.network, presetId);
+    const network = inferArkNetwork(arkUrl, esploraUrl, parsed.network, presetId);
     return { presetId, arkUrl, esploraUrl, network };
   } catch {
     return fallback;
@@ -154,7 +146,7 @@ export function saveArkServerConfig(storage, cfg = {}) {
   const arkUrl = normalizeServerUrl(cfg.arkUrl || preset?.arkUrl);
   const esploraUrl = normalizeServerUrl(cfg.esploraUrl || preset?.esploraUrl);
   const presetId = matchPresetId(arkUrl, esploraUrl, cfg.presetId);
-  const network = inferNetwork(arkUrl, esploraUrl, cfg.network, presetId);
+  const network = inferArkNetwork(arkUrl, esploraUrl, cfg.network, presetId);
   const saved = { presetId, arkUrl, esploraUrl, network };
   if (storage && typeof storage.setItem === "function") {
     try {
