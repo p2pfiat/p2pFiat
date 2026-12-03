@@ -144,6 +144,7 @@ import {
   formatNearbyScanStatus,
 } from "./nearby-scan.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
+import { isWebRtcDirectEnabled, setWebRtcDirectEnabled } from "./webrtc-rpc.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -3452,6 +3453,7 @@ function applyCurrencyUi() {
 async function boot() {
   $("relays-input").value = getSavedNostrRelays().join(", ");
   $("relay-topup").checked = isRelayTopUpEnabled();
+  if ($("webrtc-direct")) $("webrtc-direct").checked = isWebRtcDirectEnabled();
   if ($("nearby-auto-geo")) $("nearby-auto-geo").checked = isNearbyAutoLocationEnabled();
   syncNearbyModeRow();
   $("wt-pubkey-input").value = getWatchtowerPubkey();
@@ -4644,6 +4646,14 @@ async function boot() {
     setRelayTopUpEnabled($("relay-topup").checked);
     startOrderBookSubscription();
   };
+
+  if ($("webrtc-direct")) {
+    $("webrtc-direct").onchange = () => {
+      const on = $("webrtc-direct").checked;
+      setWebRtcDirectEnabled(on);
+      if (!on) appWallet?.nip17Peer?.rtc?.closeAll?.();
+    };
+  }
 
   if ($("nearby-auto-geo")) {
     $("nearby-auto-geo").onchange = () => {

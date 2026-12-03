@@ -620,6 +620,10 @@
                 <input type="checkbox" id="relay-topup" checked />
                 <span>Add backup relays when fewer than 5 work</span>
               </label>
+              <label class="autoroll-toggle" style="margin-top:6px" title="Upgrades Nostr RPC sessions to a direct encrypted WebRTC DataChannel after a Nostr handshake (faster, no incoming ports). Direct P2P reveals your IP address to the counterparty; uncheck to stay relay-only.">
+                <input type="checkbox" id="webrtc-direct" checked />
+                <span>Direct P2P connection (WebRTC via Nostr signaling)</span>
+              </label>
             </div>
 
             <div class="field">

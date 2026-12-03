@@ -47,6 +47,7 @@ import {
   nip44Encrypt,
   nip44Decrypt,
 } from "./nip17.js";
+import { isWebRtcDirectEnabled } from "./webrtc-rpc.js";
 import { computeKormirOutcomePoint } from "./nostracle-client.js";
 import {
   mergeRecoveredLpPositions,
@@ -1123,6 +1124,7 @@ export class BrowserP2pFiatWallet {
           savePositions(map);
           this.onWatchtowerReply?.(pos);
         },
+        webrtc: { isEnabled: () => isWebRtcDirectEnabled() },
       });
     }
     return this.nip17Peer;
