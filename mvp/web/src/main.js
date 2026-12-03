@@ -12,7 +12,12 @@
 
 import "./style.css";
 import QRCode from "qrcode";
-import { createPendingDeltaTracker, formatPendingDelta } from "./pending-deltas.js";
+import {
+  createPendingDeltaTracker,
+  formatPendingDelta,
+  resolveIncomingPendingDeltas,
+} from "./pending-deltas.js";
+import { loadBalanceSnapshot, saveBalanceSnapshot } from "./balance-cache.js";
 import {
   AUTO_ROLL_MAX_DRIFT_PCT,
   AUTO_ROLL_RETRY_MS,
@@ -117,6 +122,7 @@ import {
   publishNostrProfile,
   hasNip07Extension,
   hasStoredAccount,
+  getActiveIdentity,
   loginWithNip07Extension,
   clearAllWalletAuth,
 } from "./nostr-account.js";
@@ -161,20 +167,131 @@ let activeSide = "short"; // "short" (USD/EUR backed by BTC) | "long" (2x Long B
 let spots = { USD: 0, EUR: 0 };
 let lastAvailSats = 0;
 let lastVaultSats = 0;
+let lastVaultUnconfirmedSats = 0;
+let lastBoardingTotalSats = 0;
+let autoStabilizeInFlightSats = 0;
 let lastLongSats = 0; // estimated payout of the open longs, and its value in activeCurrency
 let lastLongFiat = 0;
 let lastPeggedSats = 0;
 let lastPeggedFiat = 0;
+let cachedAccountOwner = "";
+let incomingFundsUnsub = null;
+let incomingRefreshTimer = null;
+let triggerStableAutoCheck = null;
 
 const pendingDeltas = createPendingDeltaTracker();
+
+function displayedAvailSats() {
+  return Math.max(0, lastAvailSats - autoStabilizeInFlightSats);
+}
+
+/**
+ * Show held incoming sats in Spending again and drop their "pending" in USD/EUR. Receive in USD/EUR
+ * hides them from Spending while it locks them; when it stops before that happens (the panel closed,
+ * or a check never ran), nothing else would put them back until the page reloads.
+ */
+function releaseAutoStabilizeHold() {
+  autoStabilizeInFlightSats = 0;
+  pendingDeltas.remove("incoming-receive");
+  renderCachedBalancesToDom();
+  renderPendingDeltas();
+}
+
+function isStableAutoReceiveActive() {
+  return receiveContext === "stable" && !$("deposit-panel")?.classList.contains("hidden");
+}
+
+function currentSpotForPending(cur = activeCurrency) {
+  return spots[cur] || spots.USD || 0;
+}
+
+function currentAccountOwner() {
+  return (appWallet?.authIdentity?.pubHex || appWallet?.nostrKey?.pubHex || cachedAccountOwner || "").toLowerCase();
+}
+
+function saveCurrentBalanceSnapshot() {
+  if (!hasStoredAccount()) return;
+  saveBalanceSnapshot(localStorage, {
+    owner: currentAccountOwner(),
+    availSats: lastAvailSats,
+    vaultSats: lastVaultSats,
+    vaultUnconfirmedSats: lastVaultUnconfirmedSats,
+    spots: { USD: spots.USD || 0, EUR: spots.EUR || 0 },
+    currency: activeCurrency,
+  });
+}
+
+function renderCachedBalancesToDom() {
+  const availShown = displayedAvailSats();
+  if ($("avail-sats")) $("avail-sats").textContent = `${availShown.toLocaleString()} sats`;
+  if ($("vault-sats")) $("vault-sats").textContent = `${lastVaultSats.toLocaleString()} sats`;
+  if ($("vault-sub")) {
+    $("vault-sub").textContent =
+      lastVaultUnconfirmedSats > 0
+        ? `0 timelock · +${lastVaultUnconfirmedSats.toLocaleString()} pending`
+        : "0 timelock · L1";
+  }
+  const shownSpot = spots[activeCurrency] || spots.USD || 0;
+  if (shownSpot > 0 && $("spot-pill")) {
+    $("spot-pill").textContent = `BTC ${curSym()}${shownSpot.toLocaleString()}`;
+  }
+}
 
 function currentTierBalances() {
   return {
     stable: lastPeggedFiat,
-    spending: lastAvailSats,
+    spending: displayedAvailSats(),
     vault: lastVaultSats,
     long: lastLongSats,
   };
+}
+
+function syncBoardingPendingDelta(boardingSats) {
+  lastBoardingTotalSats = Math.max(0, Math.round(Number(boardingSats) || 0));
+  if (lastBoardingTotalSats <= 0) {
+    if (!autoOnboardInFlight) {
+      pendingDeltas.remove("incoming-boarding");
+      renderPendingDeltas();
+    }
+    return;
+  }
+  const autoStab = isStableAutoReceiveActive();
+  const deltas = resolveIncomingPendingDeltas({
+    sats: lastBoardingTotalSats,
+    autoStabilize: autoStab,
+    spotPrice: currentSpotForPending(),
+  });
+  if (deltas.spending > 0 && pendingDeltas.totals({ excludeKey: "incoming-boarding" }).spending > 0) {
+    pendingDeltas.remove("incoming-boarding");
+  } else {
+    pendingDeltas.upsert("incoming-boarding", {
+      deltas,
+      baseline: currentTierBalances(),
+      sticky: false,
+    });
+  }
+  renderPendingDeltas();
+}
+
+function scheduleIncomingRefresh(delayMs = 250) {
+  if (incomingRefreshTimer) clearTimeout(incomingRefreshTimer);
+  incomingRefreshTimer = setTimeout(() => {
+    incomingRefreshTimer = null;
+    refresh();
+  }, delayMs);
+}
+
+function stopIncomingFundsListener() {
+  if (incomingRefreshTimer) {
+    clearTimeout(incomingRefreshTimer);
+    incomingRefreshTimer = null;
+  }
+  if (typeof incomingFundsUnsub === "function") {
+    try {
+      incomingFundsUnsub();
+    } catch {}
+    incomingFundsUnsub = null;
+  }
 }
 
 function renderPendingDeltas() {
@@ -607,6 +724,17 @@ async function renderSpendingL1Panel() {
   listEl.querySelectorAll("[data-sp-claim]").forEach((btn) => {
     btn.onclick = async () => {
       const op = btn.getAttribute("data-sp-claim");
+      const vtxo = (appWallet?.listCachedSpendingVtxos?.() || []).find((v) => v.outpoint === op);
+      const claimSats = Number(vtxo?.value || 0);
+      const pendingId =
+        claimSats > 0
+          ? pendingDeltas.add({
+              deltas: { spending: -claimSats, vault: claimSats },
+              baseline: currentTierBalances(),
+              sticky: true,
+            })
+          : null;
+      renderPendingDeltas();
       btn.disabled = true;
       btn.textContent = "Sweeping…";
       try {
@@ -619,6 +747,8 @@ async function renderSpendingL1Panel() {
         await refresh();
         await renderSpendingL1Panel();
       } catch (e) {
+        pendingDeltas.remove(pendingId);
+        renderPendingDeltas();
         showToast(`Claim failed: ${e.message}`, 6000);
         await renderSpendingL1Panel();
       }
@@ -1385,7 +1515,8 @@ function tickInterest() {
     sub.textContent = `${fmtInterestFiat(totalInterestActive, activeCurrency)} yield${aprPart}`;
     sub.className = `interest-sub ${totalInterestActive >= 0 ? "accent-green" : "accent-red"}`;
   }
-  const spendingFiat = activeSpot > 0 ? (lastAvailSats / 1e8) * activeSpot : 0;
+  const availShown = displayedAvailSats();
+  const spendingFiat = activeSpot > 0 ? (availShown / 1e8) * activeSpot : 0;
   const vaultFiat = activeSpot > 0 ? (lastVaultSats / 1e8) * activeSpot : 0;
   if ($("avail-fiat")) $("avail-fiat").textContent = `≈ ${fmtFiat(spendingFiat, activeCurrency)}`;
   if ($("vault-fiat")) $("vault-fiat").textContent = `≈ ${fmtFiat(vaultFiat, activeCurrency)}`;
@@ -1583,7 +1714,7 @@ function tickInterest() {
     peggedActive + totalInterestActive + longEquityActive + spendingFiat + vaultFiat,
     activeCurrency
   );
-  const totalSats = Math.round(peggedSatsTotal + longSatsTotal + lastAvailSats + lastVaultSats);
+  const totalSats = Math.round(peggedSatsTotal + longSatsTotal + displayedAvailSats() + lastVaultSats);
   if ($("total-sats")) $("total-sats").textContent = `≈ ${totalSats.toLocaleString()} sats`;
   updateWalletView();
 }
@@ -1990,6 +2121,7 @@ function renderPositions() {
       if (rollFlow.isPreparing(id)) return;
       btn.disabled = true;
       btn.textContent = "Checking LP…";
+      let rollPendingId = null;
       try {
         const curPos = loadPositions()[id];
         const rolled = await rollFlow.run(id, {
@@ -1997,6 +2129,20 @@ function renderPositions() {
           opts: { relays: curPos ? positionLpTarget(curPos).relays : [] },
           onCommitStart: () => {
             btn.textContent = "Rolling…";
+            const rCur = (curPos?.currency || activeCurrency || "USD").toUpperCase();
+            const rSpot = spots[rCur] || spots.USD || 0;
+            const estSats =
+              curPos && rSpot > 0
+                ? Math.round((computeAccruedInterestUsd(curPos, Date.now()) / rSpot) * 1e8)
+                : 0;
+            if (estSats >= 330) {
+              rollPendingId = pendingDeltas.add({
+                deltas: { spending: estSats },
+                baseline: currentTierBalances(),
+                sticky: false,
+              });
+              renderPendingDeltas();
+            }
           },
         });
         const rCur = (rolled.currency || "USD").toUpperCase();
@@ -2014,6 +2160,9 @@ function renderPositions() {
         showToast(`Roll failed: ${e.message}`, 5000);
         btn.disabled = false;
         btn.textContent = "Roll Position";
+      } finally {
+        pendingDeltas.remove(rollPendingId);
+        renderPendingDeltas();
       }
     };
   });
@@ -2119,7 +2268,7 @@ function renderPositions() {
           ? pendingDeltas.add({
               deltas: p?.side === "long" ? { long: -estSats, vault: estSats } : { stable: -pNotional, vault: estSats },
               baseline: currentTierBalances(),
-              sticky: false,
+              sticky: true,
             })
           : null;
       renderPendingDeltas();
@@ -2134,6 +2283,8 @@ function renderPositions() {
         );
         await refresh();
       } catch (e) {
+        pendingDeltas.remove(pendingId);
+        renderPendingDeltas();
         closeRefusedMap.set(id, { at: Date.now(), reason: e?.message || "L1 close failed" });
         openExitDrawers.add(id);
         showToast(
@@ -2141,9 +2292,6 @@ function renderPositions() {
           6500
         );
         renderPositions();
-      } finally {
-        pendingDeltas.remove(pendingId);
-        renderPendingDeltas();
       }
     };
   });
@@ -2166,11 +2314,23 @@ function renderPositions() {
       const id = btn.getAttribute("data-dispute-ark");
       const pos = loadPositions()[id];
       if (!window.confirm("Force close this v5 DLC directly on Ark via k-of-n Nostracles (0 L1 fee, pays into Spending BTC)?")) return;
+      const cur = (pos?.currency || activeCurrency || "USD").toUpperCase();
+      const spot = spots[cur] || pos?.openSpotPrice || pos?.openSpotUsd || 60_000;
+      const estSats = pos ? estimatePositionSats(pos, spot, computeAccruedInterestUsd(pos, Date.now())) : 0;
+      const pNotional = Number(pos?.notional ?? pos?.notionalUsd ?? 0);
+      const pendingId =
+        estSats > 0
+          ? pendingDeltas.add({
+              deltas: pos?.side === "long" ? { long: -estSats, spending: estSats } : { stable: -pNotional, spending: estSats },
+              baseline: currentTierBalances(),
+              sticky: false,
+            })
+          : null;
+      renderPendingDeltas();
       btn.disabled = true;
       const origLabel = btn.textContent;
       btn.textContent = "Settling on Ark…";
       try {
-        const cur = (pos?.currency || activeCurrency || "USD").toUpperCase();
         const res = await walletTx.run(`Force closing ${id} on Ark`, () =>
           appWallet.forceOffchainDisputeExit(id, spots[cur] || spots.USD || null)
         );
@@ -2187,6 +2347,9 @@ function renderPositions() {
         );
         btn.disabled = false;
         btn.textContent = origLabel;
+      } finally {
+        pendingDeltas.remove(pendingId);
+        renderPendingDeltas();
       }
     };
   });
@@ -2199,12 +2362,28 @@ function renderPositions() {
         ? "Close this L1 Position via the k-of-n Nostracle quorum (pays out to your Bitcoin Vault)?"
         : "Sign a forced DLC dispute exit with k-of-n Nostracles via NIP-17?\n\nNote: For current v4 contracts, the signed payout settles on Bitcoin L1 after Step 1 (Exit from Ark) + CSV delay.";
       if (!window.confirm(msg)) return;
+      const cur = (pos?.currency || activeCurrency || "USD").toUpperCase();
+      const spot = spots[cur] || pos?.openSpotPrice || pos?.openSpotUsd || 60_000;
+      const estSats = pos?.onchain ? estimatePositionSats(pos, spot, computeAccruedInterestUsd(pos, Date.now())) : 0;
+      const pNotional = Number(pos?.notional ?? pos?.notionalUsd ?? 0);
+      const pendingId =
+        pos?.onchain && estSats > 0
+          ? pendingDeltas.add({
+              deltas: pos.side === "long" ? { long: -estSats, vault: estSats } : { stable: -pNotional, vault: estSats },
+              baseline: currentTierBalances(),
+              sticky: true,
+            })
+          : null;
+      if (pendingId) renderPendingDeltas();
       btn.disabled = true;
       const origLabel = btn.textContent;
       btn.textContent = "Signing…";
       try {
-        const cur = (pos?.currency || activeCurrency || "USD").toUpperCase();
         const res = await appWallet.forceDisputeExit(id, spots[cur] || spots.USD || null);
+        if (pendingId && !res?.broadcastTxid) {
+          pendingDeltas.remove(pendingId);
+          renderPendingDeltas();
+        }
         await navigator.clipboard?.writeText(res.rawTxHex).catch(() => {});
         showToast(
           res.broadcastTxid
@@ -2217,6 +2396,10 @@ function renderPositions() {
         await appWallet.checkOnchainContracts().catch(() => {});
         renderPositions();
       } catch (e) {
+        if (pendingId) {
+          pendingDeltas.remove(pendingId);
+          renderPendingDeltas();
+        }
         showToast(`Dispute exit failed: ${e.message}`, 6000);
         btn.disabled = false;
         btn.textContent = origLabel;
@@ -2981,6 +3164,7 @@ function noteSpot(cur, price) {
   if (!(v > 0)) return;
   spots[cur] = v;
   spotQuotes[cur] = { price: v, at: Date.now() };
+  saveCurrentBalanceSnapshot();
 }
 
 /** Spot from the public feeds, only used to price a transaction (not shown as the spot). */
@@ -3194,6 +3378,18 @@ async function recoverPayoutNow(id) {
   const p = loadPositions()[id];
   const cur = (p.currency || "USD").toUpperCase();
   if (!confirm(`This closes the position: your share is paid to your Spending wallet at the BTC/${cur} price of now. Go on?`)) return;
+  const spot = spots[cur] || p?.openSpotPrice || p?.openSpotUsd || 60_000;
+  const estSats = p ? estimatePositionSats(p, spot, computeAccruedInterestUsd(p, Date.now())) : 0;
+  const pNotional = Number(p?.notional ?? p?.notionalUsd ?? 0);
+  const pendingId =
+    estSats > 0
+      ? pendingDeltas.add({
+          deltas: p?.side === "long" ? { long: -estSats, spending: estSats } : { stable: -pNotional, spending: estSats },
+          baseline: currentTierBalances(),
+          sticky: false,
+        })
+      : null;
+  renderPendingDeltas();
   showToast(`Recovering ${id}: keep this tab open, it takes up to a minute…`, 6000);
   try {
     const closed = await walletTx.run(`Recovering ${id}`, () => appWallet.recoverPayout(id, { relays: positionLpTarget(p).relays }));
@@ -3207,6 +3403,8 @@ async function recoverPayoutNow(id) {
   contractExpiryAt = 0;
   await refreshContractExpiry();
   await refresh();
+  pendingDeltas.remove(pendingId);
+  renderPendingDeltas();
 }
 
 async function renewPositionNow(id) {
@@ -3620,6 +3818,7 @@ async function checkAutoRolls() {
       autoRollLastAttempt.set(p.positionId, nowMs);
 
       const pCur = (p.currency || "USD").toUpperCase();
+      let autoRollPendingId = null;
       try {
         const guard = await fetchGuardSpot(pCur, p);
         renderAutoRollStatus();
@@ -3634,7 +3833,21 @@ async function checkAutoRolls() {
             auto: true,
           },
           skipIfBusyBeforeCommit: true,
-          onCommitStart: () => setAutoRollStatus(p, "rolling", ""),
+          onCommitStart: () => {
+            setAutoRollStatus(p, "rolling", "");
+            const estSats =
+              liveSpot > 0
+                ? Math.round((computeAccruedInterestUsd(p, Date.now()) / liveSpot) * 1e8)
+                : 0;
+            if (estSats >= 330) {
+              autoRollPendingId = pendingDeltas.add({
+                deltas: { spending: estSats },
+                baseline: currentTierBalances(),
+                sticky: false,
+              });
+              renderPendingDeltas();
+            }
+          },
         });
         if (!rolled) {
           // User started another transaction while checking LP — yield cleanly and retry next check
@@ -3659,6 +3872,9 @@ async function checkAutoRolls() {
         const reason = describeAutoRollError(err);
         console.warn(`[auto-roll] ${p.positionId} blocked (${reason.kind}):`, err?.message || err);
         setAutoRollStatus(p, "blocked", reason.text);
+      } finally {
+        pendingDeltas.remove(autoRollPendingId);
+        renderPendingDeltas();
       }
     }
   } finally {
@@ -3691,6 +3907,7 @@ async function triggerAutoOnboard(confirmedSats) {
   if (autoOnboardInFlight || !appWallet) return;
   autoOnboardInFlight = true;
   autoOnboardFailed = false;
+  syncBoardingPendingDelta(confirmedSats);
   setIncomingBanner(
     `<span>⏳ Incoming Bitcoin deposit (<strong>+${confirmedSats.toLocaleString()} sats</strong>) — finalizing to your wallet…</span>`
   );
@@ -3702,16 +3919,34 @@ async function triggerAutoOnboard(confirmedSats) {
         );
       }
     });
-    showToast(`+${confirmedSats.toLocaleString()} sats credited to your Available BTC`);
+    const toStable =
+      isStableAutoReceiveActive() &&
+      Boolean(
+        resolveIncomingPendingDeltas({
+          sats: confirmedSats,
+          autoStabilize: true,
+          spotPrice: currentSpotForPending(),
+        }).stable
+      );
     setIncomingBanner("", false);
-    await refresh();
+    autoOnboardInFlight = false;
+    if (toStable && triggerStableAutoCheck) {
+      autoStabilizeInFlightSats = Math.max(autoStabilizeInFlightSats, confirmedSats);
+      pendingDeltas.remove("incoming-boarding");
+      renderCachedBalancesToDom();
+      triggerStableAutoCheck();
+    } else {
+      showToast(`+${confirmedSats.toLocaleString()} sats credited to your Available BTC`);
+      await refresh();
+    }
   } catch (e) {
     autoOnboardFailed = true;
+    autoOnboardInFlight = false;
+    pendingDeltas.remove("incoming-boarding");
+    renderPendingDeltas();
     setIncomingBanner(
       `<span>⚠ Incoming deposit (+${confirmedSats.toLocaleString()} sats) paused: ${e.message}</span> <button class="link-btn warn" data-retry-onboard="1">Retry</button>`
     );
-  } finally {
-    autoOnboardInFlight = false;
   }
 }
 
@@ -3770,15 +4005,18 @@ async function refresh() {
     renderReceiveQr();
     lastAvailSats = Number(bal.available || 0);
     noteAvailable(lastAvailSats);
-    lastVaultSats = Number(vaultBal.total || 0);
-    $("avail-sats").textContent = `${lastAvailSats.toLocaleString()} sats`;
-    $("vault-sats").textContent = `${lastVaultSats.toLocaleString()} sats`;
-    $("vault-sub").textContent =
-      vaultBal.unconfirmed > 0
-        ? `0 timelock · +${vaultBal.unconfirmed.toLocaleString()} pending`
-        : "0 timelock · L1";
+    if (!vaultBal?.error) {
+      lastVaultSats = Number(vaultBal.total || 0);
+      lastVaultUnconfirmedSats = Number(vaultBal.unconfirmed || 0);
+    }
+    renderCachedBalancesToDom();
     const boardingConfirmed = Number(bal.boarding?.confirmed || 0);
     const boardingTotal = Number(bal.boarding?.total || 0);
+    syncBoardingPendingDelta(boardingTotal);
+    pendingDeltas.reconcile(currentTierBalances());
+    renderPendingDeltas();
+    tickInterest();
+    saveCurrentBalanceSnapshot();
 
     if (boardingConfirmed > 0) {
       if (!autoOnboardInFlight && !autoOnboardFailed) {
@@ -3875,6 +4113,7 @@ async function refresh() {
     tickInterest();
     pendingDeltas.reconcile(currentTierBalances());
     renderPendingDeltas();
+    saveCurrentBalanceSnapshot();
     refreshContractExpiry();
     autoSyncWatchtower();
     triggerAutoRecovery();
@@ -3999,13 +4238,81 @@ async function boot() {
   if ($("nearby-auto-geo")) $("nearby-auto-geo").checked = isNearbyAutoLocationEnabled();
   syncNearbyModeRow();
   $("wt-pubkey-input").value = getWatchtowerPubkey();
+  // a check is between its start and its finally (stableRecvBusy is also cleared by stopping)
+  let stableRecvChecking = false;
   function stopStableAutoReceive() {
     if (stableRecvPollTimer) {
       clearInterval(stableRecvPollTimer);
       stableRecvPollTimer = null;
     }
     stableRecvBusy = false;
+    // a running check releases them itself when it ends
+    if (!stableRecvChecking) releaseAutoStabilizeHold();
   }
+
+  async function checkStableAutoReceiveNow() {
+    if (stableRecvBusy || !appWallet || $("deposit-panel").classList.contains("hidden") || receiveContext !== "stable") {
+      if ($("deposit-panel").classList.contains("hidden") || receiveContext !== "stable") stopStableAutoReceive();
+      return;
+    }
+    const banner = $("stable-recv-banner");
+    const cur = activeCurrency;
+    stableRecvBusy = true;
+    stableRecvChecking = true;
+    try {
+      if (ownPayoutOpsInFlight > 0 || walletTx.busy()) return; // another transaction runs
+      const bal = await appWallet.getBalance();
+      const curAvail = Number(bal.available || 0);
+      noteAvailable(curAvail);
+      const deltaSats = curAvail - stableRecvBaselineSats;
+      if (deltaSats >= 1_000) {
+        const sp = spots[cur] || spots.USD || 60000;
+        const deltaFiat = Number(((deltaSats / 1e8) * sp).toFixed(2));
+        if (deltaFiat >= 1) {
+          const selected = getSelectedLp();
+          autoStabilizeInFlightSats = deltaSats;
+          pendingDeltas.remove("incoming-boarding");
+          pendingDeltas.upsert("incoming-receive", {
+            deltas: { stable: deltaFiat },
+            baseline: currentTierBalances(),
+            sticky: false,
+          });
+          renderCachedBalancesToDom();
+          renderPendingDeltas();
+          banner.innerHTML = `⏳ Received <strong>+${deltaSats.toLocaleString()} sats</strong> — auto-locking <strong>${fmtFiat(deltaFiat, cur)} backed by BTC</strong> via ${selected.lpName}…`;
+          const pos = await walletTx.run(`Auto-Stabilize ${fmtFiat(deltaFiat, cur)}`, () =>
+            appWallet.openPosition(deltaFiat, selected, selected.lpName, cur, "short")
+          );
+          stableRecvBaselineSats = Number((await appWallet.getBalance()).available || 0);
+          lastSeenAvailSats = stableRecvBaselineSats;
+          autoStabilizeInFlightSats = 0;
+          banner.innerHTML = `✅ Received +${deltaSats.toLocaleString()} sats → Auto-locked <strong>${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} backed by BTC</strong>!`;
+          showToast(`🛡 Auto-stabilized +${deltaSats.toLocaleString()} sats into ${fmtFiat(deltaFiat, cur)} backed by BTC!`, 5500);
+          await refresh();
+          pendingDeltas.remove("incoming-receive");
+          renderPendingDeltas();
+        }
+      }
+    } catch (e) {
+      autoStabilizeInFlightSats = 0;
+      pendingDeltas.remove("incoming-receive");
+      renderPendingDeltas();
+      banner.innerHTML = `⚠ Auto-Stabilize paused: ${escapeHtml(e.message)} (your sats are safe in Spending BTC).`;
+      await refresh().catch(() => {});
+    } finally {
+      stableRecvChecking = false;
+      stableRecvBusy = false;
+      const stillReceiving = !$("deposit-panel").classList.contains("hidden") && receiveContext === "stable";
+      if (!stillReceiving) {
+        releaseAutoStabilizeHold();
+      } else if (autoStabilizeInFlightSats > 0) {
+        // nothing was locked this time (another transaction ran, or too little): show it again
+        autoStabilizeInFlightSats = 0;
+        renderCachedBalancesToDom();
+      }
+    }
+  }
+  triggerStableAutoCheck = checkStableAutoReceiveNow;
 
   function startStableAutoReceive() {
     stopStableAutoReceive();
@@ -4017,40 +4324,7 @@ async function boot() {
     banner.innerHTML = `🛡 <strong>Auto-Stabilize ON</strong> — incoming sats (≥ ${sym}1) will automatically lock into <strong>${cur} backed by BTC</strong> (keep this tab open).`;
     banner.classList.remove("hidden");
 
-    stableRecvPollTimer = setInterval(async () => {
-      if (stableRecvBusy || !appWallet || $("deposit-panel").classList.contains("hidden") || receiveContext !== "stable") {
-        if ($("deposit-panel").classList.contains("hidden") || receiveContext !== "stable") stopStableAutoReceive();
-        return;
-      }
-      stableRecvBusy = true;
-      try {
-        if (ownPayoutOpsInFlight > 0 || walletTx.busy()) return; // another transaction runs
-        const bal = await appWallet.getBalance();
-        const curAvail = Number(bal.available || 0);
-        noteAvailable(curAvail);
-        const deltaSats = curAvail - stableRecvBaselineSats;
-        if (deltaSats >= 1_000) {
-          const sp = spots[cur] || spots.USD || 60000;
-          const deltaFiat = Number(((deltaSats / 1e8) * sp).toFixed(2));
-          if (deltaFiat >= 1) {
-            const selected = getSelectedLp();
-            banner.innerHTML = `⏳ Received <strong>+${deltaSats.toLocaleString()} sats</strong> — auto-locking <strong>${fmtFiat(deltaFiat, cur)} backed by BTC</strong> via ${selected.lpName}…`;
-            const pos = await walletTx.run(`Auto-Stabilize ${fmtFiat(deltaFiat, cur)}`, () =>
-              appWallet.openPosition(deltaFiat, selected, selected.lpName, cur, "short")
-            );
-            stableRecvBaselineSats = Number((await appWallet.getBalance()).available || 0);
-            lastSeenAvailSats = stableRecvBaselineSats;
-            banner.innerHTML = `✅ Received +${deltaSats.toLocaleString()} sats → Auto-locked <strong>${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} backed by BTC</strong>!`;
-            showToast(`🛡 Auto-stabilized +${deltaSats.toLocaleString()} sats into ${fmtFiat(deltaFiat, cur)} backed by BTC!`, 5500);
-            await refresh();
-          }
-        }
-      } catch (e) {
-        banner.innerHTML = `⚠ Auto-Stabilize paused: ${escapeHtml(e.message)} (your sats are safe in Spending BTC).`;
-      } finally {
-        stableRecvBusy = false;
-      }
-    }, 4_000);
+    stableRecvPollTimer = setInterval(checkStableAutoReceiveNow, 2_000);
   }
 
   function openReceivePanel(ctx) {
@@ -4060,6 +4334,7 @@ async function boot() {
       panel.classList.add("hidden");
       stopStableAutoReceive();
       stopNearbyBroadcast();
+      syncBoardingPendingDelta(lastBoardingTotalSats);
       return;
     }
     receiveContext = ctx;
@@ -4090,6 +4365,7 @@ async function boot() {
       stopStableAutoReceive();
       $("stable-recv-banner").classList.add("hidden");
     }
+    syncBoardingPendingDelta(lastBoardingTotalSats);
     const slot = $(isVault ? "vault-drawer-slot" : isStable ? "stable-drawer-slot" : "spending-drawer-slot");
     if (slot) slot.appendChild(panel);
     panel.classList.remove("hidden");
@@ -4130,7 +4406,11 @@ async function boot() {
     btn.onclick = () => {
       const targetId = btn.getAttribute("data-close-panel");
       if (targetId && $(targetId)) $(targetId).classList.add("hidden");
-      if (targetId === "deposit-panel") stopNearbyBroadcast();
+      if (targetId === "deposit-panel") {
+        stopStableAutoReceive();
+        stopNearbyBroadcast();
+        syncBoardingPendingDelta(lastBoardingTotalSats);
+      }
       if (targetId === "send-panel") stopNearbyScan();
       if (targetId === "orderbook-drawer") renderOrderBook();
     };
@@ -4321,14 +4601,69 @@ async function boot() {
       }
       const swaps = await appWallet.getSwaps();
       const mgr = swaps.getSwapManager?.();
+      const invoiceForStable = isStableAutoReceiveActive();
+      const invoiceKey = res.pendingSwap?.id ? `incoming-ln-${res.pendingSwap.id}` : "incoming-ln";
       if (mgr && res.pendingSwap?.id) {
         activeLnUnsub = mgr.subscribeToSwapUpdates(res.pendingSwap.id, async (swap) => {
           const st = swap?.status || "";
           $("ln-invoice-status").textContent = `Swap status: ${st}`;
+          const autoStab = invoiceForStable || isStableAutoReceiveActive();
+          const inFlightStatuses = new Set([
+            "transaction.mempool",
+            "transaction.confirmed",
+            "transaction.lockup",
+            "invoice.paid",
+            "transaction.claimed",
+            "invoice.settled",
+          ]);
+          const failedStatuses = new Set([
+            "invoice.expired",
+            "swap.expired",
+            "transaction.failed",
+            "transaction.refunded",
+            "invoice.failedToPay",
+          ]);
+          if (inFlightStatuses.has(st)) {
+            const deltas = resolveIncomingPendingDeltas({
+              sats,
+              autoStabilize: autoStab,
+              spotPrice: currentSpotForPending(),
+            });
+            if (autoStab && deltas.stable) {
+              pendingDeltas.upsert("incoming-receive", {
+                deltas,
+                baseline: currentTierBalances(),
+                sticky: false,
+              });
+            } else {
+              pendingDeltas.upsert(invoiceKey, {
+                deltas,
+                baseline: currentTierBalances(),
+                sticky: true,
+              });
+            }
+            renderPendingDeltas();
+          } else if (failedStatuses.has(st)) {
+            pendingDeltas.remove(invoiceKey);
+            if (autoStab && !autoStabilizeInFlightSats) pendingDeltas.remove("incoming-receive");
+            renderPendingDeltas();
+          }
           if (st === "invoice.settled" || st === "transaction.claimed") {
             $("ln-invoice-status").textContent = `✅ Paid! +${sats.toLocaleString()} sats added to Available BTC`;
-            showToast(`⚡ Received +${sats.toLocaleString()} sats via Lightning!`);
-            await refresh();
+            const deltas = resolveIncomingPendingDeltas({
+              sats,
+              autoStabilize: autoStab,
+              spotPrice: currentSpotForPending(),
+            });
+            if (autoStab && deltas.stable && triggerStableAutoCheck) {
+              autoStabilizeInFlightSats = Math.max(autoStabilizeInFlightSats, sats);
+              pendingDeltas.remove(invoiceKey);
+              renderCachedBalancesToDom();
+              triggerStableAutoCheck();
+            } else {
+              showToast(`⚡ Received +${sats.toLocaleString()} sats via Lightning!`);
+              await refresh();
+            }
           }
         });
       }
@@ -4744,13 +5079,27 @@ async function boot() {
     const btn = $("send-submit-btn");
     const sendSticky = info.mode === "vault-l1";
     const spSend = spots[activeCurrency] || spots.USD || 60_000;
-    const sendAmtSats = info.mode === "vault-l1" && sendIsMax ? lastVaultSats : sats;
+    let effectiveSats = info.mode === "vault-l1" && sendIsMax ? lastVaultSats : sats;
+    if (info.mode === "ln" && effectiveSats <= 0 && appWallet) {
+      try {
+        effectiveSats = Number(appWallet.decodeLightningInvoice(targetAddr).amountSats || 0);
+      } catch {}
+    }
+    const typedFiat = sendSource === "stable" ? Number($("send-sats-input")?.value || 0) : 0;
     const sendDeltaMap =
       info.mode === "vault-l1"
-        ? { vault: -sendAmtSats }
+        ? { vault: -effectiveSats }
         : sendSource === "stable"
-        ? { stable: -Number(((sendAmtSats / 1e8) * spSend).toFixed(2)) }
-        : { spending: -sendAmtSats };
+        ? {
+            stable: -(
+              typedFiat > 0
+                ? Math.round(typedFiat * 100) / 100
+                : effectiveSats > 0
+                ? Number(((effectiveSats / 1e8) * spSend).toFixed(2))
+                : 0
+            ),
+          }
+        : { spending: -effectiveSats };
     const sendPendingId = pendingDeltas.add({
       deltas: sendDeltaMap,
       baseline: currentTierBalances(),
@@ -4890,6 +5239,8 @@ async function boot() {
       renderHistory(lastHistory);
       renderOrderBook();
       tickInterest();
+      renderPendingDeltas();
+      saveCurrentBalanceSnapshot();
       fetchQuoteUi();
     };
   });
@@ -5344,6 +5695,7 @@ async function boot() {
         }
       }
     } catch {}
+    stopIncomingFundsListener();
     pendingDeltas.clearAll();
     renderPendingDeltas();
     clearAllUnrollCaches(localStorage);
@@ -5461,7 +5813,83 @@ async function boot() {
   $("onboarding-card").classList.add("hidden");
   $("wallet-main").classList.remove("hidden");
 
+  try {
+    cachedAccountOwner = (getActiveIdentity()?.pubHex || "").toLowerCase();
+  } catch {
+    cachedAccountOwner = "";
+  }
+  const snap = loadBalanceSnapshot(localStorage, cachedAccountOwner);
+  if (snap) {
+    if (snap.currency === "EUR" || snap.currency === "USD") {
+      activeCurrency = snap.currency;
+      applyCurrencyUi();
+    }
+    lastAvailSats = snap.availSats;
+    lastVaultSats = snap.vaultSats;
+    lastVaultUnconfirmedSats = snap.vaultUnconfirmedSats;
+    if (snap.spots.USD > 0) spots.USD = snap.spots.USD;
+    if (snap.spots.EUR > 0) spots.EUR = snap.spots.EUR;
+    renderCachedBalancesToDom();
+  }
+  renderPositions();
+  tickInterest();
+
   appWallet = await BrowserP2pFiatWallet.create();
+  if (typeof appWallet?.wallet?.notifyIncomingFunds === "function") {
+    appWallet.wallet
+      .notifyIncomingFunds((funds) => {
+        if (!funds) return;
+        if (funds.type === "utxo") {
+          const incomingSats = (funds.coins || []).reduce((s, c) => s + Number(c?.value || 0), 0);
+          if (incomingSats > 0) {
+            syncBoardingPendingDelta(incomingSats);
+            scheduleIncomingRefresh(300);
+          }
+          return;
+        }
+        if (funds.type === "vtxo") {
+          const added = (funds.newVtxos || []).reduce((s, v) => s + Number(v?.value || 0), 0);
+          const spent = (funds.spentVtxos || []).reduce((s, v) => s + Number(v?.value || 0), 0);
+          const netSats = added - spent;
+          if (ownPayoutOpsInFlight > 0 || walletTx.busy()) return;
+          if (netSats > 0) {
+            if (isStableAutoReceiveActive()) {
+              const deltas = resolveIncomingPendingDeltas({
+                sats: netSats,
+                autoStabilize: true,
+                spotPrice: currentSpotForPending(),
+              });
+              if (deltas.stable) {
+                autoStabilizeInFlightSats = Math.max(autoStabilizeInFlightSats, netSats);
+                pendingDeltas.upsert("incoming-receive", {
+                  deltas,
+                  baseline: currentTierBalances(),
+                  sticky: false,
+                });
+                renderCachedBalancesToDom();
+                renderPendingDeltas();
+                checkStableAutoReceiveNow();
+                return;
+              }
+            }
+            pendingDeltas.upsert("incoming-receive", {
+              deltas: { spending: netSats },
+              baseline: currentTierBalances(),
+              sticky: true,
+            });
+            renderPendingDeltas();
+            scheduleIncomingRefresh(200);
+          } else if (spent > 0) {
+            scheduleIncomingRefresh(300);
+          }
+        }
+      })
+      .then((unsub) => {
+        incomingFundsUnsub = unsub;
+      })
+      .catch(() => {});
+  }
+  window.addEventListener("beforeunload", stopIncomingFundsListener);
   appWallet.setApprovedOracles(getEffectiveNostraclePool);
   // manual rolls and closes are checked against the same independent price as auto-rolls
   appWallet.setSpotGuard((p) =>
@@ -5488,6 +5916,12 @@ async function boot() {
   // 1. Request exact sats for $10 USD (+ small buffer) from LP-Home's testnet faucet.
   // 2. Wait for the instant Arkade VTXO to appear, then automatically co-sign & lock $10.00 USD backed by BTC!
   const runMutinynetOnboarding = async (banner, faucetFlag) => {
+    pendingDeltas.upsert("welcome-faucet", {
+      deltas: { stable: 10 },
+      baseline: currentTierBalances(),
+      sticky: false,
+    });
+    renderPendingDeltas();
     if (banner) {
       banner.innerHTML =
         "⏳ <strong>Pending $10.00 free Mutinynet USD backed by BTC…</strong> (1/2 receiving test sats from LP-Home)";
@@ -5495,10 +5929,22 @@ async function boot() {
     }
     const res = await appWallet.requestMutinynetFaucet();
     if (!res?.ok) {
+      pendingDeltas.remove("welcome-faucet");
+      renderPendingDeltas();
       banner?.classList.add("hidden");
       return;
     }
     const targetUsd = Number(res.targetUsd || 10);
+    const faucetSats = Number(res.amountSats || 0);
+    if (faucetSats > 0) {
+      autoStabilizeInFlightSats = faucetSats;
+    }
+    pendingDeltas.upsert("welcome-faucet", {
+      deltas: { stable: targetUsd },
+      baseline: currentTierBalances(),
+      sticky: false,
+    });
+    renderPendingDeltas();
     const minExpectedSats = Math.floor(Number(res.amountSats || 10_000) * 0.9);
     // Poll briefly until the Arkade indexer reflects the newly received VTXO
     for (let attempt = 0; attempt < 8; attempt++) {
@@ -5506,7 +5952,6 @@ async function boot() {
       if (vtxos.some((v) => Number(v.value || 0) >= minExpectedSats)) break;
       await new Promise((r) => setTimeout(r, 800));
     }
-    await refresh();
 
     if (banner) {
       banner.innerHTML =
@@ -5522,16 +5967,22 @@ async function boot() {
       await walletTx.run(`Locking $${targetUsd.toFixed(2)} welcome USD`, () =>
         appWallet.openPosition(targetUsd, lpTarget, "LP-Home", "USD", "short")
       );
+      autoStabilizeInFlightSats = 0;
       banner?.classList.add("hidden");
       showToast(`🎉 Welcome! Your $${targetUsd.toFixed(2)} self-custody USD backed by BTC is live and earning yield!`, 6500);
       await refresh();
     } catch (lockErr) {
+      autoStabilizeInFlightSats = 0;
       banner?.classList.add("hidden");
       showToast(
         `🎁 Received ${Number(res.amountSats).toLocaleString()} test sats! Auto-lock skipped (${lockErr?.message || "retry"}) — use ↓ To BTC / Sats, then ↑ To USD to lock $${targetUsd}.`,
         6500
       );
       await refresh();
+    } finally {
+      autoStabilizeInFlightSats = 0;
+      pendingDeltas.remove("welcome-faucet");
+      renderPendingDeltas();
     }
   };
 

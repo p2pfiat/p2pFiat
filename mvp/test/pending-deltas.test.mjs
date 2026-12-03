@@ -4,7 +4,11 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createPendingDeltaTracker, formatPendingDelta } from "../web/src/pending-deltas.js";
+import {
+  createPendingDeltaTracker,
+  formatPendingDelta,
+  resolveIncomingPendingDeltas,
+} from "../web/src/pending-deltas.js";
 
 test("createPendingDeltaTracker tracks immediate deltas across multiple tiers and removes by id", () => {
   const tracker = createPendingDeltaTracker();
@@ -99,4 +103,77 @@ test("formatPendingDelta formats sats and fiat with pos/neg tones and hides dust
   assert.equal(formatPendingDelta("spending", 0), null);
   assert.equal(formatPendingDelta("spending", 0.4), null);
   assert.equal(formatPendingDelta("stable", 0.004), null);
+});
+
+test("upsert deduplicates by key, deletes on zero, and totals supports excludeKey", () => {
+  const tracker = createPendingDeltaTracker();
+  const base = { stable: 0, spending: 0, vault: 0, long: 0 };
+
+  assert.equal(
+    tracker.upsert("incoming-boarding", { deltas: { spending: 20_000 }, baseline: base, nowMs: 1_000 }),
+    "incoming-boarding"
+  );
+  // Updating the same key replaces instead of duplicating
+  tracker.upsert("incoming-boarding", { deltas: { stable: 18 }, baseline: base, nowMs: 2_000 });
+  assert.equal(tracker.size(), 1);
+  assert.deepEqual(tracker.totals(), { stable: 18, spending: 0, vault: 0, long: 0 });
+
+  // Concurrent bridge transfer excludes incoming-boarding cleanly when queried
+  tracker.add({ deltas: { vault: -20_000, spending: 20_000 }, baseline: base, sticky: true });
+  assert.deepEqual(tracker.totals({ excludeKey: "incoming-boarding" }), {
+    stable: 0,
+    spending: 20_000,
+    vault: -20_000,
+    long: 0,
+  });
+
+  // Zeroing deletes the keyed entry
+  assert.equal(tracker.upsert("incoming-boarding", { deltas: {} }), null);
+  assert.equal(tracker.size(), 1);
+});
+
+test("resolveIncomingPendingDeltas routes directly to stable only when autoStabilize qualifies", () => {
+  // Receive in USD open, spot $100,000, 10,000 sats = $10.00 -> directly stable, zero spending
+  assert.deepEqual(
+    resolveIncomingPendingDeltas({ sats: 10_000, autoStabilize: true, spotPrice: 100_000 }),
+    { stable: 10 }
+  );
+
+  // Below $1.00 minimum -> falls back to spending sats
+  assert.deepEqual(
+    resolveIncomingPendingDeltas({ sats: 500, autoStabilize: true, spotPrice: 100_000 }),
+    { spending: 500 }
+  );
+
+  // Missing spot price -> cannot compute fiat safely, falls back to spending
+  assert.deepEqual(
+    resolveIncomingPendingDeltas({ sats: 10_000, autoStabilize: true, spotPrice: 0 }),
+    { spending: 10_000 }
+  );
+
+  // Auto-Stabilize off -> routes to spending
+  assert.deepEqual(
+    resolveIncomingPendingDeltas({ sats: 10_000, autoStabilize: false, spotPrice: 100_000 }),
+    { spending: 10_000 }
+  );
+});
+
+test("end-to-end Receive in USD pending handoff keeps spending at 0 and never doubles stable", () => {
+  const tracker = createPendingDeltaTracker();
+  const base = { stable: 10, spending: 0, vault: 0, long: 0 };
+
+  // 1. Boarding detected while Receive USD is open -> shown directly on USD wallet
+  const d1 = resolveIncomingPendingDeltas({ sats: 10_000, autoStabilize: true, spotPrice: 100_000 });
+  tracker.upsert("incoming-boarding", { deltas: d1, baseline: base });
+  assert.deepEqual(tracker.totals(), { stable: 10, spending: 0, vault: 0, long: 0 });
+
+  // 2. Auto-onboard hands off immediately into Auto-Stabilize lock -> still $10 stable, 0 spending
+  tracker.remove("incoming-boarding");
+  tracker.upsert("incoming-receive", { deltas: { stable: 10 }, baseline: base });
+  assert.deepEqual(tracker.totals(), { stable: 10, spending: 0, vault: 0, long: 0 });
+
+  // 3. Position opened & refreshed -> cleared
+  tracker.remove("incoming-receive");
+  assert.deepEqual(tracker.totals(), { stable: 0, spending: 0, vault: 0, long: 0 });
+  assert.equal(tracker.size(), 0);
 });

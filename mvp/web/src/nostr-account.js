@@ -16,6 +16,7 @@ import { extract as hkdfExtract, expand as hkdfExpand } from "@noble/hashes/hkdf
 import { hex, bech32 } from "@scure/base";
 import { computeEventId, DEFAULT_RELAYS, withLegacyReadRelays, pubkeyHexToNpub, publishOfferEvent } from "./offerbook.js";
 import { getConversationKey, nip44Decrypt } from "./nip17.js";
+import { clearBalanceSnapshot } from "./balance-cache.js";
 
 const LS_NOSTR_PRIVKEY = "p2pfiat_nostr_privkey_hex";
 const LS_AUTH_MODE = "p2pfiat_auth_mode";
@@ -118,6 +119,7 @@ export function clearAllWalletAuth() {
   localStorage.removeItem("p2pfiat_user_privkey_hex");
   localStorage.removeItem("p2pfiat_user_positions");
   localStorage.removeItem("p2pfiat_activity_log");
+  clearBalanceSnapshot(localStorage);
 }
 
 export function getAuthMode() {
@@ -285,6 +287,7 @@ export async function loginWithNip07Extension(relays = DEFAULT_RELAYS) {
     }
   }
 
+  clearBalanceSnapshot(localStorage);
   localStorage.setItem(LS_AUTH_MODE, "nip07");
   localStorage.setItem(LS_NIP07_PUBKEY, pubHex);
   localStorage.setItem(LS_WALLET_SEED, walletSeedHex);
