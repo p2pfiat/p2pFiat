@@ -11,6 +11,7 @@
  */
 
 import "./style.css";
+import { hex } from "@scure/base";
 import QRCode from "qrcode";
 import {
   createPendingDeltaTracker,
@@ -19,6 +20,11 @@ import {
 } from "./pending-deltas.js";
 import { loadBalanceSnapshot, saveBalanceSnapshot } from "./balance-cache.js";
 import { initPwaInstallPrompt } from "./pwa-install.js";
+import {
+  createLiveSpotTracker,
+  streamPublicSpotFeeds,
+  subscribeNostracleSpots,
+} from "./live-spot.js";
 import {
   AUTO_ROLL_MAX_DRIFT_PCT,
   AUTO_ROLL_RETRY_MS,
@@ -41,6 +47,11 @@ import {
 } from "./autoroll.js";
 import {
   BrowserP2pFiatWallet,
+  ARK_SERVER_PRESETS,
+  getArkServerConfig,
+  setArkServerConfig,
+  getArkScope,
+  probeArkServer,
   getLpUrl,
   getNostrRelays,
   getSavedNostrRelays,
@@ -151,7 +162,14 @@ import {
   formatNearbyScanStatus,
 } from "./nearby-scan.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
-import { evaluatePositionExitPolicy, clearAllUnrollCaches } from "./l1-exit.js";
+import { networkBadgeLabel, summarizeArkSwitchWarning, isMainnetNetwork, MAINNET_WARNING } from "./ark-config.js";
+import {
+  evaluatePositionExitPolicy,
+  clearAllUnrollCaches,
+  summarizeEmergencyL1State,
+  exportOfflineUnrollBackup,
+  importOfflineUnrollBackup,
+} from "./l1-exit.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -179,8 +197,82 @@ let cachedAccountOwner = "";
 let incomingFundsUnsub = null;
 let incomingRefreshTimer = null;
 let triggerStableAutoCheck = null;
+const knownVtxoOutpoints = new Set();
+let lastWalletTxEndedAtMs = 0;
 
 const pendingDeltas = createPendingDeltaTracker();
+const liveSpot = createLiveSpotTracker();
+let nostracleSpotSub = null;
+let publicSpotTimer = null;
+
+function applyLiveSpot(cur = activeCurrency) {
+  const res = liveSpot.getSpot(cur);
+  if (res.price > 0) {
+    spots[cur] = res.price;
+    if (res.source !== "cache") {
+      spotQuotes[cur] = { price: res.price, at: Date.now() };
+    }
+  }
+  const activeRes = liveSpot.getSpot(activeCurrency);
+  const shownSpot = activeRes.price > 0 ? activeRes.price : spots[activeCurrency] || spots.USD || 0;
+  const pill = $("spot-pill");
+  if (pill) {
+    if (shownSpot > 0) {
+      pill.textContent = `BTC ${curSym()}${shownSpot.toLocaleString()}`;
+    }
+    pill.title = activeRes.tooltip || "Loading BTC spot…";
+  }
+  tickInterest();
+  if (res.price > 0 && res.source !== "cache") {
+    saveCurrentBalanceSnapshot();
+  }
+}
+
+function startPublicSpotBootstrap() {
+  const first = activeCurrency === "EUR" ? "EUR" : "USD";
+  const second = first === "EUR" ? "USD" : "EUR";
+  for (const cur of [first, second]) {
+    streamPublicSpotFeeds(cur, {
+      onPrice: (r) => {
+        liveSpot.recordPublic(r);
+        applyLiveSpot(r.currency);
+      },
+    }).catch(() => {});
+  }
+}
+
+function startNostracleSpotSubscription() {
+  if (nostracleSpotSub) {
+    try {
+      nostracleSpotSub.close();
+    } catch {}
+    nostracleSpotSub = null;
+  }
+  const pubkeys = getEffectiveNostraclePool().map((o) => o.pubkey).filter(Boolean);
+  const relays = getNostrRelays();
+  if (!pubkeys.length || !relays.length) return;
+  nostracleSpotSub = subscribeNostracleSpots({
+    pubkeys,
+    relays,
+    onPrice: (p) => {
+      liveSpot.recordNostracle(p);
+      applyLiveSpot(p.currency);
+    },
+  });
+}
+
+function stopLiveSpotStreams() {
+  if (publicSpotTimer) {
+    clearInterval(publicSpotTimer);
+    publicSpotTimer = null;
+  }
+  if (nostracleSpotSub) {
+    try {
+      nostracleSpotSub.close();
+    } catch {}
+    nostracleSpotSub = null;
+  }
+}
 
 function displayedAvailSats() {
   return Math.max(0, lastAvailSats - autoStabilizeInFlightSats);
@@ -212,14 +304,18 @@ function currentAccountOwner() {
 
 function saveCurrentBalanceSnapshot() {
   if (!hasStoredAccount()) return;
-  saveBalanceSnapshot(localStorage, {
-    owner: currentAccountOwner(),
-    availSats: lastAvailSats,
-    vaultSats: lastVaultSats,
-    vaultUnconfirmedSats: lastVaultUnconfirmedSats,
-    spots: { USD: spots.USD || 0, EUR: spots.EUR || 0 },
-    currency: activeCurrency,
-  });
+  saveBalanceSnapshot(
+    localStorage,
+    {
+      owner: currentAccountOwner(),
+      availSats: lastAvailSats,
+      vaultSats: lastVaultSats,
+      vaultUnconfirmedSats: lastVaultUnconfirmedSats,
+      spots: { USD: spots.USD || 0, EUR: spots.EUR || 0 },
+      currency: activeCurrency,
+    },
+    getArkScope()
+  );
 }
 
 function renderCachedBalancesToDom() {
@@ -232,9 +328,11 @@ function renderCachedBalancesToDom() {
         ? `0 timelock · +${lastVaultUnconfirmedSats.toLocaleString()} pending`
         : "0 timelock · L1";
   }
-  const shownSpot = spots[activeCurrency] || spots.USD || 0;
-  if (shownSpot > 0 && $("spot-pill")) {
-    $("spot-pill").textContent = `BTC ${curSym()}${shownSpot.toLocaleString()}`;
+  const activeRes = liveSpot.getSpot(activeCurrency);
+  const shownSpot = activeRes.price > 0 ? activeRes.price : spots[activeCurrency] || spots.USD || 0;
+  if ($("spot-pill")) {
+    if (shownSpot > 0) $("spot-pill").textContent = `BTC ${curSym()}${shownSpot.toLocaleString()}`;
+    $("spot-pill").title = activeRes.tooltip || "";
   }
 }
 
@@ -408,6 +506,7 @@ function walletBusyGuard() {
 }
 walletTx.onChange(({ running, waiting }) => {
   const busy = running !== null || waiting > 0;
+  if (!busy) lastWalletTxEndedAtMs = Date.now();
   queueMicrotask(() => renderFiatSendPending());
   document.body.classList.toggle("wallet-busy", busy);
   let pill = document.getElementById("wallet-busy-pill");
@@ -588,9 +687,86 @@ function formatDurationShort(secs) {
   return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
 }
 
+function renderEmergencyL1Summary() {
+  const cfg = getArkServerConfig();
+  const netName = appWallet?.info?.network || cfg.network;
+  const badge = $("network-badge");
+  if (badge) badge.textContent = networkBadgeLabel(netName, cfg.arkUrl);
+
+  const positions = Object.values(loadPositions());
+  const spendingVtxos = appWallet?.listCachedSpendingVtxos?.() || [];
+  const positionChains = new Map();
+  if (appWallet?.unrollStore) {
+    for (const p of positions) {
+      if (!p || p.status !== "open" || !p.vtxoTxid || p.onchain) continue;
+      const op = `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`;
+      const cached = appWallet.unrollStore.getPosition(op);
+      if (cached?.chain) positionChains.set(op, cached.chain);
+    }
+  }
+  const summary = summarizeEmergencyL1State({
+    arkOnline: arkOnlineState,
+    positions,
+    spendingVtxos,
+    vaultBalanceSats: lastVaultSats,
+    positionChains,
+  });
+
+  const banner = $("ark-offline-banner");
+  const bannerText = $("ark-offline-banner-text");
+  if (banner) {
+    banner.classList.toggle("hidden", arkOnlineState);
+    if (!arkOnlineState && bannerText) {
+      bannerText.innerHTML =
+        `⚠ <strong>Arkade (${escapeHtml(cfg.arkUrl)}) unreachable</strong> — cooperative actions on Ark are paused. ` +
+        `Cached here: <strong>${summary.cachedSpendingCount}</strong> Spending coin(s) (${summary.spendingTotalSats.toLocaleString()} sats) &amp; ` +
+        `<strong>${summary.openArkPositionsCount}</strong> open DLC(s) on Ark` +
+        (summary.needsVaultFunding
+          ? `. Need ~${summary.estimatedMinFeeSats.toLocaleString()} L1 sats in Vault to unroll (Vault: ${summary.vaultBalanceSats.toLocaleString()} sats).`
+          : ".");
+    }
+  }
+
+  const box = $("emergency-l1-box");
+  if (box) box.classList.toggle("offline", !arkOnlineState);
+
+  const el = $("settings-emergency-summary");
+  if (el) {
+    const feeLine =
+      summary.totalArkItems > 0
+        ? `Est. L1 unroll fee: ~<strong>${summary.estimatedMinFeeSats.toLocaleString()} sats</strong> · Vault: <strong>${summary.vaultBalanceSats.toLocaleString()} sats</strong>` +
+          (summary.needsVaultFunding && lastVaultAddr
+            ? `<div class="l1-sibling-warn" style="margin-top:5px">⚠ Top up Bitcoin Vault (<code>${escapeHtml(lastVaultAddr)}</code>) before unrolling, or use Watchtower for DLCs.</div>`
+            : "")
+        : `Vault balance: <strong>${summary.vaultBalanceSats.toLocaleString()} sats</strong> (no unconfirmed Ark exit needed right now).`;
+    el.innerHTML =
+      `Server: <code>${escapeHtml(cfg.arkUrl)}</code><br/>` +
+      `Cached on Ark: <strong>${summary.cachedSpendingCount}</strong> Spending coin(s) (${summary.spendingTotalSats.toLocaleString()} sats) · ` +
+      `<strong>${summary.openArkPositionsCount}</strong> open DLC(s)` +
+      (summary.l1PositionsCount > 0 ? ` · <strong>${summary.l1PositionsCount}</strong> L1 Position(s)` : "") +
+      (summary.unrollingCount > 0 ? ` · <span class="warn">${summary.unrollingCount} exiting now</span>` : "") +
+      `<br/>${feeLine}`;
+  }
+
+  const spBtn = $("settings-exit-spending-btn");
+  if (spBtn) {
+    spBtn.textContent =
+      summary.cachedSpendingCount > 0
+        ? `⛓ Exit Spending BTC to L1 (${summary.cachedSpendingCount})`
+        : "⛓ Exit Spending BTC to L1";
+  }
+  const posBtn = $("settings-exit-positions-btn");
+  if (posBtn) {
+    posBtn.textContent =
+      summary.openArkPositionsCount + summary.l1PositionsCount > 0
+        ? `⛓ Exit DLC Positions to L1 (${summary.openArkPositionsCount + summary.l1PositionsCount})`
+        : "⛓ Exit DLC Positions to L1";
+  }
+}
+
 function updateArkStatusUi(online) {
   arkOnlineState = Boolean(online);
-  for (const id of ["ark-status-pill", "spending-l1-ark-pill"]) {
+  for (const id of ["ark-status-pill", "spending-l1-ark-pill", "settings-ark-pill"]) {
     const el = $(id);
     if (!el) continue;
     el.textContent = arkOnlineState ? "● Ark online" : "● Ark offline";
@@ -603,6 +779,7 @@ function updateArkStatusUi(online) {
   if (toggleBtn) {
     toggleBtn.classList.toggle("hidden", arkOnlineState && !hasActiveSpendingExit);
   }
+  renderEmergencyL1Summary();
 }
 
 async function ensureUnrollPlan(outpoint, kind, positionId = null, force = false) {
@@ -733,6 +910,7 @@ async function renderSpendingL1Panel() {
               deltas: { spending: -claimSats, vault: claimSats },
               baseline: currentTierBalances(),
               sticky: true,
+              ttlMs: 3 * 60_000,
             })
           : null;
       renderPendingDeltas();
@@ -740,6 +918,8 @@ async function renderSpendingL1Panel() {
       btn.textContent = "Sweeping…";
       try {
         const res = await appWallet.claimUnrolledSpendingVtxos([op]);
+        pendingDeltas.updateAmount(pendingId, { spending: 0 });
+        renderPendingDeltas();
         showToast(
           `🏦 Swept ${res.outputSats.toLocaleString()} sats to Bitcoin Vault (fee ${res.feeSats} sats, tx ${res.claimTxid.slice(0, 12)}…)`,
           7000
@@ -2270,6 +2450,7 @@ function renderPositions() {
               deltas: p?.side === "long" ? { long: -estSats, vault: estSats } : { stable: -pNotional, vault: estSats },
               baseline: currentTierBalances(),
               sticky: true,
+              ttlMs: 3 * 60_000,
             })
           : null;
       renderPendingDeltas();
@@ -2278,6 +2459,8 @@ function renderPositions() {
       try {
         const closed = await walletTx.run(`Closing ${id} on L1`, () => appWallet.closePositionOnL1(id));
         closeRefusedMap.delete(id);
+        pendingDeltas.updateAmount(pendingId, { stable: 0, long: 0 });
+        renderPendingDeltas();
         showToast(
           `⛓ Closed ${id} cooperatively on L1: ${closed.userPayoutSats.toLocaleString()} sats arriving in Bitcoin Vault (fee ${closed.minerFeeSats} sats)`,
           7000
@@ -2373,6 +2556,7 @@ function renderPositions() {
               deltas: pos.side === "long" ? { long: -estSats, vault: estSats } : { stable: -pNotional, vault: estSats },
               baseline: currentTierBalances(),
               sticky: true,
+              ttlMs: 3 * 60_000,
             })
           : null;
       if (pendingId) renderPendingDeltas();
@@ -2381,8 +2565,9 @@ function renderPositions() {
       btn.textContent = "Signing…";
       try {
         const res = await appWallet.forceDisputeExit(id, spots[cur] || spots.USD || null);
-        if (pendingId && !res?.broadcastTxid) {
-          pendingDeltas.remove(pendingId);
+        if (pendingId) {
+          if (!res?.broadcastTxid) pendingDeltas.remove(pendingId);
+          else pendingDeltas.updateAmount(pendingId, { stable: 0, long: 0 });
           renderPendingDeltas();
         }
         await navigator.clipboard?.writeText(res.rawTxHex).catch(() => {});
@@ -3163,9 +3348,8 @@ const spotQuotes = {};
 function noteSpot(cur, price) {
   const v = Number(price);
   if (!(v > 0)) return;
-  spots[cur] = v;
-  spotQuotes[cur] = { price: v, at: Date.now() };
-  saveCurrentBalanceSnapshot();
+  liveSpot.recordLp({ currency: cur, price: v });
+  applyLiveSpot(cur);
 }
 
 /** Spot from the public feeds, only used to price a transaction (not shown as the spot). */
@@ -3197,7 +3381,7 @@ async function priceRecentTxs() {
 }
 
 function isMainnetNet() {
-  const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
+  const net = String(appWallet?.info?.network || getArkServerConfig().network || "mutinynet").toLowerCase();
   return net === "bitcoin" || net === "mainnet";
 }
 
@@ -3939,12 +4123,19 @@ async function triggerAutoOnboard(confirmedSats) {
     } else {
       showToast(`+${confirmedSats.toLocaleString()} sats credited to your Available BTC`);
       await refresh();
+      if (lastBoardingTotalSats === 0) {
+        pendingDeltas.remove("incoming-boarding");
+        renderPendingDeltas();
+      }
     }
   } catch (e) {
     autoOnboardFailed = true;
     autoOnboardInFlight = false;
-    pendingDeltas.remove("incoming-boarding");
-    renderPendingDeltas();
+    if (lastBoardingTotalSats > 0) syncBoardingPendingDelta(lastBoardingTotalSats);
+    else {
+      pendingDeltas.remove("incoming-boarding");
+      renderPendingDeltas();
+    }
     setIncomingBanner(
       `<span>⚠ Incoming deposit (+${confirmedSats.toLocaleString()} sats) paused: ${e.message}</span> <button class="link-btn warn" data-retry-onboard="1">Retry</button>`
     );
@@ -3984,13 +4175,20 @@ async function autoSyncWatchtower() {
 async function refresh() {
   if (!appWallet) return;
   try {
-    const [arkSt, addrs, bal, vaultBal, history] = await Promise.all([
+    const [arkSt, addrs, bal, vaultBal, history, vtxos] = await Promise.all([
       appWallet.checkArkStatus(),
       appWallet.getAddresses(),
       appWallet.getBalance(),
       appWallet.getVaultBalance(),
       appWallet.getTransactionHistory(),
+      appWallet.wallet?.getVtxos?.().catch(() => null),
     ]);
+    if (Array.isArray(vtxos)) {
+      knownVtxoOutpoints.clear();
+      for (const v of vtxos) {
+        if (v?.txid) knownVtxoOutpoints.add(`${v.txid}:${Number(v.vout || 0)}`);
+      }
+    }
     updateArkStatusUi(arkSt?.online);
     if (arkSt?.online) {
       appWallet.cacheUnrollDataForWallet().catch(() => {});
@@ -4014,7 +4212,11 @@ async function refresh() {
     const boardingConfirmed = Number(bal.boarding?.confirmed || 0);
     const boardingTotal = Number(bal.boarding?.total || 0);
     syncBoardingPendingDelta(boardingTotal);
-    pendingDeltas.reconcile(currentTierBalances());
+    pendingDeltas.reconcile(currentTierBalances(), Date.now(), {
+      liveArkRefresh: !bal?.offline,
+      boardingTotalSats: boardingTotal,
+      autoOnboardInFlight,
+    });
     renderPendingDeltas();
     tickInterest();
     saveCurrentBalanceSnapshot();
@@ -4074,8 +4276,6 @@ async function refresh() {
         if (health.oracleQuorum?.oracles?.length) renderNostracles(health.oracleQuorum);
         noteSpot("USD", health.spotUsd);
         noteSpot("EUR", health.spotEur);
-        const shownSpot = spots[activeCurrency] || spots.USD || 0;
-        $("spot-pill").textContent = `BTC ${curSym()}${shownSpot.toLocaleString()}`;
         $("lp-status").textContent = `${health.lpName || selected.lpName}${selected.preferNip17 ? " (NIP-17)" : ""}: ${Number(health.arkBalance?.available || 0).toLocaleString()} sats`;
         $("lp-status").className = "pill ok";
         if (selected?.pubkey) lpOnlineMap.set(selected.pubkey.toLowerCase(), { online: true, checkedAt: Date.now() });
@@ -4112,7 +4312,11 @@ async function refresh() {
     renderPositions();
     renderStuckTxs();
     tickInterest();
-    pendingDeltas.reconcile(currentTierBalances());
+    pendingDeltas.reconcile(currentTierBalances(), Date.now(), {
+      liveArkRefresh: !bal?.offline,
+      boardingTotalSats: boardingTotal,
+      autoOnboardInFlight,
+    });
     renderPendingDeltas();
     saveCurrentBalanceSnapshot();
     refreshContractExpiry();
@@ -4122,6 +4326,7 @@ async function refresh() {
     if (!$("spending-l1-exit-panel")?.classList.contains("hidden")) {
       renderSpendingL1Panel();
     }
+    renderEmergencyL1Summary();
   } catch (e) {
     showToast(`Sync error: ${e.message}`, 4500);
   }
@@ -4229,8 +4434,12 @@ function applyCurrencyUi() {
         : activeChip.getAttribute("data-usd") || "2";
     }
   }
-  const sp = spots[activeCurrency];
-  if (sp) $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
+  const activeRes = liveSpot.getSpot(activeCurrency);
+  const sp = activeRes.price > 0 ? activeRes.price : spots[activeCurrency];
+  if ($("spot-pill")) {
+    if (sp) $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
+    $("spot-pill").title = activeRes.tooltip || "";
+  }
 }
 
 async function boot() {
@@ -4240,6 +4449,16 @@ async function boot() {
   if ($("nearby-auto-geo")) $("nearby-auto-geo").checked = isNearbyAutoLocationEnabled();
   syncNearbyModeRow();
   $("wt-pubkey-input").value = getWatchtowerPubkey();
+  const initialArkCfg = getArkServerConfig();
+  // offers of another network (Mutinynet LPs on a mainnet wallet, say) cannot be traded here
+  orderBook.setNetwork(initialArkCfg.network);
+  if ($("ark-preset-select")) $("ark-preset-select").value = initialArkCfg.presetId || "custom";
+  if ($("ark-url-input")) $("ark-url-input").value = initialArkCfg.arkUrl;
+  if ($("esplora-url-input")) $("esplora-url-input").value = initialArkCfg.esploraUrl;
+  if ($("network-badge")) {
+    $("network-badge").textContent = networkBadgeLabel(initialArkCfg.network, initialArkCfg.arkUrl);
+  }
+  renderEmergencyL1Summary();
   // a check is between its start and its finally (stableRecvBusy is also cleared by stopping)
   let stableRecvChecking = false;
   function stopStableAutoReceive() {
@@ -4293,7 +4512,11 @@ async function boot() {
           await refresh();
           pendingDeltas.remove("incoming-receive");
           renderPendingDeltas();
+        } else {
+          releaseAutoStabilizeHold();
         }
+      } else {
+        releaseAutoStabilizeHold();
       }
     } catch (e) {
       autoStabilizeInFlightSats = 0;
@@ -4543,6 +4766,8 @@ async function boot() {
         : { spending: -transferAmt, vault: transferAmt },
       baseline: currentTierBalances(),
       sticky: true,
+      ttlMs: isToArk ? 30 * 60_000 : 3 * 60_000,
+      clearWhenNoBoarding: isToArk,
     });
     renderPendingDeltas();
     btn.disabled = true;
@@ -4558,6 +4783,8 @@ async function boot() {
         const txid = await appWallet.moveArkadeToVault(sats, (ev) => {
           if (ev?.type) btn.textContent = `Batch: ${ev.type}`;
         });
+        pendingDeltas.updateAmount(pendingId, { spending: 0 });
+        renderPendingDeltas();
         showToast(`Moved ${sats.toLocaleString()} sats to Bitcoin Vault L1 (${String(txid).slice(0, 10)}…)`, 5500);
       }
       $("vault-sats-input").value = "";
@@ -4636,12 +4863,14 @@ async function boot() {
                 deltas,
                 baseline: currentTierBalances(),
                 sticky: false,
+                ttlMs: 5 * 60_000,
               });
             } else {
               pendingDeltas.upsert(invoiceKey, {
                 deltas,
                 baseline: currentTierBalances(),
                 sticky: true,
+                ttlMs: 5 * 60_000,
               });
             }
             renderPendingDeltas();
@@ -4665,6 +4894,8 @@ async function boot() {
             } else {
               showToast(`⚡ Received +${sats.toLocaleString()} sats via Lightning!`);
               await refresh();
+              pendingDeltas.remove(invoiceKey);
+              renderPendingDeltas();
             }
           }
         });
@@ -5173,14 +5404,112 @@ async function boot() {
       btn.textContent = "Send Now";
     }
   };
+  const openSettingsAt = ({ expandAdvanced = false, focusId = null, scrollTarget = null } = {}) => {
+    const panel = $("settings-panel");
+    if (!panel) return;
+    panel.classList.remove("hidden");
+    if (expandAdvanced && $("advanced-settings")) {
+      $("advanced-settings").open = true;
+      refreshNostracleReputation();
+    }
+    renderEmergencyL1Summary();
+    (scrollTarget ? $(scrollTarget) : panel)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (focusId) $(focusId)?.focus();
+  };
+
   $("settings-btn").onclick = () => {
     const panel = $("settings-panel");
     const willOpen = panel.classList.contains("hidden");
     panel.classList.toggle("hidden");
     if (willOpen) {
+      renderEmergencyL1Summary();
       panel.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   };
+  if ($("ark-status-pill")) {
+    $("ark-status-pill").onclick = () => openSettingsAt({ scrollTarget: "emergency-l1-box" });
+  }
+  if ($("offline-emergency-l1-btn")) {
+    $("offline-emergency-l1-btn").onclick = () => openSettingsAt({ scrollTarget: "emergency-l1-box" });
+  }
+  if ($("offline-open-settings-btn")) {
+    $("offline-open-settings-btn").onclick = () =>
+      openSettingsAt({ expandAdvanced: true, focusId: "ark-url-input", scrollTarget: "ark-url-input" });
+  }
+  if ($("settings-exit-spending-btn")) {
+    $("settings-exit-spending-btn").onclick = async () => {
+      $("settings-panel")?.classList.add("hidden");
+      await openSpendingL1ExitPanel();
+      $("spending-l1-exit-panel")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    };
+  }
+  if ($("settings-exit-positions-btn")) {
+    $("settings-exit-positions-btn").onclick = async () => {
+      $("settings-panel")?.classList.add("hidden");
+      const openArkPos = Object.values(loadPositions()).filter((p) => p?.status === "open" && !p.onchain);
+      if (openArkPos[0]?.positionId) openExitDrawers.add(openArkPos[0].positionId);
+      setSectionOpen("positions-body", true);
+      reveal($("positions-card"));
+      renderPositions();
+      $("positions-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (openArkPos[0]?.vtxoTxid) {
+        const op = `${openArkPos[0].vtxoTxid}:${Number(openArkPos[0].vtxoVout || 0)}`;
+        await ensureUnrollPlan(op, "position", openArkPos[0].positionId);
+        renderPositions();
+      }
+    };
+  }
+  if ($("export-unroll-cache-btn")) {
+    $("export-unroll-cache-btn").onclick = () => {
+      const cfg = getArkServerConfig();
+      const pkg = exportOfflineUnrollBackup({
+        store: appWallet?.unrollStore,
+        positions: loadPositions(),
+        arkInfo: appWallet?.info || null,
+        arkUrl: cfg.arkUrl,
+      });
+      const blob = new Blob([JSON.stringify(pkg, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `p2pfiat-emergency-l1-${getArkScope() || "mutinynet"}.json`;
+      a.click();
+      showToast(
+        `Exported offline exit cache (${Object.keys(pkg.unrollStore?.spending || {}).length} Spending, ${pkg.openPositions.length} open DLCs)`,
+        5000
+      );
+    };
+  }
+  if ($("import-unroll-cache-btn") && $("import-unroll-cache-file")) {
+    $("import-unroll-cache-btn").onclick = () => $("import-unroll-cache-file")?.click();
+    $("import-unroll-cache-file").onchange = async (ev) => {
+      const file = ev.target?.files?.[0];
+      ev.target.value = "";
+      if (!file) return;
+      try {
+        if (!appWallet?.unrollStore) throw new Error("Wallet is not initialized yet");
+        const txt = await file.text();
+        // only coins of this wallet: its own Spending script, or an open position's contract
+        const positionScripts = new Map(
+          Object.values(loadPositions())
+            .filter((p) => p?.status === "open" && p.vtxoTxid && p.contractPkScriptHex)
+            .map((p) => [`${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`, p.contractPkScriptHex])
+        );
+        const res = importOfflineUnrollBackup(appWallet.unrollStore, txt, {
+          ownSpendingScriptHex: hex.encode(appWallet.userArkScript.pkScript),
+          positionScripts,
+        });
+        renderEmergencyL1Summary();
+        updateArkStatusUi(arkOnlineState);
+        showToast(
+          `Imported exit cache: +${res.spendingImported} Spending, +${res.positionsImported} positions, +${res.psbtsImported} virtual txs` +
+            (res.rejected > 0 ? `; ${res.rejected} entr${res.rejected === 1 ? "y" : "ies"} skipped (not this wallet's coins, or incomplete)` : ""),
+          6500
+        );
+      } catch (e) {
+        showToast(`Import failed: ${e.message}`, 5000);
+      }
+    };
+  }
   $("nostr-pill").onclick = () => {
     const panel = $("settings-panel");
     panel.classList.remove("hidden");
@@ -5238,9 +5567,9 @@ async function boot() {
       activeCurrency = btn.getAttribute("data-cur") || "USD";
       manualOfferKey = null;
       applyCurrencyUi();
+      applyLiveSpot(activeCurrency);
       renderHistory(lastHistory);
       renderOrderBook();
-      tickInterest();
       renderPendingDeltas();
       saveCurrentBalanceSnapshot();
       fetchQuoteUi();
@@ -5537,11 +5866,103 @@ async function boot() {
     }
   };
 
+  if ($("ark-preset-select")) {
+    $("ark-preset-select").onchange = () => {
+      const id = $("ark-preset-select").value;
+      const preset = ARK_SERVER_PRESETS[id];
+      if (preset) {
+        $("ark-url-input").value = preset.arkUrl;
+        $("esplora-url-input").value = preset.esploraUrl;
+        if ($("ark-config-status")) {
+          $("ark-config-status").textContent = `Preset selected: ${preset.label}. Click Test & Save to switch.`;
+        }
+      } else if ($("ark-config-status")) {
+        $("ark-config-status").textContent = "Enter custom https:// (or localhost http://) Arkade & Esplora URLs.";
+      }
+    };
+  }
+  const syncCustomArkPreset = () => {
+    const arkVal = ($("ark-url-input")?.value || "").trim().replace(/\/+$/, "");
+    const espVal = ($("esplora-url-input")?.value || "").trim().replace(/\/+$/, "");
+    const match = Object.entries(ARK_SERVER_PRESETS).find(
+      ([, p]) => p.arkUrl === arkVal && p.esploraUrl === espVal
+    );
+    if ($("ark-preset-select")) $("ark-preset-select").value = match ? match[0] : "custom";
+  };
+  if ($("ark-url-input")) $("ark-url-input").oninput = syncCustomArkPreset;
+  if ($("esplora-url-input")) $("esplora-url-input").oninput = syncCustomArkPreset;
+  if ($("save-ark-btn")) {
+    $("save-ark-btn").onclick = async () => {
+      const btn = $("save-ark-btn");
+      const statusEl = $("ark-config-status");
+      const presetId = $("ark-preset-select")?.value || "custom";
+      const rawArk = $("ark-url-input")?.value || "";
+      const rawEsp = $("esplora-url-input")?.value || "";
+      const curCfg = getArkServerConfig();
+      btn.disabled = true;
+      btn.textContent = "Testing…";
+      if (statusEl) statusEl.textContent = "Checking Arkade /v1/info…";
+      try {
+        const probe = await probeArkServer(rawArk);
+        if (!probe.ok) {
+          const forceSave = window.confirm(
+            `Could not reach ${probe.arkUrl || rawArk} (${probe.error}).\n\nSave and switch to this Arkade server anyway?`
+          );
+          if (!forceSave) {
+            if (statusEl) statusEl.textContent = `Probe failed: ${probe.error}`;
+            return;
+          }
+        }
+        // real bitcoin and no p2pFiat infrastructure there yet: say so before switching
+        const targetNetwork =
+          (probe.ok && probe.network) || (presetId === "mainnet" ? "bitcoin" : "");
+        if (isMainnetNetwork(targetNetwork) && !isMainnetNetwork(curCfg.network) && !window.confirm(MAINNET_WARNING)) {
+          if (statusEl) statusEl.textContent = "Switch cancelled — staying on current Arkade server.";
+          return;
+        }
+        const openCount = Object.values(loadPositions()).filter((p) => p?.status === "open").length;
+        const switchWarn = summarizeArkSwitchWarning({
+          currentArkUrl: curCfg.arkUrl,
+          nextArkUrl: probe.arkUrl || rawArk,
+          openPositionsCount: openCount,
+          spendingSats: lastAvailSats,
+        });
+        if (switchWarn && !window.confirm(switchWarn)) {
+          if (statusEl) statusEl.textContent = "Switch cancelled — staying on current Arkade server.";
+          return;
+        }
+        const saved = setArkServerConfig({
+          presetId,
+          arkUrl: rawArk,
+          esploraUrl: rawEsp,
+          network: probe.ok ? probe.network : undefined,
+        });
+        if ($("ark-preset-select")) $("ark-preset-select").value = saved.presetId;
+        if ($("ark-url-input")) $("ark-url-input").value = saved.arkUrl;
+        if ($("esplora-url-input")) $("esplora-url-input").value = saved.esploraUrl;
+        if (statusEl) {
+          statusEl.textContent = probe.ok
+            ? `Connected (${saved.network}). Reloading wallet…`
+            : `Saved ${saved.arkUrl}. Reloading wallet…`;
+        }
+        showToast(`Switched Arkade server to ${saved.arkUrl} — reloading…`, 3500);
+        setTimeout(() => location.reload(), 450);
+      } catch (e) {
+        if (statusEl) statusEl.textContent = e.message;
+        showToast(e.message, 4500);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Test & Save";
+      }
+    };
+  }
+
   $("save-relays-btn").onclick = () => {
     try {
       const saved = setNostrRelays($("relays-input").value);
       $("relays-input").value = saved.join(", ");
       startOrderBookSubscription();
+      startNostracleSpotSubscription();
       showToast(`Subscribed to ${saved.length} Nostr relays`);
     } catch (e) {
       showToast(e.message, 4000);
@@ -5551,6 +5972,7 @@ async function boot() {
   $("relay-topup").onchange = () => {
     setRelayTopUpEnabled($("relay-topup").checked);
     startOrderBookSubscription();
+    startNostracleSpotSubscription();
   };
 
   if ($("nearby-auto-geo")) {
@@ -5585,6 +6007,7 @@ async function boot() {
       $("custom-nostracle-name").value = "";
       renderNostracles();
       refreshNostracleReputation();
+      startNostracleSpotSubscription();
       showToast(`Added custom Nostracle: ${added.name}`);
     } catch (e) {
       showToast(e.message, 4500);
@@ -5698,6 +6121,9 @@ async function boot() {
       }
     } catch {}
     stopIncomingFundsListener();
+    stopLiveSpotStreams();
+    liveSpot.reset();
+    knownVtxoOutpoints.clear();
     pendingDeltas.clearAll();
     renderPendingDeltas();
     clearAllUnrollCaches(localStorage);
@@ -5820,7 +6246,7 @@ async function boot() {
   } catch {
     cachedAccountOwner = "";
   }
-  const snap = loadBalanceSnapshot(localStorage, cachedAccountOwner);
+  const snap = loadBalanceSnapshot(localStorage, cachedAccountOwner, getArkScope());
   if (snap) {
     if (snap.currency === "EUR" || snap.currency === "USD") {
       activeCurrency = snap.currency;
@@ -5829,31 +6255,81 @@ async function boot() {
     lastAvailSats = snap.availSats;
     lastVaultSats = snap.vaultSats;
     lastVaultUnconfirmedSats = snap.vaultUnconfirmedSats;
-    if (snap.spots.USD > 0) spots.USD = snap.spots.USD;
-    if (snap.spots.EUR > 0) spots.EUR = snap.spots.EUR;
+    if (snap.spots.USD > 0) {
+      liveSpot.recordCache({ currency: "USD", price: snap.spots.USD });
+      applyLiveSpot("USD");
+    }
+    if (snap.spots.EUR > 0) {
+      liveSpot.recordCache({ currency: "EUR", price: snap.spots.EUR });
+      applyLiveSpot("EUR");
+    }
+    applyLiveSpot(activeCurrency);
     renderCachedBalancesToDom();
   }
   renderPositions();
   tickInterest();
+  startPublicSpotBootstrap();
+  startNostracleSpotSubscription();
+  window.addEventListener("beforeunload", stopLiveSpotStreams);
+  renderEmergencyL1Summary();
 
-  appWallet = await BrowserP2pFiatWallet.create();
+  try {
+    appWallet = await BrowserP2pFiatWallet.create();
+    // the server's own word on its network beats the saved setting
+    if (appWallet?.info?.network) orderBook.setNetwork(appWallet.info.network);
+  } catch (err) {
+    updateArkStatusUi(false);
+    showToast(`Could not reach Arkade (${err?.message || "offline"}) — check Settings → Server Settings`, 7000);
+    return;
+  }
+  updateArkStatusUi(appWallet.arkOnline !== false);
   if (typeof appWallet?.wallet?.notifyIncomingFunds === "function") {
     appWallet.wallet
       .notifyIncomingFunds((funds) => {
         if (!funds) return;
         if (funds.type === "utxo") {
-          const incomingSats = (funds.coins || []).reduce((s, c) => s + Number(c?.value || 0), 0);
+          const coins = Array.isArray(funds.coins) ? funds.coins : [];
+          const incomingSats = coins.reduce((s, c) => s + Number(c?.value || 0), 0);
+          const hasUnconfirmed = coins.some((c) => !c?.status?.confirmed);
           if (incomingSats > 0) {
-            syncBoardingPendingDelta(incomingSats);
+            if (!autoOnboardInFlight && hasUnconfirmed) {
+              syncBoardingPendingDelta(incomingSats);
+            }
             scheduleIncomingRefresh(300);
           }
           return;
         }
         if (funds.type === "vtxo") {
-          const added = (funds.newVtxos || []).reduce((s, v) => s + Number(v?.value || 0), 0);
-          const spent = (funds.spentVtxos || []).reduce((s, v) => s + Number(v?.value || 0), 0);
+          const newVtxos = Array.isArray(funds.newVtxos) ? funds.newVtxos : [];
+          const spentVtxos = Array.isArray(funds.spentVtxos) ? funds.spentVtxos : [];
+          const outpointOf = (v) => (v?.txid ? `${v.txid}:${Number(v.vout || 0)}` : "");
+          const unseenNew =
+            knownVtxoOutpoints.size > 0
+              ? newVtxos.filter((v) => {
+                  const op = outpointOf(v);
+                  return op && !knownVtxoOutpoints.has(op);
+                })
+              : newVtxos;
+          for (const v of unseenNew) {
+            const op = outpointOf(v);
+            if (op) knownVtxoOutpoints.add(op);
+          }
+          for (const v of spentVtxos) {
+            const op = outpointOf(v);
+            if (op) knownVtxoOutpoints.delete(op);
+          }
+          const added = unseenNew.reduce((s, v) => s + Number(v?.value || 0), 0);
+          const spent = spentVtxos.reduce((s, v) => s + Number(v?.value || 0), 0);
+          if (unseenNew.length === 0) {
+            if (spent > 0) scheduleIncomingRefresh(250);
+            return;
+          }
           const netSats = added - spent;
           if (ownPayoutOpsInFlight > 0 || walletTx.busy()) return;
+          if (!isStableAutoReceiveActive() && Date.now() - lastWalletTxEndedAtMs < 4_000) {
+            scheduleIncomingRefresh(200);
+            return;
+          }
           if (netSats > 0) {
             if (isStableAutoReceiveActive()) {
               const deltas = resolveIncomingPendingDeltas({
@@ -5867,6 +6343,7 @@ async function boot() {
                   deltas,
                   baseline: currentTierBalances(),
                   sticky: false,
+                  ttlMs: 60_000,
                 });
                 renderCachedBalancesToDom();
                 renderPendingDeltas();
@@ -5877,7 +6354,9 @@ async function boot() {
             pendingDeltas.upsert("incoming-receive", {
               deltas: { spending: netSats },
               baseline: currentTierBalances(),
-              sticky: true,
+              sticky: false,
+              clearOnArkRefresh: true,
+              ttlMs: 15_000,
             });
             renderPendingDeltas();
             scheduleIncomingRefresh(200);
@@ -6073,6 +6552,9 @@ async function boot() {
   setInterval(() => {
     if (document.visibilityState === "visible") tickInterest();
   }, 10_000);
+  publicSpotTimer = setInterval(() => {
+    if (document.visibilityState === "visible") startPublicSpotBootstrap();
+  }, 60_000);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       tickInterest();

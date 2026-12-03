@@ -1280,3 +1280,26 @@ body.wallet-busy [data-recover-tx] {
   margin: 0;
   accent-color: var(--accent);
 }
+.tier-status-row { margin-top: 4px; }
+.tier-status-row #ark-status-pill { font-size: 0.68rem; padding: 2px 7px; }
+#ark-status-pill { cursor: pointer; }
+.ark-offline-banner {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  color: #fecaca;
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+.emergency-l1-box {
+  margin: 12px 0;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--card-border);
+}
+.emergency-l1-box.offline {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.08);
+}

@@ -31,18 +31,34 @@ export function createPendingDeltaTracker({ maxTtlMs = 30 * 60_000 } = {}) {
   let nextId = 1;
   const entries = new Map();
 
-  function setEntry(key, { deltas = {}, baseline = {}, sticky = false, nowMs = Date.now() } = {}) {
+  function setEntry(
+    key,
+    {
+      deltas = {},
+      baseline = {},
+      sticky = false,
+      ttlMs = null,
+      clearOnArkRefresh = false,
+      clearWhenNoBoarding = false,
+      nowMs = Date.now(),
+    } = {}
+  ) {
     const id = String(key);
     const clean = cleanDeltas(deltas);
     if (Object.keys(clean).length === 0) {
       entries.delete(id);
       return null;
     }
+    const effectiveTtl = Number(ttlMs) > 0 ? Number(ttlMs) : maxTtlMs;
     entries.set(id, {
       id,
       deltas: clean,
       baseline: normalizeBaseline(baseline),
       sticky: Boolean(sticky),
+      ttlMs: effectiveTtl,
+      clearOnArkRefresh: Boolean(clearOnArkRefresh),
+      clearWhenNoBoarding: Boolean(clearWhenNoBoarding),
+      sawBoarding: false,
       createdAtMs: Number(nowMs || Date.now()),
     });
     return id;
@@ -80,11 +96,28 @@ export function createPendingDeltaTracker({ maxTtlMs = 30 * 60_000 } = {}) {
     return true;
   }
 
-  function reconcile(currentBalances = {}, nowMs = Date.now()) {
+  function reconcile(currentBalances = {}, nowMs = Date.now(), opts = {}) {
+    const {
+      liveArkRefresh = false,
+      boardingTotalSats = null,
+      autoOnboardInFlight = false,
+    } = opts || {};
     for (const [id, entry] of entries.entries()) {
-      if (nowMs - entry.createdAtMs > maxTtlMs) {
+      const ttl = Number(entry.ttlMs) > 0 ? Number(entry.ttlMs) : maxTtlMs;
+      if (nowMs - entry.createdAtMs > ttl) {
         entries.delete(id);
         continue;
+      }
+      if (liveArkRefresh && entry.clearOnArkRefresh) {
+        entries.delete(id);
+        continue;
+      }
+      if (entry.clearWhenNoBoarding && typeof boardingTotalSats === "number") {
+        if (boardingTotalSats > 0) {
+          entry.sawBoarding = true;
+        } else if (entry.sawBoarding && !autoOnboardInFlight && "spending" in entry.deltas) {
+          delete entry.deltas.spending;
+        }
       }
       if (entry.sticky) {
         for (const [tier, delta] of Object.entries(entry.deltas)) {

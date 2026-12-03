@@ -9,11 +9,18 @@ import {
   loadBalanceSnapshot,
   saveBalanceSnapshot,
   clearBalanceSnapshot,
+  clearAllBalanceSnapshots,
 } from "../web/src/balance-cache.js";
 
 function makeMemoryStorage() {
   const map = new Map();
   return {
+    get length() {
+      return map.size;
+    },
+    key(i) {
+      return Array.from(map.keys())[i] ?? null;
+    },
     getItem(k) {
       return map.has(k) ? map.get(k) : null;
     },
@@ -130,4 +137,17 @@ test("corrupt JSON, quota errors, and clearBalanceSnapshot handle safely", () =>
   assert.equal(loadBalanceSnapshot(fullStorage), null);
   assert.equal(saveBalanceSnapshot(fullStorage, { availSats: 100 }), null);
   assert.doesNotThrow(() => clearBalanceSnapshot(fullStorage));
+});
+
+test("balance snapshots isolate by Arkade server scope and clearAllBalanceSnapshots wipes all scopes", () => {
+  const storage = makeMemoryStorage();
+  saveBalanceSnapshot(storage, { owner: "owner1", availSats: 11_000, currency: "USD" });
+  saveBalanceSnapshot(storage, { owner: "owner1", availSats: 99_000, currency: "EUR" }, "arkade_computer");
+
+  assert.equal(loadBalanceSnapshot(storage, "owner1").availSats, 11_000);
+  assert.equal(loadBalanceSnapshot(storage, "owner1", "arkade_computer").availSats, 99_000);
+
+  clearAllBalanceSnapshots(storage);
+  assert.equal(loadBalanceSnapshot(storage, "owner1"), null);
+  assert.equal(loadBalanceSnapshot(storage, "owner1", "arkade_computer"), null);
 });
