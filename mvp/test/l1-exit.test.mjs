@@ -10,8 +10,13 @@ import {
   csvMaturityStatus,
   estimateUnrollCostSats,
   evaluatePositionExitPolicy,
+  exportOfflineUnrollBackup,
   findHarmedSiblings,
+  importOfflineUnrollBackup,
+  loadCachedArkInfo,
   nonCommitmentTxids,
+  saveCachedArkInfo,
+  summarizeEmergencyL1State,
   toVirtualTxRepository,
   buildSpendingCsvSweepTx,
 } from "../web/src/l1-exit.js";
@@ -318,4 +323,178 @@ test("Unroll.Session reaches DONE offline when Arkade indexer throws", async () 
   const step = await session.next();
   assert.equal(step.type, Unroll.StepType.DONE);
   await step.do();
+});
+
+test("scoped unroll stores & cached ArkInfo isolate servers and clearAllUnrollCaches wipes both", () => {
+  const storage = makeMemoryStorage();
+  const userPub = "aa".repeat(32);
+
+  const sMutiny = createOfflineUnrollStore(storage, userPub);
+  const sMain = createOfflineUnrollStore(storage, userPub, "arkade_computer");
+
+  sMutiny.upsertSpending({
+    outpoint: `${"11".repeat(32)}:0`,
+    txid: "11".repeat(32),
+    vout: 0,
+    value: 5_000,
+    chain: [{ txid: "11".repeat(32), type: "ARK" }],
+  });
+  assert.equal(sMutiny.listSpending().length, 1);
+  assert.equal(sMain.listSpending().length, 0);
+
+  saveCachedArkInfo(storage, { signerPubkey: "02" + "aa".repeat(32), unilateralExitDelay: 512, network: "mutinynet" });
+  saveCachedArkInfo(
+    storage,
+    { signerPubkey: "03" + "bb".repeat(32), unilateralExitDelay: 1024, network: "bitcoin" },
+    "arkade_computer"
+  );
+  assert.equal(loadCachedArkInfo(storage).network, "mutinynet");
+  assert.equal(loadCachedArkInfo(storage, "arkade_computer").network, "bitcoin");
+
+  clearAllUnrollCaches(storage);
+  assert.equal(sMutiny.listSpending().length, 0);
+  assert.equal(sMain.listSpending().length, 0);
+  assert.equal(loadCachedArkInfo(storage), null);
+  assert.equal(loadCachedArkInfo(storage, "arkade_computer"), null);
+});
+
+test("summarizeEmergencyL1State estimates L1 unroll fees & export/import restores offline exit cache", () => {
+  const storage = makeMemoryStorage();
+  const storeA = createOfflineUnrollStore(storage, "11".repeat(32), "arkade_computer");
+  storeA.upsertSpending({
+    outpoint: `${"aa".repeat(32)}:0`,
+    txid: "aa".repeat(32),
+    vout: 0,
+    value: 25_000,
+    chain: [
+      { txid: "99".repeat(32), type: "COMMITMENT" },
+      { txid: "aa".repeat(32), type: "ARK" },
+      { txid: "bb".repeat(32), type: "ARK" },
+    ],
+    psbtsByTxid: { ["aa".repeat(32)]: "psbtA" },
+  });
+  storeA.setSpendingExit(`${"aa".repeat(32)}:0`, { stage: "waiting_csv", stepsDone: 1 });
+
+  const openPos = {
+    positionId: "pos-1",
+    status: "open",
+    onchain: false,
+    vtxoTxid: "cc".repeat(32),
+    vtxoVout: 0,
+    totalCollateralSats: 40_000,
+  };
+  const posChains = new Map([
+    [
+      `${"cc".repeat(32)}:0`,
+      [
+        { txid: "dd".repeat(32), type: "ARK" },
+        { txid: "cc".repeat(32), type: "ARK" },
+      ],
+    ],
+  ]);
+
+  const summary = summarizeEmergencyL1State({
+    arkOnline: false,
+    positions: [openPos, { positionId: "pos-closed", status: "closed", totalCollateralSats: 10_000 }],
+    spendingVtxos: [{ outpoint: `${"aa".repeat(32)}:0`, value: 25_000, chain: storeA.getSpending(`${"aa".repeat(32)}:0`).chain }],
+    vaultBalanceSats: 1_000,
+    feeRateSatVb: 2,
+    positionChains: posChains,
+  });
+
+  assert.equal(summary.arkOnline, false);
+  assert.equal(summary.cachedSpendingCount, 1);
+  assert.equal(summary.spendingTotalSats, 25_000);
+  assert.equal(summary.openArkPositionsCount, 1);
+  assert.equal(summary.arkPositionCollateralSats, 40_000);
+  assert.equal(summary.estimatedHops, 4);
+  assert.equal(summary.estimatedMinFeeSats, estimateUnrollCostSats(4, 2));
+  assert.equal(summary.needsVaultFunding, true);
+
+  const backup = exportOfflineUnrollBackup({
+    store: storeA,
+    positions: { [openPos.positionId]: openPos },
+    arkInfo: { signerPubkey: "02" + "aa".repeat(32), unilateralExitDelay: 512, network: "bitcoin" },
+    arkUrl: "https://arkade.computer",
+  });
+  assert.equal(backup.v, 1);
+  assert.equal(backup.openPositions.length, 1);
+
+  const storeB = createOfflineUnrollStore(makeMemoryStorage(), "11".repeat(32), "arkade_computer");
+  // Existing spendingExit progress in storeB must NOT be overwritten
+  storeB.setSpendingExit(`${"aa".repeat(32)}:0`, { stage: "unrolling", stepsDone: 2 });
+  // the fixture's "PSBTs" are not transactions, so nothing of it is taken over (see the next test)
+  const res = importOfflineUnrollBackup(storeB, JSON.stringify(backup), { ownSpendingScriptHex: "5120" + "11".repeat(32) });
+  assert.equal(res.spendingImported, 0);
+  assert.equal(res.rejected, 1);
+  assert.equal(storeB.getSpendingExit(`${"aa".repeat(32)}:0`).stage, "unrolling");
+
+  assert.throws(() => importOfflineUnrollBackup(storeB, "{bad"), /Invalid backup JSON/i);
+  assert.throws(() => importOfflineUnrollBackup(storeB, JSON.stringify({ v: 2 })), /Unrecognized/i);
+});
+
+/** A virtual transaction as base64 PSBT: spends `prevTxid`, pays `script` `amount`. */
+function vtx(prevTxid, script, amount) {
+  const tx = new btc.Transaction({ version: 3, allowUnknownOutputs: true });
+  tx.addInput({ txid: hex.decode(prevTxid), index: 0 });
+  tx.addOutput({ script: hex.decode(script), amount: BigInt(amount) });
+  return { id: tx.id, psbt: Buffer.from(tx.toPSBT()).toString("base64") };
+}
+
+test("an imported exit backup takes over only this wallet's coins, with their whole chain", () => {
+  const own = "5120" + "11".repeat(32);
+  const other = "5120" + "22".repeat(32);
+  const contract = "5120" + "33".repeat(32);
+  const parent = vtx("ee".repeat(32), "5120" + "44".repeat(32), 90_000);
+  const mine = vtx(parent.id, own, 25_000);
+  const theirs = vtx(parent.id, other, 30_000);
+  const pos = vtx(parent.id, contract, 40_000);
+  const chain = (leaf) => [
+    { txid: "99".repeat(32), type: "COMMITMENT" },
+    { txid: parent.id, type: "TREE" },
+    { txid: leaf.id, type: "ARK" },
+  ];
+  const entry = (leaf, value) => ({ outpoint: `${leaf.id}:0`, txid: leaf.id, vout: 0, value, chain: chain(leaf) });
+  const backup = {
+    v: 1,
+    unrollStore: {
+      spending: {
+        [`${mine.id}:0`]: entry(mine, 25_000),
+        [`${theirs.id}:0`]: entry(theirs, 30_000), // someone else's coin
+      },
+      positions: {
+        [`${pos.id}:0`]: entry(pos, 40_000),
+        [`${"77".repeat(32)}:0`]: { ...entry(pos, 40_000), outpoint: `${"77".repeat(32)}:0` }, // not an open position
+      },
+      spendingExits: {
+        [`${mine.id}:0`]: { stage: "unrolling", stepsDone: 1 },
+        [`${theirs.id}:0`]: { stage: "unrolling", stepsDone: 1 },
+      },
+      extraPsbts: { [parent.id]: parent.psbt, [mine.id]: mine.psbt, [theirs.id]: theirs.psbt, [pos.id]: pos.psbt, ["ab".repeat(32)]: mine.psbt },
+    },
+  };
+  const store = createOfflineUnrollStore(makeMemoryStorage(), "11".repeat(32));
+  const res = importOfflineUnrollBackup(store, JSON.stringify(backup), {
+    ownSpendingScriptHex: own,
+    positionScripts: new Map([[`${pos.id}:0`, contract]]),
+  });
+  assert.deepEqual(res, { spendingImported: 1, positionsImported: 1, psbtsImported: 3, rejected: 2 });
+  assert.ok(store.getSpending(`${mine.id}:0`));
+  assert.equal(store.getSpending(`${theirs.id}:0`), null);
+  assert.equal(store.getSpendingExit(`${theirs.id}:0`), null, "no exit progress for a coin that is not ours");
+  const psbts = store.read().extraPsbts;
+  assert.ok(psbts[parent.id] && psbts[mine.id] && psbts[pos.id]);
+  assert.equal(psbts[theirs.id], undefined);
+  assert.equal(psbts["ab".repeat(32)], undefined, "a PSBT filed under another txid is never taken");
+
+  // a wrong amount, or a chain step missing from the file: not taken
+  const store2 = createOfflineUnrollStore(makeMemoryStorage(), "11".repeat(32));
+  const bad = JSON.parse(JSON.stringify(backup));
+  bad.unrollStore.spending[`${mine.id}:0`].value = 26_000;
+  assert.equal(importOfflineUnrollBackup(store2, bad, { ownSpendingScriptHex: own }).spendingImported, 0);
+  const gap = JSON.parse(JSON.stringify(backup));
+  delete gap.unrollStore.extraPsbts[parent.id];
+  assert.equal(importOfflineUnrollBackup(store2, gap, { ownSpendingScriptHex: own }).spendingImported, 0);
+  // without knowing its own script the wallet takes no Spending coin at all
+  assert.equal(importOfflineUnrollBackup(store2, backup).spendingImported, 0);
 });
