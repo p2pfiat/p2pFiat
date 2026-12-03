@@ -145,6 +145,7 @@ import {
   buildSpendingCsvSweepTx,
 } from "./l1-exit.js";
 import { verifyCooperativeL1CloseProposal, publishL1Close } from "./l1-close.js";
+import { clearBalanceSnapshot } from "./balance-cache.js";
 
 export const ARK_URL = "https://mutinynet.arkade.sh";
 export const ESPLORA_URL = "https://mutinynet.com/api";
@@ -690,6 +691,7 @@ export async function restoreFromBackupKey(nsecOrHex) {
   logoutNip07Extension();
   localStorage.removeItem(LS_POSITIONS);
   localStorage.removeItem(LS_ACTIVITY);
+  clearBalanceSnapshot(localStorage);
   clearAllUnrollCaches(localStorage);
   const nostrAccount = importNostrAccount(nsecOrHex);
   const cloudSeed = await tryDecryptCloudWalletSeedWithNsec(nostrAccount, getNostrRelays());
@@ -707,6 +709,7 @@ export function createFreshNostrWallet() {
   logoutNip07Extension();
   localStorage.removeItem(LS_POSITIONS);
   localStorage.removeItem(LS_ACTIVITY);
+  clearBalanceSnapshot(localStorage);
   clearAllUnrollCaches(localStorage);
   const nostrAccount = resetNostrAccount();
   const derivedArkHex = deriveArkadePrivKeyHexFromNsec(nostrAccount.privHex);
@@ -881,7 +884,7 @@ export class BrowserP2pFiatWallet {
       }
       return { address, confirmed, unconfirmed, total: confirmed + unconfirmed, utxos };
     } catch {
-      return { address, confirmed: 0, unconfirmed: 0, total: 0, utxos: [] };
+      return { address, confirmed: 0, unconfirmed: 0, total: 0, utxos: [], error: true };
     }
   }
 
