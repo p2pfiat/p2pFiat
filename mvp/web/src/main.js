@@ -20,6 +20,11 @@ import {
 } from "./pending-deltas.js";
 import { loadBalanceSnapshot, saveBalanceSnapshot } from "./balance-cache.js";
 import {
+  createLiveSpotTracker,
+  streamPublicSpotFeeds,
+  subscribeNostracleSpots,
+} from "./live-spot.js";
+import {
   AUTO_ROLL_MAX_DRIFT_PCT,
   AUTO_ROLL_RETRY_MS,
   autoRollNewPositions,
@@ -195,6 +200,78 @@ const knownVtxoOutpoints = new Set();
 let lastWalletTxEndedAtMs = 0;
 
 const pendingDeltas = createPendingDeltaTracker();
+const liveSpot = createLiveSpotTracker();
+let nostracleSpotSub = null;
+let publicSpotTimer = null;
+
+function applyLiveSpot(cur = activeCurrency) {
+  const res = liveSpot.getSpot(cur);
+  if (res.price > 0) {
+    spots[cur] = res.price;
+    if (res.source !== "cache") {
+      spotQuotes[cur] = { price: res.price, at: Date.now() };
+    }
+  }
+  const activeRes = liveSpot.getSpot(activeCurrency);
+  const shownSpot = activeRes.price > 0 ? activeRes.price : spots[activeCurrency] || spots.USD || 0;
+  const pill = $("spot-pill");
+  if (pill) {
+    if (shownSpot > 0) {
+      pill.textContent = `BTC ${curSym()}${shownSpot.toLocaleString()}`;
+    }
+    pill.title = activeRes.tooltip || "Loading BTC spot…";
+  }
+  tickInterest();
+  if (res.price > 0 && res.source !== "cache") {
+    saveCurrentBalanceSnapshot();
+  }
+}
+
+function startPublicSpotBootstrap() {
+  const first = activeCurrency === "EUR" ? "EUR" : "USD";
+  const second = first === "EUR" ? "USD" : "EUR";
+  for (const cur of [first, second]) {
+    streamPublicSpotFeeds(cur, {
+      onPrice: (r) => {
+        liveSpot.recordPublic(r);
+        applyLiveSpot(r.currency);
+      },
+    }).catch(() => {});
+  }
+}
+
+function startNostracleSpotSubscription() {
+  if (nostracleSpotSub) {
+    try {
+      nostracleSpotSub.close();
+    } catch {}
+    nostracleSpotSub = null;
+  }
+  const pubkeys = getEffectiveNostraclePool().map((o) => o.pubkey).filter(Boolean);
+  const relays = getNostrRelays();
+  if (!pubkeys.length || !relays.length) return;
+  nostracleSpotSub = subscribeNostracleSpots({
+    pubkeys,
+    relays,
+    onPrice: (p) => {
+      liveSpot.recordNostracle(p);
+      applyLiveSpot(p.currency);
+    },
+  });
+}
+
+function stopLiveSpotStreams() {
+  if (publicSpotTimer) {
+    clearInterval(publicSpotTimer);
+    publicSpotTimer = null;
+  }
+  if (nostracleSpotSub) {
+    try {
+      nostracleSpotSub.close();
+    } catch {}
+    nostracleSpotSub = null;
+  }
+}
 
 function displayedAvailSats() {
   return Math.max(0, lastAvailSats - autoStabilizeInFlightSats);
@@ -250,9 +327,11 @@ function renderCachedBalancesToDom() {
         ? `0 timelock · +${lastVaultUnconfirmedSats.toLocaleString()} pending`
         : "0 timelock · L1";
   }
-  const shownSpot = spots[activeCurrency] || spots.USD || 0;
-  if (shownSpot > 0 && $("spot-pill")) {
-    $("spot-pill").textContent = `BTC ${curSym()}${shownSpot.toLocaleString()}`;
+  const activeRes = liveSpot.getSpot(activeCurrency);
+  const shownSpot = activeRes.price > 0 ? activeRes.price : spots[activeCurrency] || spots.USD || 0;
+  if ($("spot-pill")) {
+    if (shownSpot > 0) $("spot-pill").textContent = `BTC ${curSym()}${shownSpot.toLocaleString()}`;
+    $("spot-pill").title = activeRes.tooltip || "";
   }
 }
 
@@ -3268,9 +3347,8 @@ const spotQuotes = {};
 function noteSpot(cur, price) {
   const v = Number(price);
   if (!(v > 0)) return;
-  spots[cur] = v;
-  spotQuotes[cur] = { price: v, at: Date.now() };
-  saveCurrentBalanceSnapshot();
+  liveSpot.recordLp({ currency: cur, price: v });
+  applyLiveSpot(cur);
 }
 
 /** Spot from the public feeds, only used to price a transaction (not shown as the spot). */
@@ -4197,8 +4275,6 @@ async function refresh() {
         if (health.oracleQuorum?.oracles?.length) renderNostracles(health.oracleQuorum);
         noteSpot("USD", health.spotUsd);
         noteSpot("EUR", health.spotEur);
-        const shownSpot = spots[activeCurrency] || spots.USD || 0;
-        $("spot-pill").textContent = `BTC ${curSym()}${shownSpot.toLocaleString()}`;
         $("lp-status").textContent = `${health.lpName || selected.lpName}${selected.preferNip17 ? " (NIP-17)" : ""}: ${Number(health.arkBalance?.available || 0).toLocaleString()} sats`;
         $("lp-status").className = "pill ok";
         if (selected?.pubkey) lpOnlineMap.set(selected.pubkey.toLowerCase(), { online: true, checkedAt: Date.now() });
@@ -4357,8 +4433,12 @@ function applyCurrencyUi() {
         : activeChip.getAttribute("data-usd") || "2";
     }
   }
-  const sp = spots[activeCurrency];
-  if (sp) $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
+  const activeRes = liveSpot.getSpot(activeCurrency);
+  const sp = activeRes.price > 0 ? activeRes.price : spots[activeCurrency];
+  if ($("spot-pill")) {
+    if (sp) $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
+    $("spot-pill").title = activeRes.tooltip || "";
+  }
 }
 
 async function boot() {
@@ -5485,9 +5565,9 @@ async function boot() {
       activeCurrency = btn.getAttribute("data-cur") || "USD";
       manualOfferKey = null;
       applyCurrencyUi();
+      applyLiveSpot(activeCurrency);
       renderHistory(lastHistory);
       renderOrderBook();
-      tickInterest();
       renderPendingDeltas();
       saveCurrentBalanceSnapshot();
       fetchQuoteUi();
@@ -5880,6 +5960,7 @@ async function boot() {
       const saved = setNostrRelays($("relays-input").value);
       $("relays-input").value = saved.join(", ");
       startOrderBookSubscription();
+      startNostracleSpotSubscription();
       showToast(`Subscribed to ${saved.length} Nostr relays`);
     } catch (e) {
       showToast(e.message, 4000);
@@ -5889,6 +5970,7 @@ async function boot() {
   $("relay-topup").onchange = () => {
     setRelayTopUpEnabled($("relay-topup").checked);
     startOrderBookSubscription();
+    startNostracleSpotSubscription();
   };
 
   if ($("nearby-auto-geo")) {
@@ -5923,6 +6005,7 @@ async function boot() {
       $("custom-nostracle-name").value = "";
       renderNostracles();
       refreshNostracleReputation();
+      startNostracleSpotSubscription();
       showToast(`Added custom Nostracle: ${added.name}`);
     } catch (e) {
       showToast(e.message, 4500);
@@ -6036,6 +6119,8 @@ async function boot() {
       }
     } catch {}
     stopIncomingFundsListener();
+    stopLiveSpotStreams();
+    liveSpot.reset();
     knownVtxoOutpoints.clear();
     pendingDeltas.clearAll();
     renderPendingDeltas();
@@ -6168,12 +6253,22 @@ async function boot() {
     lastAvailSats = snap.availSats;
     lastVaultSats = snap.vaultSats;
     lastVaultUnconfirmedSats = snap.vaultUnconfirmedSats;
-    if (snap.spots.USD > 0) spots.USD = snap.spots.USD;
-    if (snap.spots.EUR > 0) spots.EUR = snap.spots.EUR;
+    if (snap.spots.USD > 0) {
+      liveSpot.recordCache({ currency: "USD", price: snap.spots.USD });
+      applyLiveSpot("USD");
+    }
+    if (snap.spots.EUR > 0) {
+      liveSpot.recordCache({ currency: "EUR", price: snap.spots.EUR });
+      applyLiveSpot("EUR");
+    }
+    applyLiveSpot(activeCurrency);
     renderCachedBalancesToDom();
   }
   renderPositions();
   tickInterest();
+  startPublicSpotBootstrap();
+  startNostracleSpotSubscription();
+  window.addEventListener("beforeunload", stopLiveSpotStreams);
   renderEmergencyL1Summary();
 
   try {
@@ -6455,6 +6550,9 @@ async function boot() {
   setInterval(() => {
     if (document.visibilityState === "visible") tickInterest();
   }, 10_000);
+  publicSpotTimer = setInterval(() => {
+    if (document.visibilityState === "visible") startPublicSpotBootstrap();
+  }, 60_000);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       tickInterest();
