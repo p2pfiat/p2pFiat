@@ -116,13 +116,20 @@ test("findHarmedSiblings detects shared preconfirmed ancestors while ignoring co
 
 test("evaluatePositionExitPolicy strictly separates Ark exit vs DLC Force Exit & L1 position states", () => {
   const posOnArk = { positionId: "p1", onchain: false, disputeScriptHex: "ab".repeat(32) };
-  const posOnL1 = { positionId: "p2", onchain: true, disputeScriptHex: "ab".repeat(32) };
+  const posOnL1 = {
+    positionId: "p2",
+    onchain: true,
+    disputeScriptHex: "ab".repeat(32),
+    exitScriptHex: "cd".repeat(40),
+    contractPkScriptHex: "5120" + "ef".repeat(32),
+  };
 
   // 1. Ark online + LP online: Exit from Ark allowed (with warning); Force Exit DLC blocked.
   const s1 = evaluatePositionExitPolicy({ pos: posOnArk, arkOnline: true, lpState: "online" });
   assert.equal(s1.canExitArk, true);
   assert.equal(s1.arkOnlineWarning, true);
   assert.equal(s1.canCoopCloseOnArk, true);
+  assert.equal(s1.canCoopCloseOnL1, false);
   assert.equal(s1.canRollOrRenew, true);
   assert.equal(s1.canForceExitDlc, false);
 
@@ -146,17 +153,32 @@ test("evaluatePositionExitPolicy strictly separates Ark exit vs DLC Force Exit &
   assert.equal(s4.arkOnlineWarning, false);
   assert.equal(s4.canCoopCloseOnArk, false);
 
-  // 5. L1 Position: DLC remains intact, Roll/Renew/ArkExit disabled, CSV gating enforced.
+  // 5. L1 Position: Cooperative L1 close enabled when CSV ready; Force Exit DLC gated on LP offline/refusal.
   const s5Wait = evaluatePositionExitPolicy({ pos: posOnL1, arkOnline: false, lpState: "online", csvReady: false });
   assert.equal(s5Wait.isL1Position, true);
   assert.equal(s5Wait.canExitArk, false);
   assert.equal(s5Wait.canRollOrRenew, false);
+  assert.equal(s5Wait.canCoopCloseOnL1, true);
   assert.equal(s5Wait.requiresCsvWait, true);
-  assert.equal(s5Wait.phase2Note, true);
+  assert.equal(s5Wait.canForceExitDlc, false);
+  assert.equal(s5Wait.phase2Note, false);
 
-  const s5Ready = evaluatePositionExitPolicy({ pos: posOnL1, arkOnline: false, lpState: "online", csvReady: true });
-  assert.equal(s5Ready.canForceExitDlc, true);
-  assert.equal(s5Ready.requiresCsvWait, false);
+  const s5ReadyOnline = evaluatePositionExitPolicy({ pos: posOnL1, arkOnline: false, lpState: "online", csvReady: true });
+  assert.equal(s5ReadyOnline.canCoopCloseOnL1, true);
+  assert.equal(s5ReadyOnline.requiresCsvWait, false);
+  assert.equal(s5ReadyOnline.canForceExitDlc, false);
+
+  const s5ReadyOffline = evaluatePositionExitPolicy({ pos: posOnL1, arkOnline: false, lpState: "offline", csvReady: true });
+  assert.equal(s5ReadyOffline.canForceExitDlc, true);
+
+  const s5ReadyRefused = evaluatePositionExitPolicy({
+    pos: posOnL1,
+    arkOnline: false,
+    lpState: "online",
+    closeRefused: true,
+    csvReady: true,
+  });
+  assert.equal(s5ReadyRefused.canForceExitDlc, true);
 });
 
 test("csvMaturityStatus & estimateUnrollCostSats", () => {

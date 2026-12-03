@@ -115,32 +115,38 @@ export function evaluatePositionExitPolicy({
   const canCoopCloseOnArk = !isL1Position && !legacy && arkOnline !== false;
   const canRollOrRenew = !isL1Position && !legacy;
 
+  const lpAllowsForce = Boolean(legacy) || lpState === "offline" || Boolean(closeRefused);
+
   if (isL1Position) {
     const requiresCsvWait = !csvReady;
+    const canCoopCloseOnL1 = !legacy && Boolean(pos?.exitScriptHex) && Boolean(pos?.contractPkScriptHex);
     return {
       isL1Position,
       canExitArk,
       arkOnlineWarning,
       canCoopCloseOnArk,
+      canCoopCloseOnL1,
       canRollOrRenew,
-      canForceExitDlc: hasDispute,
+      canForceExitDlc: hasDispute && lpAllowsForce,
       requiresArkExitFirst: false,
       requiresCsvWait,
-      phase2Note: true,
+      phase2Note: false,
       blockReason: !hasDispute
         ? "Legacy position has no Nostracle dispute path."
         : requiresCsvWait
-          ? "Waiting for L1 exit delay (CSV) before the Nostracle payout can confirm."
-          : null,
+          ? "Waiting for L1 exit delay (CSV) before the L1 close tx can confirm."
+          : !lpAllowsForce
+            ? "LP is online — use Close on L1 at Spot first (no Nostracles needed). Force Exit unlocks automatically if Close fails or LP goes offline."
+            : null,
     };
   }
 
-  const lpAllowsForce = Boolean(legacy) || lpState === "offline" || Boolean(closeRefused);
   return {
     isL1Position,
     canExitArk,
     arkOnlineWarning,
     canCoopCloseOnArk,
+    canCoopCloseOnL1: false,
     canRollOrRenew,
     canForceExitDlc: hasDispute && lpAllowsForce,
     requiresArkExitFirst: true,

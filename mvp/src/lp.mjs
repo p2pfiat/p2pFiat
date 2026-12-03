@@ -104,10 +104,30 @@ import {
   contributionOf,
 } from "../web/src/pending-recovery.js";
 import { fetchLatestNostracleAnnouncement } from "./nostracle-client.mjs";
+import {
+  buildCooperativeL1CloseTx,
+  computeL1CloseFeeSats,
+  finalizeCooperativeL1CloseTx,
+} from "../web/src/l1-close.js";
+import { csvMaturityStatus } from "../web/src/l1-exit.js";
 
 const ARK_URL = process.env.ARK_URL || "https://mutinynet.arkade.sh";
 const ESPLORA_URL = process.env.ESPLORA_URL || "https://mutinynet.com/api";
 const DUST = 350n;
+
+async function esploraFetch(url, body) {
+  const r = await fetch(`${ESPLORA_URL}${url}`, {
+    ...(body ? { method: "POST", body } : {}),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const text = await r.text();
+  if (!r.ok) throw new Error(`${url.split("/")[1]}: ${text.slice(0, 200) || r.status}`);
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text.trim();
+  }
+}
 // The LP prices nothing with fewer sources than this: fetchBtcSpot then returns a fallback price.
 const MIN_SPOT_SOURCES = 2;
 const hasPrice = (spot) => spot.sources >= MIN_SPOT_SOURCES;
@@ -505,6 +525,7 @@ export async function createLpServer({
   let settling = false;
   const pendingRoll = createProposals({ what: "roll" });
   const pendingClose = createProposals({ what: "close" });
+  const pendingCloseL1 = createProposals({ what: "L1 close" });
   const pendingRefund = new Map();
   // Contract coins being renewed through a batch: renewId -> { pos, treeKey, ... }
   const renewals = new Map();
@@ -1691,12 +1712,7 @@ export async function createLpServer({
       });
     }
 
-    if (method === "close/propose") {
-      refuseWhileRenewing(body.positionId);
-      const pos = store.read().positions[body.positionId];
-      if (!pos) throw new RpcError(404, "unknown positionId");
-      if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
-
+    async function priceClosePosition(pos, distributableSats) {
       const cur = (pos.currency || "USD").toUpperCase();
       const side = pos.side === "long" ? "long" : "short";
       const notional = Number(pos.notional ?? pos.notionalUsd);
@@ -1712,23 +1728,26 @@ export async function createLpServer({
       let lpPayout;
       if (side === "long") {
         const lpEffectiveNotional = Math.max(0.01, notional - accruedInterestUsd);
-        lpPayout = computeFiatPayoutSats(
-          lpEffectiveNotional,
-          closeSpotUsd,
-          BigInt(pos.totalCollateralSats),
-          DUST
-        );
-        userPayout = BigInt(pos.totalCollateralSats) - lpPayout;
+        lpPayout = computeFiatPayoutSats(lpEffectiveNotional, closeSpotUsd, distributableSats, DUST);
+        userPayout = distributableSats - lpPayout;
       } else {
         const effectiveNotionalUsd = Math.max(0.01, notional + accruedInterestUsd);
-        userPayout = computeFiatPayoutSats(
-          effectiveNotionalUsd,
-          closeSpotUsd,
-          BigInt(pos.totalCollateralSats),
-          DUST
-        );
-        lpPayout = BigInt(pos.totalCollateralSats) - userPayout;
+        userPayout = computeFiatPayoutSats(effectiveNotionalUsd, closeSpotUsd, distributableSats, DUST);
+        lpPayout = distributableSats - userPayout;
       }
+      return { closeSpotUsd, accruedInterestUsd, userPayout, lpPayout };
+    }
+
+    if (method === "close/propose") {
+      refuseWhileRenewing(body.positionId);
+      const pos = store.read().positions[body.positionId];
+      if (!pos) throw new RpcError(404, "unknown positionId");
+      if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
+
+      const { closeSpotUsd, accruedInterestUsd, userPayout, lpPayout } = await priceClosePosition(
+        pos,
+        BigInt(pos.totalCollateralSats)
+      );
 
       const contractScript = VtxoScript.decode(hex.decode(pos.contractTapTreeHex));
       const settleScript = hex.decode(pos.settleScriptHex);
@@ -1813,6 +1832,162 @@ export async function createLpServer({
           lpPayoutSats: pend.lpPayoutSats,
         },
       });
+    }
+
+    if (method === "close_l1/propose") {
+      refuseWhileRenewing(body.positionId);
+      refuseWhileExiting(body.positionId);
+      const data = store.read();
+      const pos = data.positions[body.positionId];
+      if (!pos) throw new RpcError(404, "unknown positionId");
+      if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
+      if (!pos.contractTapTreeHex || !pos.exitScriptHex) {
+        throw new RpcError(400, "position lacks Leaf 1 script data for cooperative L1 close");
+      }
+
+      const vout = Number(pos.vtxoVout || 0);
+      const st = await esploraFetch(`/tx/${pos.vtxoTxid}/status`);
+      if (!st?.confirmed) {
+        throw new RpcError(400, "position is still offchain on Arkade — use close/propose");
+      }
+      const spend = await esploraFetch(`/tx/${pos.vtxoTxid}/outspend/${vout}`).catch(() => null);
+      if (spend?.spent) {
+        throw new RpcError(409, "contract coin is already spent onchain");
+      }
+
+      const tipHash = String(await esploraFetch("/blocks/tip/hash")).trim();
+      const tipBlock = await esploraFetch(`/block/${tipHash}`);
+      const delay = Number(pos.exitDelaySecs || Number(exitDelaySecs));
+      const csv = csvMaturityStatus({
+        confirmed: true,
+        blockTime: Number(st.block_time || 0),
+        tipMedianTime: Number(tipBlock?.mediantime || Math.floor(Date.now() / 1000)),
+        exitDelaySecs: delay,
+      });
+      if (!csv.ready) {
+        const mins = csv.remainingSecs == null ? "?" : Math.ceil(csv.remainingSecs / 60);
+        throw new RpcError(400, `L1 exit delay (CSV) not elapsed yet (~${mins} min remaining)`);
+      }
+
+      const feeRateSatVb = Math.max(1, Number(await onchainProvider.getFeeRate().catch(() => 2)) || 2);
+      const minerFeeSats = computeL1CloseFeeSats(feeRateSatVb);
+      const total = BigInt(pos.totalCollateralSats);
+      if (total <= DUST * 2n + BigInt(minerFeeSats)) {
+        throw new RpcError(400, "contract collateral too small after L1 close miner fee");
+      }
+
+      const { closeSpotUsd, accruedInterestUsd, userPayout, lpPayout } = await priceClosePosition(
+        pos,
+        total - BigInt(minerFeeSats)
+      );
+      const built = buildCooperativeL1CloseTx({
+        vtxoTxid: pos.vtxoTxid,
+        vtxoVout: vout,
+        totalCollateralSats: pos.totalCollateralSats,
+        contractTapTreeHex: pos.contractTapTreeHex,
+        exitScriptHex: pos.exitScriptHex,
+        exitDelaySecs: delay,
+        userPubHex: pos.userPubHex,
+        lpPubHex: lpKey.pubHex,
+        userPayoutSats: userPayout,
+        lpPayoutSats: lpPayout,
+        minerFeeSats,
+      });
+      const lpSig = schnorrSign(lpKey, built.sighash);
+
+      pendingCloseL1.set(pos.positionId, {
+        pos,
+        arkTxid: built.txid, // reused by createProposals().take() txid check
+        closeSpotUsd,
+        accruedInterestUsd,
+        userPayoutSats: built.userPayoutSats,
+        lpPayoutSats: built.lpPayoutSats,
+        minerFeeSats: built.minerFeeSats,
+        rawUnsignedTxHex: built.rawUnsignedTxHex,
+        sighash: built.sighash,
+        lpSig,
+        exitScript: built.exitScript,
+        exitControlBlock: built.exitControlBlock,
+      });
+
+      return {
+        positionId: pos.positionId,
+        closeSpotUsd,
+        accruedInterestUsd,
+        userPayoutSats: built.userPayoutSats,
+        lpPayoutSats: built.lpPayoutSats,
+        minerFeeSats: built.minerFeeSats,
+        feeRateSatVb,
+        csvSequence: built.csvSequence,
+        txid: built.txid,
+        rawUnsignedTxHex: built.rawUnsignedTxHex,
+        sighashHex: built.sighashHex,
+        exitScriptHex: built.exitScriptHex,
+        exitControlBlockHex: built.exitControlBlockHex,
+      };
+    }
+
+    if (method === "close_l1/finalize") {
+      refuseWhileRenewing(body.positionId);
+      refuseWhileExiting(body.positionId);
+      const pend = pendingCloseL1.take(body.positionId, {
+        position: store.read().positions[body.positionId],
+        txid: String(body.txid || ""),
+      });
+      const userSigHex = String(body.userSigHex || "").trim().toLowerCase();
+      if (!/^[0-9a-f]{128}$/.test(userSigHex)) {
+        throw new RpcError(400, "userSigHex must be a 64-byte hex Schnorr signature");
+      }
+      let finalized;
+      try {
+        finalized = finalizeCooperativeL1CloseTx({
+          rawUnsignedTxHex: pend.rawUnsignedTxHex,
+          lpSig: pend.lpSig,
+          userSig: userSigHex,
+          exitScript: pend.exitScript,
+          exitControlBlock: pend.exitControlBlock,
+          userPubXOnly: pend.pos.userPubHex,
+          lpPubXOnly: lpKey.pubXOnly,
+          sighash: pend.sighash,
+        });
+      } catch (err) {
+        throw new RpcError(400, err?.message || "invalid signature for L1 close");
+      }
+
+      let broadcastTxid;
+      try {
+        broadcastTxid = String(await esploraFetch("/tx", finalized.rawSignedTxHex)).trim();
+      } catch (err) {
+        throw new RpcError(502, `L1 close broadcast failed: ${err?.message || err}`);
+      }
+
+      store.update((d) => {
+        const cur = d.positions?.[body.positionId];
+        if (!cur) return;
+        Object.assign(cur, {
+          status: "closed",
+          settledOnchain: true,
+          closedAt: Math.floor(Date.now() / 1000),
+          closeSpotUsd: pend.closeSpotUsd,
+          accruedInterestUsd: pend.accruedInterestUsd,
+          closeTxid: broadcastTxid || finalized.txid,
+          userPayoutSats: pend.userPayoutSats,
+          lpPayoutSats: pend.lpPayoutSats,
+        });
+      });
+      console.log(
+        `  LP L1 close    : ${body.positionId} -> user ${pend.userPayoutSats}, LP ${pend.lpPayoutSats} sats (fee ${pend.minerFeeSats} sats, tx ${(broadcastTxid || finalized.txid).slice(0, 14)}...)`
+      );
+      return {
+        positionId: body.positionId,
+        closeTxid: broadcastTxid || finalized.txid,
+        rawSignedTxHex: finalized.rawSignedTxHex,
+        closeSpotUsd: pend.closeSpotUsd,
+        accruedInterestUsd: pend.accruedInterestUsd,
+        userPayoutSats: pend.userPayoutSats,
+        lpPayoutSats: pend.lpPayoutSats,
+        minerFeeSats: pend.minerFeeSats,
+      };
     }
 
     if (method === "finalize/recover") {
@@ -1992,6 +2167,8 @@ export async function createLpServer({
           "POST /renew/forfeit": "renew/forfeit",
           "POST /close/propose": "close/propose",
           "POST /close/finalize": "close/finalize",
+          "POST /close_l1/propose": "close_l1/propose",
+          "POST /close_l1/finalize": "close_l1/finalize",
         };
         const method = routeMap[routeKey];
         if (!method) return sendJson(res, 404, { error: "not found" });
@@ -2058,7 +2235,7 @@ export async function createLpServer({
   // boarding address (e.g. funded via L1 Mutinynet/Bitcoin), onboard them into spendable Arkade VTXOs.
   let onboarding = false;
   async function onboardLpBoardingUtxos() {
-    if (onboarding || settling || opensInProgress() > 0 || pendingRoll.count() > 0 || pendingClose.count() > 0) return;
+    if (onboarding || settling || opensInProgress() > 0 || pendingRoll.count() > 0 || pendingClose.count() > 0 || pendingCloseL1.count() > 0) return;
     onboarding = true;
     try {
       const bal = await wallet.getBalance();
@@ -2091,7 +2268,7 @@ export async function createLpServer({
 
   // Renew the LP's coins through a batch before they expire or their exit chain gets long.
   const coinsInUse = () =>
-    settling || onboarding || opensInProgress() > 0 || pendingRoll.count() > 0 || pendingClose.count() > 0;
+    settling || onboarding || opensInProgress() > 0 || pendingRoll.count() > 0 || pendingClose.count() > 0 || pendingCloseL1.count() > 0;
   async function renewLpCoins(reason, thresholdSeconds) {
     settling = true;
     try {
@@ -2135,19 +2312,7 @@ export async function createLpServer({
     indexerProvider,
     onchainProvider,
     bumper: await OnchainWallet.create(exitIdentity, info.network, onchainProvider),
-    esplora: async (url, body) => {
-      const r = await fetch(`${ESPLORA_URL}${url}`, {
-        ...(body ? { method: "POST", body } : {}),
-        signal: AbortSignal.timeout(15_000),
-      });
-      const text = await r.text();
-      if (!r.ok) throw new Error(`${url.split("/")[1]}: ${text.slice(0, 200) || r.status}`);
-      try {
-        return JSON.parse(text);
-      } catch {
-        return text.trim();
-      }
-    },
+    esplora: esploraFetch,
     requestSig: (pub, params) => {
       if (!nip17Peer) throw new Error("no Nostr relays");
       return nip17Peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS);

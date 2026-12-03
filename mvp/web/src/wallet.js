@@ -141,6 +141,7 @@ import {
   loadCachedArkInfo,
   buildSpendingCsvSweepTx,
 } from "./l1-exit.js";
+import { verifyCooperativeL1CloseProposal, publishL1Close } from "./l1-close.js";
 
 export const ARK_URL = "https://mutinynet.arkade.sh";
 export const ESPLORA_URL = "https://mutinynet.com/api";
@@ -3322,6 +3323,94 @@ export class BrowserP2pFiatWallet {
       closeTxid: arkTx.id,
       userPayoutSats: Number(arkTx.getOutput(0).amount),
       lpPayoutSats: Number(pos.totalCollateralSats) - Number(arkTx.getOutput(0).amount),
+    };
+    map[positionId] = closed;
+    savePositions(map);
+    return closed;
+  }
+
+  /**
+   * Cooperative L1 close (`close_l1/propose` -> verify -> sign -> `close_l1/finalize`) spending
+   * Leaf 1 (`CSV + user + LP`) without Nostracles after an L1 unroll and CSV maturity.
+   */
+  async closePositionOnL1(positionId) {
+    const map = loadPositions();
+    const pos = map[positionId];
+    if (!pos) throw new Error("Unknown position");
+    if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
+    if (!pos.onchain) throw new Error("Position is still on Ark — use closePosition or Exit from Ark first");
+    if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
+
+    const target = {
+      url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
+      pubkey: pos.lpPubkey || pos.lpPubHex || null,
+      preferNip17: pos.lpTransport === "nostr-nip17",
+    };
+
+    const liveSpot = await this._independentSpot(pos);
+    const prop = await this.callLp(target, "close_l1/propose", { positionId });
+    const lpPubXOnly = hex.decode(String(pos.lpPubHex || pos.lpPubkey || ""));
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const verified = verifyCooperativeL1CloseProposal({
+      pos,
+      prop,
+      liveSpot,
+      nowSecs,
+      userPubXOnly: this.userKey.pubXOnly,
+      lpPubXOnly,
+      defaultExitDelaySecs: Number(this.exitDelaySecs || 512),
+    });
+
+    const userSig = schnorrSign(this.userKey, verified.sighash);
+    const esplora = async (path, body) => {
+      const r = await fetch(`${ESPLORA_URL}${path}`, body ? { method: "POST", body } : undefined);
+      const text = await r.text();
+      if (!r.ok) throw new Error(text.slice(0, 200) || `HTTP ${r.status}`);
+      try {
+        return JSON.parse(text);
+      } catch {
+        return text.trim();
+      }
+    };
+    let fin = null;
+    try {
+      fin = await this.callLp(target, "close_l1/finalize", {
+        positionId,
+        txid: verified.txid,
+        userSigHex: hex.encode(userSig),
+      });
+    } catch (err) {
+      // The LP may have sent it before the reply got lost: only our own close counts
+      const spend = await esplora(`/tx/${pos.vtxoTxid}/outspend/${Number(pos.vtxoVout || 0)}`).catch(() => null);
+      if (!spend?.spent || String(spend.txid || "").toLowerCase() !== verified.txid) throw err;
+      fin = { closeTxid: verified.txid };
+    }
+    if (fin?.rawSignedTxHex) {
+      // Send it ourselves and see it on the network before the position counts as closed: an LP
+      // that only said "done" could otherwise keep the signed close and send it later
+      await publishL1Close({
+        rawSignedTxHex: fin.rawSignedTxHex,
+        expectedTxid: verified.txid,
+        vtxoTxid: pos.vtxoTxid,
+        vtxoVout: pos.vtxoVout,
+        esplora,
+      });
+    } else if (fin?.closeTxid !== verified.txid) {
+      throw new Error("The LP did not return the signed L1 close; the position stays open");
+    }
+
+    const closedAt = Math.floor(Date.now() / 1000);
+    const closed = {
+      ...pos,
+      status: "closed",
+      settledOnchain: true,
+      closedAt,
+      closeSpotUsd: Number(prop.closeSpotUsd),
+      accruedInterestUsd: accruedFiat(pos, closedAt),
+      closeTxid: verified.txid,
+      userPayoutSats: verified.userPayoutSats,
+      lpPayoutSats: verified.lpPayoutSats,
+      minerFeeSats: verified.minerFeeSats,
     };
     map[positionId] = closed;
     savePositions(map);
