@@ -5400,7 +5400,7 @@ async function boot() {
     const minExpectedSats = Math.floor(Number(res.amountSats || 10_000) * 0.9);
     // Poll briefly until the Arkade indexer reflects the newly received VTXO
     for (let attempt = 0; attempt < 8; attempt++) {
-      const vtxos = await appWallet.wallet.getVtxos().catch(() => []);
+      const vtxos = (await appWallet.wallet?.getVtxos().catch(() => [])) || [];
       if (vtxos.some((v) => Number(v.value || 0) >= minExpectedSats)) break;
       await new Promise((r) => setTimeout(r, 800));
     }

@@ -195,9 +195,27 @@ export function createOfflineUnrollStore(storage, userPubHex) {
     }
   };
 
+  // The exit progress (spendingExits) is small and must survive; the cached chains and PSBTs are
+  // large and can be fetched again while Arkade is online. When the browser's storage is full,
+  // drop the cached chains of coins that are not being exited and try once more.
   const write = (data) => {
     if (!storage || !pub) return;
-    storage.setItem(key, JSON.stringify({ ...data, updatedAt: Date.now() }));
+    try {
+      storage.setItem(key, JSON.stringify({ ...data, updatedAt: Date.now() }));
+      return;
+    } catch (err) {
+      const slim = { ...data, spending: {}, extraPsbts: { ...(data.extraPsbts || {}) } };
+      for (const [op, entry] of Object.entries(data.spending || {})) {
+        const ex = data.spendingExits?.[op];
+        if (ex && ex.stage !== "claimed") slim.spending[op] = entry;
+      }
+      pruneOrphanPsbts(slim);
+      try {
+        storage.setItem(key, JSON.stringify({ ...slim, updatedAt: Date.now() }));
+      } catch {
+        throw err;
+      }
+    }
   };
 
   const upsertBucket = (bucketName, entry) => {
