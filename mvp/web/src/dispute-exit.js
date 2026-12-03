@@ -308,6 +308,8 @@ export function buildOffchainDisputeTx(
     raw_ck_tx_hex: hex.encode(ck.toBytes(true, false)),
     ark_tx_psbt_b64: arkTxPsbtB64,
     ck_tx_psbt_b64: ckUnsignedB64,
+    // the Nostracle rebuilds Arkade's checkpoint output from this leaf and the dispute leaf
+    checkpoint_tapscript_hex: hex.encode(checkpointTapscript.script),
     ark_sighash_hex: hex.encode(arkSighash),
     ck_sighash_hex: hex.encode(ckSighash),
   };
