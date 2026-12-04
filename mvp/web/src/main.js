@@ -5439,10 +5439,10 @@ async function boot() {
     }
   };
   if ($("ark-status-pill")) {
-    $("ark-status-pill").onclick = () => openSettingsAt({ scrollTarget: "emergency-l1-box" });
+    $("ark-status-pill").onclick = () => openSettingsAt({ expandAdvanced: true, scrollTarget: "emergency-l1-box" });
   }
   if ($("offline-emergency-l1-btn")) {
-    $("offline-emergency-l1-btn").onclick = () => openSettingsAt({ scrollTarget: "emergency-l1-box" });
+    $("offline-emergency-l1-btn").onclick = () => openSettingsAt({ expandAdvanced: true, scrollTarget: "emergency-l1-box" });
   }
   if ($("offline-open-settings-btn")) {
     $("offline-open-settings-btn").onclick = () =>
