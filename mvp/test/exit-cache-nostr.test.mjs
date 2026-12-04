@@ -31,6 +31,7 @@ import {
   clearExitCacheNostrMeta,
   publishExitCacheBackupToNostr,
   restoreExitCacheBackupFromNostr,
+  exitCacheContentSha256,
 } from "../web/src/exit-cache-nostr.js";
 
 function makeMemoryStorage() {
@@ -355,6 +356,47 @@ describe("exit-cache-nostr: relay publish/restore & verified importOfflineUnroll
     });
     assert.equal(pubRes2.skipped, true);
     assert.equal(pubRes2.reason, "unchanged");
+
+    // A later export of the same cache has another `exportedAt`: still unchanged, not re-sent
+    const publishedBefore = relayStore.get(exitCacheBackupDTag("dev_server")).id;
+    const pubRes3 = await publishExitCacheBackupToNostr({
+      backupObj: { ...backupPkg, exportedAt: backupPkg.exportedAt + 60_000 },
+      privHex: user.privHex,
+      pubHex: user.pubHex,
+      arkScope: "dev_server",
+      relays: ["wss://relay.example"],
+      storage,
+      publishFn: mockPublish,
+    });
+    assert.equal(pubRes3.skipped, true);
+    assert.equal(pubRes3.reason, "unchanged");
+    assert.equal(exitCacheContentSha256(backupPkg), exitCacheContentSha256({ ...backupPkg, exportedAt: 1 }));
+    assert.equal(relayStore.get(exitCacheBackupDTag("dev_server")).id, publishedBefore);
+
+    // A cache that lost a coin (spent and pruned) is a change and is published
+    const prunedPkg = JSON.parse(JSON.stringify(backupPkg));
+    delete prunedPkg.unrollStore.spending[`${theirs.id}:0`];
+    const pubRes4 = await publishExitCacheBackupToNostr({
+      backupObj: prunedPkg,
+      privHex: user.privHex,
+      pubHex: user.pubHex,
+      arkScope: "dev_server",
+      relays: ["wss://relay.example"],
+      storage,
+      publishFn: mockPublish,
+    });
+    assert.equal(pubRes4.skipped, false);
+    assert.equal(loadExitCacheNostrMeta(storage, user.pubHex, "dev_server").contentSha256, exitCacheContentSha256(prunedPkg));
+    // put the full backup back for the restore below
+    await publishExitCacheBackupToNostr({
+      backupObj: backupPkg,
+      privHex: user.privHex,
+      pubHex: user.pubHex,
+      arkScope: "dev_server",
+      relays: ["wss://relay.example"],
+      storage,
+      publishFn: mockPublish,
+    });
 
     // Restore on a fresh device store
     const restored = await restoreExitCacheBackupFromNostr({

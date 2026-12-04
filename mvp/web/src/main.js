@@ -5534,7 +5534,7 @@ async function boot() {
       try {
         const res = await backupExitCacheToNostr(appWallet, { force: true });
         if (res?.skipped) {
-          showToast("Exit cache sync skipped", 3500);
+          showToast(`Exit cache sync skipped (${res.reason})`, 4500);
           return;
         }
         renderEmergencyL1Summary();

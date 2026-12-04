@@ -730,7 +730,23 @@ const coinNumber = (p) => Number(p.rollCount || 0) + Number(p.renewCount || 0);
  * Compress (gzip), NIP-44 self-encrypt, and upload the offline L1 exit cache to Nostr relays
  * (automatically chunked across replaceable `kind: 30078` events when needed).
  */
+let exitCacheBackupInFlight = null;
+
 export async function backupExitCacheToNostr(walletInstance, { force = false } = {}) {
+  // one upload at a time: a second call while one runs would publish the same chunks twice
+  if (exitCacheBackupInFlight) {
+    if (!force) return { skipped: true, reason: "in-flight" };
+    await exitCacheBackupInFlight.catch(() => {});
+  }
+  exitCacheBackupInFlight = backupExitCacheToNostrNow(walletInstance, { force });
+  try {
+    return await exitCacheBackupInFlight;
+  } finally {
+    exitCacheBackupInFlight = null;
+  }
+}
+
+async function backupExitCacheToNostrNow(walletInstance, { force = false } = {}) {
   const identity = getActiveIdentity();
   const acct = identity?.rpcKey;
   if (!acct?.privHex || !acct?.pubHex) return { skipped: true, reason: "no-key" };
@@ -743,7 +759,11 @@ export async function backupExitCacheToNostr(walletInstance, { force = false } =
     Object.keys(storeState?.spending || {}).length > 0 ||
     Object.keys(storeState?.positions || {}).length > 0 ||
     openPos.length > 0;
-  if (!hasItems && !force) return { skipped: true, reason: "empty" };
+  // An empty cache is still published once something was backed up before, so coins that were
+  // spent since do not come back as an offline balance on a restore.
+  const arkScope = getArkScope();
+  const hadBackup = Boolean(loadExitCacheNostrMeta(localStorage, acct.pubHex, arkScope));
+  if (!hasItems && !force && !hadBackup) return { skipped: true, reason: "empty" };
 
   const cfg = getArkServerConfig();
   const pkg = exportOfflineUnrollBackup({
@@ -757,7 +777,7 @@ export async function backupExitCacheToNostr(walletInstance, { force = false } =
     backupObj: pkg,
     privHex: acct.privHex,
     pubHex: acct.pubHex,
-    arkScope: getArkScope(),
+    arkScope,
     relays: getNostrRelays(),
     storage: localStorage,
     force,
@@ -4158,9 +4178,8 @@ export class BrowserP2pFiatWallet {
         } catch {}
       }
       this.unrollStore.prunePositions(openOps);
-      if (cached > 0 || !getExitCacheNostrStatus(this).meta) {
-        backupExitCacheToNostr(this).catch(() => {});
-      }
+      // after new coins and after pruned (spent) ones alike; an unchanged cache is not re-sent
+      backupExitCacheToNostr(this).catch(() => {});
       return { cached };
     } finally {
       this._cacheSyncInFlight = false;

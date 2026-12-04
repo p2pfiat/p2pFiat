@@ -494,6 +494,15 @@ export async function fetchLatestBackupEventsByDTags(relays, pubHex, dTags, time
   return byTag;
 }
 
+/**
+ * A hash of what a backup holds, without its `exportedAt` time: equal for two exports of the same
+ * cache, so an unchanged cache is not published again.
+ */
+export function exitCacheContentSha256(backupObj) {
+  const { exportedAt: _ignored, ...content } = backupObj || {};
+  return hex.encode(sha256(enc.encode(JSON.stringify(content))));
+}
+
 export async function publishExitCacheBackupToNostr({
   backupObj,
   privHex,
@@ -504,11 +513,12 @@ export async function publishExitCacheBackupToNostr({
   force = false,
   publishFn = publishOfferEvent,
 } = {}) {
-  const built = await buildExitCacheBackupEvents(backupObj, { privHex, pubHex, arkScope });
+  const contentSha256 = exitCacheContentSha256(backupObj);
   const prevMeta = loadExitCacheNostrMeta(storage, pubHex, arkScope);
-  if (!force && prevMeta?.sha256 === built.sha256) {
-    return { skipped: true, reason: "unchanged", ...built };
+  if (!force && prevMeta?.contentSha256 === contentSha256) {
+    return { skipped: true, reason: "unchanged", contentSha256 };
   }
+  const built = await buildExitCacheBackupEvents(backupObj, { privHex, pubHex, arkScope });
 
   let minAckCount = Infinity;
   for (const ev of built.events) {
@@ -522,6 +532,7 @@ export async function publishExitCacheBackupToNostr({
 
   saveExitCacheNostrMeta(storage, pubHex, arkScope, {
     sha256: built.sha256,
+    contentSha256,
     snapshotId: built.snapshotId,
     backedUpAt: Math.floor(Date.now() / 1000),
     chunkCount: built.chunkCount,
