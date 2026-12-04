@@ -70,9 +70,13 @@ import {
   loadPositions,
   savePositions,
   restorePositionsFromNostr,
+  backupExitCacheToNostr,
+  restoreExitCacheFromNostr,
+  getExitCacheNostrStatus,
   restoreFromBackupKey,
   createFreshNostrWallet,
 } from "./wallet.js";
+import { formatByteSize, clearExitCacheNostrMeta } from "./exit-cache-nostr.js";
 import {
   LocalOrderBook,
   NOSTRACLE_POOL,
@@ -732,6 +736,13 @@ function renderEmergencyL1Summary() {
 
   const el = $("settings-emergency-summary");
   if (el) {
+    const cacheStatus = getExitCacheNostrStatus(appWallet);
+    const cacheSizeText = formatByteSize(cacheStatus.localBytes);
+    const nostrMeta = cacheStatus.meta;
+    const nostrBackupLine = nostrMeta?.backedUpAt
+      ? `Nostr encrypted backup: <strong>${formatByteSize(nostrMeta.compressedBytes || cacheStatus.localBytes)}</strong>` +
+        ` (${nostrMeta.encoding === "gzip-b64" ? "gzip + NIP-44" : "NIP-44"}, ${Number(nostrMeta.chunkCount || 1)} event${Number(nostrMeta.chunkCount || 1) === 1 ? "" : "s"}, ${fmtRelativeAge(nostrMeta.backedUpAt)})`
+      : "Nostr encrypted backup: <span class=\"muted\">not synced yet</span>";
     const feeLine =
       summary.totalArkItems > 0
         ? `Est. L1 unroll fee: ~<strong>${summary.estimatedMinFeeSats.toLocaleString()} sats</strong> · Vault: <strong>${summary.vaultBalanceSats.toLocaleString()} sats</strong>` +
@@ -745,6 +756,7 @@ function renderEmergencyL1Summary() {
       `<strong>${summary.openArkPositionsCount}</strong> open DLC(s)` +
       (summary.l1PositionsCount > 0 ? ` · <strong>${summary.l1PositionsCount}</strong> L1 Position(s)` : "") +
       (summary.unrollingCount > 0 ? ` · <span class="warn">${summary.unrollingCount} exiting now</span>` : "") +
+      `<br/>Exit cache size: <strong>${cacheSizeText}</strong> · ${nostrBackupLine}` +
       `<br/>${feeLine}`;
   }
 
@@ -5510,6 +5522,66 @@ async function boot() {
       }
     };
   }
+  if ($("nostr-backup-exit-cache-btn")) {
+    $("nostr-backup-exit-cache-btn").onclick = async () => {
+      const btn = $("nostr-backup-exit-cache-btn");
+      if (!appWallet) {
+        showToast("Wallet is not initialized yet", 3500);
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "☁ Syncing…";
+      try {
+        const res = await backupExitCacheToNostr(appWallet, { force: true });
+        if (res?.skipped) {
+          showToast("Exit cache sync skipped", 3500);
+          return;
+        }
+        renderEmergencyL1Summary();
+        const modeLabel = res.encoding === "gzip-b64" ? "gzip + NIP-44" : "NIP-44";
+        showToast(
+          `☁ Synced encrypted exit cache to Nostr (${formatByteSize(res.compressedBytes)} ${modeLabel}, ${res.chunkCount} event${res.chunkCount === 1 ? "" : "s"})`,
+          5500
+        );
+      } catch (e) {
+        showToast(`Nostr backup failed: ${e.message}`, 5000);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "☁ Sync to Nostr";
+      }
+    };
+  }
+  if ($("nostr-restore-exit-cache-btn")) {
+    $("nostr-restore-exit-cache-btn").onclick = async () => {
+      const btn = $("nostr-restore-exit-cache-btn");
+      if (!appWallet) {
+        showToast("Wallet is not initialized yet", 3500);
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "☁ Restoring…";
+      try {
+        const res = await restoreExitCacheFromNostr(appWallet);
+        if (!res?.found) {
+          showToast("No encrypted exit cache backup found on Nostr relays", 4500);
+          return;
+        }
+        renderEmergencyL1Summary();
+        updateArkStatusUi(arkOnlineState);
+        showToast(
+          `☁ Restored Nostr exit cache (${res.chunkCount} event${res.chunkCount === 1 ? "" : "s"}): ` +
+            `+${res.spendingImported} Spending, +${res.positionsImported} positions, +${res.psbtsImported} virtual txs` +
+            (res.rejected > 0 ? ` (${res.rejected} skipped)` : ""),
+          6500
+        );
+      } catch (e) {
+        showToast(`Nostr restore failed: ${e.message}`, 5000);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "☁ Restore from Nostr";
+      }
+    };
+  }
   $("nostr-pill").onclick = () => {
     const panel = $("settings-panel");
     panel.classList.remove("hidden");
@@ -6127,6 +6199,7 @@ async function boot() {
     pendingDeltas.clearAll();
     renderPendingDeltas();
     clearAllUnrollCaches(localStorage);
+    clearExitCacheNostrMeta(localStorage);
     clearAllWalletAuth();
     showToast("Logged out — returning to sign-in…");
     setTimeout(() => location.reload(), 400);
@@ -6383,11 +6456,20 @@ async function boot() {
   renderNostrAccount();
   refreshNostrProfile();
   restorePositionsFromNostr()
-    .then((res) => {
+    .then(async (res) => {
       if (res?.restoredCount > 0) {
         renderPositions();
         tickInterest();
         showToast(`Restored ${res.restoredCount} position(s) from encrypted Nostr backup`, 5000);
+      }
+      const exitRes = await restoreExitCacheFromNostr(appWallet).catch(() => null);
+      if (exitRes?.found && (exitRes.spendingImported > 0 || exitRes.positionsImported > 0 || exitRes.psbtsImported > 0)) {
+        renderEmergencyL1Summary();
+        updateArkStatusUi(arkOnlineState);
+        showToast(
+          `☁ Restored encrypted L1 exit cache (+${exitRes.spendingImported} Spending, +${exitRes.positionsImported} positions)`,
+          5000
+        );
       }
     })
     .catch(() => {});

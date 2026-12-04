@@ -143,7 +143,16 @@ import {
   saveCachedArkInfo,
   loadCachedArkInfo,
   buildSpendingCsvSweepTx,
+  exportOfflineUnrollBackup,
+  importOfflineUnrollBackup,
 } from "./l1-exit.js";
+import {
+  publishExitCacheBackupToNostr,
+  restoreExitCacheBackupFromNostr,
+  loadExitCacheNostrMeta,
+  saveExitCacheNostrMeta,
+  clearExitCacheNostrMeta,
+} from "./exit-cache-nostr.js";
 import { verifyCooperativeL1CloseProposal, publishL1Close } from "./l1-close.js";
 import { clearAllBalanceSnapshots } from "./balance-cache.js";
 import {
@@ -717,6 +726,118 @@ export async function restorePositionsFromNostr(timeoutMs = 4000) {
 /** Counts up with every new contract coin of a position. */
 const coinNumber = (p) => Number(p.rollCount || 0) + Number(p.renewCount || 0);
 
+/**
+ * Compress (gzip), NIP-44 self-encrypt, and upload the offline L1 exit cache to Nostr relays
+ * (automatically chunked across replaceable `kind: 30078` events when needed).
+ */
+export async function backupExitCacheToNostr(walletInstance, { force = false } = {}) {
+  const identity = getActiveIdentity();
+  const acct = identity?.rpcKey;
+  if (!acct?.privHex || !acct?.pubHex) return { skipped: true, reason: "no-key" };
+  if (!walletInstance?.unrollStore) return { skipped: true, reason: "no-store" };
+
+  const storeState = walletInstance.unrollStore.read();
+  const positions = loadPositions();
+  const openPos = Object.values(positions).filter((p) => p?.status === "open");
+  const hasItems =
+    Object.keys(storeState?.spending || {}).length > 0 ||
+    Object.keys(storeState?.positions || {}).length > 0 ||
+    openPos.length > 0;
+  if (!hasItems && !force) return { skipped: true, reason: "empty" };
+
+  const cfg = getArkServerConfig();
+  const pkg = exportOfflineUnrollBackup({
+    store: walletInstance.unrollStore,
+    positions,
+    arkInfo: walletInstance.info || null,
+    arkUrl: cfg.arkUrl,
+  });
+
+  return publishExitCacheBackupToNostr({
+    backupObj: pkg,
+    privHex: acct.privHex,
+    pubHex: acct.pubHex,
+    arkScope: getArkScope(),
+    relays: getNostrRelays(),
+    storage: localStorage,
+    force,
+  });
+}
+
+/**
+ * Fetch, verify, decrypt, and import the latest NIP-44 encrypted L1 exit cache from Nostr relays.
+ * Entries still pass full `importOfflineUnrollBackup` script & PSBT chain checks before saving.
+ */
+export async function restoreExitCacheFromNostr(walletInstance, { timeoutMs = 4500 } = {}) {
+  const identity = getActiveIdentity();
+  const acct = identity?.rpcKey;
+  if (!acct?.privHex || !acct?.pubHex) {
+    return { found: false, spendingImported: 0, positionsImported: 0, psbtsImported: 0, rejected: 0 };
+  }
+  if (!walletInstance?.unrollStore) {
+    return { found: false, spendingImported: 0, positionsImported: 0, psbtsImported: 0, rejected: 0 };
+  }
+
+  const arkScope = getArkScope();
+  const res = await restoreExitCacheBackupFromNostr({
+    privHex: acct.privHex,
+    pubHex: acct.pubHex,
+    arkScope,
+    relays: getNostrRelays(),
+    timeoutMs,
+  });
+  if (!res?.found || !res.backup) {
+    return { found: false, spendingImported: 0, positionsImported: 0, psbtsImported: 0, rejected: 0 };
+  }
+
+  const positionScripts = new Map(
+    Object.values(loadPositions())
+      .filter((p) => p?.status === "open" && p.vtxoTxid && p.contractPkScriptHex)
+      .map((p) => [`${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`, p.contractPkScriptHex])
+  );
+  const ownSpendingScriptHex = walletInstance?.userArkScript?.pkScript
+    ? hex.encode(walletInstance.userArkScript.pkScript)
+    : "";
+
+  const imp = importOfflineUnrollBackup(walletInstance.unrollStore, res.backup, {
+    ownSpendingScriptHex,
+    positionScripts,
+  });
+
+  saveExitCacheNostrMeta(localStorage, acct.pubHex, arkScope, {
+    sha256: res.sha256,
+    snapshotId: res.snapshotId,
+    backedUpAt: res.createdAt || Math.floor(Date.now() / 1000),
+    chunkCount: res.chunkCount,
+    rawBytes: res.rawBytes,
+    compressedBytes: res.compressedBytes,
+    encoding: res.encoding,
+  });
+
+  return {
+    found: true,
+    ...imp,
+    chunkCount: res.chunkCount,
+    rawBytes: res.rawBytes,
+    compressedBytes: res.compressedBytes,
+  };
+}
+
+/** Return local serialized byte size and last Nostr backup metadata for the active exit cache. */
+export function getExitCacheNostrStatus(walletInstance) {
+  const key = walletInstance?.unrollStore?.key;
+  let localBytes = 0;
+  if (key && typeof localStorage !== "undefined") {
+    try {
+      const raw = localStorage.getItem(key) || "";
+      localBytes = new TextEncoder().encode(raw).length;
+    } catch {}
+  }
+  const acct = getActiveIdentity()?.rpcKey;
+  const meta = acct?.pubHex ? loadExitCacheNostrMeta(localStorage, acct.pubHex, getArkScope()) : null;
+  return { localBytes, meta };
+}
+
 export function getOrCreatePrivKeyHex(nostrAccount = null) {
   let k = localStorage.getItem(LS_KEY);
   if (!k) {
@@ -745,6 +866,7 @@ export async function restoreFromBackupKey(nsecOrHex) {
   localStorage.removeItem(LS_ACTIVITY);
   clearAllBalanceSnapshots(localStorage);
   clearAllUnrollCaches(localStorage);
+  clearExitCacheNostrMeta(localStorage);
   const nostrAccount = importNostrAccount(nsecOrHex);
   const cloudSeed = await tryDecryptCloudWalletSeedWithNsec(nostrAccount, getNostrRelays());
   const effectiveSeed = cloudSeed || nostrAccount.privHex;
@@ -763,6 +885,7 @@ export function createFreshNostrWallet() {
   localStorage.removeItem(LS_ACTIVITY);
   clearAllBalanceSnapshots(localStorage);
   clearAllUnrollCaches(localStorage);
+  clearExitCacheNostrMeta(localStorage);
   const nostrAccount = resetNostrAccount();
   const derivedArkHex = deriveArkadePrivKeyHexFromNsec(nostrAccount.privHex);
   localStorage.setItem(LS_KEY, derivedArkHex);
@@ -4035,6 +4158,9 @@ export class BrowserP2pFiatWallet {
         } catch {}
       }
       this.unrollStore.prunePositions(openOps);
+      if (cached > 0 || !getExitCacheNostrStatus(this).meta) {
+        backupExitCacheToNostr(this).catch(() => {});
+      }
       return { cached };
     } finally {
       this._cacheSyncInFlight = false;
