@@ -60,9 +60,9 @@ test("compact amounts fit the axis", () => {
 });
 
 test("guard feeds without a pair for the currency are left out", () => {
-  assert.deepEqual(spotFeedsFor("USD").map((f) => f.name), ["Coinbase", "Kraken", "DIA"]);
-  assert.deepEqual(spotFeedsFor("EUR").map((f) => f.name), ["Coinbase", "Kraken"]);
-  assert.equal(PUBLIC_SPOT_FEEDS.length, 3);
+  assert.deepEqual(spotFeedsFor("USD").map((f) => f.name), ["Coinbase", "Kraken", "Bitstamp", "DIA"]);
+  assert.deepEqual(spotFeedsFor("EUR").map((f) => f.name), ["Coinbase", "Kraken", "Bitvavo"]);
+  assert.equal(PUBLIC_SPOT_FEEDS.length, 5);
 });
 
 test("price labels sit at their points, inside the chart, without overlapping", () => {

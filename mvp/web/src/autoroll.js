@@ -1,6 +1,16 @@
 // Pure helpers for the client-side Auto-Rollover (no DOM, no wallet):
 // kept separate so the decision logic can be unit-tested in Node.
 
+import {
+  PUBLIC_SPOT_FEEDS,
+  spotFeedsFor,
+  parseFeedSpot,
+  medianOf,
+  fetchSpotReadings,
+} from "./spot-methodology.js";
+
+export { PUBLIC_SPOT_FEEDS, spotFeedsFor, parseFeedSpot, medianOf, fetchSpotReadings };
+
 export const AUTO_ROLL_FRACTION = 0.5;
 export const AUTO_ROLL_RETRY_MS = 5 * 60_000;
 export const AUTO_ROLL_MAX_DRIFT_PCT = 2.0;
@@ -91,57 +101,8 @@ export function peerSpotTargets(offers, own = {}, max = GUARD_MAX_PEER_LPS) {
   return out;
 }
 
-/** Public BTC spot feeds that answer browser requests (CORS checked 2026-11-28;
- *  DIA re-checked 2026-11-29: `Access-Control-Allow-Origin: *`). A feed whose
- *  `url(cur)` returns null has no pair for that currency and is skipped. */
-export const PUBLIC_SPOT_FEEDS = [
-  {
-    name: "Coinbase",
-    url: (cur) => `https://api.coinbase.com/v2/prices/BTC-${cur}/spot`,
-    parse: (j) => Number(j?.data?.amount),
-  },
-  {
-    name: "Kraken",
-    url: (cur) => `https://api.kraken.com/0/public/Ticker?pair=XBT${cur}`,
-    parse: (j, cur) => {
-      const res = j?.result;
-      if (!res || typeof res !== "object") return NaN;
-      const entry = res[`XXBTZ${cur}`] || Object.values(res)[0];
-      return Number(entry?.c?.[0]);
-    },
-  },
-  {
-    // DIA quotes BTC in USD only (no EUR feed) — guard spots for USD only.
-    name: "DIA",
-    url: (cur) =>
-      String(cur || "USD").toUpperCase() === "USD"
-        ? "https://api.diadata.org/v1/assetQuotation/Bitcoin/0x0000000000000000000000000000000000000000"
-        : null,
-    parse: (j) => Number(j?.Price),
-  },
-];
-
-/** The public feeds that have a pair for this currency. */
-export function spotFeedsFor(cur) {
-  return PUBLIC_SPOT_FEEDS.filter((f) => f.url(cur));
-}
-
-/** Parse a feed response into a positive spot, or 0 when unusable. */
-export function parseFeedSpot(feed, json, currency = "USD") {
-  try {
-    const v = feed.parse(json, String(currency || "USD").toUpperCase());
-    return Number.isFinite(v) && v > 0 ? v : 0;
-  } catch {
-    return 0;
-  }
-}
-
-export function medianOf(values) {
-  const xs = values.filter((v) => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
-  if (xs.length === 0) return 0;
-  const mid = Math.floor(xs.length / 2);
-  return xs.length % 2 ? xs[mid] : (xs[mid - 1] + xs[mid]) / 2;
-}
+// Public spot feed list (`PUBLIC_SPOT_FEEDS`), `spotFeedsFor`, `parseFeedSpot`, `medianOf`, and
+// `fetchSpotReadings` live in `./spot-methodology.js` so LP and Web App share one methodology.
 
 /**
  * Pick the spot the guard compares the roll quote with.

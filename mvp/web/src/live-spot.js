@@ -6,7 +6,8 @@
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { hex, base64 } from "@scure/base";
 import { computeEventId, withLegacyReadRelays } from "./offerbook.js";
-import { medianOf, parseFeedSpot, spotFeedsFor, GUARD_SOURCE_TIMEOUT_MS } from "./autoroll.js";
+import { parseFeedSpot, GUARD_SOURCE_TIMEOUT_MS } from "./autoroll.js";
+import { aggregateSpotPrices, fetchSpotReadings, medianOf } from "./spot-methodology.js";
 
 export const NOSTRACLE_SPOT_MAX_AGE_SECS = 2 * 3600;
 /**
@@ -273,11 +274,12 @@ export function createLiveSpotTracker({
       }
     }
     if (publicPrices.length > 0) {
-      const price = Math.round(medianOf(publicPrices));
+      const agg = aggregateSpotPrices(publicPrices);
+      const price = Math.round(agg.price);
       return {
         price,
         source: "public",
-        count: publicPrices.length,
+        count: agg.kept.length,
         sources: publicNames,
         tooltip: `${publicNames.join(" + ")} (Nostracles take over when one has attested in the last ${Math.round(nostracleFreshSecs / 60)} min)`,
       };
@@ -388,7 +390,17 @@ export async function streamPublicSpotFeeds(
   } = {}
 ) {
   const cur = normCur(currency) || "USD";
-  const list = Array.isArray(feeds) ? feeds.filter((f) => f?.url?.(cur)) : spotFeedsFor(cur);
+  if (!Array.isArray(feeds)) {
+    const res = await fetchSpotReadings(cur, {
+      browserOnly: true,
+      fetchFn,
+      timeoutMs,
+      onReading: onPrice,
+    });
+    return res.readings.map((r) => ({ name: r.name, currency: cur, price: r.price }));
+  }
+
+  const list = feeds.filter((f) => f?.url?.(cur));
   const results = [];
   await Promise.allSettled(
     list.map(async (f) => {
