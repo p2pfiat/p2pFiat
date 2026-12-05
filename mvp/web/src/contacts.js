@@ -564,6 +564,8 @@ export function parseContactMessage(rawContent, senderPubHex, { expectedNetwork 
       picture: sanitizePictureUrl(msg.picture),
       note: String(msg.note || "").trim().slice(0, 140),
       sentAt: Number(msg.sentAt || 0),
+      // The npub an extension login claims when it writes from its inbox key; see verifyContactSender.
+      claimedFrom: /^[0-9a-f]{64}$/.test(String(msg.from || "").toLowerCase()) ? String(msg.from).toLowerCase() : "",
     };
   } catch {
     return null;
@@ -851,22 +853,207 @@ export async function sendContactNip17Message(senderKey, recipientPubHex, payloa
   return publishOfferEvent(wrap, relays);
 }
 
+// ── Contact inbox (extension logins) ─────────────────────────────────────────
+//
+// An extension login cannot read gift wraps sent to its npub without a prompt per message. It reads
+// them with an inbox key derived from the wallet seed instead, and announces that key once, signed by
+// the npub (kind 30078, d "p2pfiat-contact-inbox"). Senders look the announcement up and wrap to the
+// inbox; a message sent from an inbox carries `from` (the npub), which the receiver accepts only when
+// that npub's own announcement names the inbox the message came from.
+
+export const CONTACT_INBOX_KIND = 30078;
+export const CONTACT_INBOX_D_TAG = "p2pfiat-contact-inbox";
+const CONTACT_INBOX_CACHE_MS = 10 * 60 * 1000;
+const CONTACT_INBOX_REANNOUNCE_MS = 24 * 3600 * 1000;
+const HEX64 = /^[0-9a-f]{64}$/;
+
+function cleanHex64(v) {
+  const s = String(v || "").trim().toLowerCase();
+  return HEX64.test(s) ? s : "";
+}
+
+export function buildContactInboxAnnouncement(npubPubHex, inboxPubHex, createdAt = Math.floor(Date.now() / 1000)) {
+  const author = cleanHex64(npubPubHex);
+  const inbox = cleanHex64(inboxPubHex);
+  if (!author || !inbox) throw new Error("Invalid pubkey for contact inbox announcement");
+  return {
+    pubkey: author,
+    created_at: createdAt,
+    kind: CONTACT_INBOX_KIND,
+    tags: [["d", CONTACT_INBOX_D_TAG]],
+    content: JSON.stringify({ v: 1, inbox }),
+  };
+}
+
+/** The inbox pubkey an announcement names, or "" when it is not a valid announcement by `expectedAuthor`. */
+export function parseContactInboxAnnouncement(ev, expectedAuthor = "") {
+  try {
+    if (!ev || ev.kind !== CONTACT_INBOX_KIND) return "";
+    const author = cleanHex64(ev.pubkey);
+    if (!author || (expectedAuthor && author !== cleanHex64(expectedAuthor))) return "";
+    const d = (ev.tags || []).find((t) => Array.isArray(t) && t[0] === "d");
+    if (!d || d[1] !== CONTACT_INBOX_D_TAG) return "";
+    if (!verifyNostrEventSig(ev)) return "";
+    const body = JSON.parse(String(ev.content || ""));
+    if (!body || body.v !== 1) return "";
+    return cleanHex64(body.inbox);
+  } catch {
+    return "";
+  }
+}
+
+/** Latest valid announcement of `npubPubHex`: `{ inbox, createdAt, answered }`; inbox "" when none. */
+export async function fetchContactInbox(npubPubHex, relays = DEFAULT_RELAYS, timeoutMs = 7000, { queryFn = queryRelaysOnce } = {}) {
+  const author = cleanHex64(npubPubHex);
+  if (!author) return { inbox: "", createdAt: 0, answered: 0 };
+  let best = { inbox: "", createdAt: 0 };
+  const answered = await queryFn(
+    relays,
+    { kinds: [CONTACT_INBOX_KIND], authors: [author], "#d": [CONTACT_INBOX_D_TAG], limit: 4 },
+    timeoutMs,
+    (ev) => {
+      const inbox = parseContactInboxAnnouncement(ev, author);
+      const createdAt = Number(ev.created_at || 0);
+      if (inbox && createdAt >= best.createdAt) best = { inbox, createdAt };
+    }
+  );
+  return { ...best, answered: Number(answered || 0) };
+}
+
+const inboxCache = new Map(); // npub hex -> { inbox, atMs }
+
+export function clearContactInboxCache() {
+  inboxCache.clear();
+}
+
+async function cachedContactInbox(npubPubHex, relays, fetchFn) {
+  const hit = inboxCache.get(npubPubHex);
+  if (hit && Date.now() - hit.atMs < CONTACT_INBOX_CACHE_MS) return hit.inbox;
+  const res = await fetchFn(npubPubHex, relays);
+  // Do not cache a miss when no relay answered: the next message should look again.
+  if (res.inbox || res.answered > 0) inboxCache.set(npubPubHex, { inbox: res.inbox, atMs: Date.now() });
+  return res.inbox;
+}
+
+/** Where to wrap a message for `npubPubHex`: its announced inbox, else the npub itself. */
+export async function resolveContactInbox(npubPubHex, relays = DEFAULT_RELAYS, { fetchFn = fetchContactInbox } = {}) {
+  const npub = cleanHex64(npubPubHex);
+  if (!npub) throw new Error("Invalid recipient pubkey");
+  return (await cachedContactInbox(npub, relays, fetchFn)) || npub;
+}
+
+/**
+ * The npub a received message is from. Without a `from` claim (or one equal to the sender key) the sender
+ * key is the npub. A claim counts only when the claimed npub's announcement names the sender key as its
+ * inbox; otherwise returns "" and the message is dropped.
+ */
+export async function verifyContactSender(senderPubHex, claimedFrom = "", relays = DEFAULT_RELAYS, { fetchFn = fetchContactInbox } = {}) {
+  const sender = cleanHex64(senderPubHex);
+  if (!sender) return "";
+  const claim = cleanHex64(claimedFrom);
+  if (!claim || claim === sender) return sender;
+  const inbox = await cachedContactInbox(claim, relays, fetchFn);
+  return inbox === sender ? claim : "";
+}
+
+/**
+ * Send a contact message. `identity` is the active identity (`pubHex`, `mode`, `rpcKey`, `inboxKey`). An
+ * nsec login sends from its npub key; an extension login sends from its inbox key with `from` set.
+ */
+export async function sendContactMessage(identity, recipientPubHex, payloadObj, relays = DEFAULT_RELAYS, {
+  resolveFn = resolveContactInbox,
+  sendFn = sendContactNip17Message,
+} = {}) {
+  const npub = cleanHex64(identity?.pubHex);
+  if (!npub) throw new Error("No Nostr identity to send from");
+  const senderKey = contactSenderKey(identity);
+  if (!senderKey) throw new Error("No key to send contact messages with");
+  const target = await resolveFn(recipientPubHex, relays);
+  const payload = cleanHex64(senderKey.pubHex) === npub ? payloadObj : { ...payloadObj, from: npub };
+  return sendFn(senderKey, target, payload, relays);
+}
+
+/** The key this identity sends contact messages from: the npub key for nsec logins, else the inbox key. */
+export function contactSenderKey(identity) {
+  const npub = cleanHex64(identity?.pubHex);
+  if (!npub) return null;
+  const rpc = identity?.rpcKey;
+  if (identity?.mode !== "nip07" && rpc?.privHex && cleanHex64(rpc.pubHex) === npub) return rpc;
+  return identity?.inboxKey?.privHex ? identity.inboxKey : null;
+}
+
+/**
+ * The keys to read contact messages with: an nsec login reads its npub and its inbox (the same seed may
+ * have announced one from an extension login); an extension login reads only its inbox.
+ */
+export function contactReceiveKeys(identity) {
+  const keys = [];
+  const sender = contactSenderKey(identity);
+  if (sender) keys.push(sender);
+  const inbox = identity?.inboxKey;
+  if (inbox?.privHex && !keys.some((k) => k.pubHex === inbox.pubHex)) keys.push(inbox);
+  return keys;
+}
+
+/**
+ * Make sure an extension login's inbox is announced. Publishes (one signature prompt) only when relays
+ * answered and none holds a matching announcement, and at most once a day per inbox.
+ * Returns "ok", "published", "skipped" or "unavailable".
+ */
+export async function ensureContactInboxAnnounced(identity, relays = DEFAULT_RELAYS, {
+  fetchFn = fetchContactInbox,
+  publishFn = publishOfferEvent,
+  signFn = (ev) => globalThis.window?.nostr?.signEvent?.(ev),
+  storage = globalThis.localStorage,
+  nowMs = Date.now(),
+} = {}) {
+  if (identity?.mode !== "nip07") return "skipped";
+  const npub = cleanHex64(identity.pubHex);
+  const inbox = cleanHex64(identity.inboxKey?.pubHex);
+  if (!npub || !inbox) return "skipped";
+  const current = await fetchFn(npub, relays);
+  if (current.inbox === inbox) {
+    inboxCache.set(npub, { inbox, atMs: nowMs });
+    return "ok";
+  }
+  if (!current.answered) return "unavailable";
+  const lsKey = `p2pfiat_contact_inbox_announced__${npub}`;
+  try {
+    const last = JSON.parse(storage?.getItem(lsKey) || "null");
+    if (last?.inbox === inbox && nowMs - Number(last.atMs || 0) < CONTACT_INBOX_REANNOUNCE_MS) return "skipped";
+  } catch {}
+  const signed = await signFn(buildContactInboxAnnouncement(npub, inbox, Math.floor(nowMs / 1000)));
+  if (parseContactInboxAnnouncement(signed, npub) !== inbox) throw new Error("Extension returned an invalid announcement");
+  await publishFn(signed, relays);
+  try { storage?.setItem(lsKey, JSON.stringify({ inbox, atMs: nowMs })); } catch {}
+  inboxCache.set(npub, { inbox, atMs: nowMs });
+  return "published";
+}
+
+/**
+ * Read contact messages sent to `myKey` or any of `myKeys`. Each message's sender is resolved to an npub
+ * with `resolveSender` (default: verifyContactSender); a message whose `from` claim fails is dropped.
+ */
 export function subscribeContactMessages({
   myKey,
+  myKeys = null,
   relays = DEFAULT_RELAYS,
   expectedNetwork = "",
   onMessage = null,
+  resolveSender = null,
 } = {}) {
-  const normalizedKey = myKey?.privHex
-    ? myKey.d !== undefined && myKey.pubXOnly
-      ? myKey
-      : parseNostrSecretKey(myKey.privHex)
-    : null;
-  const cleanPub = String(normalizedKey?.pubHex || "").trim().toLowerCase();
+  const keyByPub = new Map();
+  for (const k of myKeys || [myKey]) {
+    if (!k?.privHex) continue;
+    const nk = k.d !== undefined && k.pubXOnly ? k : parseNostrSecretKey(k.privHex);
+    const pub = String(nk?.pubHex || "").trim().toLowerCase();
+    if (pub) keyByPub.set(pub, nk);
+  }
   const relayList = withLegacyReadRelays(relays && relays.length > 0 ? relays : DEFAULT_RELAYS);
-  if (!normalizedKey?.privHex || !cleanPub || relayList.length === 0 || typeof WebSocket !== "function") {
+  if (keyByPub.size === 0 || relayList.length === 0 || typeof WebSocket !== "function") {
     return { close() {} };
   }
+  const resolve = resolveSender || ((pub, claim) => verifyContactSender(pub, claim, relays));
 
   let closed = false;
   const seenWraps = new Set();
@@ -885,7 +1072,7 @@ export function subscribeContactMessages({
           return;
         }
         try {
-          ws.send(JSON.stringify(["REQ", subId, { kinds: [1059], "#p": [cleanPub], since, limit: 40 }]));
+          ws.send(JSON.stringify(["REQ", subId, { kinds: [1059], "#p": [...keyByPub.keys()], since, limit: 40 }]));
         } catch {}
       };
       ws.onmessage = (msg) => {
@@ -896,9 +1083,19 @@ export function subscribeContactMessages({
           const wrap = frame[2];
           if (seenWraps.has(wrap.id)) return;
           seenWraps.add(wrap.id);
-          const unwrapped = unwrapGift(normalizedKey, wrap);
+          const pTag = (wrap.tags || []).find((t) => Array.isArray(t) && t[0] === "p");
+          const key = keyByPub.get(String(pTag?.[1] || "").toLowerCase());
+          if (!key) return;
+          const unwrapped = unwrapGift(key, wrap);
           const parsed = parseContactMessage(unwrapped.content, unwrapped.senderPubkey, { expectedNetwork });
-          if (parsed) onMessage?.(parsed);
+          if (!parsed) return;
+          Promise.resolve(resolve(parsed.senderPubHex, parsed.claimedFrom))
+            .then((npubHex) => {
+              if (closed || !npubHex) return;
+              const pub = String(npubHex).toLowerCase();
+              onMessage?.({ ...parsed, senderPubHex: pub, senderNpub: pubkeyHexToNpub(pub) });
+            })
+            .catch(() => {});
         } catch {}
       };
     } catch {}
