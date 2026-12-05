@@ -22,21 +22,41 @@ A project meets the bar when all three hold:
 
 ## Comparison
 
-| Project | Since | Layer | Model | Trustless? | Permissionless? |
+The projects fall into three groups, by whom a user must trust. Within each group they are sorted by year.
+
+### 1. Trust-minimized: self-custody, no issuer
+
+Users keep their own keys. What remains is trust in a price oracle and in the liveness of an operator or counterparty.
+
+| Project | Since | Layer | Model | Remaining trust | Permissionless? |
 |---|---|---|---|---|---|
-| **p2pFiat** | 2026 (testnet) | Ark (Arkade) + DLCs + Nostr | Peer-to-peer contract between a fiat-stable side and a leveraged BTC side; oracles over Nostr; offchain dispute and L1 exit paths | Largely: Ark server liveness, oracle honesty (see below) | Users and LPs yes; the oracle set is fixed in the app today |
-| BitShares bitUSD | 2014 | Own chain | Collateralised in BTS; price feeds from elected witnesses | Partly (elected feed producers) | Yes |
-| MakerDAO DAI | 2017 | Ethereum | Collateralised debt positions; governance, later largely USDC collateral | No (governance, USDC backing) | Yes |
-| Liquity LUSD | 2021 | Ethereum | Immutable contracts, no governance, ETH collateral | Strong; trust only in the oracle (Chainlink) | Yes |
-| Galoy Stablesats | 2022 | Lightning (custodial wallet) | USD balance hedged by the operator on a derivatives exchange | No (custodial operator and exchange) | No |
-| 10101 | 2023 | Lightning + DLCs | Self-custodial "Synthetic USD" via DLCs; the closest predecessor in design | Largely (oracle, coordinator) | Largely |
-| Stable Channels | 2023 | Lightning | Peer-to-peer: a stability seeker is paired with a BTC-risk taker, settled frequently; open source, OpenSats-funded | Largely (price feed; the app must be online often) | Yes |
-| DLC Markets | 2024 | Bitcoin L1 DLCs | Non-custodial derivatives; no stable balance as a product | Largely | Yes |
-| Fedimint stability pools | 2024 | Federated mint | Stable balance inside a federation | No (custodial federation) | No |
-| Mezo MUSD, Money on Chain DOC | 2019–2025 | Sidechains (Mezo, RSK) | Liquity-style collateralised debt positions | No (validators or federation) | Yes |
-| Ducat UNIT | 2026 | Bitcoin L1 | Borrowing against BTC in Taproot vaults; co-signing guardians (FROST) | No (guardians co-sign and are elected through a governance token) | Partly |
-| USDT on Liquid, Taproot Assets, RGB; Arkade Assets | 2019–2026 | Various | Issuer token (Tether) | No (issuer can freeze) | No |
-| Hermetica | 2024 | Stacks | Marketed as BTC-backed; its August 2026 attestation showed mostly tokenised preferred stock on Ethereum | No | — |
+| Liquity LUSD | 2021 | Ethereum | Immutable contracts, no governance, ETH collateral | The price oracle (Chainlink) | Yes |
+| 10101 | 2023 | Lightning + DLCs | Self-custodial "Synthetic USD" via DLCs; the closest predecessor in design | The oracle and a coordinator | Largely |
+| Stable Channels | 2023 | Lightning | Peer-to-peer: a stability seeker is paired with a BTC-risk taker, settled frequently; open source, OpenSats-funded | The price feed; the app must be online often | Yes |
+| DLC Markets | 2024 | Bitcoin L1 DLCs | Non-custodial derivatives; no stable balance as a product | The oracle | Yes |
+| **p2pFiat** | 2026 (testnet) | Ark (Arkade) + DLCs + Nostr | Peer-to-peer contract between a fiat-stable side and a leveraged BTC side; oracles over Nostr; offchain dispute and L1 exit paths | Ark server liveness and coin expiry; an oracle majority plus one party within the 1% band (see below) | Users and LPs yes; the oracle set is fixed in the app today |
+
+### 2. Partly trusted: governance, elected parties, validators or co-signers
+
+No single custodian, but a group that users do not choose per contract can change the rules, set prices or block funds.
+
+| Project | Since | Layer | Model | Remaining trust | Permissionless? |
+|---|---|---|---|---|---|
+| BitShares bitUSD | 2014 | Own chain | Collateralised in BTS | Price feeds from elected witnesses | Yes |
+| MakerDAO DAI | 2017 | Ethereum | Collateralised debt positions | Governance; later largely USDC collateral | Yes |
+| Mezo MUSD, Money on Chain DOC | 2019–2025 | Sidechains (Mezo, RSK) | Liquity-style collateralised debt positions | The sidechain's validators or federation | Yes |
+| Ducat UNIT | 2026 | Bitcoin L1 | Borrowing against BTC in Taproot vaults | Co-signing guardians (FROST), elected through a governance token | Partly |
+
+### 3. Custodial or issuer-backed
+
+A company, federation or issuer holds the funds or can freeze them.
+
+| Project | Since | Layer | Model | Remaining trust | Permissionless? |
+|---|---|---|---|---|---|
+| USDT on Liquid, Taproot Assets, RGB; Arkade Assets | 2019–2026 | Various | Issuer token (Tether) | The issuer, which can freeze | No |
+| Galoy Stablesats | 2022 | Lightning (custodial wallet) | USD balance hedged by the operator on a derivatives exchange | The operator and the exchange | No |
+| Fedimint stability pools | 2024 | Federated mint | Stable balance inside a federation | The federation, which holds the funds | No |
+| Hermetica | 2024 | Stacks | Marketed as BTC-backed; its August 2026 attestation showed mostly tokenised preferred stock on Ethereum | The issuer and its off-chain backing | — |
 
 Notes:
 - The status of 10101 has not been verified for this page.
@@ -44,7 +64,7 @@ Notes:
 
 ## Where p2pFiat still asks for trust
 
-- **The Arkade server (Ark Labs)** cannot take funds: every coin has a unilateral exit to L1. It can refuse to co-sign or go offline, and then users take that exit.
+- **The Arkade server (Ark Labs)** cannot take a live coin: every coin has a unilateral exit to L1. It can refuse to co-sign or go offline, and then users take that exit. Coin expiry is a hard deadline: after expiry the server can sweep a coin that was neither renewed nor exited.
 - **Nostracles** can never pay out on their own: every payout needs 2 of the 3 parties (app user, LP, oracle majority). Oracles together with one counterparty can still sign a false price within the 1% band. The early-exit proposal of 3 December 2026 reduces this.
 - **The oracle set** is fixed in the app (`NOSTRACLE_POOL`). Anyone can be an LP over Nostr; anyone cannot yet be an oracle.
 - **Mainnet:** p2pFiat runs on Mutinynet only. There are no LPs or Nostracles on mainnet yet.
