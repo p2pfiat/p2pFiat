@@ -184,7 +184,10 @@ import {
   parseNostrPubkeyInput,
   publishConnectBeacon,
   publishFollowUpdate,
-  sendContactNip17Message,
+  sendContactMessage,
+  contactSenderKey,
+  contactReceiveKeys,
+  ensureContactInboxAnnounced,
   subscribeContactMessages,
 } from "./contacts.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
@@ -3162,10 +3165,9 @@ async function followContactPubkey(targetPubHex, { name = "", relayHint = "" } =
       else if (name) contactProfiles.set(cleanTarget, { name });
     }
     if (res.changed) {
-      const rpcKey = contactMessagingKey();
-      if (rpcKey) {
-        sendContactNip17Message(
-          rpcKey,
+      if (canMessageContacts()) {
+        sendContactMessage(
+          contactIdentity(),
           cleanTarget,
           buildConnectHelloPayload({
             name: nostrProfile?.name || "",
@@ -3204,26 +3206,26 @@ const CONNECT_GEO_WARNING =
   "The beacon is encrypted only with that area and the time, which anyone can try for every area.\n\n" +
   "Use QR or Sound to connect without sharing your location. Continue?";
 
-const CONTACT_MESSAGES_NEED_NSEC =
-  "Paying and requesting via contacts needs a login with your nsec for now. With a browser extension login, " +
-  "messages from contacts cannot reach this app yet. Following contacts still works.";
+const CONTACT_MESSAGES_NEED_LOGIN = "Log in to send messages to contacts.";
 
 /**
- * The key contact messages are sent and read with. Contacts write to an npub, so this only works when the
- * app's message key is the npub itself (nsec login). With a browser extension login the app reads
- * messages with a separate, unlinkable key, so contact messages would never arrive: returns null.
+ * The identity contact messages are sent and read with. An nsec login writes from its npub key; an
+ * extension login writes from its seed-derived inbox key, which it announces once (see contacts.js).
  */
-function contactMessagingKey() {
-  const id = appWallet?.authIdentity || appWallet?.nostrKey;
-  const rpcKey = appWallet?.authIdentity?.rpcKey || appWallet?.nostrKey;
-  if (!id?.pubHex || !rpcKey?.privHex || !rpcKey?.pubHex) return null;
-  return String(rpcKey.pubHex).toLowerCase() === String(id.pubHex).toLowerCase() ? rpcKey : null;
+function contactIdentity() {
+  const id = appWallet?.authIdentity;
+  if (id?.pubHex) return id;
+  const k = appWallet?.nostrKey;
+  return k?.pubHex ? { mode: "local", pubHex: k.pubHex, rpcKey: k } : null;
+}
+
+function canMessageContacts() {
+  return Boolean(contactSenderKey(contactIdentity()));
 }
 
 async function requestPaymentFromContact(contact) {
-  const rpcKey = contactMessagingKey();
-  if (!rpcKey) {
-    showToast(CONTACT_MESSAGES_NEED_NSEC, 6500);
+  if (!canMessageContacts()) {
+    showToast(CONTACT_MESSAGES_NEED_LOGIN, 5000);
     return;
   }
   const customAmt = Number($("recv-contact-amt-input")?.value || 0);
@@ -3243,7 +3245,7 @@ async function requestPaymentFromContact(contact) {
       name: nostrProfile?.name || "",
       picture: nostrProfile?.picture || "",
     });
-    await sendContactNip17Message(rpcKey, contact.pubHex, payload, getNostrRelays());
+    await sendContactMessage(contactIdentity(), contact.pubHex, payload, getNostrRelays());
     showToast(
       `📤 Sent encrypted payment request to ${contact.name || nearbyFingerprint(contact.npub)}`,
       5000
@@ -3253,15 +3255,30 @@ async function requestPaymentFromContact(contact) {
   }
 }
 
+let contactListenerGeneration = 0;
+
 function startContactMessageListener() {
   contactMsgSub?.close?.();
   contactMsgSub = null;
-  const rpcKey = contactMessagingKey();
-  if (!rpcKey) return;
+  const identity = contactIdentity();
+  const myKeys = contactReceiveKeys(identity);
+  if (myKeys.length === 0) return;
   const expectedNetwork = String(appWallet?.info?.network || "mutinynet").toLowerCase();
+  // An extension login announces its inbox once, so contacts can reach it (one signature prompt).
+  // When no relay answered, look again a little later rather than leaving the inbox unannounced.
+  const listenerGeneration = ++contactListenerGeneration;
+  const announce = (attempt) =>
+    ensureContactInboxAnnounced(identity, getNostrRelays())
+      .then((res) => {
+        if (res === "unavailable" && attempt < 4 && listenerGeneration === contactListenerGeneration) {
+          setTimeout(() => announce(attempt + 1), 30000);
+        }
+      })
+      .catch((err) => console.warn("Contact inbox announcement failed:", err?.message || err));
+  announce(1);
 
   contactMsgSub = subscribeContactMessages({
-    myKey: rpcKey,
+    myKeys,
     relays: getNostrRelays(),
     expectedNetwork,
     onMessage: (msg) => {
@@ -3310,7 +3327,7 @@ function startContactMessageListener() {
               name: nostrProfile?.name || "",
               picture: nostrProfile?.picture || "",
             });
-            sendContactNip17Message(rpcKey, msg.senderPubHex, resp, getNostrRelays()).catch(() => {});
+            sendContactMessage(identity, msg.senderPubHex, resp, getNostrRelays()).catch(() => {});
           }
         } else {
           const who = msg.name || nearbyFingerprint(msg.senderNpub);
@@ -5788,9 +5805,8 @@ async function boot() {
       return;
     }
 
-    const rpcKey = contactMessagingKey();
-    if (!rpcKey) {
-      showToast(CONTACT_MESSAGES_NEED_NSEC, 6500);
+    if (!canMessageContacts()) {
+      showToast(CONTACT_MESSAGES_NEED_LOGIN, 5000);
       return;
     }
     const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
@@ -5799,8 +5815,8 @@ async function boot() {
       $("send-contact-status").textContent = `⏳ Asked ${c.name || nearbyFingerprint(c.npub)} for their address via NIP-17…`;
     }
     try {
-      await sendContactNip17Message(
-        rpcKey,
+      await sendContactMessage(
+        contactIdentity(),
         c.pubHex,
         buildContactAddrRequestPayload({ network: net, name: nostrProfile?.name || "" }),
         getNostrRelays()
