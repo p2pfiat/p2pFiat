@@ -30,6 +30,7 @@ import {
   buildContactPayRequestPayload,
   buildContactAddrResponsePayload,
   parseContactMessage,
+  publishFollowUpdate,
 } from "../web/src/contacts.js";
 
 function makeKeypair(byteSeed) {
@@ -259,6 +260,75 @@ describe("contacts: encrypted Connect beacons & NIP-17 payment messages", () => 
         alice.pubHex
       ),
       null
+    );
+  });
+});
+
+describe("contacts: publishFollowUpdate never replaces an unread follow list", () => {
+  const me = makeKeypair(0x21);
+  const friend = makeKeypair(0x22);
+  const other = makeKeypair(0x23);
+  const account = { pubHex: me.pubHex, privHex: me.privHex, mode: "local" };
+
+  it("asks before creating a new list when relays answered but none had one, and publishes nothing on no", async () => {
+    const published = [];
+    const asked = [];
+    const res = await publishFollowUpdate(account, friend.pubHex, {
+      fetchFn: async () => ({ event: null, following: [], answered: 2 }),
+      publishFn: async (ev) => { published.push(ev); return { accepted: 1 }; },
+      confirmNewList: async (info) => { asked.push(info); return false; },
+    });
+    assert.equal(res.cancelled, true);
+    assert.equal(res.changed, false);
+    assert.deepEqual(asked, [{ answered: 2 }]);
+    assert.equal(published.length, 0);
+
+    // without a confirm callback it never creates a list either
+    const res2 = await publishFollowUpdate(account, friend.pubHex, {
+      fetchFn: async () => ({ event: null, following: [], answered: 3 }),
+      publishFn: async (ev) => { published.push(ev); return { accepted: 1 }; },
+    });
+    assert.equal(res2.cancelled, true);
+    assert.equal(published.length, 0);
+  });
+
+  it("creates the list on yes, and merges into an existing list without asking", async () => {
+    const published = [];
+    const publishFn = async (ev) => { published.push(ev); return { accepted: 1 }; };
+    const created = await publishFollowUpdate(account, friend.pubHex, {
+      fetchFn: async () => ({ event: null, following: [], answered: 1 }),
+      publishFn,
+      confirmNewList: async () => true,
+    });
+    assert.equal(created.changed, true);
+    assert.deepEqual(created.following, [friend.pubHex]);
+
+    const existing = signEvent(
+      { pubkey: me.pubHex, created_at: 1_700_000_000, kind: FOLLOW_LIST_KIND, tags: [["p", other.pubHex, "", "bob"]], content: "{\"relay\":true}" },
+      me.privHex
+    );
+    let askedAgain = false;
+    const merged = await publishFollowUpdate(account, friend.pubHex, {
+      fetchFn: async () => ({ event: existing, following: [other.pubHex], answered: 2 }),
+      publishFn,
+      confirmNewList: async () => { askedAgain = true; return true; },
+    });
+    assert.equal(askedAgain, false);
+    assert.equal(merged.changed, true);
+    assert.deepEqual(merged.following, [other.pubHex, friend.pubHex]);
+    const last = published[published.length - 1];
+    assert.deepEqual(last.tags[0], ["p", other.pubHex, "", "bob"], "existing tags are kept as they were");
+    assert.equal(last.content, existing.content);
+  });
+
+  it("refuses when no relay answered at all", async () => {
+    await assert.rejects(
+      publishFollowUpdate(account, friend.pubHex, {
+        fetchFn: async () => ({ event: null, following: [], answered: 0 }),
+        publishFn: async () => ({ accepted: 1 }),
+        confirmNewList: async () => true,
+      }),
+      /Could not read your current Nostr follow list/
     );
   });
 });

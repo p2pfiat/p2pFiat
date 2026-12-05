@@ -3143,7 +3143,18 @@ async function followContactPubkey(targetPubHex, { name = "", relayHint = "" } =
       action: "follow",
       relays,
       relayHint,
+      confirmNewList: async ({ answered }) =>
+        window.confirm(
+          `No Nostr follow list was found for your npub (${answered} relay${answered === 1 ? "" : "s"} answered).\n\n` +
+            "If you already follow people from another Nostr app, cancel: continuing replaces that list " +
+            "with a new list holding only this contact.\n\n" +
+            "Continue only if this npub has never followed anyone."
+        ),
     });
+    if (res.cancelled) {
+      showToast("Follow cancelled — your follow list was not changed", 4500);
+      return false;
+    }
     for (const pk of res.following || []) followingSet.add(pk);
     followingSet.add(cleanTarget);
     if (!contactProfiles.has(cleanTarget)) {
@@ -3153,8 +3164,8 @@ async function followContactPubkey(targetPubHex, { name = "", relayHint = "" } =
       else if (name) contactProfiles.set(cleanTarget, { name });
     }
     if (res.changed) {
-      const rpcKey = appWallet?.authIdentity?.rpcKey || id;
-      if (rpcKey?.privHex) {
+      const rpcKey = contactMessagingKey();
+      if (rpcKey) {
         sendContactNip17Message(
           rpcKey,
           cleanTarget,
@@ -3189,10 +3200,32 @@ function buildContactUriNow(amountSats = 0) {
   return qs ? `bitcoin:${lastVaultAddr}?${qs}` : `bitcoin:${lastVaultAddr}`;
 }
 
-async function requestPaymentFromContact(contact) {
+const CONNECT_GEO_WARNING =
+  "Location broadcast shows who you are to anyone nearby — and in practice to anyone.\n\n" +
+  "For about 15 minutes, your npub, name and picture are published together with your area (a cell of about 1 km). " +
+  "The beacon is encrypted only with that area and the time, which anyone can try for every area.\n\n" +
+  "Use QR or Sound to connect without sharing your location. Continue?";
+
+const CONTACT_MESSAGES_NEED_NSEC =
+  "Paying and requesting via contacts needs a login with your nsec for now. With a browser extension login, " +
+  "messages from contacts cannot reach this app yet. Following contacts still works.";
+
+/**
+ * The key contact messages are sent and read with. Contacts write to an npub, so this only works when the
+ * app's message key is the npub itself (nsec login). With a browser extension login the app reads
+ * messages with a separate, unlinkable key, so contact messages would never arrive: returns null.
+ */
+function contactMessagingKey() {
+  const id = appWallet?.authIdentity || appWallet?.nostrKey;
   const rpcKey = appWallet?.authIdentity?.rpcKey || appWallet?.nostrKey;
-  if (!rpcKey?.privHex || !rpcKey?.pubHex) {
-    showToast("Signing key unavailable for private payment request", 4000);
+  if (!id?.pubHex || !rpcKey?.privHex || !rpcKey?.pubHex) return null;
+  return String(rpcKey.pubHex).toLowerCase() === String(id.pubHex).toLowerCase() ? rpcKey : null;
+}
+
+async function requestPaymentFromContact(contact) {
+  const rpcKey = contactMessagingKey();
+  if (!rpcKey) {
+    showToast(CONTACT_MESSAGES_NEED_NSEC, 6500);
     return;
   }
   const customAmt = Number($("recv-contact-amt-input")?.value || 0);
@@ -3225,8 +3258,8 @@ async function requestPaymentFromContact(contact) {
 function startContactMessageListener() {
   contactMsgSub?.close?.();
   contactMsgSub = null;
-  const rpcKey = appWallet?.authIdentity?.rpcKey || appWallet?.nostrKey;
-  if (!rpcKey?.privHex || !rpcKey?.pubHex) return;
+  const rpcKey = contactMessagingKey();
+  if (!rpcKey) return;
   const expectedNetwork = String(appWallet?.info?.network || "mutinynet").toLowerCase();
 
   contactMsgSub = subscribeContactMessages({
@@ -5760,9 +5793,9 @@ async function boot() {
       return;
     }
 
-    const rpcKey = appWallet?.authIdentity?.rpcKey || appWallet?.nostrKey;
-    if (!rpcKey?.privHex) {
-      showToast("No Nostr key available to request address privately", 4000);
+    const rpcKey = contactMessagingKey();
+    if (!rpcKey) {
+      showToast(CONTACT_MESSAGES_NEED_NSEC, 6500);
       return;
     }
     const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
@@ -5964,6 +5997,7 @@ async function boot() {
     stopContactConnectActivity();
     const id = appWallet?.authIdentity || appWallet?.nostrKey;
     if (!id?.pubHex) return;
+    if (!window.confirm(CONNECT_GEO_WARNING)) return;
     const btn = $("connect-geo-btn");
     if (btn) {
       btn.textContent = "⏹ Stop location broadcast";

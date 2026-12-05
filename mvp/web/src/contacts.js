@@ -31,6 +31,8 @@ export const FOLLOW_LIST_KIND = 3;
 export const CONNECT_BEACON_KIND = 30078;
 export const CONNECT_TTL_SECS = 180;
 export const CONNECT_GEO_TTL_SECS = 900;
+/** How long to wait for relays when reading the follow list before changing it. */
+export const FOLLOW_LIST_READ_TIMEOUT_MS = 8000;
 
 export const CONTACT_MSG_PAY_REQUEST = "p2pfiat-pay-request";
 export const CONTACT_MSG_ADDR_REQUEST = "p2pfiat-addr-request";
@@ -717,12 +719,33 @@ export async function fetchProfilesBatch(pubkeys, relays = DEFAULT_RELAYS, timeo
 export async function publishFollowUpdate(
   nostrAccount,
   targetPubHex,
-  { action = "follow", relays = DEFAULT_RELAYS, relayHint = "", petname = "", timeoutMs = 4000 } = {}
+  {
+    action = "follow",
+    relays = DEFAULT_RELAYS,
+    relayHint = "",
+    petname = "",
+    timeoutMs = 4000,
+    readTimeoutMs = FOLLOW_LIST_READ_TIMEOUT_MS,
+    confirmNewList = null,
+    fetchFn = fetchFollowListEvent,
+    publishFn = publishOfferEvent,
+  } = {}
 ) {
   if (!nostrAccount?.pubHex) throw new Error("Nostr account required");
-  const current = await fetchFollowListEvent(nostrAccount.pubHex, relays, timeoutMs);
+  const current = await fetchFn(nostrAccount.pubHex, relays, Math.max(timeoutMs, readTimeoutMs));
   if (!current.event && current.answered === 0) {
     throw new Error("Could not read your current Nostr follow list from any relay, so nothing was changed. Try again.");
+  }
+  // No follow list found. A kind 3 replaces the previous one on every relay, so publishing now would
+  // replace a list that only slower or other relays hold with a list of one contact. Ask first.
+  if (!current.event) {
+    const ok =
+      action === "follow" &&
+      typeof confirmNewList === "function" &&
+      (await confirmNewList({ answered: current.answered }));
+    if (!ok) {
+      return { changed: false, cancelled: true, accepted: 0, following: [], event: null };
+    }
   }
 
   const { unsigned, changed } = buildFollowListUnsignedEvent({
@@ -747,7 +770,7 @@ export async function publishFollowUpdate(
     signedEvent = signOuterEvent(unsigned, nostrAccount.privHex);
   }
 
-  const res = await publishOfferEvent(signedEvent, relays, timeoutMs);
+  const res = await publishFn(signedEvent, relays, timeoutMs);
   const parsed = parseFollowListEvent(signedEvent);
   return {
     changed: true,
