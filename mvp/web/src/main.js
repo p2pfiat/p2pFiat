@@ -157,12 +157,36 @@ import {
   geoErrorText,
 } from "./nearby-pay.js";
 import {
-  isNearbyAutoLocationEnabled,
-  setNearbyAutoLocationEnabled,
-  mergeNearbyPeers,
-  sortNearbyPeers,
   formatNearbyScanStatus,
+  isNearbyAutoLocationEnabled,
+  mergeNearbyPeers,
+  setNearbyAutoLocationEnabled,
+  sortNearbyPeers,
 } from "./nearby-scan.js";
+import {
+  buildConnectBeacon,
+  buildConnectHelloPayload,
+  buildContactAddrRequestPayload,
+  buildContactAddrResponsePayload,
+  buildContactPayRequestPayload,
+  buildGeoConnectBeacon,
+  CONTACT_MSG_ADDR_REQUEST,
+  CONTACT_MSG_ADDR_RESPONSE,
+  CONTACT_MSG_CONNECT_HELLO,
+  CONTACT_MSG_PAY_REQUEST,
+  fetchConnectBeacons,
+  fetchFollowersPubkeys,
+  fetchFollowListEvent,
+  fetchGeoConnectBeacons,
+  fetchProfilesBatch,
+  filterContacts,
+  mergeContactLists,
+  parseNostrPubkeyInput,
+  publishConnectBeacon,
+  publishFollowUpdate,
+  sendContactNip17Message,
+  subscribeContactMessages,
+} from "./contacts.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
 import { networkBadgeLabel, summarizeArkSwitchWarning, isMainnetNetwork, MAINNET_WARNING, inferArkNetwork } from "./ark-config.js";
 import {
@@ -1168,7 +1192,9 @@ function renderNostrAccount() {
       : "";
   const hasProfile = Boolean(displayName || picture);
 
-  // Top-right header: when signed in, show profile pill (or compact account pill) and hide Login button
+  // Top-right header: when signed in, show Contacts button + profile pill and hide Login button
+  $("contacts-btn")?.classList.remove("hidden");
+  renderContactsHeaderBadge();
   const pill = $("nostr-pill");
   const headerLoginBtn = $("header-nostr-login-btn");
   headerLoginBtn?.classList.add("hidden");
@@ -2830,6 +2856,479 @@ function makePeerInfoEl(peer) {
   return wrap;
 }
 
+const followingSet = new Set();
+const followerSet = new Set();
+const contactProfiles = new Map();
+const incomingPayRequests = new Map(); // senderPubHex -> payRequest payload
+const contactVerifiedUris = new Map(); // senderPubHex -> latest verified URI
+const connectFoundPeers = new Map();
+let contactsLoaded = false;
+let contactsLoading = false;
+let contactsMainTab = "all";
+let contactsSendTab = "all";
+let contactsRecvTab = "all";
+let pendingAddrWaiter = null; // { pubHex, atMs }
+let contactMsgSub = null;
+let stopConnectScan = null;
+let stopConnectListen = null;
+let connectBroadcast = null;
+let connectListenActive = false;
+
+function stopContactConnectActivity() {
+  stopConnectScan?.();
+  stopConnectScan = null;
+  stopConnectListen?.();
+  stopConnectListen = null;
+  connectListenActive = false;
+  if ($("connect-listen-btn")) $("connect-listen-btn").textContent = "🎤 Listen (Sound)";
+  if ($("connect-listen-status")) $("connect-listen-status").classList.add("hidden");
+  $("connect-scan-video-box")?.classList.add("hidden");
+  if ($("connect-scan-btn")) $("connect-scan-btn").textContent = "📷 Scan QR";
+  if (connectBroadcast) {
+    connectBroadcast = null;
+    if ($("connect-sound-btn")) {
+      $("connect-sound-btn").textContent = "🔊 Sound broadcast";
+      $("connect-sound-btn").classList.remove("primary");
+      $("connect-sound-btn").classList.add("secondary");
+    }
+    if ($("connect-geo-btn")) {
+      $("connect-geo-btn").textContent = "⚠ Reckless — location broadcast";
+      $("connect-geo-btn").classList.remove("primary");
+      $("connect-geo-btn").classList.add("secondary");
+    }
+    $("connect-broadcast-box")?.classList.add("hidden");
+  }
+}
+
+function renderContactsHeaderBadge() {
+  const btn = $("contacts-btn");
+  if (!btn) return;
+  const reqCount = incomingPayRequests.size;
+  btn.textContent = reqCount > 0 ? `👥 Contacts (${reqCount})` : "👥 Contacts";
+  btn.classList.toggle("has-badge", reqCount > 0);
+}
+
+function currentMergedContacts() {
+  const myPub = (appWallet?.authIdentity?.pubHex || appWallet?.nostrKey?.pubHex || "").toLowerCase();
+  return mergeContactLists({
+    myPubHex: myPub,
+    followingPubs: followingSet,
+    followerPubs: followerSet,
+    profilesByPub: contactProfiles,
+    payRequestsByPub: incomingPayRequests,
+    verifiedUrisByPub: contactVerifiedUris,
+  });
+}
+
+function makeContactBadgesEl(c) {
+  const wrap = document.createElement("span");
+  wrap.className = "contact-badges";
+  const addBadge = (text, cls = "") => {
+    const sp = document.createElement("span");
+    sp.className = `contact-badge${cls ? ` ${cls}` : ""}`;
+    sp.textContent = text;
+    wrap.appendChild(sp);
+  };
+  if (c.isMutual) addBadge("Mutual", "mutual");
+  else {
+    if (c.isFollowing) addBadge("Following");
+    if (c.isFollower) addBadge("Follower");
+  }
+  if (c.payRequest) {
+    const amt = c.payRequest.amountSats > 0 ? `${c.payRequest.amountSats.toLocaleString()} sats` : "address ready";
+    addBadge(`💸 Request: ${amt}`, "req");
+  } else if (c.verifiedUri) {
+    addBadge("✓ address", "mutual");
+  }
+  return wrap;
+}
+
+function renderAllContactLists() {
+  renderContactsHeaderBadge();
+  const allContacts = currentMergedContacts();
+
+  // 1. Main Contacts panel list
+  const mainListEl = $("contacts-list");
+  if (mainListEl) {
+    const filtered = filterContacts(allContacts, {
+      tab: contactsMainTab,
+      query: $("contacts-search-input")?.value || "",
+    });
+    const summaryEl = $("contacts-summary");
+    if (summaryEl) {
+      summaryEl.textContent = contactsLoading
+        ? "Loading Following & Followers from Nostr relays…"
+        : `${followingSet.size} following · ${followerSet.size} followers (${allContacts.length} total)`;
+    }
+    mainListEl.textContent = "";
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = contactsLoading
+        ? "Fetching Nostr contacts…"
+        : allContacts.length === 0
+        ? "No contacts yet. Tap '+ Connect (npub)' to add someone by QR, sound, or location."
+        : "No contacts match that filter.";
+      mainListEl.appendChild(empty);
+    } else {
+      for (const c of filtered) {
+        const row = document.createElement("div");
+        row.className = `contact-row${c.payRequest ? " has-req" : ""}`;
+        const info = document.createElement("span");
+        info.className = "nearby-peer-info";
+        const nm = document.createElement("span");
+        nm.className = "nearby-peer-name";
+        nm.textContent = c.name || nearbyFingerprint(c.npub);
+        const sub = document.createElement("span");
+        sub.className = "nearby-peer-npub";
+        sub.textContent = c.nip05 ? `${c.nip05} · ${nearbyFingerprint(c.npub)}` : nearbyFingerprint(c.npub);
+        info.append(nm, sub, makeContactBadgesEl(c));
+
+        const actions = document.createElement("span");
+        actions.className = "contact-actions";
+        const sendBtn = document.createElement("button");
+        sendBtn.type = "button";
+        sendBtn.className = "btn small primary";
+        sendBtn.textContent = "Send";
+        sendBtn.onclick = () => sendToSelectedContact(c);
+        const recvBtn = document.createElement("button");
+        recvBtn.type = "button";
+        recvBtn.className = "btn small secondary";
+        recvBtn.textContent = "Request";
+        recvBtn.title = "Send a private NIP-17 payment request to this contact";
+        recvBtn.onclick = () => requestPaymentFromContact(c);
+        actions.append(sendBtn, recvBtn);
+
+        if (!c.isFollowing) {
+          const flwBtn = document.createElement("button");
+          flwBtn.type = "button";
+          flwBtn.className = "btn small secondary";
+          flwBtn.textContent = "Follow";
+          flwBtn.onclick = async () => {
+            flwBtn.disabled = true;
+            await followContactPubkey(c.pubHex, { name: c.name });
+          };
+          actions.appendChild(flwBtn);
+        }
+
+        row.append(makePeerAvatarEl({ name: c.name || c.npub, picture: c.picture }), info, actions);
+        mainListEl.appendChild(row);
+      }
+    }
+  }
+
+  // 2. Send panel contact picker
+  const sendListEl = $("send-contact-list");
+  const sendReqEl = $("send-contact-requests");
+  if (sendListEl && sendReqEl) {
+    const filtered = filterContacts(allContacts, {
+      tab: contactsSendTab,
+      query: $("send-contact-search")?.value || "",
+    });
+    const statusEl = $("send-contact-status");
+    if (statusEl) {
+      statusEl.textContent = contactsLoading
+        ? "Loading Following & Followers…"
+        : filtered.length > 0
+        ? "Tap a contact to fill or request their verified payment address:"
+        : "No contacts found — tap '+ Connect' to follow someone's npub.";
+    }
+    sendReqEl.textContent = "";
+    sendListEl.textContent = "";
+    for (const c of filtered) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `nearby-peer-card${c.payRequest ? " has-req" : ""}`;
+      const info = document.createElement("span");
+      info.className = "nearby-peer-info";
+      const nm = document.createElement("span");
+      nm.className = "nearby-peer-name";
+      nm.textContent = c.name || nearbyFingerprint(c.npub);
+      const np = document.createElement("span");
+      np.className = "nearby-peer-npub";
+      np.textContent = nearbyFingerprint(c.npub);
+      info.append(nm, np, makeContactBadgesEl(c));
+      const tag = document.createElement("span");
+      tag.className = "nearby-via-tag";
+      tag.textContent = c.payRequest || c.verifiedUri ? "✓ ready" : "ask via NIP-17";
+      btn.append(makePeerAvatarEl({ name: c.name || c.npub, picture: c.picture }), info, tag);
+      btn.onclick = () => sendToSelectedContact(c, { inPlace: true });
+      (c.payRequest ? sendReqEl : sendListEl).appendChild(btn);
+    }
+  }
+
+  // 3. Receive panel contact picker
+  const recvListEl = $("recv-contact-list");
+  if (recvListEl) {
+    const filtered = filterContacts(allContacts, {
+      tab: contactsRecvTab,
+      query: $("recv-contact-search")?.value || "",
+    });
+    const statusEl = $("recv-contact-status");
+    if (statusEl) {
+      statusEl.textContent = contactsLoading
+        ? "Loading Following & Followers…"
+        : filtered.length > 0
+        ? "Tap a contact to send your private BIP-21 payment request:"
+        : "No contacts found — tap '+ Connect' to add someone first.";
+    }
+    recvListEl.textContent = "";
+    for (const c of filtered) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "nearby-peer-card";
+      const info = document.createElement("span");
+      info.className = "nearby-peer-info";
+      const nm = document.createElement("span");
+      nm.className = "nearby-peer-name";
+      nm.textContent = c.name || nearbyFingerprint(c.npub);
+      const np = document.createElement("span");
+      np.className = "nearby-peer-npub";
+      np.textContent = nearbyFingerprint(c.npub);
+      info.append(nm, np, makeContactBadgesEl(c));
+      const tag = document.createElement("span");
+      tag.className = "nearby-via-tag";
+      tag.textContent = "📤 Send request";
+      btn.append(makePeerAvatarEl({ name: c.name || c.npub, picture: c.picture }), info, tag);
+      btn.onclick = () => requestPaymentFromContact(c);
+      recvListEl.appendChild(btn);
+    }
+  }
+}
+
+async function refreshContacts({ silent = false } = {}) {
+  const id = appWallet?.authIdentity || appWallet?.nostrKey;
+  if (!id?.pubHex || contactsLoading) return;
+  contactsLoading = true;
+  renderAllContactLists();
+  try {
+    const relays = getNostrRelays();
+    const [fl, followers] = await Promise.all([
+      fetchFollowListEvent(id.pubHex, relays, 4000).catch(() => ({ following: [] })),
+      fetchFollowersPubkeys(id.pubHex, relays, 4000).catch(() => []),
+    ]);
+    followingSet.clear();
+    for (const pk of fl.following || []) followingSet.add(pk);
+    followerSet.clear();
+    for (const pk of followers || []) followerSet.add(pk);
+
+    const allPubs = [...new Set([...followingSet, ...followerSet, ...incomingPayRequests.keys()])];
+    const profMap = await fetchProfilesBatch(allPubs, relays, 4000).catch(() => new Map());
+    for (const [pk, prof] of profMap.entries()) contactProfiles.set(pk, prof);
+    contactsLoaded = true;
+  } catch (err) {
+    if (!silent) showToast(`Could not load Nostr contacts: ${err?.message || err}`, 4000);
+  } finally {
+    contactsLoading = false;
+    renderAllContactLists();
+  }
+}
+
+async function followContactPubkey(targetPubHex, { name = "", relayHint = "" } = {}) {
+  const id = appWallet?.authIdentity || appWallet?.nostrKey;
+  const cleanTarget = String(targetPubHex || "").trim().toLowerCase();
+  if (!id?.pubHex) {
+    showToast("Sign in with Nostr first", 3500);
+    return false;
+  }
+  if (cleanTarget === id.pubHex.toLowerCase()) {
+    showToast("You cannot follow yourself", 3500);
+    return false;
+  }
+  try {
+    const relays = getNostrRelays();
+    const res = await publishFollowUpdate(id, cleanTarget, {
+      action: "follow",
+      relays,
+      relayHint,
+      confirmNewList: async ({ answered }) =>
+        window.confirm(
+          `No Nostr follow list was found for your npub (${answered} relay${answered === 1 ? "" : "s"} answered).\n\n` +
+            "If you already follow people from another Nostr app, cancel: continuing replaces that list " +
+            "with a new list holding only this contact.\n\n" +
+            "Continue only if this npub has never followed anyone."
+        ),
+    });
+    if (res.cancelled) {
+      showToast("Follow cancelled — your follow list was not changed", 4500);
+      return false;
+    }
+    for (const pk of res.following || []) followingSet.add(pk);
+    followingSet.add(cleanTarget);
+    if (!contactProfiles.has(cleanTarget)) {
+      const batch = await fetchProfilesBatch([cleanTarget], relays, 3000).catch(() => new Map());
+      const p = batch.get(cleanTarget);
+      if (p) contactProfiles.set(cleanTarget, p);
+      else if (name) contactProfiles.set(cleanTarget, { name });
+    }
+    if (res.changed) {
+      const rpcKey = contactMessagingKey();
+      if (rpcKey) {
+        sendContactNip17Message(
+          rpcKey,
+          cleanTarget,
+          buildConnectHelloPayload({
+            name: nostrProfile?.name || "",
+            picture: nostrProfile?.picture || "",
+          }),
+          relays
+        ).catch(() => {});
+      }
+      showToast(`🤝 Connected & followed ${name || nearbyFingerprint(pubkeyHexToNpub(cleanTarget))}`, 4500);
+    } else {
+      showToast(`Already following ${name || nearbyFingerprint(pubkeyHexToNpub(cleanTarget))}`, 3500);
+    }
+    renderAllContactLists();
+    return true;
+  } catch (err) {
+    showToast(`Follow failed: ${err?.message || err}`, 5000);
+    return false;
+  }
+}
+
+function buildContactUriNow(amountSats = 0) {
+  if (!lastVaultAddr) return "";
+  const params = new URLSearchParams();
+  if (amountSats > 0) {
+    params.set("amount", (amountSats / 1e8).toFixed(8).replace(/0+$/, "").replace(/\.$/, ""));
+  }
+  if (lastArkAddr) params.set("ark", lastArkAddr);
+  if (activeLnInvoice && amountSats <= 0) params.set("lightning", activeLnInvoice);
+  const qs = params.toString();
+  return qs ? `bitcoin:${lastVaultAddr}?${qs}` : `bitcoin:${lastVaultAddr}`;
+}
+
+const CONNECT_GEO_WARNING =
+  "Location broadcast shows who you are to anyone nearby — and in practice to anyone.\n\n" +
+  "For about 15 minutes, your npub, name and picture are published together with your area (a cell of about 1 km). " +
+  "The beacon is encrypted only with that area and the time, which anyone can try for every area.\n\n" +
+  "Use QR or Sound to connect without sharing your location. Continue?";
+
+const CONTACT_MESSAGES_NEED_NSEC =
+  "Paying and requesting via contacts needs a login with your nsec for now. With a browser extension login, " +
+  "messages from contacts cannot reach this app yet. Following contacts still works.";
+
+/**
+ * The key contact messages are sent and read with. Contacts write to an npub, so this only works when the
+ * app's message key is the npub itself (nsec login). With a browser extension login the app reads
+ * messages with a separate, unlinkable key, so contact messages would never arrive: returns null.
+ */
+function contactMessagingKey() {
+  const id = appWallet?.authIdentity || appWallet?.nostrKey;
+  const rpcKey = appWallet?.authIdentity?.rpcKey || appWallet?.nostrKey;
+  if (!id?.pubHex || !rpcKey?.privHex || !rpcKey?.pubHex) return null;
+  return String(rpcKey.pubHex).toLowerCase() === String(id.pubHex).toLowerCase() ? rpcKey : null;
+}
+
+async function requestPaymentFromContact(contact) {
+  const rpcKey = contactMessagingKey();
+  if (!rpcKey) {
+    showToast(CONTACT_MESSAGES_NEED_NSEC, 6500);
+    return;
+  }
+  const customAmt = Number($("recv-contact-amt-input")?.value || 0);
+  const amtSats = customAmt > 0 ? Math.round(customAmt) : 0;
+  const uri = buildContactUriNow(amtSats);
+  if (!uri) {
+    showToast("Receive address not ready yet", 3500);
+    return;
+  }
+  const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
+  try {
+    const payload = buildContactPayRequestPayload({
+      uri,
+      amountSats: amtSats,
+      currency: activeCurrency,
+      network: net,
+      name: nostrProfile?.name || "",
+      picture: nostrProfile?.picture || "",
+    });
+    await sendContactNip17Message(rpcKey, contact.pubHex, payload, getNostrRelays());
+    showToast(
+      `📤 Sent encrypted payment request to ${contact.name || nearbyFingerprint(contact.npub)}`,
+      5000
+    );
+  } catch (err) {
+    showToast(`Failed to send request: ${err?.message || err}`, 5000);
+  }
+}
+
+function startContactMessageListener() {
+  contactMsgSub?.close?.();
+  contactMsgSub = null;
+  const rpcKey = contactMessagingKey();
+  if (!rpcKey) return;
+  const expectedNetwork = String(appWallet?.info?.network || "mutinynet").toLowerCase();
+
+  contactMsgSub = subscribeContactMessages({
+    myKey: rpcKey,
+    relays: getNostrRelays(),
+    expectedNetwork,
+    onMessage: (msg) => {
+      if (msg.name || msg.picture) {
+        const prev = contactProfiles.get(msg.senderPubHex) || {};
+        contactProfiles.set(msg.senderPubHex, {
+          ...prev,
+          name: msg.name || prev.name || "",
+          picture: msg.picture || prev.picture || "",
+        });
+      }
+      if (msg.type === CONTACT_MSG_PAY_REQUEST) {
+        incomingPayRequests.set(msg.senderPubHex, msg);
+        contactVerifiedUris.set(msg.senderPubHex, msg.uri);
+        renderAllContactLists();
+        const who = msg.name || contactProfiles.get(msg.senderPubHex)?.name || nearbyFingerprint(msg.senderNpub);
+        const amtText = msg.amountSats > 0 ? ` (${msg.amountSats.toLocaleString()} sats)` : "";
+        showToast(`💸 Payment request from ${who}${amtText} — open Send → Send to contact`, 6500);
+      } else if (msg.type === CONTACT_MSG_ADDR_RESPONSE) {
+        contactVerifiedUris.set(msg.senderPubHex, msg.uri);
+        renderAllContactLists();
+        if (pendingAddrWaiter && pendingAddrWaiter.pubHex === msg.senderPubHex && !$("send-panel")?.classList.contains("hidden")) {
+          pendingAddrWaiter = null;
+          $("send-contacts-box")?.classList.add("hidden");
+          if ($("send-contact-btn")) $("send-contact-btn").textContent = "👤 Send to contact";
+          const prof = contactProfiles.get(msg.senderPubHex) || {};
+          applySelectedContactToSend(
+            {
+              pubHex: msg.senderPubHex,
+              npub: msg.senderNpub,
+              name: msg.name || prof.name || "",
+              picture: msg.picture || prof.picture || "",
+            },
+            msg.uri
+          );
+          showToast(`✅ Received verified address from ${msg.name || nearbyFingerprint(msg.senderNpub)}`, 4000);
+        }
+      } else if (msg.type === CONTACT_MSG_ADDR_REQUEST) {
+        // Privacy guard: auto-share receive address ONLY with contacts the user already follows.
+        if (followingSet.has(msg.senderPubHex)) {
+          const uri = buildContactUriNow(0);
+          if (uri) {
+            const resp = buildContactAddrResponsePayload({
+              uri,
+              network: expectedNetwork,
+              name: nostrProfile?.name || "",
+              picture: nostrProfile?.picture || "",
+            });
+            sendContactNip17Message(rpcKey, msg.senderPubHex, resp, getNostrRelays()).catch(() => {});
+          }
+        } else {
+          const who = msg.name || nearbyFingerprint(msg.senderNpub);
+          showToast(`👤 ${who} asked for your address — use Contacts or Receive from contact to reply`, 5500);
+        }
+      } else if (msg.type === CONTACT_MSG_CONNECT_HELLO) {
+        followerSet.add(msg.senderPubHex);
+        renderAllContactLists();
+        const who = msg.name || nearbyFingerprint(msg.senderNpub);
+        showToast(`🤝 ${who} followed/connected with you on Nostr`, 5000);
+      }
+    },
+  });
+}
+
+let applySelectedContactToSend = () => {};
+let sendToSelectedContact = () => {};
+
 function renderSelectedNearbyPeer(peer) {
   const box = $("send-selected-peer");
   if (!box) return;
@@ -2844,7 +3343,23 @@ function renderSelectedNearbyPeer(peer) {
   clr.setAttribute("aria-label", "Clear recipient");
   clr.textContent = "✕";
   clr.onclick = () => renderSelectedNearbyPeer(null);
-  box.append(makePeerAvatarEl(peer), makePeerInfoEl(peer), clr);
+  const myPub = (appWallet?.authIdentity?.pubHex || appWallet?.nostrKey?.pubHex || "").toLowerCase();
+  const peerPub = String(peer.pubHex || "").trim().toLowerCase();
+  if (peerPub && peerPub !== myPub && !followingSet.has(peerPub)) {
+    const flw = document.createElement("button");
+    flw.type = "button";
+    flw.className = "btn small secondary";
+    flw.textContent = "+ Follow";
+    flw.title = "Add this contact to your Nostr follow list (NIP-02)";
+    flw.onclick = async () => {
+      flw.disabled = true;
+      await followContactPubkey(peerPub, { name: peer.name || "" });
+      renderSelectedNearbyPeer(peer);
+    };
+    box.append(makePeerAvatarEl(peer), makePeerInfoEl(peer), flw, clr);
+  } else {
+    box.append(makePeerAvatarEl(peer), makePeerInfoEl(peer), clr);
+  }
   box.classList.remove("hidden");
 }
 
@@ -4611,6 +5126,29 @@ async function boot() {
   $("stable-recv-toggle").onclick = () => openReceivePanel("stable");
   $("recv-nearby-btn").onclick = () => startNearbyBroadcast();
   $("recv-geo-btn").onclick = () => startGeoBroadcast();
+  if ($("recv-contact-btn")) {
+    $("recv-contact-btn").onclick = () => {
+      const box = $("recv-contacts-box");
+      if (!box) return;
+      const willOpen = box.classList.contains("hidden");
+      box.classList.toggle("hidden", !willOpen);
+      $("recv-contact-btn").textContent = willOpen ? "✕ Close contacts" : "👤 Receive from contact";
+      if (willOpen) {
+        if (!contactsLoaded) refreshContacts({ silent: true });
+        renderAllContactLists();
+      }
+    };
+  }
+  document.querySelectorAll("[data-recv-ctab]").forEach((btn) => {
+    btn.onclick = () => {
+      contactsRecvTab = btn.getAttribute("data-recv-ctab") || "all";
+      document.querySelectorAll("[data-recv-ctab]").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+      renderAllContactLists();
+    };
+  });
+  if ($("recv-contact-search")) $("recv-contact-search").oninput = () => renderAllContactLists();
 
   function updateVaultPanelUi() {
     const isToArk = vaultDirection === "vault-to-ark";
@@ -4641,9 +5179,17 @@ async function boot() {
       if (targetId === "deposit-panel") {
         stopStableAutoReceive();
         stopNearbyBroadcast();
+        $("recv-contacts-box")?.classList.add("hidden");
+        if ($("recv-contact-btn")) $("recv-contact-btn").textContent = "👤 Receive from contact";
         syncBoardingPendingDelta(lastBoardingTotalSats);
       }
-      if (targetId === "send-panel") stopNearbyScan();
+      if (targetId === "send-panel") {
+        stopNearbyScan();
+        pendingAddrWaiter = null;
+        $("send-contacts-box")?.classList.add("hidden");
+        if ($("send-contact-btn")) $("send-contact-btn").textContent = "👤 Send to contact";
+      }
+      if (targetId === "contacts-panel") stopContactConnectActivity();
       if (targetId === "orderbook-drawer") renderOrderBook();
     };
   });
@@ -5206,6 +5752,431 @@ async function boot() {
       findByCode();
     }
   };
+
+  // ── Contacts (Following / Followers) & npub Connect (QR / Sound / Reckless) ──
+  applySelectedContactToSend = (c, uri) => {
+    useScannedText(uri);
+    renderSelectedNearbyPeer({
+      pubHex: c.pubHex,
+      npub: c.npub,
+      name: c.name || nearbyFingerprint(c.npub),
+      picture: c.picture || "",
+      verified: true,
+    });
+    if (!$("send-sats-input").readOnly) $("send-sats-input").focus();
+  };
+
+  sendToSelectedContact = async (c, { inPlace = false } = {}) => {
+    if (!inPlace || $("send-panel")?.classList.contains("hidden")) {
+      $("contacts-panel")?.classList.add("hidden");
+      stopContactConnectActivity();
+      openSendPanel("spending");
+    }
+    stopSendScan?.();
+    stopNearbyScan();
+
+    const cachedReq = incomingPayRequests.get(c.pubHex);
+    const readyUri = cachedReq?.uri || contactVerifiedUris.get(c.pubHex) || "";
+    if (readyUri) {
+      $("send-contacts-box")?.classList.add("hidden");
+      if ($("send-contact-btn")) $("send-contact-btn").textContent = "👤 Send to contact";
+      applySelectedContactToSend(c, readyUri);
+      if (cachedReq?.amountSats > 0 && !$("send-sats-input").value) {
+        $("send-sats-input").value = String(cachedReq.amountSats);
+        updateSendUi();
+      }
+      return;
+    }
+
+    const rpcKey = contactMessagingKey();
+    if (!rpcKey) {
+      showToast(CONTACT_MESSAGES_NEED_NSEC, 6500);
+      return;
+    }
+    const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
+    pendingAddrWaiter = { pubHex: c.pubHex, atMs: Date.now() };
+    if ($("send-contact-status")) {
+      $("send-contact-status").textContent = `⏳ Asked ${c.name || nearbyFingerprint(c.npub)} for their address via NIP-17…`;
+    }
+    try {
+      await sendContactNip17Message(
+        rpcKey,
+        c.pubHex,
+        buildContactAddrRequestPayload({ network: net, name: nostrProfile?.name || "" }),
+        getNostrRelays()
+      );
+      showToast(
+        `⏳ Requested address from ${c.name || nearbyFingerprint(c.npub)} via NIP-17`,
+        4500
+      );
+    } catch (err) {
+      pendingAddrWaiter = null;
+      showToast(`Address request failed: ${err?.message || err}`, 4500);
+    }
+  };
+
+  const setContactsViewMode = async (mode) => {
+    const isConnect = mode === "connect";
+    $("contacts-tab-list")?.classList.toggle("active", !isConnect);
+    $("contacts-tab-list")?.setAttribute("aria-selected", !isConnect ? "true" : "false");
+    $("contacts-tab-connect")?.classList.toggle("active", isConnect);
+    $("contacts-tab-connect")?.setAttribute("aria-selected", isConnect ? "true" : "false");
+    $("contacts-list-view")?.classList.toggle("hidden", isConnect);
+    $("contacts-connect-view")?.classList.toggle("hidden", !isConnect);
+    if (!isConnect) {
+      stopContactConnectActivity();
+      renderAllContactLists();
+      return;
+    }
+    const id = appWallet?.authIdentity || appWallet?.nostrKey;
+    if (id?.npub) {
+      if ($("connect-my-npub")) $("connect-my-npub").textContent = id.npub;
+      const canvas = $("connect-qr-canvas");
+      if (canvas) {
+        try {
+          await QRCode.toCanvas(canvas, `nostr:${id.npub}`, { width: 184, margin: 1, errorCorrectionLevel: "M" });
+        } catch {}
+      }
+    }
+  };
+
+  const openContactsPanel = (mode = "list") => {
+    stopSendScan?.();
+    stopNearbyScan();
+    stopNearbyBroadcast();
+    const panel = $("contacts-panel");
+    if (!panel) return;
+    panel.classList.remove("hidden");
+    reveal(panel);
+    setContactsViewMode(mode);
+    if (!contactsLoaded) refreshContacts({ silent: true });
+    panel.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  $("contacts-btn")?.addEventListener("click", () => {
+    const panel = $("contacts-panel");
+    if (!panel) return;
+    if (!panel.classList.contains("hidden")) {
+      stopContactConnectActivity();
+      panel.classList.add("hidden");
+      return;
+    }
+    openContactsPanel("list");
+  });
+  $("contacts-refresh-btn")?.addEventListener("click", () => refreshContacts());
+  $("contacts-tab-list")?.addEventListener("click", () => setContactsViewMode("list"));
+  $("contacts-tab-connect")?.addEventListener("click", () => setContactsViewMode("connect"));
+  $("send-contact-connect-btn")?.addEventListener("click", () => openContactsPanel("connect"));
+  $("recv-contact-connect-btn")?.addEventListener("click", () => openContactsPanel("connect"));
+
+  document.querySelectorAll("[data-main-ctab]").forEach((btn) => {
+    btn.onclick = () => {
+      contactsMainTab = btn.getAttribute("data-main-ctab") || "all";
+      document.querySelectorAll("[data-main-ctab]").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+      renderAllContactLists();
+    };
+  });
+  if ($("contacts-search-input")) $("contacts-search-input").oninput = () => renderAllContactLists();
+
+  if ($("send-contact-btn")) {
+    $("send-contact-btn").onclick = () => {
+      const box = $("send-contacts-box");
+      if (!box) return;
+      const willOpen = box.classList.contains("hidden");
+      if (willOpen) {
+        stopSendScan?.();
+        stopNearbyScan();
+      }
+      box.classList.toggle("hidden", !willOpen);
+      $("send-contact-btn").textContent = willOpen ? "✕ Stop" : "👤 Send to contact";
+      if (willOpen) {
+        if (!contactsLoaded) refreshContacts({ silent: true });
+        renderAllContactLists();
+      }
+    };
+  }
+  document.querySelectorAll("[data-send-ctab]").forEach((btn) => {
+    btn.onclick = () => {
+      contactsSendTab = btn.getAttribute("data-send-ctab") || "all";
+      document.querySelectorAll("[data-send-ctab]").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+      renderAllContactLists();
+    };
+  });
+  if ($("send-contact-search")) $("send-contact-search").oninput = () => renderAllContactLists();
+
+  const renderConnectFoundPeers = () => {
+    const list = $("connect-found-list");
+    if (!list) return;
+    list.textContent = "";
+    const myPub = (appWallet?.authIdentity?.pubHex || appWallet?.nostrKey?.pubHex || "").toLowerCase();
+    for (const peer of connectFoundPeers.values()) {
+      if (peer.pubHex === myPub) continue;
+      const row = document.createElement("div");
+      row.className = "contact-row";
+      const via = peer.via === "geo" ? "📍 location" : peer.via === "qr" ? "📷 QR" : "🔊 sound";
+      const info = makePeerInfoEl({ ...peer, name: peer.name || "Nostr User" });
+      const tag = document.createElement("span");
+      tag.className = "contact-badge";
+      tag.textContent = via;
+      info.appendChild(tag);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const already = followingSet.has(peer.pubHex);
+      btn.className = `btn small ${already ? "secondary" : "primary"}`;
+      btn.textContent = already ? "✓ Following" : "+ Follow";
+      btn.disabled = already;
+      btn.onclick = async () => {
+        btn.disabled = true;
+        const ok = await followContactPubkey(peer.pubHex, {
+          name: peer.name || "",
+          relayHint: peer.relayHint || "",
+        });
+        if (ok) renderConnectFoundPeers();
+        else btn.disabled = false;
+      };
+      row.append(makePeerAvatarEl(peer), info, btn);
+      list.appendChild(row);
+    }
+  };
+
+  $("connect-sound-btn")?.addEventListener("click", async () => {
+    if (connectBroadcast?.mode === "sound") {
+      stopContactConnectActivity();
+      return;
+    }
+    stopContactConnectActivity();
+    const id = appWallet?.authIdentity || appWallet?.nostrKey;
+    if (!id?.pubHex) return;
+    const token = generateNearbyToken();
+    const code = formatNearbyCode(token);
+    const built = buildConnectBeacon(token, {
+      pubHex: id.pubHex,
+      privHex: id.privHex || null,
+      name: nostrProfile?.name || "",
+      picture: nostrProfile?.picture || "",
+    });
+    connectBroadcast = { mode: "sound", token };
+    const btn = $("connect-sound-btn");
+    if (btn) {
+      btn.textContent = "⏹ Stop sound broadcast";
+      btn.classList.replace("secondary", "primary");
+    }
+    if ($("connect-broadcast-code")) $("connect-broadcast-code").textContent = code;
+    $("connect-broadcast-code-row")?.classList.remove("hidden");
+    if ($("connect-broadcast-status")) $("connect-broadcast-status").textContent = "🔊 Broadcasting npub via sound…";
+    $("connect-broadcast-box")?.classList.remove("hidden");
+    try {
+      await Promise.all([
+        publishConnectBeacon(built.event, getNostrRelays()),
+        playAcousticToken(token).catch(() => {}),
+      ]);
+      if (connectBroadcast?.mode === "sound" && $("connect-broadcast-status")) {
+        $("connect-broadcast-status").textContent = `🔊 Broadcast live for 3 min — or share code ${code}.`;
+      }
+    } catch (err) {
+      if ($("connect-broadcast-status")) {
+        $("connect-broadcast-status").textContent = `⚠ Connect broadcast failed: ${err?.message || err}`;
+      }
+    }
+  });
+
+  $("connect-geo-btn")?.addEventListener("click", async () => {
+    if (connectBroadcast?.mode === "geo") {
+      stopContactConnectActivity();
+      return;
+    }
+    stopContactConnectActivity();
+    const id = appWallet?.authIdentity || appWallet?.nostrKey;
+    if (!id?.pubHex) return;
+    if (!window.confirm(CONNECT_GEO_WARNING)) return;
+    const btn = $("connect-geo-btn");
+    if (btn) {
+      btn.textContent = "⏹ Stop location broadcast";
+      btn.classList.replace("secondary", "primary");
+    }
+    $("connect-broadcast-code-row")?.classList.add("hidden");
+    if ($("connect-broadcast-status")) $("connect-broadcast-status").textContent = "📍 Reading your location…";
+    $("connect-broadcast-box")?.classList.remove("hidden");
+    try {
+      const { lat, lon } = await getBrowserLocation();
+      const built = buildGeoConnectBeacon({
+        lat,
+        lon,
+        pubHex: id.pubHex,
+        privHex: id.privHex || null,
+        name: nostrProfile?.name || "",
+        picture: nostrProfile?.picture || "",
+      });
+      connectBroadcast = { mode: "geo" };
+      await publishConnectBeacon(built.event, getNostrRelays());
+      if (connectBroadcast?.mode === "geo" && $("connect-broadcast-status")) {
+        $("connect-broadcast-status").textContent = "⚠ Location Connect beacon active for ~15 min.";
+      }
+    } catch (err) {
+      stopContactConnectActivity();
+      if ($("connect-broadcast-status")) {
+        $("connect-broadcast-status").textContent = geoErrorText(err);
+      }
+      $("connect-broadcast-box")?.classList.remove("hidden");
+    }
+  });
+
+  $("connect-listen-btn")?.addEventListener("click", () => {
+    if (connectListenActive) {
+      stopContactConnectActivity();
+      return;
+    }
+    stopContactConnectActivity();
+    connectListenActive = true;
+    const btn = $("connect-listen-btn");
+    if (btn) btn.textContent = "⏹ Stop listening";
+    const status = $("connect-listen-status");
+    if (status) {
+      status.textContent = "🎤 Listening for Connect sound…";
+      status.classList.remove("hidden");
+    }
+    stopConnectListen = startAcousticListen({
+      onToken: async (tok) => {
+        if (!connectListenActive) return;
+        const peers = await fetchConnectBeacons(tok, { relays: getNostrRelays() }).catch(() => []);
+        if (!connectListenActive) return;
+        for (const p of peers) connectFoundPeers.set(p.pubHex, p);
+        renderConnectFoundPeers();
+        if (peers.length > 0 && status) {
+          status.textContent = `Found ${peers.length} Nostr contact(s) — tap Follow below.`;
+        }
+      },
+      onError: (err) => {
+        if (status) status.textContent = micErrorText(err);
+      },
+    });
+  });
+
+  $("connect-geo-scan-btn")?.addEventListener("click", async () => {
+    const status = $("connect-listen-status");
+    const btn = $("connect-geo-scan-btn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "📍 Searching…";
+    }
+    if (status) {
+      status.textContent = "📍 Searching nearby Connect beacons…";
+      status.classList.remove("hidden");
+    }
+    try {
+      const { lat, lon } = await getBrowserLocation();
+      const peers = await fetchGeoConnectBeacons({ lat, lon, relays: getNostrRelays() });
+      for (const p of peers) connectFoundPeers.set(p.pubHex, p);
+      renderConnectFoundPeers();
+      if (status) {
+        status.textContent =
+          peers.length > 0 ? `Found ${peers.length} nearby Nostr contact(s).` : "No nearby Connect beacons found right now.";
+      }
+    } catch (err) {
+      if (status) status.textContent = geoErrorText(err);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "📍 Nearby (Location)";
+      }
+    }
+  });
+
+  const lookupConnectCode = async () => {
+    const tok = parseNearbyCode($("connect-code-input")?.value);
+    const status = $("connect-listen-status");
+    if (!tok) {
+      if (status) {
+        status.textContent = "Enter an 8-character Connect code (e.g. 7K9M-2P4X).";
+        status.classList.remove("hidden");
+      }
+      return;
+    }
+    if (status) {
+      status.textContent = "Looking up Connect beacon…";
+      status.classList.remove("hidden");
+    }
+    const peers = await fetchConnectBeacons(tok, { relays: getNostrRelays() }).catch(() => []);
+    for (const p of peers) connectFoundPeers.set(p.pubHex, p);
+    renderConnectFoundPeers();
+    if (status) {
+      status.textContent =
+        peers.length > 0 ? `Found ${peers.length} Nostr contact(s) — tap Follow.` : "No Connect beacon found for that code.";
+    }
+  };
+  $("connect-code-btn")?.addEventListener("click", lookupConnectCode);
+  $("connect-code-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      lookupConnectCode();
+    }
+  });
+
+  $("connect-scan-btn")?.addEventListener("click", () => {
+    if (stopConnectScan) {
+      stopConnectScan();
+      return;
+    }
+    stopSendScan?.();
+    const box = $("connect-scan-video-box");
+    const video = $("connect-scan-video");
+    const btn = $("connect-scan-btn");
+    if (!box || !video || !btn) return;
+    box.classList.remove("hidden");
+    btn.textContent = "Stop Camera";
+    stopConnectScan = startQrScan({
+      video,
+      onResult: async (raw) => {
+        const parsed = parseNostrPubkeyInput(raw);
+        if (!parsed) {
+          showToast("Scanned QR is not a valid Nostr npub1… / nprofile1…", 4000);
+          return;
+        }
+        connectFoundPeers.set(parsed.pubHex, {
+          pubHex: parsed.pubHex,
+          npub: parsed.npub,
+          name: "",
+          picture: "",
+          verified: true,
+          via: "qr",
+          relayHint: parsed.relays[0] || "",
+        });
+        renderConnectFoundPeers();
+        const profMap = await fetchProfilesBatch([parsed.pubHex], getNostrRelays(), 2500).catch(() => new Map());
+        const prof = profMap.get(parsed.pubHex);
+        if (prof) {
+          connectFoundPeers.set(parsed.pubHex, {
+            ...connectFoundPeers.get(parsed.pubHex),
+            name: prof.name || "",
+            picture: prof.picture || "",
+          });
+          renderConnectFoundPeers();
+        }
+        showToast(`📷 Scanned ${prof?.name || nearbyFingerprint(parsed.npub)} — tap Follow`, 4500);
+      },
+      onError: (err) => showToast(cameraErrorText(err), 6000),
+      onStop: () => {
+        stopConnectScan = null;
+        box.classList.add("hidden");
+        btn.textContent = "📷 Scan QR";
+      },
+    });
+  });
+
+  $("connect-follow-btn")?.addEventListener("click", async () => {
+    const inp = $("connect-npub-input");
+    const parsed = parseNostrPubkeyInput(inp?.value);
+    if (!parsed) {
+      showToast("Enter a valid npub1…, nprofile1…, or 64-hex pubkey", 4000);
+      return;
+    }
+    const ok = await followContactPubkey(parsed.pubHex, { relayHint: parsed.relays[0] || "" });
+    if (ok && inp) inp.value = "";
+  });
 
   function openSendPanel(source) {
     stopSendScan?.();
@@ -6195,6 +7166,8 @@ async function boot() {
     renderPendingDeltas();
     clearAllUnrollCaches(localStorage);
     clearExitCacheNostrMeta(localStorage);
+    contactMsgSub?.close?.();
+    stopContactConnectActivity();
     clearAllWalletAuth();
     showToast("Logged out — returning to sign-in…");
     setTimeout(() => location.reload(), 400);
@@ -6438,7 +7411,10 @@ async function boot() {
       })
       .catch(() => {});
   }
-  window.addEventListener("beforeunload", stopIncomingFundsListener);
+  window.addEventListener("beforeunload", () => {
+    stopIncomingFundsListener();
+    contactMsgSub?.close?.();
+  });
   appWallet.setApprovedOracles(getEffectiveNostraclePool);
   // manual rolls and closes are checked against the same independent price as auto-rolls
   appWallet.setSpotGuard((p) =>
@@ -6450,6 +7426,8 @@ async function boot() {
   $("privkey-input").value = appWallet.userKey.privHex;
   renderNostrAccount();
   refreshNostrProfile();
+  startContactMessageListener();
+  refreshContacts({ silent: true });
   restorePositionsFromNostr()
     .then(async (res) => {
       if (res?.restoredCount > 0) {
@@ -6639,6 +7617,7 @@ async function boot() {
     } else {
       stopNearbyBroadcast();
       stopNearbyScan();
+      stopContactConnectActivity();
     }
   });
 }

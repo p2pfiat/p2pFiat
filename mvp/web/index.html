@@ -24,6 +24,7 @@
           </div>
           <div class="topbar-auth">
             <button id="header-nostr-login-btn" class="pill nostr-pill" title="Login with Nostr Extension or nsec">🟣 Login</button>
+            <button id="contacts-btn" class="pill nostr-pill hidden" title="Nostr Contacts &amp; Connect">👥 Contacts</button>
             <button id="nostr-pill" class="pill nostr-pill hidden" title="Profile &amp; Settings"></button>
           </div>
         </div>
@@ -316,6 +317,7 @@
             <input id="send-addr-input" type="text" placeholder="bitcoin:…, lntbs…, tark1… or tb1…" autocomplete="off" />
             <button id="send-scan-btn" class="btn secondary small" type="button" title="Scan a QR code with the camera">📷 Scan QR</button>
             <button id="send-nearby-btn" class="btn secondary small" type="button" title="Find a nearby receiver by sound, location, or code">📡 Find receiver nearby</button>
+            <button id="send-contact-btn" class="btn secondary small" type="button" title="Send to a Nostr contact (Following / Followers)">👤 Send to contact</button>
           </div>
           <div id="send-scan" class="qr-scan hidden">
             <video id="send-scan-video" class="qr-scan-video" muted autoplay playsinline></video>
@@ -332,6 +334,20 @@
               <input id="send-nearby-code" type="text" placeholder="Noisy room? Enter code (e.g. 7K9M-2P4X)" maxlength="12" autocomplete="off" />
               <button id="send-nearby-code-btn" class="btn small secondary" type="button">Find</button>
             </div>
+          </div>
+          <div id="send-contacts-box" class="nearby-box hidden">
+            <div class="contact-toolbar">
+              <div class="contact-tabs" role="tablist" aria-label="Filter contacts">
+                <button class="contact-tab-btn active" type="button" data-send-ctab="all">All</button>
+                <button class="contact-tab-btn" type="button" data-send-ctab="following">Following</button>
+                <button class="contact-tab-btn" type="button" data-send-ctab="followers">Followers</button>
+              </div>
+              <button id="send-contact-connect-btn" class="btn small secondary" type="button" title="Connect with a new npub (QR / Sound / Location)">+ Connect</button>
+            </div>
+            <input id="send-contact-search" type="search" placeholder="Filter by name, npub1…, or NIP-05" autocomplete="off" />
+            <div id="send-contact-requests" class="nearby-list"></div>
+            <div id="send-contact-status" class="nearby-status">Loading Nostr contacts…</div>
+            <div id="send-contact-list" class="nearby-list"></div>
           </div>
           <div id="send-selected-peer" class="nearby-selected hidden"></div>
         </div>
@@ -373,6 +389,23 @@
           <div class="nearby-recv-bar">
             <button id="recv-nearby-btn" class="btn secondary small" type="button" title="Share your profile and address nearby using sound (no GPS or location leaked)">🔊 Sound based — local broadcast</button>
             <button id="recv-geo-btn" class="btn secondary small nearby-reckless" type="button" title="Broadcasts your temporary Nostr beacon for your area">⚠ Reckless — disclose your location to the whole world</button>
+            <button id="recv-contact-btn" class="btn secondary small" type="button" title="Send a private payment request directly to a Nostr Following/Follower contact">👤 Receive from contact</button>
+          </div>
+          <div id="recv-contacts-box" class="nearby-box hidden" style="width:100%">
+            <div class="contact-toolbar">
+              <div class="contact-tabs" role="tablist" aria-label="Filter contacts">
+                <button class="contact-tab-btn active" type="button" data-recv-ctab="all">All</button>
+                <button class="contact-tab-btn" type="button" data-recv-ctab="following">Following</button>
+                <button class="contact-tab-btn" type="button" data-recv-ctab="followers">Followers</button>
+              </div>
+              <button id="recv-contact-connect-btn" class="btn small secondary" type="button">+ Connect</button>
+            </div>
+            <div class="copy-row" style="width:100%">
+              <input id="recv-contact-amt-input" type="number" min="0" step="100" placeholder="Optional amount (sats)" />
+              <input id="recv-contact-search" type="search" placeholder="Filter contacts…" autocomplete="off" />
+            </div>
+            <div id="recv-contact-status" class="nearby-status">Pick a contact to send a private NIP-17 payment request.</div>
+            <div id="recv-contact-list" class="nearby-list"></div>
           </div>
           <div id="recv-nearby-box" class="nearby-box hidden" style="width:100%">
             <div id="recv-nearby-status" class="nearby-status">Broadcasting nearby…</div>
@@ -552,6 +585,84 @@
         </div>
         <div id="tx-list" class="positions-list">
           <div class="empty">No Arkade transactions yet.</div>
+        </div>
+      </section>
+
+      <section id="contacts-panel" class="card hidden">
+        <div class="card-head">
+          <h2>👥 Nostr Contacts &amp; Connect</h2>
+          <div class="head-right">
+            <button id="contacts-refresh-btn" class="icon-btn" type="button" title="Refresh Nostr Following &amp; Followers">↻</button>
+            <button class="close-x" data-close-panel="contacts-panel" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div class="pwa-tabs" role="tablist" aria-label="Contacts view" style="margin-bottom:12px">
+          <button id="contacts-tab-list" class="pwa-tab-btn active" type="button" role="tab" aria-selected="true">Contacts</button>
+          <button id="contacts-tab-connect" class="pwa-tab-btn" type="button" role="tab" aria-selected="false">+ Connect (npub)</button>
+        </div>
+
+        <div id="contacts-list-view">
+          <div class="contact-toolbar">
+            <div class="contact-tabs" role="tablist" aria-label="Contact groups">
+              <button class="contact-tab-btn active" type="button" data-main-ctab="all">All</button>
+              <button class="contact-tab-btn" type="button" data-main-ctab="following">Following</button>
+              <button class="contact-tab-btn" type="button" data-main-ctab="followers">Followers</button>
+              <button class="contact-tab-btn" type="button" data-main-ctab="mutual">Mutual</button>
+            </div>
+          </div>
+          <div class="field" style="margin:8px 0">
+            <input id="contacts-search-input" type="search" placeholder="Search by name, npub1…, or NIP-05" autocomplete="off" />
+          </div>
+          <div id="contacts-summary" class="muted" style="font-size:0.75rem;margin-bottom:8px">Loading Following &amp; Followers…</div>
+          <div id="contacts-list" class="nearby-list"></div>
+        </div>
+
+        <div id="contacts-connect-view" class="hidden">
+          <div class="qr-card" style="margin-bottom:12px">
+            <canvas id="connect-qr-canvas" class="qr-canvas"></canvas>
+            <div class="muted" style="font-size:0.74rem;text-align:center">
+              Share your Nostr <code>npub</code> so someone can follow &amp; connect with you (NIP-02)
+            </div>
+            <div class="copy-row" style="width:100%">
+              <code id="connect-my-npub">—</code>
+              <button class="btn small" type="button" data-copy="connect-my-npub">Copy</button>
+            </div>
+            <div class="nearby-recv-bar">
+              <button id="connect-sound-btn" class="btn secondary small" type="button" title="Broadcast your npub locally via sound (no location shared)">🔊 Sound broadcast</button>
+              <button id="connect-geo-btn" class="btn secondary small nearby-reckless" type="button" title="Broadcast a temporary-key Connect beacon for your area">⚠ Reckless — location broadcast</button>
+            </div>
+            <div id="connect-broadcast-box" class="nearby-box hidden" style="width:100%">
+              <div id="connect-broadcast-status" class="nearby-status">Broadcasting Connect beacon…</div>
+              <div id="connect-broadcast-code-row" class="nearby-code-row" style="align-items:center">
+                <span class="muted" style="font-size:0.74rem;white-space:nowrap">Code:</span>
+                <code id="connect-broadcast-code" style="flex:1">—</code>
+                <button class="btn small" type="button" data-copy="connect-broadcast-code">Copy</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="field" style="margin-bottom:10px">
+            <label>Connect with someone (becomes Following / Follower via NIP-02)</label>
+            <div class="copy-row" style="flex-wrap:wrap;margin-bottom:8px">
+              <button id="connect-scan-btn" class="btn secondary small" type="button">📷 Scan QR</button>
+              <button id="connect-listen-btn" class="btn secondary small" type="button">🎤 Listen (Sound)</button>
+              <button id="connect-geo-scan-btn" class="btn secondary small nearby-reckless" type="button">📍 Nearby (Location)</button>
+            </div>
+            <div id="connect-scan-video-box" class="qr-scan hidden" style="margin-bottom:8px">
+              <video id="connect-scan-video" class="qr-scan-video" muted autoplay playsinline></video>
+              <span class="muted">Point camera at a Nostr <code>npub1…</code> / <code>nprofile1…</code> QR</span>
+            </div>
+            <div id="connect-listen-status" class="nearby-status hidden" style="margin-bottom:6px"></div>
+            <div id="connect-found-list" class="nearby-list" style="margin-bottom:8px"></div>
+            <div class="nearby-code-row" style="margin-bottom:8px">
+              <input id="connect-code-input" type="text" placeholder="Enter Connect code (e.g. 7K9M-2P4X)" maxlength="12" autocomplete="off" />
+              <button id="connect-code-btn" class="btn small secondary" type="button">Find</button>
+            </div>
+            <div class="copy-row">
+              <input id="connect-npub-input" type="text" placeholder="Or paste npub1…, nprofile1…, or 64-hex" autocomplete="off" />
+              <button id="connect-follow-btn" class="btn small primary" type="button">Follow</button>
+            </div>
+          </div>
         </div>
       </section>
 
