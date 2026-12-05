@@ -11,6 +11,8 @@
 - **Serverless P2P discovery & RPC:** LPs and peer-to-peer makers publish quotes via Nostr (`kind: 30078`) and negotiate contracts over encrypted **NIP-17** Gift Wraps (`kind: 1059`).
 - **Offline safety net:** A **keyless Rust `ark-watchtower`** monitors contracts and executes pre-signed TRUC (v3) CPFP unilateral exits for a tiered onchain bounty if a counterparty disappears.
 
+**Positioning.** As far as we know, p2pFiat is the first self-custodial, peer-to-peer USD/EUR position on Ark: no issuer, no token, no governance, and oracles that can never pay out on their own. It is not the first trustless digital dollar: Liquity, 10101 and Stable Channels came earlier. It runs on Mutinynet (testnet) only. See the full **[competitive landscape](docs/competitive-landscape.md)**.
+
 ---
 
 ## Visual Architecture Overview
@@ -266,6 +268,8 @@ Because the expected long-term return of BTC priced in fiat is positive in most 
 - [Ark Protocol / Arkade](https://arkadeos.com/) — Offchain Bitcoin VTXOs with unilateral exits
 - [Galoy Stablesats](https://stablesats.com/) — Original inspiration for BTC-backed synthetic USD in Bitcoin wallets
 - [10101](https://10101.finance/), [Ben Carman](https://github.com/benthecarman), [Juraj Bednár & René Pickardt (LN-DLC)](https://hackmd.io/@lpQxZaCeTG6OJZI3awxQPQ/LN-DLC), [kormir](https://crates.io/crates/kormir), and [VweTS (ePrint 2022/499)](https://eprint.iacr.org/2022/499)
+
+For a comparison with other trustless and custodial digital dollars, see **[Competitive Landscape](docs/competitive-landscape.md)**.
 
 ## License
 
