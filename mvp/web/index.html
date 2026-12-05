@@ -520,6 +520,13 @@
             </div>
           </div>
           <div class="field" style="margin-bottom:8px">
+            <label for="p2p-spread-input">Open Fee (bps, optional · default 0)</label>
+            <input id="p2p-spread-input" type="number" min="0" max="500" step="1" value="0" placeholder="0" />
+            <div class="muted" style="font-size:0.71rem;margin-top:3px">
+              0 = no upfront fee · compensates you if your peer cooperates to close early
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:8px">
             <label id="p2p-price-label">Your Implied Entry Price (USD)</label>
             <div class="preset-row" style="margin-bottom:6px">
               <button class="chip p2p-preset" data-p2p-preset="beat">⚡ Fast Fill</button>
