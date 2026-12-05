@@ -127,6 +127,7 @@ import {
 } from "./fiat-send.js";
 import { positionSummary, showToFiat, simpleViewHint } from "./simple-view.js";
 import { pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
+import { collectScanInputs } from "./position-scan.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
 import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
 import {
@@ -730,6 +731,76 @@ function formatDurationShort(secs) {
   return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
 }
 
+/** Quorums the wallet could have used: each preset over the Nostracle pool, fallback and curated. */
+function scanPoolQuorums() {
+  const out = [];
+  for (const pool of [NOSTRACLE_POOL, getEffectiveNostraclePool()]) {
+    for (const p of Object.values(QUORUM_PRESETS)) {
+      if (pool.length >= p.total) out.push({ threshold: p.threshold, oracles: pool.slice(0, p.total) });
+    }
+  }
+  return out;
+}
+
+const FOUND_STATE_TEXT = {
+  ark: "on Arkade",
+  l1: "on L1 (unrolled)",
+  swept: "swept by the server (recoverable)",
+};
+
+function renderFoundContracts() {
+  const el = $("found-contracts-list");
+  if (!el || !appWallet?.getFoundContracts) return;
+  const list = appWallet.getFoundContracts();
+  if (list.length === 0) {
+    el.innerHTML = lastScanSummary ? escapeHtml(lastScanSummary) : "";
+    return;
+  }
+  el.innerHTML =
+    (lastScanSummary ? `<div style="margin-bottom:4px">${escapeHtml(lastScanSummary)}</div>` : "") +
+    list
+      .map((f) => {
+        const who = f.counterpartyName || `${pubkeyHexToNpub(f.counterpartyPubHex).slice(0, 16)}…`;
+        const role = f.myRole === "user" ? "you are the user" : "you are the LP / maker";
+        const canAsk = f.counterpartyKind !== "p2p";
+        return (
+          `<div class="found-contract" style="padding:6px 0;border-top:1px solid var(--border, #333)">` +
+          `<strong>${Number(f.valueSats || 0).toLocaleString()} sats</strong> · ${escapeHtml(FOUND_STATE_TEXT[f.state] || f.state)}<br/>` +
+          `With ${escapeHtml(who)} (${role}) · <code title="${escapeHtml(f.outpoint)}">${escapeHtml(f.txid.slice(0, 12))}…:${f.vout}</code><br/>` +
+          `<span>The terms (amount, price, side) are not in the coin. ${canAsk ? "The LP keeps them: ask it for the record." : "Your P2P counterparty keeps them."}</span>` +
+          (canAsk
+            ? ` <button class="link-btn" data-found-ask="${escapeHtml(f.counterpartyPubHex)}" data-found-name="${escapeHtml(f.counterpartyName || "")}">↻ Ask LP for the record</button>`
+            : "") +
+          `</div>`
+        );
+      })
+      .join("");
+  el.querySelectorAll("[data-found-ask]").forEach((btn) => {
+    btn.onclick = async () => {
+      const pubkey = btn.getAttribute("data-found-ask");
+      const lpName = btn.getAttribute("data-found-name") || pubkey.slice(0, 10);
+      btn.disabled = true;
+      try {
+        const res = await appWallet.syncPositionsFromLp({ pubkey, preferNip17: true, lpName });
+        showToast(
+          res?.recoveredCount > 0
+            ? `↻ Recovered ${res.recoveredCount} position${res.recoveredCount === 1 ? "" : "s"} from ${lpName}`
+            : `${lpName} has no open position for this wallet that is missing here`,
+          6000
+        );
+        renderPositions();
+        tickInterest();
+      } catch (e) {
+        showToast(`${lpName} did not answer: ${e.message}`, 5000);
+      } finally {
+        btn.disabled = false;
+        renderFoundContracts();
+      }
+    };
+  });
+}
+let lastScanSummary = "";
+
 function renderEmergencyL1Summary() {
   const cfg = getArkServerConfig();
   const netName = appWallet?.info?.network || cfg.network;
@@ -798,6 +869,7 @@ function renderEmergencyL1Summary() {
       `<br/>Exit cache size: <strong>${cacheSizeText}</strong> · ${nostrBackupLine}` +
       `<br/>${feeLine}`;
   }
+  renderFoundContracts();
 
   const spBtn = $("settings-exit-spending-btn");
   if (spBtn) {
@@ -7160,6 +7232,44 @@ async function boot() {
         );
       } catch (e) {
         showToast(`Import failed: ${e.message}`, 5000);
+      }
+    };
+  }
+  if ($("scan-lost-positions-btn")) {
+    $("scan-lost-positions-btn").onclick = async () => {
+      const btn = $("scan-lost-positions-btn");
+      if (!appWallet?.scanLostPositions) {
+        showToast("Wallet is not initialized yet", 3500);
+        return;
+      }
+      const extraRaw = $("scan-extra-pubkey")?.value?.trim() || "";
+      const extra = extraRaw ? parseNostrPubkeyInput(extraRaw) : null;
+      if (extraRaw && !extra) {
+        showToast("Enter a valid npub1…, nprofile1… or 64-hex pubkey", 4000);
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "🔍 Scanning…";
+      try {
+        const { counterparties, quorums } = collectScanInputs({
+          offers: orderBook.getOffers({}),
+          positions: Object.values(loadPositions()),
+          extraPubkeys: extra ? [extra.pubHex] : [],
+          poolQuorums: scanPoolQuorums(),
+        });
+        const res = await appWallet.scanLostPositions({ counterparties, quorums });
+        const how = arkOnlineState
+          ? `${res.checked.arkTxs} of your Ark txs and ${res.checked.scripts} contract scripts`
+          : `${res.checked.esploraScripts} contract scripts on L1 (Arkade is offline)`;
+        lastScanSummary =
+          `Checked ${how}: ${res.found.length === 0 ? "no lost contract coins found" : `found ${res.found.length} contract coin${res.found.length === 1 ? "" : "s"}`}.` +
+          (res.errors.length ? ` Some lookups failed: ${res.errors[0]}` : "");
+        renderFoundContracts();
+      } catch (e) {
+        showToast(`Scan failed: ${e.message}`, 5000);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🔍 Scan";
       }
     };
   }

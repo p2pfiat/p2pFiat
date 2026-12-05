@@ -112,10 +112,17 @@ import {
   withdrawIntent,
 } from "./renew.js";
 import { LS_ACTIVITY, loadActivity, recordPositions, saveActivity } from "./activity.js";
+import {
+  buildContractScript,
+  buildScanCandidates,
+  loadFoundContracts,
+  pruneFoundContracts,
+  saveFoundContracts,
+  scanForContractCoins,
+} from "./position-scan.js";
 import { applyWatchtowerReply, bountyForCollateral, positionBountySats, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   computeDisputeManifestHash,
-  buildDisputeLeaves,
   disputeLeafHashHex,
   disputeLeavesFromTapTree,
   exitConsentHash,
@@ -223,13 +230,6 @@ const G = schnorr.Point.BASE;
 const enc = new TextEncoder();
 const NUMS_INTERNAL_KEY_HEX =
   "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
-
-function buildNostracleDisputeLeaf(oraclePubsHex, threshold, exitDelaySecs, parties, serverXOnly = null) {
-  if (!Array.isArray(oraclePubsHex) || oraclePubsHex.length < 2) return null;
-  const k = Number(threshold);
-  if (!Number.isInteger(k) || k < 2 || k > oraclePubsHex.length) return null;
-  return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties, serverXOnly);
-}
 
 function buildWatchtowerBountyScript(bountySpec, network = btc.TEST_NETWORK) {
   const numsXOnly = hex.decode(NUMS_INTERNAL_KEY_HEX);
@@ -2998,24 +2998,70 @@ export class BrowserP2pFiatWallet {
   }
 
   _buildContract(userPubXOnly, lpPubXOnly, quorum, { offchainDisputeV5 = false } = {}) {
-    const settleClosure = MultisigTapscript.encode({ pubkeys: [userPubXOnly, lpPubXOnly, this.serverXOnly] });
-    const exitClosure = CSVMultisigTapscript.encode({
-      timelock: { type: "seconds", value: BigInt(this.exitDelaySecs) },
-      pubkeys: [userPubXOnly, lpPubXOnly],
+    return buildContractScript({
+      userPubXOnly,
+      lpPubXOnly,
+      quorum,
+      serverXOnly: this.serverXOnly,
+      exitDelaySecs: this.exitDelaySecs,
+      offchainDisputeV5,
     });
-    const disputeClosure =
-      quorum?.oracles?.length >= 2 && Number(quorum.threshold) >= 2
-        ? buildNostracleDisputeLeaf(
-            quorum.oracles.map((o) => o.pubkey),
-            quorum.threshold,
-            this.exitDelaySecs,
-            [userPubXOnly, lpPubXOnly],
-            offchainDisputeV5 ? this.serverXOnly : null
-          )
-        : null;
-    const leaves = [settleClosure.script, exitClosure.script];
-    for (const leaf of disputeClosure?.allLeaves || []) leaves.push(leaf.script);
-    return { contractScript: new VtxoScript(leaves), settleClosure, exitClosure, disputeClosure };
+  }
+
+  /**
+   * Look for contract coins of this wallet that no local or Nostr-restored position knows:
+   * rebuild the contract scripts for every counterparty and quorum in `counterparties` /
+   * `quorums` and ask the indexer (or Esplora when Arkade is offline). Found coins are stored
+   * apart from the positions, since their terms are unknown. See position-scan.js.
+   */
+  async scanLostPositions({ counterparties = [], quorums = [] } = {}) {
+    if (!this.userKey?.pubHex || !this.serverXOnly) throw new Error("Wallet is not initialized yet");
+    const base = {
+      myPubHex: this.userKey.pubHex,
+      quorums,
+      serverXOnlyHex: hex.encode(this.serverXOnly),
+      exitDelaySecs: Number(this.exitDelaySecs),
+    };
+    const candidates = buildScanCandidates({ ...base, counterparties });
+    const positions = Object.values(loadPositions());
+    const knownOutpoints = new Set(
+      positions.filter((p) => p?.vtxoTxid).map((p) => `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`)
+    );
+    const esploraUrl = this.esploraUrl || getEsploraUrl();
+    const res = await scanForContractCoins({
+      indexer: this.indexerProvider,
+      esploraGet: async (path) => {
+        const r = await fetch(`${esploraUrl}${path}`);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      },
+      arkOnline: this.arkOnline !== false,
+      ownScriptsHex: [hex.encode(this.userArkScript.pkScript)],
+      candidates,
+      // keys read from this wallet's funding txs: counterparties the offer book no longer shows
+      candidatesForKeys: (keys) =>
+        buildScanCandidates({ ...base, counterparties: keys.map((pubkey) => ({ pubkey, kind: "found" })) }),
+      knownOutpoints,
+    });
+    const storage = typeof localStorage !== "undefined" ? localStorage : null;
+    const scannedAt = Date.now();
+    const kept = pruneFoundContracts(loadFoundContracts(storage, this.userKey.pubHex), knownOutpoints).filter(
+      (f) => !res.found.some((n) => n.outpoint === f.outpoint)
+    );
+    const list = [...res.found.map((f) => ({ ...f, scannedAt })), ...kept];
+    saveFoundContracts(storage, this.userKey.pubHex, list);
+    return { ...res, candidates: res.candidates.size, list };
+  }
+
+  /** Found contract coins from the last scan that are still not a known position. */
+  getFoundContracts() {
+    const storage = typeof localStorage !== "undefined" ? localStorage : null;
+    const known = new Set(
+      Object.values(loadPositions())
+        .filter((p) => p?.vtxoTxid)
+        .map((p) => `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`)
+    );
+    return pruneFoundContracts(loadFoundContracts(storage, this.userKey?.pubHex || ""), known);
   }
 
   /** `fn()` returns the oracles the user trusts: the p2pFiat list plus their own. */

@@ -833,6 +833,19 @@
               <div class="muted" style="font-size:0.73rem;line-height:1.4">
                 Unrolling from Ark requires a small L1 fee in your Bitcoin Vault (CPFP on pre-signed txs; can be topped up at exit time). Final L1 claims/closes pay fees from the exited coin itself; Watchtower can also front DLC unrolls.
               </div>
+              <div class="l1-exit-section" style="margin-top:10px">
+                <div class="l1-exit-section-head">
+                  <strong>🔍 Find lost positions</strong>
+                </div>
+                <div class="muted" style="font-size:0.73rem;line-height:1.4;margin-bottom:6px">
+                  Looks for contract coins of this wallet that this browser and your Nostr backup do not know, on Arkade or already on L1. It tries every LP and P2P maker in the order book and every position you still have. A counterparty that no longer publishes offers can be added by npub.
+                </div>
+                <div class="action-row" style="flex-wrap:wrap;gap:6px;margin-bottom:6px">
+                  <input id="scan-extra-pubkey" type="text" placeholder="Optional: counterparty npub1… or hex" style="flex:1;min-width:180px" />
+                  <button id="scan-lost-positions-btn" class="btn small secondary" type="button">🔍 Scan</button>
+                </div>
+                <div id="found-contracts-list" class="muted" style="font-size:0.76rem;line-height:1.45"></div>
+              </div>
             </div>
           </div>
         </details>
