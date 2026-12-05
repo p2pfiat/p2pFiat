@@ -26,6 +26,13 @@ import {
   subscribeNostracleSpots,
 } from "./live-spot.js";
 import {
+  COINGLASS_FUNDING_URL,
+  DERIBIT_FUNDING_URL,
+  fetchLiveForwardRates,
+  priceFromBpsPerDay,
+  computeP2pImpliedPricing,
+} from "./forward-rates.js";
+import {
   AUTO_ROLL_MAX_DRIFT_PCT,
   AUTO_ROLL_RETRY_MS,
   autoRollNewPositions,
@@ -7269,6 +7276,58 @@ async function boot() {
   });
 
   let p2pSide = "short"; // independent side for P2P Order Book maker form
+  let liveForwardState = { data: null, fetchedAtMs: 0, loading: false };
+
+  function renderLiveForwardRateEl() {
+    const el = $("p2p-live-forward");
+    if (!el) return;
+    const linksHtml =
+      `<span class="p2p-live-links">` +
+      `<a href="${COINGLASS_FUNDING_URL}" target="_blank" rel="noopener noreferrer">CoinGlass ↗</a>` +
+      ` · ` +
+      `<a href="${DERIBIT_FUNDING_URL}" target="_blank" rel="noopener noreferrer">Deribit ↗</a>` +
+      `</span>`;
+    const d = liveForwardState.data;
+    if (d?.ok) {
+      const aprStr = `${d.aprPct >= 0 ? "+" : ""}${d.aprPct.toFixed(2)}% APR`;
+      const bpsStr = `${d.bpsPerDay >= 0 ? "+" : ""}${d.bpsPerDay.toFixed(1)} bps/d`;
+      const dirTxt =
+        d.direction === "longs_pay"
+          ? "Longs pay Shorts"
+          : d.direction === "shorts_pay"
+          ? "Shorts pay Longs"
+          : "Flat funding";
+      const srcTxt = d.sources.map((s) => escapeHtml(s)).join(" · ");
+      el.innerHTML =
+        `Live BTC forward (${srcTxt}): <strong>${aprStr}</strong> (${bpsStr} · ${dirTxt}) · ${linksHtml}`;
+      const liveBtn = $("p2p-preset-live");
+      if (liveBtn) liveBtn.textContent = `📈 Live (${d.aprPct.toFixed(1)}%)`;
+    } else if (liveForwardState.loading) {
+      el.innerHTML = `Live BTC forward rate: loading (Deribit · Binance · OKX)… · ${linksHtml}`;
+    } else {
+      el.innerHTML = `Live BTC forward rate unavailable — check ${linksHtml}`;
+    }
+  }
+
+  async function refreshLiveForwardRate({ force = false } = {}) {
+    const age = Date.now() - liveForwardState.fetchedAtMs;
+    if (!force && liveForwardState.data?.ok && age < 60_000) {
+      renderLiveForwardRateEl();
+      return liveForwardState.data;
+    }
+    if (liveForwardState.loading) return liveForwardState.data;
+    liveForwardState.loading = true;
+    renderLiveForwardRateEl();
+    try {
+      const data = await fetchLiveForwardRates();
+      liveForwardState.data = data;
+      liveForwardState.fetchedAtMs = Date.now();
+      return data;
+    } finally {
+      liveForwardState.loading = false;
+      renderLiveForwardRateEl();
+    }
+  }
 
   function getP2pNotionalFiat(spotPrice) {
     const raw = Number($("p2p-amt-input")?.value || 0);
@@ -7332,16 +7391,33 @@ async function boot() {
     applyP2pSideUi();
     const termDays = Number($("p2p-term-select")?.value || 1);
     const mkt = getBestMarketImplied(termDays);
-    const stepBps = preset === "beat" ? 5 : preset === "better" ? 10 : 0;
-    let deltaSign = 0;
-    if (preset === "beat") deltaSign = p2pSide === "short" ? -1 : 1;
-    if (preset === "better") deltaSign = p2pSide === "short" ? 1 : -1;
-    const price = Math.round(mkt.bestPrice * (1 + (deltaSign * stepBps) / 10_000));
+    let price;
+    if (preset === "live" && liveForwardState.data?.ok) {
+      price = priceFromBpsPerDay({
+        side: p2pSide,
+        spot: mkt.spot,
+        bpsPerDay: liveForwardState.data.bpsPerDay,
+        termDays,
+      });
+    } else {
+      const stepBps = preset === "beat" ? 5 : preset === "better" ? 10 : 0;
+      let deltaSign = 0;
+      if (preset === "beat") deltaSign = p2pSide === "short" ? -1 : 1;
+      if (preset === "better") deltaSign = p2pSide === "short" ? 1 : -1;
+      price = Math.round(mkt.bestPrice * (1 + (deltaSign * stepBps) / 10_000));
+    }
     $("p2p-price-input").value = price;
     document.querySelectorAll(".p2p-preset").forEach((b) => {
       b.classList.toggle("active", b.getAttribute("data-p2p-preset") === preset);
     });
     updateP2pPricingUi();
+    if (preset === "live" && !liveForwardState.data?.ok) {
+      refreshLiveForwardRate({ force: true }).then((d) => {
+        if (d?.ok && $("p2p-preset-live")?.classList.contains("active")) {
+          applyP2pPreset("live");
+        }
+      });
+    }
   }
 
   function updateP2pPricingUi() {
@@ -7354,7 +7430,7 @@ async function boot() {
     const sym = curSym(mkt.cur);
     $("p2p-price-label").textContent = `Your Implied Entry Price (${mkt.cur} · ${termDays}d term)`;
     $("p2p-market-ref").innerHTML =
-      `Spot: <strong>${sym}${mkt.spot.toLocaleString()}</strong> · Best Market (${mkt.lpName}, ${termDays}d): <strong>${sym}${mkt.bestPrice.toLocaleString()}</strong>`;
+      `Spot: <strong>${sym}${mkt.spot.toLocaleString()}</strong> · Best Market (${escapeHtml(mkt.lpName)}, ${termDays}d): <strong>${sym}${mkt.bestPrice.toLocaleString()}</strong>`;
 
     let userPrice = Number($("p2p-price-input").value || 0);
     if (!userPrice || userPrice <= 0) {
@@ -7362,34 +7438,53 @@ async function boot() {
       $("p2p-price-input").value = userPrice;
     }
 
-    const rawDiffBps = ((userPrice - mkt.bestPrice) / mkt.spot) * 10_000;
-    const attractivenessBps = p2pSide === "short" ? -rawDiffBps : rawDiffBps;
+    const pricing = computeP2pImpliedPricing({
+      side: p2pSide,
+      spot: mkt.spot,
+      userPrice,
+      bestMarketPrice: mkt.bestPrice,
+      termDays,
+      notionalFiat: amt,
+    });
+    const makerBpsPerDay = pricing.makerBpsPerDay;
+    const netSign = pricing.netFiat >= 0 ? "+" : "-";
+    const pctStr = `${pricing.makerTotalBps >= 0 ? "+" : ""}${(pricing.makerTotalBps / 100).toFixed(2)}%`;
+    const aprLabel = fmtYield(makerBpsPerDay);
 
-    const vsSpotBps = ((userPrice - mkt.spot) / mkt.spot) * 10_000;
-    const makerTotalBps = p2pSide === "short" ? vsSpotBps : -vsSpotBps;
-    const makerBpsPerDay = makerTotalBps / termDays;
-    const netFiat = amt * (makerTotalBps / 10_000);
-    const netSign = netFiat >= 0 ? "+" : "-";
-    const pctStr = `${makerTotalBps >= 0 ? "+" : ""}${(makerTotalBps / 100).toFixed(2)}%`;
+    const aprBox = $("p2p-implied-apr");
+    if (aprBox) {
+      aprBox.className = `p2p-implied-apr ${pricing.isCost ? "cost" : "yield"}`;
+      const mainApr = `${pricing.displayAprPct.toFixed(2)}% APR`;
+      const bpsText = `${makerBpsPerDay >= 0 ? "+" : ""}${makerBpsPerDay.toFixed(2)} bps/d`;
+      const cptyLabel = p2pSide === "short" ? "Counterparty 2× Long cost" : `Counterparty ${mkt.cur} yield`;
+      const cptyApr = `${pricing.counterpartyAprPct >= 0 ? "+" : ""}${pricing.counterpartyAprPct.toFixed(2)}% APR`;
+      aprBox.innerHTML =
+        `<div class="p2p-implied-apr-main">` +
+        `<span>${pricing.metricLabel}</span>` +
+        `<strong>${mainApr} <span class="muted">(${bpsText})</span></strong>` +
+        `</div>` +
+        `<div class="p2p-implied-apr-sub muted">` +
+        `Net (${termDays}d): ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr}) · ${cptyLabel}: ${cptyApr} · 0% open fee (all-in P2P rate)` +
+        `</div>`;
+    }
 
     const guide = $("p2p-guidance");
-    const attrPct = (Math.abs(attractivenessBps) / 100).toFixed(2);
-    const aprLabel = fmtYield(makerBpsPerDay);
-    if (attractivenessBps >= 2) {
+    const attrPct = (Math.abs(pricing.attractivenessBps) / 100).toFixed(2);
+    if (pricing.attractivenessBps >= 2) {
       guide.className = "roll-hint good";
       guide.innerHTML =
-        `🟢 <strong>More attractive than ${mkt.lpName}</strong> (+${attrPct}% better for counterparty) — likely to match quickly!<br/>` +
-        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(netFiat).toFixed(3)} (${pctStr} · ${aprLabel})</span>`;
-    } else if (attractivenessBps <= -2) {
+        `🟢 <strong>More attractive than ${escapeHtml(mkt.lpName)}</strong> (+${attrPct}% better for counterparty) — likely to match quickly!<br/>` +
+        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel})</span>`;
+    } else if (pricing.attractivenessBps <= -2) {
       guide.className = "roll-hint";
       guide.innerHTML =
-        `🟠 <strong>Less attractive than ${mkt.lpName}</strong> (${attrPct}% better for you) — may wait longer to fill.<br/>` +
-        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(netFiat).toFixed(3)} (${pctStr} · ${aprLabel})</span>`;
+        `🟠 <strong>Less attractive than ${escapeHtml(mkt.lpName)}</strong> (${attrPct}% better for you) — may wait longer to fill.<br/>` +
+        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel})</span>`;
     } else {
       guide.className = "roll-hint";
       guide.innerHTML =
-        `🟡 <strong>In line with best market offer</strong> (${mkt.lpName}) — fair market price.<br/>` +
-        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(netFiat).toFixed(3)} (${pctStr} · ${aprLabel})</span>`;
+        `🟡 <strong>In line with best market offer</strong> (${escapeHtml(mkt.lpName)}) — fair market price.<br/>` +
+        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel})</span>`;
     }
     return { makerBpsPerDay, termSecs: termDays * 86_400, spot: mkt.spot };
   }
@@ -7438,6 +7533,7 @@ async function boot() {
       const sp = spots[activeCurrency] || spots.USD || 60000;
       const usdVal = Number($("usd-input").value || 5);
       $("p2p-amt-input").value = p2pSide === "long" ? Math.max(1000, Math.round((usdVal / sp) * 1e8)) : usdVal;
+      refreshLiveForwardRate();
       applyP2pPreset("match");
     }
   };
