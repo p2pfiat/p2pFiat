@@ -1381,3 +1381,91 @@ body.wallet-busy [data-recover-tx] {
   gap: 5px;
   flex-shrink: 0;
 }
+.contact-inline-send {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  margin-top: -2px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #0f1726;
+  border: 1px solid rgba(247, 147, 26, 0.35);
+}
+.contact-inline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.contact-inline-addr {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+.contact-inline-addr.ready {
+  color: var(--green);
+  font-weight: 600;
+}
+.contact-inline-denom {
+  display: inline-flex;
+  background: #141c2b;
+  border: 1px solid var(--card-border);
+  border-radius: 99px;
+  padding: 2px;
+  gap: 2px;
+}
+.contact-denom-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 99px;
+  cursor: pointer;
+}
+.contact-denom-btn.active {
+  background: var(--accent);
+  color: #0b0f17;
+}
+.contact-denom-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.contact-inline-balance {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.contact-inline-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.contact-inline-input {
+  flex: 1 1 130px;
+  min-width: 110px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--card-border);
+  background: #141c2b;
+  color: var(--text);
+  font-size: 0.9rem;
+}
+.contact-inline-chips {
+  display: flex;
+  gap: 4px;
+}
+.contact-inline-preview {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.contact-inline-preview.error {
+  color: #f87171;
+}
+.contact-inline-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
