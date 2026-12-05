@@ -5866,14 +5866,13 @@ async function boot() {
   };
 
   async function requestContactAddrForInline(c) {
-    const rpcKey = contactMessagingKey();
-    if (!rpcKey) {
+    if (!canMessageContacts()) {
       if (inlineContactSend?.pubHex === c.pubHex) {
         inlineContactSend.askingAddr = false;
-        inlineContactSend.statusText = CONTACT_MESSAGES_NEED_NSEC;
+        inlineContactSend.statusText = CONTACT_MESSAGES_NEED_LOGIN;
         renderAllContactLists();
       }
-      showToast(CONTACT_MESSAGES_NEED_NSEC, 6500);
+      showToast(CONTACT_MESSAGES_NEED_LOGIN, 5000);
       return;
     }
     const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
@@ -5884,8 +5883,8 @@ async function boot() {
       renderAllContactLists();
     }
     try {
-      await sendContactNip17Message(
-        rpcKey,
+      await sendContactMessage(
+        contactIdentity(),
         c.pubHex,
         buildContactAddrRequestPayload({ network: net, name: nostrProfile?.name || "" }),
         getNostrRelays()
@@ -5955,6 +5954,12 @@ async function boot() {
     }
   };
 
+  // What Spending can pay itself: an L1 send also pays a fee of about 0.2% (as in sendFromFiatWallet).
+  function spendableForContactSend(availSats, mode) {
+    const avail = Math.max(0, Number(availSats) || 0);
+    return mode === "l1" ? Math.max(0, avail - Math.ceil(0.002 * avail)) : avail;
+  }
+
   async function executeInlineContactSend(c, sendBtn) {
     const st = inlineContactSend;
     if (!st || st.pubHex !== c.pubHex || st.busy) return;
@@ -5976,7 +5981,7 @@ async function boot() {
       rawAmount: st.rawInput,
       denom: st.denom,
       isMax: st.isMax,
-      availSats: displayedAvailSats(),
+      availSats: spendableForContactSend(displayedAvailSats(), info.mode),
       positions: fiatSendPositions(),
       currency: cur,
       spots,
@@ -6077,7 +6082,10 @@ async function boot() {
             const basePayingSats = info.mode === "ln" && lnFixedSats > 0 ? lnFixedSats : plan.payingSats;
             const targetPlanSats = info.mode === "ln" ? lnLeaving(basePayingSats) : basePayingSats;
 
-            if (freshAvail >= targetPlanSats) {
+            // Spending alone pays only when it also covers the L1 fee (as in sendFromFiatWallet).
+            const directLeaving =
+              info.mode === "l1" ? targetPlanSats + Math.ceil(0.002 * freshAvail) : targetPlanSats;
+            if (freshAvail >= directLeaving) {
               await pay(basePayingSats);
               return;
             }
@@ -6095,7 +6103,7 @@ async function boot() {
                 rawAmount: String(targetPlanSats),
                 denom: "sats",
                 isMax: false,
-                availSats: freshAvail,
+                availSats: spendableForContactSend(freshAvail, info.mode),
                 positions: pool,
                 currency: cur,
                 spots: freshSpots,
@@ -6269,7 +6277,7 @@ async function boot() {
       const msg = document.createElement("span");
       msg.textContent = st.statusText || "⏳ Waiting for verified address via NIP-17…";
       addrStatus.appendChild(msg);
-      if (contactMessagingKey()) {
+      if (canMessageContacts()) {
         const askAgainBtn = document.createElement("button");
         askAgainBtn.type = "button";
         askAgainBtn.className = "link-btn";
@@ -6384,7 +6392,7 @@ async function boot() {
         rawAmount: st.rawInput,
         denom: st.denom,
         isMax: st.isMax,
-        availSats: displayedAvailSats(),
+        availSats: spendableForContactSend(displayedAvailSats(), info.mode),
         positions: fiatSendPositions(),
         currency: cur,
         spots,
