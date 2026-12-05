@@ -502,8 +502,11 @@
           <div id="p2p-side-explain" class="muted" style="font-size:0.75rem;margin-bottom:8px">
             <strong>USD backed by BTC (Short BTC):</strong> Lock fixed fiat value &amp; earn yield. Matched with a 2× Long BTC peer.
           </div>
-          <div id="p2p-market-ref" class="muted" style="font-size:0.76rem;margin-bottom:8px;line-height:1.4">
+          <div id="p2p-market-ref" class="muted" style="font-size:0.76rem;margin-bottom:6px;line-height:1.4">
             Loading best market price…
+          </div>
+          <div id="p2p-live-forward" class="p2p-live-forward muted">
+            Live BTC forward rate: loading…
           </div>
           <div class="p2p-form-grid" style="margin-bottom:8px">
             <div class="field" style="margin-bottom:0">
@@ -532,6 +535,7 @@
               <button class="chip p2p-preset" data-p2p-preset="beat">⚡ Fast Fill</button>
               <button class="chip p2p-preset active" data-p2p-preset="match">⚖ Match Market</button>
               <button class="chip p2p-preset" data-p2p-preset="better">💎 Better Price</button>
+              <button class="chip p2p-preset" data-p2p-preset="live" id="p2p-preset-live" title="Price at live BTC perpetual funding rate">📈 Live Rate</button>
             </div>
             <div class="p2p-form-grid">
               <input id="p2p-price-input" type="number" step="10" placeholder="Implied BTC entry price" />
@@ -542,6 +546,7 @@
               </select>
             </div>
           </div>
+          <div id="p2p-implied-apr" class="p2p-implied-apr"></div>
           <div id="p2p-guidance" class="roll-hint" style="margin-bottom:10px"></div>
           <div class="action-row">
             <button id="p2p-publish-btn" class="btn primary small">Publish P2P Order</button>
