@@ -30,6 +30,7 @@ const ARKADE_HKDF_SALT = enc.encode("p2pfiat/v1");
 const ARKADE_HKDF_INFO = enc.encode("arkade-spending-key");
 const VAULT_HKDF_INFO = enc.encode("btc-l1-vault");
 const RPC_TRANSPORT_HKDF_INFO = enc.encode("nostr-rpc-transport");
+const CONTACT_INBOX_HKDF_INFO = enc.encode("contact-inbox");
 
 function bytesToBigInt(b) {
   return BigInt("0x" + hex.encode(b));
@@ -91,6 +92,16 @@ export function deriveVaultPrivKeyHexFromNsec(privHex) {
  */
 export function deriveRpcTransportKeyFromSeed(seedHex) {
   return deriveSecp256k1KeyFromNsec(seedHex, RPC_TRANSPORT_HKDF_INFO);
+}
+
+/**
+ * Derive the contact inbox key from the 32-byte wallet seed. Contacts send p2pFiat messages to this
+ * key once its npub has announced it (kind 30078, d "p2pfiat-contact-inbox"), so an extension login
+ * can read them without a prompt per message. It is separate from the RPC key, so the public
+ * announcement links the npub to its inbox and not to its trades.
+ */
+export function deriveContactInboxKeyFromSeed(seedHex) {
+  return deriveSecp256k1KeyFromNsec(seedHex, CONTACT_INBOX_HKDF_INFO);
 }
 
 export function hasNip07Extension() {
@@ -155,6 +166,7 @@ export function getActiveIdentity() {
       nsec: null,
       walletSeedHex,
       rpcKey,
+      inboxKey: parseNostrSecretKey(deriveContactInboxKeyFromSeed(walletSeedHex)),
     };
   }
   const acct = getOrCreateNostrAccount();
@@ -166,6 +178,7 @@ export function getActiveIdentity() {
     ...acct,
     walletSeedHex,
     rpcKey: acct,
+    inboxKey: parseNostrSecretKey(deriveContactInboxKeyFromSeed(walletSeedHex)),
   };
 }
 
