@@ -588,6 +588,16 @@
         </div>
       </section>
 
+      <section class="card invite-card">
+        <div class="invite-row">
+          <div class="invite-copy">
+            <strong>Invite a friend to p2pFiat</strong>
+            <span class="muted">Share a QR code or link to try self-custody USD/EUR on Arkade.</span>
+          </div>
+          <button id="invite-open-btn" class="btn secondary small" type="button">🎁 Invite</button>
+        </div>
+      </section>
+
       <section id="contacts-panel" class="card hidden">
         <div class="card-head">
           <h2>👥 Nostr Contacts &amp; Connect</h2>
@@ -866,6 +876,32 @@
             <input id="pwa-dont-show-cb" type="checkbox" />
             <span>Don't show again in this browser</span>
           </label>
+        </div>
+      </div>
+
+      <div id="invite-modal" class="pwa-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="invite-modal-title">
+        <div class="pwa-modal">
+          <div class="pwa-modal-head">
+            <div class="brand">
+              <img src="./favicon.jpg" alt="p2pFiat" class="brand-logo" />
+              <h2 id="invite-modal-title">Invite to p2pFiat</h2>
+            </div>
+            <button id="invite-close-btn" class="close-x" type="button" aria-label="Close">✕</button>
+          </div>
+          <p class="muted pwa-modal-sub">
+            Scan this QR code or share the link so a friend can open p2pFiat directly in their browser — no app store required.
+          </p>
+          <div class="qr-card" style="padding:12px">
+            <canvas id="invite-qr-canvas" class="qr-canvas"></canvas>
+            <div class="copy-row" style="width:100%">
+              <code id="invite-url-text">https://p2pfiat.github.io/</code>
+              <button id="invite-copy-btn" class="btn small" type="button" data-copy="invite-url-text">Copy Link</button>
+            </div>
+          </div>
+          <div class="pwa-modal-actions">
+            <button id="invite-share-btn" class="btn primary hidden" type="button">📤 Share Invite Link</button>
+            <button id="invite-done-btn" class="btn secondary" type="button">Close</button>
+          </div>
         </div>
       </div>
 
