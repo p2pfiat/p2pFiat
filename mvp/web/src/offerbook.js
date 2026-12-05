@@ -149,6 +149,7 @@ export function buildP2pOrderEvent(
     makerSide = "short",
     notional = 5,
     spotPrice = 60000,
+    spreadBps = 0,
     fundingRateBpsPerDay = 3,
     availableLiquiditySats = 0,
     arkPubkey = "",
@@ -162,6 +163,9 @@ export function buildP2pOrderEvent(
   const now = Math.floor(Date.now() / 1000);
   const expiresAt = cancel ? now + 30 : now + Math.max(60, Number(expirySecs || 900));
   const takerSide = makerSide === "long" ? "short" : "long";
+  const cleanSpread = Math.max(0, Math.min(500, Math.round(Number(spreadBps || 0))));
+  const bidPrice = Math.round(Number(spotPrice) * (1 - cleanSpread / 10_000));
+  const askPrice = Math.round(Number(spotPrice) * (1 + cleanSpread / 10_000));
   const contentObj = {
     v: 1,
     makerType: "p2p",
@@ -175,11 +179,11 @@ export function buildP2pOrderEvent(
     currency,
     spotPrice: Number(spotPrice),
     spotUsd: Number(spotPrice),
-    bidPrice: Number(spotPrice),
-    askPrice: Number(spotPrice),
-    bidUsd: Number(spotPrice),
-    askUsd: Number(spotPrice),
-    spreadBps: 0,
+    bidPrice,
+    askPrice,
+    bidUsd: bidPrice,
+    askUsd: askPrice,
+    spreadBps: cleanSpread,
     fundingRateBpsPerDay: Number(fundingRateBpsPerDay),
     minNotionalUsd: Number(notional),
     maxNotionalUsd: Number(notional),

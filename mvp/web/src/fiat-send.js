@@ -26,7 +26,7 @@ const notionalOf = (p) => Number(p?.notional ?? p?.notionalUsd ?? 0);
 export const slackOf = (notional) => Math.max(1, Math.ceil(cents(notional) * 0.005)) / 100;
 const curOf = (p) => String(p?.currency || "USD").toUpperCase();
 
-/** Positions the fiat wallet can be paid from: open, closeable with an LP. */
+/** Positions the fiat wallet can be paid from: open, closeable with an LP or online P2P peer. */
 export function canFundSend(p) {
   return Boolean(
     p &&
@@ -34,15 +34,8 @@ export function canFundSend(p) {
       p.side !== "long" &&
       !p.onchain &&
       !p.pendingDispute &&
-      !p.disputeBroadcastTxid &&
-      !isP2p(p) // a P2P maker cannot close
+      !p.disputeBroadcastTxid
   );
-}
-
-/** Opened with a P2P maker. Positions from before this was recorded are told by their name. */
-function isP2p(p) {
-  if (typeof p.p2p === "boolean") return p.p2p;
-  return /\(P2P\)$|^P2P (Peer|Match)$/.test(String(p.lpName || "").trim());
 }
 
 /**

@@ -101,6 +101,7 @@ import {
   fetchCuratedNostracleList,
   fetchCuratedWatchtowerList,
 } from "./nostracle-client.js";
+import { isP2pPosition, sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
@@ -1516,8 +1517,9 @@ function renderOrderBook() {
         activeSide === "long" ? -Number(o.fundingRateBpsPerDay || 0) : Number(o.fundingRateBpsPerDay || 0);
       const rateLabel = activeSide === "long" ? "Funding" : "Yield";
       const termTxt = fmtTermShort(o.termSecs);
+      const feeTxt = Number(o.spreadBps || 0) > 0 ? ` · Fee ${(Number(o.spreadBps) / 100).toFixed(2)}%` : "";
       const metaLine = isP2p
-        ? `Exact ${fmtFiat(o.exactNotional ?? o.minNotionalUsd, o.currency)} · Term <strong>${termTxt}</strong> · Match → <strong>${takerSideLabel}</strong> · ${fmtYield(-Number(o.fundingRateBpsPerDay || 0))}`
+        ? `Exact ${fmtFiat(o.exactNotional ?? o.minNotionalUsd, o.currency)} · Term <strong>${termTxt}</strong> · Match → <strong>${takerSideLabel}</strong> · ${fmtYield(-Number(o.fundingRateBpsPerDay || 0))}${feeTxt}`
         : `Entry <strong>${sym}${entryPrice.toLocaleString()}</strong> · Term <strong>${termTxt}</strong> · <span class="${shownRate >= 0 ? "accent-green" : "accent-red"}">${rateLabel} ${fmtYield(shownRate)}</span> · ${o.pofVerified ? `Max VTXO ${Number(o.maxVtxoSats).toLocaleString()} sats` : `Claimed ${Number(o.availableLiquiditySats).toLocaleString()} sats`}`;
       return `
         <div class="ob-row ${isSelected ? "selected" : ""}" data-offer-key="${escapeHtml(oKey)}">
@@ -4226,20 +4228,26 @@ async function checkRenewals() {
 
 // ---- A send from the fiat wallet that still has positions to close or open (see fiat-send.js)
 
-/** Positions a fiat send may use, the ones to give up first: expiring within 4h, then lowest yield. */
+/** Positions a fiat send may use, always-online LPs before P2P peers: expiring within 4h, then lowest yield. */
 function fiatSendPositions() {
   const nowSecs = Math.floor(Date.now() / 1000);
   return Object.values(loadPositions())
     .filter((p) => canFundSend(p) && !hasLegacyDisputeLeaf(p))
     .map((p) => {
       const secsLeft = Number(p.lastRolledAt || p.openedAt || nowSecs) + Number(p.termSecs || 86_400) - nowSecs;
-      return { p, soon: secsLeft <= 4 * 3600 ? 0 : 1, secsLeft, apr: Number(p.fundingRateBpsPerDay ?? 3) };
+      return {
+        p,
+        p2p: isP2pPosition(p) ? 1 : 0,
+        soon: secsLeft <= 4 * 3600 ? 0 : 1,
+        secsLeft,
+        apr: Number(p.fundingRateBpsPerDay ?? 3),
+      };
     })
-    .sort((a, b) => a.soon - b.soon || a.apr - b.apr || a.secsLeft - b.secsLeft)
+    .sort((a, b) => a.p2p - b.p2p || a.soon - b.soon || a.apr - b.apr || a.secsLeft - b.secsLeft)
     .map((x) => x.p);
 }
 
-/** What a send from the fiat wallet can use, in the active currency: not what is in a forced exit or P2P. */
+/** What a send from the fiat wallet can use, in the active currency (excluding forced exits and longs). */
 function fiatSendable() {
   const spot = spots[activeCurrency];
   return fiatSendPositions().reduce((sum, p) => {
@@ -4317,7 +4325,25 @@ function fiatSendPreview(debit, { margin = 0 } = {}) {
 /** Where the rest is locked again: the same LP, with its current offer when there is one. */
 function fiatReopenTarget(from, notional) {
   const offers = orderBook.getOffers({ pair: `BTC-${from.currency}`, notionalFiat: notional });
-  const mine = offers.filter((o) => o.makerType !== "p2p" && o.pubkey === from.lpPubkey);
+  const lpOffers = offers.filter((o) => o.makerType !== "p2p");
+  if (isP2pPosition(from)) {
+    const offer =
+      lpOffers.find((o) => Number(o.termSecs || 86_400) === Number(from.termSecs || 86_400)) || lpOffers[0];
+    if (!offer) {
+      throw new Error(`No live LP offer available to lock the remaining ${from.currency} again`);
+    }
+    return {
+      url: offer.endpointUrl || "",
+      pubkey: offer.pubkey,
+      lpName: offer.lpName || "LP",
+      preferNip17: !offer.endpointUrl,
+      relays: Array.isArray(offer.nip17Relays) ? offer.nip17Relays : [],
+      termSecs: Number(offer.termSecs || from.termSecs || 86_400),
+      offer,
+      acceptOracles: false,
+    };
+  }
+  const mine = lpOffers.filter((o) => o.pubkey === from.lpPubkey);
   const offer = mine.find((o) => Number(o.termSecs || 86_400) === from.termSecs) || mine[0];
   return {
     url: offer ? offer.endpointUrl || "" : from.lpUrl,
@@ -7451,6 +7477,7 @@ async function boot() {
     const pctStr = `${pricing.makerTotalBps >= 0 ? "+" : ""}${(pricing.makerTotalBps / 100).toFixed(2)}%`;
     const aprLabel = fmtYield(makerBpsPerDay);
 
+    const spreadBps = sanitizeP2pSpreadBps($("p2p-spread-input")?.value || 0);
     const aprBox = $("p2p-implied-apr");
     if (aprBox) {
       aprBox.className = `p2p-implied-apr ${pricing.isCost ? "cost" : "yield"}`;
@@ -7464,29 +7491,30 @@ async function boot() {
         `<strong>${mainApr} <span class="muted">(${bpsText})</span></strong>` +
         `</div>` +
         `<div class="p2p-implied-apr-sub muted">` +
-        `Net (${termDays}d): ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr}) · ${cptyLabel}: ${cptyApr} · 0% open fee (all-in P2P rate)` +
+        `Net (${termDays}d): ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr}) · ${cptyLabel}: ${cptyApr} · ${spreadBps > 0 ? `${(spreadBps / 100).toFixed(2)}% open fee` : "0% open fee (all-in P2P rate)"}` +
         `</div>`;
     }
 
     const guide = $("p2p-guidance");
     const attrPct = (Math.abs(pricing.attractivenessBps) / 100).toFixed(2);
+    const feeTxt = spreadBps > 0 ? ` · Open fee: ${spreadBps} bps (${(spreadBps / 100).toFixed(2)}%)` : "";
     if (pricing.attractivenessBps >= 2) {
       guide.className = "roll-hint good";
       guide.innerHTML =
         `🟢 <strong>More attractive than ${escapeHtml(mkt.lpName)}</strong> (+${attrPct}% better for counterparty) — likely to match quickly!<br/>` +
-        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel})</span>`;
+        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel}${feeTxt})</span>`;
     } else if (pricing.attractivenessBps <= -2) {
       guide.className = "roll-hint";
       guide.innerHTML =
         `🟠 <strong>Less attractive than ${escapeHtml(mkt.lpName)}</strong> (${attrPct}% better for you) — may wait longer to fill.<br/>` +
-        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel})</span>`;
+        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel}${feeTxt})</span>`;
     } else {
       guide.className = "roll-hint";
       guide.innerHTML =
         `🟡 <strong>In line with best market offer</strong> (${escapeHtml(mkt.lpName)}) — fair market price.<br/>` +
-        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel})</span>`;
+        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel}${feeTxt})</span>`;
     }
-    return { makerBpsPerDay, termSecs: termDays * 86_400, spot: mkt.spot };
+    return { makerBpsPerDay, spreadBps, termSecs: termDays * 86_400, spot: mkt.spot };
   }
 
   document.querySelectorAll(".side-btn[data-side]").forEach((btn) => {
@@ -7539,6 +7567,7 @@ async function boot() {
   };
   $("p2p-amt-input").oninput = () => updateP2pPricingUi();
   $("p2p-term-select").onchange = () => applyP2pPreset("match");
+  $("p2p-spread-input")?.addEventListener("input", () => updateP2pPricingUi());
   $("p2p-price-input").oninput = () => {
     document.querySelectorAll(".p2p-preset").forEach((b) => b.classList.remove("active"));
     updateP2pPricingUi();
@@ -7565,6 +7594,7 @@ async function boot() {
         currency: cur,
         notional: amt,
         spotPrice: pricing.spot,
+        spreadBps: pricing.spreadBps,
         fundingRateBpsPerDay: Number(pricing.makerBpsPerDay.toFixed(2)),
         termSecs: pricing.termSecs,
         expirySecs,
@@ -8165,6 +8195,14 @@ async function boot() {
   $("privkey-input").value = appWallet.userKey.privHex;
   renderNostrAccount();
   refreshNostrProfile();
+  appWallet.onP2pPositionClosed = (closed) => {
+    showToast(
+      `🤝 Peer closed P2P ${closed.positionId}: settled ${Number(closed.userPayoutSats || 0).toLocaleString()} sats at $${closed.closeSpotUsd}`,
+      6000
+    );
+    refresh().catch(() => {});
+  };
+  appWallet.ensureP2pCloseListener();
   startContactMessageListener();
   refreshContacts({ silent: true });
   restorePositionsFromNostr()

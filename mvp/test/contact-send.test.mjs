@@ -17,14 +17,14 @@ const pos = (id, notional, currency = "USD", extra = {}) => ({
   ...extra,
 });
 
-test("computeCombinedBalance sums Spending + closeable Stable and ignores non-closeable positions", () => {
+test("computeCombinedBalance sums Spending + closeable Stable (P2P included) and ignores non-closeable positions", () => {
   const spots = { USD: 60_000, EUR: 50_000 };
   const positions = [
     pos("p1", 10, "USD"),
     pos("p2", 5, "EUR"), // 5 * (60k/50k) = $6.00 USD
     pos("p-closed", 20, "USD", { status: "closed" }),
     pos("p-onchain", 15, "USD", { onchain: true }),
-    pos("p-p2p", 12, "USD", { p2p: true }),
+    pos("p-p2p", 12, "USD", { p2p: true }), // closeable with an online P2P peer (cooperative close)
     pos("p-long", 8, "USD", { side: "long" }),
     pos("p-dispute", 9, "USD", { pendingDispute: true }),
   ];
@@ -37,12 +37,12 @@ test("computeCombinedBalance sums Spending + closeable Stable and ignores non-cl
   });
 
   assert.equal(bal.availSats, 5_000);
-  assert.equal(bal.stableNotionalFiat, 16);
-  // $10 -> floor(16666.66) = 16666; $6 -> 10000 => 26666 sats
-  assert.equal(bal.stableSats, 26_666);
-  assert.equal(bal.stableFiat, 15.99);
-  assert.equal(bal.maxSats, 31_666);
-  assert.equal(bal.maxFiat, 18.99);
+  assert.equal(bal.stableNotionalFiat, 28);
+  // $10 -> floor(16666.66) = 16666; $6 -> 10000; P2P $12 -> 20000 => 46666 sats
+  assert.equal(bal.stableSats, 46_666);
+  assert.equal(bal.stableFiat, 27.99);
+  assert.equal(bal.maxSats, 51_666);
+  assert.equal(bal.maxFiat, 30.99);
 });
 
 test("computeCombinedBalance respects userEquitySats when lower or higher than notional", () => {
