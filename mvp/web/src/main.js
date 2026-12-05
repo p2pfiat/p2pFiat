@@ -4522,6 +4522,39 @@ function positionLpTarget(p) {
   };
 }
 
+// The LP of each open position is asked for its health every minute, so the "LP online/offline"
+// badge and the Force Exit buttons follow an LP that stops or comes back within a minute.
+// Before, the state was only refreshed on load, on actions and on ↻ Check LP.
+let lpCheckRunning = false;
+async function checkOpenPositionLps() {
+  if (lpCheckRunning || !appWallet) return;
+  lpCheckRunning = true;
+  try {
+    const byLp = new Map();
+    for (const p of Object.values(loadPositions())) {
+      const pk = String(p?.lpPubkey || p?.lpPubHex || "").trim().toLowerCase();
+      if (p?.status === "open" && pk && !byLp.has(pk)) byLp.set(pk, p);
+    }
+    let changed = false;
+    await Promise.all(
+      [...byLp].map(async ([pk, p]) => {
+        let online;
+        try {
+          await appWallet.fetchLpHealth(positionLpTarget(p));
+          online = true;
+        } catch {
+          online = false;
+        }
+        if (lpOnlineMap.get(pk)?.online !== online) changed = true;
+        lpOnlineMap.set(pk, { online, checkedAt: Date.now() });
+      })
+    );
+    if (changed) renderPositions();
+  } finally {
+    lpCheckRunning = false;
+  }
+}
+
 // The ±2% guard needs a FRESH spot: `spots` is only filled at load and on user actions,
 // so after hours with the tab open it is stale and every LP roll quote looked like a >2% deviation.
 // The spot must also be INDEPENDENT of the LP being rolled, else that LP is checked against
@@ -8379,6 +8412,9 @@ async function boot() {
   setInterval(finishFiatSend, 60_000);
   setInterval(checkRenewals, 60_000);
   setInterval(triggerAutoRecovery, 30_000);
+  setInterval(() => {
+    if (document.visibilityState === "visible") checkOpenPositionLps().catch(() => {});
+  }, 60_000);
 
   // Battery-friendly 10s local interest ticker (pauses automatically when tab is hidden)
   setInterval(() => {
