@@ -33,13 +33,11 @@ import {
   autoRollTermSecs,
   chooseGuardSpot,
   describeAutoRollError,
+  fetchSpotReadings,
   GUARD_SOURCE_TIMEOUT_MS,
   isAutoRollDue,
   lpRelaysFromOffers,
-  medianOf,
-  parseFeedSpot,
   peerSpotTargets,
-  spotFeedsFor,
   NO_INDEPENDENT_SPOT_TEXT,
   formatRollReason,
   setAutoRollNewPositions,
@@ -3366,15 +3364,11 @@ function noteSpot(cur, price) {
 
 /** Spot from the public feeds, only used to price a transaction (not shown as the spot). */
 async function fetchPublicQuote(cur) {
-  const settled = await Promise.allSettled(
-    spotFeedsFor(cur).map(async (f) => {
-      const r = await fetch(f.url(cur), { signal: AbortSignal.timeout(GUARD_SOURCE_TIMEOUT_MS) });
-      if (!r.ok) throw new Error(`${f.name} HTTP ${r.status}`);
-      return parseFeedSpot(f, await r.json(), cur);
-    })
-  );
-  const price = medianOf(settled.filter((x) => x.status === "fulfilled" && x.value > 0).map((x) => x.value));
-  if (price > 0) spotQuotes[cur] = { price, at: Date.now() };
+  const res = await fetchSpotReadings(cur, {
+    browserOnly: true,
+    timeoutMs: GUARD_SOURCE_TIMEOUT_MS,
+  });
+  if (res.price > 0) spotQuotes[cur] = { price: res.price, at: Date.now() };
 }
 
 /** Store the current price with transactions that just happened, then redraw. */
@@ -3957,18 +3951,19 @@ async function fetchGuardSpot(cur, p) {
     const health = await withTimeout(appWallet.fetchLpHealth(t), GUARD_SOURCE_TIMEOUT_MS, `${t.lpName} health`);
     return { name: t.lpName, spot: spotFromHealth(health, cur) };
   });
-  const feedJobs = spotFeedsFor(cur).map(async (f) => {
-    const r = await fetch(f.url(cur), { signal: AbortSignal.timeout(GUARD_SOURCE_TIMEOUT_MS) });
-    if (!r.ok) throw new Error(`${f.name} HTTP ${r.status}`);
-    return { name: f.name, spot: parseFeedSpot(f, await r.json(), cur) };
-  });
-  const settled = await Promise.allSettled([...peerJobs, ...feedJobs]);
-  const independent = settled.filter((s) => s.status === "fulfilled").map((s) => s.value);
+  const [peerSettled, publicRes] = await Promise.all([
+    Promise.allSettled(peerJobs),
+    fetchSpotReadings(cur, { browserOnly: true, timeoutMs: GUARD_SOURCE_TIMEOUT_MS }).catch(() => null),
+  ]);
+  const independent = [
+    ...peerSettled.filter((s) => s.status === "fulfilled").map((s) => s.value),
+    ...(publicRes?.readings || []).map((r) => ({ name: r.name, spot: r.price })),
+  ];
 
   // No independent source: wait for the next retry rather than check the LP against itself.
   const guard = chooseGuardSpot({ independent });
   if (!guard) {
-    const lastErr = settled.find((s) => s.status === "rejected")?.reason || null;
+    const lastErr = peerSettled.find((s) => s.status === "rejected")?.reason || null;
     console.warn(`[auto-roll] ${p.positionId}: no independent ${cur} spot${lastErr?.message ? ` (${lastErr.message})` : ""}`);
     throw new Error(NO_INDEPENDENT_SPOT_TEXT);
   }
