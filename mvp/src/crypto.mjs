@@ -171,7 +171,7 @@ export async function fetchBtcSpot(currency = "USD", fallbackPrice) {
   const fb = fallbackPrice ?? (cur === "EUR" ? 88_000 : 95_000);
   const res = await fetchSpotReadings(cur, {
     browserOnly: false,
-    timeoutMs: 4000,
+    timeoutMs: 9000,
   });
   if (res.sources === 0 || !(res.price > 0)) return { price: fb, sources: 0, currency: cur };
   return { price: res.price, sources: res.sources, currency: cur };

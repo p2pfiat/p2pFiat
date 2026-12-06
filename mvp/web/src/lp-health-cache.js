@@ -4,13 +4,17 @@
 /**
  * Stale-while-revalidate async cache whose `getNonBlocking()` always returns immediately.
  * Never throws when a background refresh fails if a previous value is cached (and returns
- * `null` cleanly from `refreshNow()` if no value exists and the fetcher fails).
+ * `null` cleanly from `refreshNow()` if no value exists and the fetcher fails). When
+ * `accept` is provided, results for which `accept(val)` is falsy are returned by `refreshNow()`
+ * without overwriting a previously cached accepted value.
  */
-export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now }) {
+export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now, accept = null }) {
   let cachedValue = null;
   let hasCached = false;
   let cachedAt = 0;
   let inFlight = null;
+
+  const isAccepted = (val) => !accept || Boolean(accept(val));
 
   const refreshNow = () => {
     if (inFlight) return inFlight;
@@ -23,9 +27,11 @@ export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now }) {
     inFlight = p
       .then(
         (val) => {
-          cachedValue = val;
-          hasCached = true;
-          cachedAt = now();
+          if (isAccepted(val)) {
+            cachedValue = val;
+            hasCached = true;
+            cachedAt = now();
+          }
           return val;
         },
         () => (hasCached ? cachedValue : null)
@@ -45,13 +51,17 @@ export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now }) {
 
   const peek = () => (hasCached ? cachedValue : null);
 
+  const getFresh = (maxAgeMs = ttlMs) =>
+    hasCached && now() - cachedAt <= maxAgeMs ? cachedValue : null;
+
   const prime = (val) => {
+    if (!isAccepted(val)) return;
     cachedValue = val;
     hasCached = true;
     cachedAt = now();
   };
 
-  return { getNonBlocking, refreshNow, peek, prime };
+  return { getNonBlocking, refreshNow, peek, prime, getFresh };
 }
 
 /**
