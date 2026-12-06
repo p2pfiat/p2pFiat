@@ -413,12 +413,15 @@ export class Nip17Peer {
 
     let ws = null;
     let settled = false;
-    const promise = new Promise((resolve) => {
+    // Assigned once the executor returns: `new WebSocket()` can throw synchronously (a bad URL, or
+    // ws:// on an https page), and `finish` then runs before `promise` exists.
+    let promise = null;
+    promise = new Promise((resolve) => {
       const finish = (ok) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (this._connecting.get(relayUrl) === promise) {
+        if (promise && this._connecting.get(relayUrl) === promise) {
           this._connecting.delete(relayUrl);
         }
         resolve(ok);

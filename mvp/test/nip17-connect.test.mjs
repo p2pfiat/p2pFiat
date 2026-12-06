@@ -273,3 +273,38 @@ test("isTransientRenewRelayError matches only pre-batch NIP17_NO_RELAY errors", 
   );
   assert.equal(isTransientRenewRelayError(null), false);
 });
+
+for (const [name, mod] of [["node", node], ["web", web]]) {
+  test(`${name}: a relay whose WebSocket constructor throws is skipped, not fatal`, async () => {
+    const me = randomEvenKey();
+    const realWs = globalThis.WebSocket;
+    const opened = [];
+    globalThis.WebSocket = class FakeWS {
+      constructor(url) {
+        // e.g. a URL with a space, or ws:// on an https page (SecurityError)
+        if (url.includes("bad")) throw new SyntaxError(`invalid url ${url}`);
+        this.url = url;
+        this.readyState = 0;
+        opened.push(url);
+        setTimeout(() => {
+          this.readyState = 1;
+          this.onopen?.();
+        }, 10);
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    };
+    const peer = new mod.Nip17Peer(me, ["wss://bad relay", "wss://good.example"]);
+    try {
+      assert.equal(await peer.connect(1000), 1);
+      await peer.ensureRelays(["wss://bad other"]);
+      assert.deepEqual(opened, ["wss://good.example"]);
+      assert.equal(peer._connecting.size, 0);
+    } finally {
+      peer.close();
+      globalThis.WebSocket = realWs;
+    }
+  });
+}
