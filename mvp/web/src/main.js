@@ -19,7 +19,7 @@ import {
   resolveIncomingPendingDeltas,
 } from "./pending-deltas.js";
 import { loadBalanceSnapshot, saveBalanceSnapshot } from "./balance-cache.js";
-import { resolveLpStatusPill } from "./lp-health-cache.js";
+import { lpHealthFailureVerdict, resolveLpStatusPill } from "./lp-health-cache.js";
 import { initPwaInstallPrompt } from "./pwa-install.js";
 import {
   createLiveSpotTracker,
@@ -4622,7 +4622,9 @@ async function checkOpenPositionLps() {
         try {
           await appWallet.fetchLpHealth(positionLpTarget(p));
           online = true;
-        } catch {
+        } catch (err) {
+          // no relay reached from here: leave the LP's state as it was
+          if (lpHealthFailureVerdict(err) === "unknown") return;
           online = false;
         }
         if (lpOnlineMap.get(pk)?.online !== online) changed = true;
@@ -4917,6 +4919,26 @@ function applyLpStatusPillUi({ selected, health = null, checking = false } = {})
   pill.className = res.cls;
 }
 
+/** True when the selected LP's last health check succeeded and no later check failed. */
+function selectedLpAnswered() {
+  const sel = getSelectedLp();
+  const key = sel?.pubkey || sel?.url;
+  const ok = key ? lastLpHealthOk.get(key) : null;
+  if (!ok) return false;
+  const pk = String(sel?.pubkey || "").trim().toLowerCase();
+  const entry = pk ? lpOnlineMap.get(pk) : null;
+  return !(entry?.online === false && Number(entry.checkedAt || 0) > ok.atMs);
+}
+
+let lpHealthRetryTimer = null;
+function scheduleLpHealthRetry() {
+  if (lpHealthRetryTimer) return;
+  lpHealthRetryTimer = setTimeout(() => {
+    lpHealthRetryTimer = null;
+    refreshSelectedLpHealth().catch(() => {});
+  }, 3_000);
+}
+
 async function refreshSelectedLpHealth({ force = false } = {}) {
   if (!appWallet) return false;
   const selected = getSelectedLp();
@@ -4936,6 +4958,12 @@ async function refreshSelectedLpHealth({ force = false } = {}) {
   if (lpHealthInFlight.has(key)) return lpHealthInFlight.get(key);
 
   applyLpStatusPillUi({ selected, health: cached?.health || null, checking: true });
+  // The order book may pick another LP while this check runs (e.g. the fallback LP before the
+  // first offers arrive): then its result must not overwrite the new LP's status.
+  const stillSelected = () => {
+    const now = getSelectedLp();
+    return (now?.pubkey || now?.url) === key;
+  };
 
   const task = (async () => {
     let lpOk = false;
@@ -4947,7 +4975,7 @@ async function refreshSelectedLpHealth({ force = false } = {}) {
       noteSpot("EUR", health.spotEur);
       const prevOnline = pk ? lpOnlineMap.get(pk)?.online : undefined;
       if (pk) lpOnlineMap.set(pk, { online: true, checkedAt: Date.now() });
-      applyLpStatusPillUi({ selected, health, checking: false });
+      if (stillSelected()) applyLpStatusPillUi({ selected, health, checking: false });
       if (prevOnline !== true) renderPositions();
       lpOk = true;
       const lpSyncKey = `${appWallet.userKey?.pubHex || ""}:${key}`;
@@ -4969,15 +4997,22 @@ async function refreshSelectedLpHealth({ force = false } = {}) {
             syncedLpKeys.delete(lpSyncKey);
           });
       }
-    } catch {
-      const prevOnline = pk ? lpOnlineMap.get(pk)?.online : undefined;
-      if (pk) lpOnlineMap.set(pk, { online: false, checkedAt: Date.now() });
-      applyLpStatusPillUi({ selected, health: null, checking: false });
-      if (prevOnline !== false) renderPositions();
+    } catch (err) {
       lpOk = false;
+      if (lpHealthFailureVerdict(err) === "unknown") {
+        // No relay reached yet (typical right after load): the LP is not known to be offline.
+        // Keep "checking…" and ask again shortly.
+        if (stillSelected()) applyLpStatusPillUi({ selected, health: null, checking: true });
+        scheduleLpHealthRetry();
+      } else {
+        const prevOnline = pk ? lpOnlineMap.get(pk)?.online : undefined;
+        if (pk) lpOnlineMap.set(pk, { online: false, checkedAt: Date.now() });
+        if (stillSelected()) applyLpStatusPillUi({ selected, health: null, checking: false });
+        if (prevOnline !== false) renderPositions();
+      }
     } finally {
       lpHealthInFlight.delete(key);
-      if ($("open-btn")) $("open-btn").disabled = !lpOk || !arkOnlineState;
+      if ($("open-btn") && stillSelected()) $("open-btn").disabled = !lpOk || !arkOnlineState;
     }
     return lpOk;
   })();
@@ -5097,7 +5132,8 @@ async function refresh() {
     refreshContractExpiry();
     autoSyncWatchtower();
     triggerAutoRecovery();
-    $("open-btn").disabled = !lpOk || !arkOnlineState;
+    // lpOk is the check this refresh waited for; a newer one may have answered since
+    $("open-btn").disabled = !(lpOk || selectedLpAnswered()) || !arkOnlineState;
     if (!$("spending-l1-exit-panel")?.classList.contains("hidden")) {
       renderSpendingL1Panel();
     }

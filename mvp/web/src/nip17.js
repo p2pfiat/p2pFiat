@@ -10,6 +10,9 @@ import { extract as hkdfExtract, expand as hkdfExpand } from "@noble/hashes/hkdf
 import { hex, base64 } from "@scure/base";
 import { computeEventId, DEFAULT_RELAYS } from "./offerbook.js";
 
+/** `err.code` of a NIP-17 request that failed because this device reached no Nostr relay. */
+export const NIP17_NO_RELAY = "NIP17_NO_RELAY";
+
 export const KIND_DM_RUMOR = 14;
 export const KIND_SEAL = 13;
 export const KIND_GIFT_WRAP = 1059;
@@ -528,7 +531,10 @@ export class Nip17Peer {
       await this.connect(4000);
     }
     if (this._openCount() === 0) {
-      throw new Error("Could not connect to any Nostr relay for NIP-17 RPC");
+      // This device reaches no relay: says nothing about the peer, so callers can tell it apart
+      const err = new Error("Could not connect to any Nostr relay for NIP-17 RPC");
+      err.code = NIP17_NO_RELAY;
+      throw err;
     }
     const reqId = `r-${hex.encode(randomBytes(6))}`;
     const payload = JSON.stringify({ type: "p2pfiat-rpc-req", reqId, method, params });

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createWarmCache, resolveLpStatusPill, spotHasPrice } from "../web/src/lp-health-cache.js";
+import { createWarmCache, lpHealthFailureVerdict, resolveLpStatusPill, spotHasPrice } from "../web/src/lp-health-cache.js";
+import { NIP17_NO_RELAY } from "../web/src/nip17.js";
 
 test("createWarmCache serves synchronously without blocking, deduplicates refreshes, and retains last value on error", async () => {
   let nowMs = 1_000;
@@ -129,4 +130,14 @@ test("/health on a cold spot cache reports no price instead of throwing", async 
   await cache.refreshNow();
   assert.equal(spotHasPrice(cache.getNonBlocking(), 2), true);
   assert.equal(spotHasPrice({ price: 1, sources: 1 }, 2), false);
+});
+
+test("a health check that reached no relay says nothing about the LP", () => {
+  const noRelay = Object.assign(new Error("Could not connect to any Nostr relay for NIP-17 RPC"), {
+    code: NIP17_NO_RELAY,
+  });
+  assert.equal(lpHealthFailureVerdict(noRelay), "unknown");
+  assert.equal(lpHealthFailureVerdict(new Error("NIP-17 RPC timeout for health")), "offline");
+  assert.equal(lpHealthFailureVerdict(new Error("HTTP 502")), "offline");
+  assert.equal(lpHealthFailureVerdict(null), "offline");
 });

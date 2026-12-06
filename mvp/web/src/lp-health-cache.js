@@ -55,6 +55,14 @@ export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now }) {
 }
 
 /**
+ * What a failed LP health check says about the LP: "unknown" when this device reached no Nostr
+ * relay (the request never left, so the LP may be fine), else "offline".
+ */
+export function lpHealthFailureVerdict(err) {
+  return err?.code === "NIP17_NO_RELAY" ? "unknown" : "offline";
+}
+
+/**
  * True when `spot` (a `fetchBtcSpot` result) has at least `minSources` sources. A warm cache that
  * has not answered yet holds `null`: that is no price, not an error.
  */
