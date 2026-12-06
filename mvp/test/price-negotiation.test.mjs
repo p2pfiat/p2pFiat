@@ -85,11 +85,12 @@ test("negotiateMidpointSpot settles on midpoint (40002 vs 40000 -> 40001) within
 
 test("effectiveSpotDriftPct enforces strict tolerance in checkSpotDrift (accepts midpoint, rejects out-of-range LP spot)", () => {
   assert.equal(effectiveSpotDriftPct({ enabled: true, maxDiffPct: 0.1 }, 2.0), 0.1);
-  assert.equal(effectiveSpotDriftPct({ enabled: false, maxDiffPct: 0.1 }, 2.0), 2.0);
+  assert.equal(effectiveSpotDriftPct({ enabled: false, maxDiffPct: 0.1 }, 2.0), 0.1);
   assert.equal(effectiveSpotDriftPct({ enabled: true, maxDiffPct: 2.0 }, 1.5), 1.5);
 
   const clientSpot = 40_000;
   const maxDriftPct = effectiveSpotDriftPct({ enabled: true, maxDiffPct: 0.1 }, 2.0);
+  const maxDriftOff = effectiveSpotDriftPct({ enabled: false, maxDiffPct: 0.1 }, 2.0);
 
   // Negotiated midpoint (40001 vs 40000 = 0.0025% <= 0.1%) is accepted cleanly.
   const neg = negotiateMidpointSpot({ lpSpot: 40_002, clientSpot, lpMaxDiffPct: 0.1, clientMaxDiffPct: 0.1 });
@@ -97,12 +98,13 @@ test("effectiveSpotDriftPct enforces strict tolerance in checkSpotDrift (accepts
   assert.doesNotThrow(() => checkSpotDrift("open", neg.spot, clientSpot, maxDriftPct));
   assert.doesNotThrow(() => checkSpotDrift("close", neg.spot, clientSpot, maxDriftPct));
 
-  // Out-of-tolerance un-negotiated LP spot (40100 vs 40000 = 0.25% > 0.1%) is strictly refused by wallet.
+  // Out-of-tolerance un-negotiated LP spot (40100 vs 40000 = 0.25% > 0.1%) is strictly refused whether midpoint is on or off.
   const tooFar = negotiateMidpointSpot({ lpSpot: 40_100, clientSpot, lpMaxDiffPct: 0.1, clientMaxDiffPct: 0.1 });
   assert.equal(tooFar.exceededTolerance, true);
   assert.equal(tooFar.spot, 40_100);
   assert.throws(() => checkSpotDrift("open", tooFar.spot, clientSpot, maxDriftPct), /deviates 0\.25%/);
   assert.throws(() => checkSpotDrift("close", tooFar.spot, clientSpot, maxDriftPct), /deviates 0\.25%/);
+  assert.throws(() => checkSpotDrift("open", tooFar.spot, clientSpot, maxDriftOff), /deviates 0\.25%/);
 });
 
 test("fetchSpotReadings drops slow straggler feeds instead of waiting for full timeoutMs", async () => {

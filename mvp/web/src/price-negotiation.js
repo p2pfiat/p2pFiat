@@ -105,12 +105,11 @@ export function negotiateMidpointSpot({
 
 /**
  * Returns the maximum allowed spot price deviation (%) for wallet-side `checkSpotDrift`
- * enforcement: when negotiation is enabled, the wallet strictly rejects any LP spot outside
- * `cfg.maxDiffPct` (default 0.1%), otherwise falling back to `fallbackPct` (2.0%).
+ * enforcement: always respects `cfg.maxDiffPct` (default 0.1%, capped by `fallbackPct`),
+ * even if midpoint averaging (`enabled`) is turned off.
  */
 export function effectiveSpotDriftPct(cfg = loadPriceNegotiation(), fallbackPct = 2.0) {
   const fb = Number.isFinite(Number(fallbackPct)) && Number(fallbackPct) > 0 ? Number(fallbackPct) : 2.0;
   const clean = sanitizePriceNegotiation(cfg);
-  if (!clean.enabled) return fb;
   return Math.min(fb, clean.maxDiffPct);
 }
