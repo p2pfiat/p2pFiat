@@ -138,6 +138,7 @@ import {
   priceAt,
   recordPositions,
   saveActivity,
+  splitRecentActivityRows,
   stampPrices,
 } from "./activity.js";
 import { positionBountySats, watchtowerCanProtect, watchtowerConfirmed, watchtowerRefusal, watchtowerSyncDue, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
@@ -4083,7 +4084,7 @@ function activityLabel(entry, isRecv) {
 function renderHistory(txs) {
   lastHistory = Array.isArray(txs) ? txs : [];
   const showRolls = localStorage.getItem(LS_SHOW_ROLLS) === "1";
-  const { rows, rollCount } = buildActivityRows({ txs: lastHistory, log: loadActivity(), showRolls });
+  const { rows, rollCount } = buildActivityRows({ txs: lastHistory, log: loadActivity(), showRolls, limit: 50 });
   $("show-rolls").checked = showRolls;
   $("show-rolls-label").textContent = rollCount > 0 ? `Show rolls (${rollCount})` : "Show rolls";
   $("tx-count").textContent = `${rows.length} recent`;
@@ -4092,38 +4093,46 @@ function renderHistory(txs) {
     box.innerHTML = `<div class="empty">No Arkade transactions yet.</div>`;
     return;
   }
-  box.innerHTML = rows
-    .map(({ id, tx, entry, at }) => {
-      const isRecv = tx ? String(tx.type || "").toUpperCase().includes("RECEIVED") : Number(entry?.paidSats) > 0;
-      const amt = tx ? Number(tx.amount || 0) : Number(entry?.paidSats || 0);
-      const label = activityLabel(entry, isRecv);
-      const px = priceAt(entry, activeCurrency);
-      const priceText = px ? `${curSym(px.currency)}${px.price.toLocaleString()}` : "";
-      const priceTitle = `Value at the time of the transaction: 1 BTC = ${priceText}`;
-      const amountHtml =
-        tx || amt > 0
-          ? `<strong class="${isRecv ? "accent-green" : ""}">${isRecv ? "+" : "-"}${amt.toLocaleString()} sats</strong>` +
-            (px ? `<div class="muted" title="${priceTitle}">≈ ${fmtFiat((amt / 1e8) * px.price, px.currency)}</div>` : "")
-          : `<strong>${fmtFiat(Number(entry?.notional || 0), entry?.currency || "USD")}</strong>` +
-            (px ? `<div class="muted" title="${priceTitle}">at ${priceText}</div>` : "");
-      const onL1 = Boolean(tx && !tx.key?.arkTxid && !tx.key?.commitmentTxid);
-      const short = `<code>${escapeHtml(id.slice(0, 10))}…</code>`;
-      const txidHtml = id ? `<div class="muted">${txLinkHtml(id, short, { l1: onL1 }) || short}</div>` : "";
-      const when = fmtTxWhen(at);
-      const state = tx ? (tx.settled ? "settled" : "preconfirmed") : amt > 0 ? "yield paid out" : "no sats moved";
-      return `
-        <div class="tx-row">
-          <div>
-            <strong class="${label.cls}">${escapeHtml(label.text)}</strong>
-            <span class="muted">${state}${when ? ` · ${when}` : ""}</span>
-          </div>
-          <div style="text-align:right">
-            ${amountHtml}
-            ${txidHtml}
-          </div>
-        </div>`;
-    })
-    .join("");
+  const wasOlderOpen = Boolean(box.querySelector(".activity-older")?.open);
+  const renderRow = ({ id, tx, entry, at }) => {
+    const isRecv = tx ? String(tx.type || "").toUpperCase().includes("RECEIVED") : Number(entry?.paidSats) > 0;
+    const amt = tx ? Number(tx.amount || 0) : Number(entry?.paidSats || 0);
+    const label = activityLabel(entry, isRecv);
+    const px = priceAt(entry, activeCurrency);
+    const priceText = px ? `${curSym(px.currency)}${px.price.toLocaleString()}` : "";
+    const priceTitle = `Value at the time of the transaction: 1 BTC = ${priceText}`;
+    const amountHtml =
+      tx || amt > 0
+        ? `<strong class="${isRecv ? "accent-green" : ""}">${isRecv ? "+" : "-"}${amt.toLocaleString()} sats</strong>` +
+          (px ? `<div class="muted" title="${priceTitle}">≈ ${fmtFiat((amt / 1e8) * px.price, px.currency)}</div>` : "")
+        : `<strong>${fmtFiat(Number(entry?.notional || 0), entry?.currency || "USD")}</strong>` +
+          (px ? `<div class="muted" title="${priceTitle}">at ${priceText}</div>` : "");
+    const onL1 = Boolean(tx && !tx.key?.arkTxid && !tx.key?.commitmentTxid);
+    const short = `<code>${escapeHtml(id.slice(0, 10))}…</code>`;
+    const txidHtml = id ? `<div class="muted">${txLinkHtml(id, short, { l1: onL1 }) || short}</div>` : "";
+    const when = fmtTxWhen(at);
+    const state = tx ? (tx.settled ? "settled" : "preconfirmed") : amt > 0 ? "yield paid out" : "no sats moved";
+    return `
+      <div class="tx-row">
+        <div>
+          <strong class="${label.cls}">${escapeHtml(label.text)}</strong>
+          <span class="muted">${state}${when ? ` · ${when}` : ""}</span>
+        </div>
+        <div style="text-align:right">
+          ${amountHtml}
+          ${txidHtml}
+        </div>
+      </div>`;
+  };
+  const { recent, older } = splitRecentActivityRows(rows, 5);
+  const recentHtml = recent.map(renderRow).join("");
+  const olderHtml = older.length
+    ? `<details class="pos-closed activity-older"${wasOlderOpen ? " open" : ""}>
+        <summary>Older activity (${older.length})</summary>
+        <div class="positions-list" style="margin-top:8px">${older.map(renderRow).join("")}</div>
+      </details>`
+    : "";
+  box.innerHTML = recentHtml + olderHtml;
 }
 
 /** The transactions behind a position: its contract coin, and its close or forced exit. */
@@ -5504,7 +5513,10 @@ async function boot() {
   }
 
   document.querySelectorAll("[data-collapse]").forEach((head) => {
-    head.onclick = () => toggleSection(head.getAttribute("data-collapse"));
+    head.onclick = (e) => {
+      if (e?.target?.closest?.("label, input, button, a")) return;
+      toggleSection(head.getAttribute("data-collapse"));
+    };
   });
 
   $("btn-to-fiat").onclick = () => {
