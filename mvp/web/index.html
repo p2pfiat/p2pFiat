@@ -817,17 +817,13 @@
             </div>
 
             <div class="field">
-              <label>Spot Price Check (Open &amp; Close)</label>
-              <label class="autoroll-toggle" style="margin-bottom:6px" title="Send your spot price so the LP refuses a close when its price is too far from yours">
-                <input type="checkbox" id="price-neg-enabled" checked />
-                <span>Ask the LP to compare its spot with mine</span>
-              </label>
+              <label for="price-neg-pct">Price Warning Threshold (%)</label>
               <div class="copy-row">
                 <input id="price-neg-pct" type="number" min="0" max="2" step="0.05" value="2" placeholder="2" />
                 <button id="save-price-neg-btn" class="btn small" type="button">Save %</button>
               </div>
               <div class="muted" style="font-size:0.73rem;margin-top:4px;line-height:1.35">
-                Max allowed difference between the LP's spot and yours, in % (default <strong>2%</strong>). The LP always prices at its own spot; a bigger difference stops the open or close and asks you first.
+                Warn before opening or closing when the LP's price differs from your wallet's spot by more than this % (default <strong>2%</strong>). Offers within this threshold proceed without a warning.
               </div>
             </div>
 

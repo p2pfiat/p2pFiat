@@ -85,11 +85,10 @@ import { checkQuoteOracles } from "./oracle-choice.js";
 import {
   loadPriceNegotiation,
   savePriceNegotiation,
-  compareClientSpot,
   effectiveSpotDriftPct,
   computeSpotDriftCost,
 } from "./price-negotiation.js";
-export { loadPriceNegotiation, savePriceNegotiation, computeSpotDriftCost };
+export { loadPriceNegotiation, savePriceNegotiation, effectiveSpotDriftPct, computeSpotDriftCost };
 import {
   SETTLE_MAX_DRIFT_PCT,
   accruedFiat,
@@ -2069,24 +2068,7 @@ export class BrowserP2pFiatWallet {
     });
 
     const peerSpotUsd = await this._independentSpot(pos);
-    const negCfg = loadPriceNegotiation();
-    const priceNegotiation = compareClientSpot({
-      lpSpot: peerSpotUsd,
-      clientSpot: Number(params.clientSpot || 0),
-      lpEnabled: negCfg.enabled,
-      lpMaxDiffPct: negCfg.maxDiffPct,
-      clientEnabled:
-        params.clientSpotTolerancePct !== undefined
-          ? params.clientSpotTolerancePct !== null && Number(params.clientSpotTolerancePct) >= 0
-          : true,
-      clientMaxDiffPct: params.clientSpotTolerancePct ?? negCfg.maxDiffPct,
-    });
-    if (priceNegotiation?.exceededTolerance && !params.acceptLpSpot) {
-      throw new Error(
-        `Spot price difference ${priceNegotiation.diffPct.toFixed(3)}% (LP $${priceNegotiation.lpSpot} vs wallet $${priceNegotiation.clientSpot}) exceeds allowed ${priceNegotiation.maxDiffPct}% tolerance`
-      );
-    }
-    const closeSpotUsd = peerSpotUsd; // never the requester's figure
+    const closeSpotUsd = peerSpotUsd;
     const nowSecs = Math.floor(Date.now() / 1000);
     const { requesterPayout, responderPayout, accruedInterestUsd } = computeP2pCloseSplit({
       pos,
@@ -2641,25 +2623,11 @@ export class BrowserP2pFiatWallet {
     return { promotedCount, droppedCount };
   }
 
-  _clientSpotParams(spot, overrideTolerancePct = null) {
-    const cfg = loadPriceNegotiation();
-    const tol =
-      overrideTolerancePct != null && Number.isFinite(Number(overrideTolerancePct)) && Number(overrideTolerancePct) >= 0
-        ? Math.min(SETTLE_MAX_DRIFT_PCT, Number(overrideTolerancePct))
-        : cfg.maxDiffPct;
-    if ((!cfg.enabled && overrideTolerancePct == null) || !(Number(spot) > 0)) return {};
-    return {
-      clientSpot: Number(spot),
-      clientSpotTolerancePct: tol,
-    };
-  }
-
   async requestQuote(
     notional,
     target = getLpUrl(),
     currency = "USD",
-    side = "short",
-    { clientSpot = 0, clientSpotTolerancePct = null } = {}
+    side = "short"
   ) {
     const t = this._normalizeTarget(target);
     return this.callLp(t, "quote", {
@@ -2668,7 +2636,6 @@ export class BrowserP2pFiatWallet {
       notional,
       notionalUsd: notional,
       ...(t.termSecs ? { termSecs: t.termSecs } : {}),
-      ...this._clientSpotParams(clientSpot, clientSpotTolerancePct),
     });
   }
 
@@ -2677,27 +2644,26 @@ export class BrowserP2pFiatWallet {
     const cur = String(currency || "USD").toUpperCase();
     const posSide = side === "long" ? "long" : "short";
     const t = this._normalizeTarget(target);
-    const liveSpot = await this._independentSpot({
-      currency: cur,
-      lpUrl: t.url || "",
-      lpPubkey: t.pubkey || null,
-      lpTransport: t.url && !t.preferNip17 ? "http" : "nostr-nip17",
-    });
+    const [liveSpot, q] = await Promise.all([
+      this._independentSpot({
+        currency: cur,
+        lpUrl: t.url || "",
+        lpPubkey: t.pubkey || null,
+        lpTransport: t.url && !t.preferNip17 ? "http" : "nostr-nip17",
+      }),
+      this.requestQuote(notional, t, cur, posSide),
+    ]);
     const allowedPct =
       maxDriftPct != null && Number.isFinite(Number(maxDriftPct)) && Number(maxDriftPct) >= 0
         ? Math.min(SETTLE_MAX_DRIFT_PCT, Number(maxDriftPct))
         : effectiveSpotDriftPct(loadPriceNegotiation(), SETTLE_MAX_DRIFT_PCT);
-    const q = await this.requestQuote(notional, t, cur, posSide, {
-      clientSpot: liveSpot,
-      clientSpotTolerancePct: allowedPct,
-    });
     const propSpot = Number(q.spotPrice ?? q.spotUsd);
     try {
       checkSpotDrift("open", propSpot, liveSpot, allowedPct);
     } catch (err) {
       err.spotMismatch = {
         action: "open",
-        lpSpot: Number(q.priceNegotiation?.lpSpot || propSpot),
+        lpSpot: propSpot,
         walletSpot: liveSpot,
         limitPct: allowedPct,
         notionalFiat: Number(q.notional ?? q.notionalUsd ?? notional),
@@ -2705,7 +2671,7 @@ export class BrowserP2pFiatWallet {
         side: posSide,
         ...computeSpotDriftCost({
           notionalFiat: Number(q.notional ?? q.notionalUsd ?? notional),
-          proposedSpot: Number(q.priceNegotiation?.lpSpot || propSpot),
+          proposedSpot: propSpot,
           walletSpot: liveSpot,
           side: posSide,
           action: "open",
@@ -3819,7 +3785,7 @@ export class BrowserP2pFiatWallet {
     return { settled: false, position: pos };
   }
 
-  async closePosition(positionId, { maxDriftPct = null, acceptLpSpot = false } = {}) {
+  async closePosition(positionId, { maxDriftPct = null } = {}) {
     const map = loadPositions();
     const pos = map[positionId];
     if (!pos) throw new Error("Unknown position");
@@ -3830,45 +3796,18 @@ export class BrowserP2pFiatWallet {
       preferNip17: pos.lpTransport === "nostr-nip17",
     };
 
-    const liveSpot = await this._independentSpot(pos);
+    const [liveSpot, prop] = await Promise.all([
+      this._independentSpot(pos),
+      this.callLp(target, "close/propose", { positionId }),
+    ]);
     const allowedPct =
       maxDriftPct != null && Number.isFinite(Number(maxDriftPct)) && Number(maxDriftPct) >= 0
         ? Math.min(SETTLE_MAX_DRIFT_PCT, Number(maxDriftPct))
         : effectiveSpotDriftPct(loadPriceNegotiation(), SETTLE_MAX_DRIFT_PCT);
-    let prop;
-    try {
-      prop = await this.callLp(target, "close/propose", {
-        positionId,
-        ...this._clientSpotParams(liveSpot, allowedPct),
-        ...(acceptLpSpot ? { acceptLpSpot: true } : {}),
-      });
-    } catch (err) {
-      const m = String(err?.message || "").match(/Spot price difference ([0-9.]+)% \(LP \$([0-9.]+) vs wallet \$([0-9.]+)\) exceeds allowed ([0-9.]+)% tolerance/);
-      if (m) {
-        const lpSpot = Number(m[2]);
-        err.spotMismatch = {
-          action: "close",
-          lpSpot,
-          walletSpot: liveSpot,
-          limitPct: allowedPct,
-          notionalFiat: Number(pos.notional ?? pos.notionalUsd ?? 0),
-          currency: (pos.currency || "USD").toUpperCase(),
-          side: pos.side === "long" ? "long" : "short",
-          ...computeSpotDriftCost({
-            notionalFiat: Number(pos.notional ?? pos.notionalUsd ?? 0),
-            proposedSpot: lpSpot,
-            walletSpot: liveSpot,
-            side: pos.side === "long" ? "long" : "short",
-            action: "close",
-          }),
-        };
-      }
-      throw err;
-    }
     try {
       checkSpotDrift("close", prop.closeSpotUsd, liveSpot, allowedPct);
     } catch (err) {
-      const lpSpot = Number(prop.priceNegotiation?.lpSpot || prop.closeSpotUsd);
+      const lpSpot = Number(prop.closeSpotUsd);
       err.spotMismatch = {
         action: "close",
         lpSpot,

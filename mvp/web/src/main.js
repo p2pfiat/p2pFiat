@@ -83,6 +83,7 @@ import {
   createFreshNostrWallet,
   loadPriceNegotiation,
   savePriceNegotiation,
+  effectiveSpotDriftPct,
   computeSpotDriftCost,
 } from "./wallet.js";
 import { formatByteSize, clearExitCacheNostrMeta } from "./exit-cache-nostr.js";
@@ -2106,12 +2107,12 @@ function promptSpotMismatchOverride(mismatch) {
     ? `in your favor (+~${sym}${mismatch.impliedCostFiat.toFixed(4)} / ${mismatch.diffPct.toFixed(2)}%)`
     : `est. extra cost ~${sym}${mismatch.impliedCostFiat.toFixed(4)} (${mismatch.diffPct.toFixed(2)}%)`;
   return window.confirm(
-    `No price agreement (${verb}):\n` +
+    `Price warning (${verb}):\n` +
       `• LP spot: ${sym}${Number(mismatch.lpSpot).toLocaleString()}\n` +
       `• Your wallet spot: ${sym}${Number(mismatch.walletSpot).toLocaleString()}\n` +
-      `• Difference: ${mismatch.diffPct.toFixed(2)}% (your limit: ${mismatch.limitPct}%)\n` +
+      `• Difference: ${mismatch.diffPct.toFixed(2)}% (warning threshold: ${mismatch.limitPct}%)\n` +
       `• Implied impact on ${fmtFiat(mismatch.notionalFiat, mismatch.currency)}: ${costText}\n\n` +
-      `Press OK to accept this one-time deviation and proceed, or Cancel to abort (you can also adjust ${mismatch.limitPct}% in Settings).`
+      `Press OK to accept this offer anyway, or Cancel to abort (you can also adjust the ${mismatch.limitPct}% warning threshold in Settings).`
   );
 }
 
@@ -2823,7 +2824,7 @@ function renderPositions() {
             const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));
             const closed = await walletTx.run(`Closing ${id}`, () =>
               runOwnPayoutOp(
-                () => appWallet.closePosition(id, { maxDriftPct: overridePct, acceptLpSpot: true }),
+                () => appWallet.closePosition(id, { maxDriftPct: overridePct }),
                 (r) => r?.userPayoutSats
               )
             );
@@ -2839,7 +2840,7 @@ function renderPositions() {
         openExitDrawers.add(id);
         showToast(
           e?.spotMismatch
-            ? `No price agreement (${e.spotMismatch.diffPct.toFixed(2)}% > ${e.spotMismatch.limitPct}%) — adjust limit in Settings or use Force Exit.`
+            ? `Cancelled: price differs by ${e.spotMismatch.diffPct.toFixed(2)}% (> ${e.spotMismatch.limitPct}% warning threshold) — adjust in Settings or use Force Exit.`
             : `Close refused/failed (${e.message}) — ⚡ Force Exit DLC is now unlocked in Emergency / L1.`,
           6500
         );
@@ -5224,18 +5225,12 @@ async function fetchQuoteUi() {
   const sym = curSym(cur);
   $("quote-box").textContent = `Fetching live ${side === "long" ? "2× Long BTC" : cur} quote from ${selected.lpName}…`;
   try {
-    const q = await appWallet.requestQuote(amt, selected, cur, side, {
-      clientSpot: spots[cur] || 0,
-    });
+    const q = await appWallet.requestQuote(amt, selected, cur, side);
     if (selected?.pubkey) {
       lpOnlineMap.set(String(selected.pubkey).toLowerCase(), { online: true, checkedAt: Date.now() });
       applyLpStatusPillUi({ selected, health: lastLpHealthOk.get(selected.pubkey || selected.url)?.health || null });
     }
     const sp = Number(q.spotPrice ?? q.spotUsd);
-    if (!q.priceNegotiation?.exceededTolerance) {
-      noteSpot(cur, sp);
-      $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
-    }
     const funding = q.fundingRateBpsPerDay ?? (side === "long" ? -3 : 3);
     const liqLine =
       side === "long"
@@ -5250,17 +5245,25 @@ async function fetchQuoteUi() {
       const dec = abs > 0 && abs < 0.01 ? 4 : abs < 0.1 ? 3 : 2;
       return `${v < 0 ? "-" : ""}${sym}${abs.toFixed(dec)}`;
     };
-    const driftCost = q.priceNegotiation?.exceededTolerance
-      ? computeSpotDriftCost({
-          notionalFiat,
-          proposedSpot: Number(q.priceNegotiation.lpSpot || sp),
-          walletSpot: Number(q.priceNegotiation.clientSpot || spots[cur] || 0),
-          side,
-          action: "open",
-        })
-      : null;
-    const mismatchBanner = q.priceNegotiation?.exceededTolerance
-      ? `<br/><span class="accent-red">⚠ <strong>No price agreement:</strong> LP ${sym}${Number(q.priceNegotiation.lpSpot).toLocaleString()} vs wallet ${sym}${Number(q.priceNegotiation.clientSpot).toLocaleString()} (${q.priceNegotiation.diffPct.toFixed(2)}% &gt; ${q.priceNegotiation.maxDiffPct}% limit · ~${fmtSmallFiat(driftCost?.impliedCostFiat || 0)} impact)</span> <button type="button" class="link-btn" id="quote-open-price-settings">⚙ Change ${q.priceNegotiation.maxDiffPct}% in Settings</button>`
+    const walletSpot = Number(spots[cur] || 0);
+    const warnLimitPct = effectiveSpotDriftPct(loadPriceNegotiation(), 2.0);
+    const driftCost =
+      walletSpot > 0
+        ? computeSpotDriftCost({
+            notionalFiat,
+            proposedSpot: sp,
+            walletSpot,
+            side,
+            action: "open",
+          })
+        : null;
+    const exceededWarning = Boolean(driftCost && driftCost.diffPct > warnLimitPct + 1e-9);
+    if (!exceededWarning) {
+      noteSpot(cur, sp);
+      $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
+    }
+    const mismatchBanner = exceededWarning
+      ? `<br/><span class="accent-red">⚠ <strong>Price warning:</strong> LP ${sym}${sp.toLocaleString()} vs wallet ${sym}${walletSpot.toLocaleString()} (${driftCost.diffPct.toFixed(2)}% &gt; ${warnLimitPct}% threshold · ~${fmtSmallFiat(driftCost?.impliedCostFiat || 0)} impact)</span> <button type="button" class="link-btn" id="quote-open-price-settings">⚙ Change ${warnLimitPct}% in Settings</button>`
       : "";
     const termSecs = Number(q.termSecs ?? selected.termSecs ?? 86400);
     const termLabel = fmtTermShort(termSecs);
@@ -8056,7 +8059,7 @@ async function boot() {
       }
       showToast(
         e?.spotMismatch
-          ? `No price agreement (${e.spotMismatch.diffPct.toFixed(2)}% > ${e.spotMismatch.limitPct}%) — adjust limit in Settings.`
+          ? `Cancelled: price differs by ${e.spotMismatch.diffPct.toFixed(2)}% (> ${e.spotMismatch.limitPct}% warning threshold) — adjust in Settings.`
           : `Open failed: ${e.message}`,
         6500
       );
@@ -8194,28 +8197,21 @@ async function boot() {
     }
   };
 
-  if ($("price-neg-enabled") && $("price-neg-pct")) {
+  if ($("price-neg-pct")) {
     const syncPriceNegUi = () => {
       const curCfg = loadPriceNegotiation();
-      $("price-neg-enabled").checked = curCfg.enabled;
       $("price-neg-pct").value = String(curCfg.maxDiffPct);
     };
     const savePriceNegFromUi = () => {
       const saved = savePriceNegotiation({
-        enabled: $("price-neg-enabled").checked,
+        enabled: true,
         maxDiffPct: Number($("price-neg-pct").value),
       });
-      $("price-neg-enabled").checked = saved.enabled;
       $("price-neg-pct").value = String(saved.maxDiffPct);
-      showToast(
-        saved.enabled
-          ? `Spot price check enabled (max ${saved.maxDiffPct}% difference)`
-          : `Spot price check by the LP disabled (wallet still refuses quotes over ${saved.maxDiffPct}%)`
-      );
+      showToast(`Price warning threshold saved: ${saved.maxDiffPct}%`);
       fetchQuoteUi();
     };
     syncPriceNegUi();
-    $("price-neg-enabled").onchange = savePriceNegFromUi;
     $("save-price-neg-btn")?.addEventListener("click", savePriceNegFromUi);
   }
 
