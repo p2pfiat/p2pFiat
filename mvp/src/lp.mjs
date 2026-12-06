@@ -509,10 +509,9 @@ export async function createLpServer({
   async function requireSpot(currency) {
     const cur = String(currency || "USD").toUpperCase();
     const cache = cur === "USD" ? spotCacheUsd : cur === "EUR" ? spotCacheEur : null;
-    const spot = cache ? await cache.refreshNow() : await fetchBtcSpot(cur);
+    // Through the cache: a fresh price, else the last good one if at most 30 s old, never older.
+    const spot = cache ? await cache.refreshFresh(SPOT_FALLBACK_MAX_AGE_MS) : await fetchBtcSpot(cur);
     if (hasPrice(spot)) return spot;
-    const fallback = cache?.getFresh(SPOT_FALLBACK_MAX_AGE_MS);
-    if (hasPrice(fallback)) return fallback;
     throw new RpcError(503, `no reliable BTC/${cur} price right now; try again later`);
   }
   const balanceCache = createWarmCache({ fetcher: () => getArkBalance(), ttlMs: 10_000 });
@@ -618,13 +617,11 @@ export async function createLpServer({
   async function buildAndPublishOffer() {
     // paused: the last offers expire by themselves
     if (isPaused()) return { event: null, events: [], relayResult: { okRelays: [], failedRelays: [] }, paused: true };
-    const [spotUsdRaw, spotEurRaw, bal] = await Promise.all([
-      spotCacheUsd.refreshNow(),
-      spotCacheEur.refreshNow(),
+    const [spotUsd, spotEur, bal] = await Promise.all([
+      spotCacheUsd.refreshFresh(SPOT_FALLBACK_MAX_AGE_MS),
+      spotCacheEur.refreshFresh(SPOT_FALLBACK_MAX_AGE_MS),
       balanceForOffer(),
     ]);
-    const spotUsd = hasPrice(spotUsdRaw) ? spotUsdRaw : spotCacheUsd.getFresh(SPOT_FALLBACK_MAX_AGE_MS);
-    const spotEur = hasPrice(spotEurRaw) ? spotEurRaw : spotCacheEur.getFresh(SPOT_FALLBACK_MAX_AGE_MS);
     const spotsByCur = {
       ...(hasPrice(spotUsd) ? { USD: spotUsd.price } : {}),
       ...(hasPrice(spotEur) ? { EUR: spotEur.price } : {}),

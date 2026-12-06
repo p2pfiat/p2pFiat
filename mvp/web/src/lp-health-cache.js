@@ -54,6 +54,13 @@ export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now, accep
   const getFresh = (maxAgeMs = ttlMs) =>
     hasCached && now() - cachedAt <= maxAgeMs ? cachedValue : null;
 
+  // Refreshes, then returns the cached value only if it is at most `maxAgeMs` old. Unlike
+  // `refreshNow()`, a failed fetch never yields an old cached value.
+  const refreshFresh = async (maxAgeMs = ttlMs) => {
+    await refreshNow();
+    return getFresh(maxAgeMs);
+  };
+
   const prime = (val) => {
     if (!isAccepted(val)) return;
     cachedValue = val;
@@ -61,7 +68,7 @@ export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now, accep
     cachedAt = now();
   };
 
-  return { getNonBlocking, refreshNow, peek, prime, getFresh };
+  return { getNonBlocking, refreshNow, peek, prime, getFresh, refreshFresh };
 }
 
 /**
