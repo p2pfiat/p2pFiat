@@ -296,12 +296,14 @@ export const STORED_WRAPS_LIMIT = 50;
 export const MAX_REQUEST_AGE_SECS = 300;
 
 export class Nip17Peer {
-  constructor(myKey, relays = DEFAULT_RELAYS, { onRequest, onMessage } = {}) {
+  constructor(myKey, relays = DEFAULT_RELAYS, { onRequest, onMessage, fallbackRelays = [] } = {}) {
     this.myKey = myKey;
     this.relays = [...relays];
     this.onRequest = onRequest || null;
     this.onMessage = onMessage || null; // (message, sender): everything that is no RPC
+    this._fallbackRelays = fallbackRelays;
     this.sockets = new Map();
+    this._connecting = new Map();
     this.lastActivity = new Map();
     this.seenWrapIds = new Set();
     this.pendingReqs = new Map();
@@ -309,6 +311,33 @@ export class Nip17Peer {
     this.closed = false;
     this._healthTimer = null;
     this._onVisibility = null;
+    this._onOnline = null;
+  }
+
+  _isOffline() {
+    return typeof navigator !== "undefined" && navigator.onLine === false;
+  }
+
+  _getFallbackRelays() {
+    const raw = typeof this._fallbackRelays === "function" ? this._fallbackRelays() : this._fallbackRelays;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((u) => String(u || "").trim())
+      .filter((u) => u.startsWith("wss://") || u.startsWith("ws://"));
+  }
+
+  _waitWithTimeout(promise, timeoutMs) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(Boolean(ok));
+      };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      Promise.resolve(promise).then(finish, () => finish(false));
+    });
   }
 
   _openCount() {
@@ -322,14 +351,15 @@ export class Nip17Peer {
   _startHealthCheck() {
     if (this._healthTimer) return;
     const checkAll = () => {
-      if (this.closed) return;
+      if (this.closed || this._isOffline()) return;
       const now = Date.now();
       for (const relayUrl of this.relays) {
         const ws = this.sockets.get(relayUrl);
         const last = this.lastActivity.get(relayUrl) || 0;
         const isZombie = ws && ws.readyState === 1 && last > 0 && now - last > 180_000;
-        if (!ws || ws.readyState === 2 || ws.readyState === 3 || isZombie) {
-          if (isZombie) {
+        const isStaleConnecting = ws && ws.readyState === 0 && !this._connecting.has(relayUrl);
+        if (!ws || ws.readyState === 2 || ws.readyState === 3 || isZombie || isStaleConnecting) {
+          if (isZombie || isStaleConnecting) {
             try { ws.close(); } catch {}
           }
           this.sockets.delete(relayUrl);
@@ -354,12 +384,26 @@ export class Nip17Peer {
       };
       document.addEventListener("visibilitychange", this._onVisibility);
     }
+    if (typeof window !== "undefined" && !this._onOnline) {
+      this._onOnline = () => checkAll();
+      window.addEventListener("online", this._onOnline);
+    }
   }
 
   _connectSingle(relayUrl, timeoutMs = 5000) {
+    if (this.closed) return Promise.resolve(false);
     const existing = this.sockets.get(relayUrl);
-    if (existing && (existing.readyState === 0 || existing.readyState === 1)) {
-      return Promise.resolve(existing.readyState === 1);
+    if (existing && existing.readyState === 1) {
+      return Promise.resolve(true);
+    }
+    if (existing && existing.readyState === 0) {
+      const inFlight = this._connecting.get(relayUrl);
+      if (inFlight) return this._waitWithTimeout(inFlight, timeoutMs);
+      if (this.sockets.get(relayUrl) === existing) {
+        this.sockets.delete(relayUrl);
+        this.lastActivity.delete(relayUrl);
+      }
+      try { existing.close(); } catch {}
     }
     // NIP-59 randomizes outer kind:1059 `created_at` up to 48 hours in the past (used by nostr-sdk).
     const since = Math.floor(Date.now() / 1000) - 172_800 - 600;
@@ -367,17 +411,30 @@ export class Nip17Peer {
     // replayed them all at every (re)connect. Live messages are not limited.
     const filter = { kinds: [KIND_GIFT_WRAP], "#p": [this.myKey.pubHex], since, limit: STORED_WRAPS_LIMIT };
 
-    return new Promise((resolve) => {
-      let settled = false;
+    let ws = null;
+    let settled = false;
+    const promise = new Promise((resolve) => {
       const finish = (ok) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (this._connecting.get(relayUrl) === promise) {
+          this._connecting.delete(relayUrl);
+        }
         resolve(ok);
       };
-      const timer = setTimeout(() => finish(false), timeoutMs);
+      const timer = setTimeout(() => {
+        if (ws && ws.readyState === 0) {
+          if (this.sockets.get(relayUrl) === ws) {
+            this.sockets.delete(relayUrl);
+            this.lastActivity.delete(relayUrl);
+          }
+          try { ws.close(); } catch {}
+        }
+        finish(false);
+      }, timeoutMs);
       try {
-        const ws = new WebSocket(relayUrl);
+        ws = new WebSocket(relayUrl);
         this.sockets.set(relayUrl, ws);
         ws.onopen = () => {
           if (this.closed) {
@@ -400,16 +457,22 @@ export class Nip17Peer {
           } catch {}
           this._handleMessage(msg.data);
         };
-        ws.onerror = () => finish(false);
+        ws.onerror = () => {
+          if (ws && ws.readyState !== 1 && this.sockets.get(relayUrl) === ws) {
+            this.sockets.delete(relayUrl);
+            this.lastActivity.delete(relayUrl);
+          }
+          finish(false);
+        };
         ws.onclose = () => {
           if (this.sockets.get(relayUrl) === ws) {
             this.sockets.delete(relayUrl);
             this.lastActivity.delete(relayUrl);
           }
           finish(false);
-          if (!this.closed) {
+          if (!this.closed && !this._isOffline()) {
             setTimeout(() => {
-              if (!this.closed && !this.sockets.has(relayUrl)) {
+              if (!this.closed && !this._isOffline() && !this.sockets.has(relayUrl)) {
                 this._connectSingle(relayUrl, 5000);
               }
             }, 5000);
@@ -419,17 +482,65 @@ export class Nip17Peer {
         finish(false);
       }
     });
+    if (!settled) this._connecting.set(relayUrl, promise);
+    return promise;
+  }
+
+  async _connectRace(urls, minReady, timeoutMs = 5000) {
+    const list = (Array.isArray(urls) ? urls : []).filter(Boolean);
+    if (list.length === 0 || this.closed) return this._openCount();
+    this._startHealthCheck();
+    return new Promise((resolve) => {
+      let remaining = list.length;
+      let settled = false;
+      const check = () => {
+        if (settled) return;
+        if ((minReady > 0 && this._openCount() >= minReady) || remaining === 0) {
+          settled = true;
+          resolve(this._openCount());
+        }
+      };
+      for (const u of list) {
+        this._connectSingle(u, timeoutMs).then(
+          () => {
+            remaining--;
+            check();
+          },
+          () => {
+            remaining--;
+            check();
+          }
+        );
+      }
+      check();
+    });
+  }
+
+  async ensureConnected(timeoutMs = 5000) {
+    if (this.closed) return 0;
+    const target = Math.min(2, this.relays.length);
+    if (this._openCount() < target) {
+      await this._connectRace(this.relays, target, timeoutMs);
+    }
+    if (this._openCount() === 0) {
+      const missing = this._getFallbackRelays().filter((u) => !this.relays.includes(u));
+      if (missing.length > 0) {
+        this.relays.push(...missing);
+        await this._connectRace(missing, Math.min(2, missing.length), timeoutMs);
+      }
+    }
+    return this._openCount();
   }
 
   async ensureRelays(extraRelays = []) {
-    if (!Array.isArray(extraRelays) || extraRelays.length === 0) return;
+    if (this.closed || !Array.isArray(extraRelays) || extraRelays.length === 0) return;
     const toConnect = [];
     for (const raw of extraRelays) {
       const url = String(raw || "").trim();
       if (!url.startsWith("wss://") && !url.startsWith("ws://")) continue;
       if (!this.relays.includes(url)) this.relays.push(url);
       const ws = this.sockets.get(url);
-      if (!ws || ws.readyState === 2 || ws.readyState === 3) {
+      if (!ws || ws.readyState !== 1) {
         toConnect.push(url);
       }
     }
@@ -439,7 +550,7 @@ export class Nip17Peer {
   }
 
   async connect(timeoutMs = 5000) {
-    if (this.relays.length === 0) return 0;
+    if (this.closed || this.relays.length === 0) return 0;
     this._startHealthCheck();
     const attempts = this.relays.map((relayUrl) => this._connectSingle(relayUrl, timeoutMs));
     const res = await Promise.all(attempts);
@@ -522,14 +633,17 @@ export class Nip17Peer {
         } catch {}
       }
     }
-    if (sent === 0) throw new Error("No open Nostr relays for NIP-17 send");
+    if (sent === 0) {
+      const err = new Error("No open Nostr relays for NIP-17 send");
+      err.code = NIP17_NO_RELAY;
+      throw err;
+    }
     return wrap.id;
   }
 
   async request(recipientPubHex, method, params = {}, timeoutMs = 25_000) {
-    if (this._openCount() < Math.min(2, this.relays.length)) {
-      await this.connect(4000);
-    }
+    if (this.closed) throw new Error("Nip17Peer closed");
+    await this.ensureConnected(5000);
     if (this._openCount() === 0) {
       // This device reaches no relay: says nothing about the peer, so callers can tell it apart
       const err = new Error("Could not connect to any Nostr relay for NIP-17 RPC");
@@ -573,7 +687,7 @@ export class Nip17Peer {
         retryTimer = setTimeout(async () => {
           if (!this.pendingReqs.has(reqId) || this.closed) return;
           try {
-            await this.connect(3000);
+            await this.ensureConnected(3000);
             if (this.pendingReqs.has(reqId)) {
               await this.sendWrapped(recipientPubHex, payload);
             }
@@ -593,6 +707,11 @@ export class Nip17Peer {
       document.removeEventListener("visibilitychange", this._onVisibility);
       this._onVisibility = null;
     }
+    if (this._onOnline && typeof window !== "undefined") {
+      window.removeEventListener("online", this._onOnline);
+      this._onOnline = null;
+    }
+    this._connecting.clear();
     for (const pend of this.pendingReqs.values()) {
       clearTimeout(pend.timer);
       pend.reject(new Error("Nip17Peer closed"));
