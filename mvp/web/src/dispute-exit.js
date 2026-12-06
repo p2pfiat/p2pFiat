@@ -6,7 +6,14 @@ import * as btc from "@scure/btc-signer";
 import { hex, base64 } from "@scure/base";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { buildDisputeWitnessSigs, parseDisputeLeaf } from "./dispute-witness.js";
-import { disputeLeafHashHex, manifestAccrued, planDisputeRound1, planDisputeRound2 } from "./dispute-manifest.js";
+import {
+  computeDisputeManifestHash,
+  computeExitRequestHash,
+  disputeLeafHashHex,
+  manifestAccrued,
+  planDisputeRound1,
+  planDisputeRound2,
+} from "./dispute-manifest.js";
 
 const DUST = 350n;
 /** L1 fee left by the payout transaction, so it passes the mempool's minimum by itself. */
@@ -32,14 +39,26 @@ function computeDisputeSplit(manifest, { disputeTimestamp, spot, minerFeeSats })
     return raw < DUST ? DUST : raw > maxOut ? maxOut : raw;
   };
   const isLong = String(manifest.side || "short").toLowerCase() === "long";
+  const earlyFeeBps = Number(manifest.early_exit_fee_bps || 0);
+  const earlyFeeFiat =
+    Number(manifest.manifest_version || 1) >= 6 &&
+    earlyFeeBps > 0 &&
+    Number(disputeTimestamp) < Number(manifest.ends_at)
+      ? notional * (earlyFeeBps / 10_000)
+      : 0;
   const userSats = isLong
-    ? distributable - clampSats(Math.max(0.01, notional - accrued))
-    : clampSats(Math.max(0.01, notional + accrued));
+    ? distributable - clampSats(Math.max(0.01, notional - accrued - earlyFeeFiat))
+    : clampSats(Math.max(0.01, notional + accrued - earlyFeeFiat));
   const lpSats = distributable - userSats;
   return { total, userSats, lpSats };
 }
 
-function baseDisputeParams(manifest, disputeTimestamp, minerFeeSats) {
+function baseDisputeParams(
+  manifest,
+  disputeTimestamp,
+  minerFeeSats,
+  { targetSlotEpoch = null, slotAttestations = null } = {}
+) {
   const version = Number(manifest.manifest_version || 1);
   return {
     contract_id: manifest.contract_id,
@@ -72,11 +91,26 @@ function baseDisputeParams(manifest, disputeTimestamp, minerFeeSats) {
           ark_server_pubkey_hex: manifest.ark_server_pubkey_hex,
         }
       : {}),
+    ...(version >= 6
+      ? {
+          slot_interval_secs: Number(manifest.slot_interval_secs),
+          oracle_quorum_threshold: Number(manifest.oracle_quorum_threshold),
+          oracle_pubkeys_hex: manifest.oracle_pubkeys_hex,
+          early_exit_fee_bps: Number(manifest.early_exit_fee_bps || 0),
+          ...(targetSlotEpoch !== null && targetSlotEpoch !== undefined
+            ? { target_slot_epoch: Number(targetSlotEpoch) }
+            : {}),
+          ...(Array.isArray(slotAttestations) ? { slot_attestations: slotAttestations } : {}),
+        }
+      : {}),
   };
 }
 
 /** The unsigned payout transaction of `manifest` at `spot`, and the `sign_dispute` parameters. */
-export function buildDisputeTx(manifest, { disputeTimestamp, spot, csvSequence }) {
+export function buildDisputeTx(
+  manifest,
+  { disputeTimestamp, spot, csvSequence, targetSlotEpoch = null, slotAttestations = null }
+) {
   const total = BigInt(manifest.total_collateral_sats);
   const minerFeeSats = total > DUST * 2n + DISPUTE_MINER_FEE_SATS ? DISPUTE_MINER_FEE_SATS : 0n;
   const { userSats, lpSats } = computeDisputeSplit(manifest, { disputeTimestamp, spot, minerFeeSats });
@@ -88,7 +122,7 @@ export function buildDisputeTx(manifest, { disputeTimestamp, spot, csvSequence }
   tx.addOutput({ script: hex.decode(manifest.lp_payout_script_hex), amount: lpSats });
 
   const params = {
-    ...baseDisputeParams(manifest, disputeTimestamp, minerFeeSats),
+    ...baseDisputeParams(manifest, disputeTimestamp, minerFeeSats, { targetSlotEpoch, slotAttestations }),
     raw_tx_hex: hex.encode(tx.toBytes(true, false)),
   };
   const pkScript = hex.decode(manifest.vtxo_pk_script_hex);
@@ -249,10 +283,10 @@ export function finalizeDisputeTx(built, leaf, sigsByOracle) {
  */
 export function buildOffchainDisputeTx(
   manifest,
-  { disputeTimestamp, spot, leaf, tapTreeHex, checkpointTapscript }
+  { disputeTimestamp, spot, leaf, tapTreeHex, checkpointTapscript, targetSlotEpoch = null, slotAttestations = null }
 ) {
-  if (Number(manifest?.manifest_version) !== 5) {
-    throw new Error("Offchain Ark dispute requires a v5 manifest");
+  if (Number(manifest?.manifest_version) < 5) {
+    throw new Error("Offchain Ark dispute requires a v5 manifest (or v6)");
   }
   if (!manifest.user_ark_script_hex || !manifest.lp_ark_script_hex || !manifest.ark_server_pubkey_hex) {
     throw new Error("v5 manifest lacks Ark payout scripts or server key");
@@ -301,7 +335,7 @@ export function buildOffchainDisputeTx(
   const arkTxPsbtB64 = base64.encode(arkTx.toPSBT());
 
   const params = {
-    ...baseDisputeParams(manifest, disputeTimestamp, minerFeeSats),
+    ...baseDisputeParams(manifest, disputeTimestamp, minerFeeSats, { targetSlotEpoch, slotAttestations }),
     dispute_mode: "ark",
     dispute_script_hex: leaf.scriptHex,
     raw_tx_hex: hex.encode(arkTx.toBytes(true, false)),
@@ -343,6 +377,8 @@ export async function collectOffchainDisputeSigs({
   partyPubHex,
   signParty,
   oneByOne = false,
+  targetSlotEpoch = null,
+  slotAttestations = null,
 }) {
   const errors = [];
   const party = String(partyPubHex || "").toLowerCase();
@@ -350,7 +386,7 @@ export async function collectOffchainDisputeSigs({
   const usable = leaves.filter(
     (l) => l.mode === "ark" && committed.has(l.leafHashHex) && l.partyPubHex === party
   );
-  if (usable.length === 0) throw new Error("Contract has no v5 Ark offchain dispute path for this party");
+  if (usable.length === 0) throw new Error("Contract has no v5/v6 Ark offchain dispute path for this party");
   const primary = usable[0];
 
   const builtByLeaf = new Map();
@@ -362,6 +398,8 @@ export async function collectOffchainDisputeSigs({
         leaf,
         tapTreeHex,
         checkpointTapscript,
+        targetSlotEpoch,
+        slotAttestations,
       });
       const partyArkSig = signParty(built.arkSighash, leaf.script);
       const partyCkSig = signParty(built.ckSighash, leaf.script);
@@ -527,4 +565,105 @@ export function attachOffchainDisputeSigs({
     signedCk,
     ckUnsignedB64: built.ckUnsignedB64,
   };
+}
+
+/**
+ * Blind Oracles v6 Phase 1 (`request_exit`): commit the contract's `vtxo_outpoint` to a future
+ * `targetSlotEpoch` across the oracle quorum before the slot matures.
+ */
+export async function requestBlindExit({
+  manifest,
+  requesterPubHex,
+  signExitRequest,
+  targetSlotEpoch,
+  disputeMode = "ark",
+  oracles,
+  request,
+}) {
+  if (Number(manifest?.manifest_version) < 6) {
+    throw new Error("Blind exit request requires a v6 manifest");
+  }
+  const requester = String(requesterPubHex || "").trim().toLowerCase();
+  const slot = Number(targetSlotEpoch);
+  if (!Number.isInteger(slot) || slot <= 0) {
+    throw new Error(`Invalid targetSlotEpoch ${targetSlotEpoch}`);
+  }
+  const manifestHashHex = hex.encode(computeDisputeManifestHash(manifest));
+  const exitHash = computeExitRequestHash(manifestHashHex, requester, slot);
+  const sig = signExitRequest(exitHash);
+  if (!(sig instanceof Uint8Array) || sig.length !== 64 || !schnorr.verify(sig, exitHash, hex.decode(requester))) {
+    throw new Error("Invalid exit_request_sig signature");
+  }
+
+  const params = {
+    contract_id: manifest.contract_id,
+    vtxo_outpoint: manifest.vtxo_outpoint,
+    currency: manifest.currency,
+    side: manifest.side,
+    total_collateral_sats: Number(manifest.total_collateral_sats),
+    notional_fiat: Number(manifest.notional_fiat),
+    opened_at: Number(manifest.opened_at),
+    funding_rate_bps_per_day: Number(manifest.funding_rate_bps_per_day),
+    user_pubkey_hex: manifest.user_pubkey_hex,
+    lp_pubkey_hex: manifest.lp_pubkey_hex,
+    user_manifest_sig_hex: manifest.user_manifest_sig_hex,
+    lp_manifest_sig_hex: manifest.lp_manifest_sig_hex,
+    vtxo_pk_script_hex: manifest.vtxo_pk_script_hex,
+    dispute_script_hex: manifest.dispute_script_hex || "",
+    user_payout_script_hex: manifest.user_payout_script_hex,
+    lp_payout_script_hex: manifest.lp_payout_script_hex,
+    manifest_version: Number(manifest.manifest_version),
+    dispute_leaf_hashes_hex: manifest.dispute_leaf_hashes_hex,
+    ends_at: Number(manifest.ends_at),
+    user_ark_script_hex: manifest.user_ark_script_hex || "",
+    lp_ark_script_hex: manifest.lp_ark_script_hex || "",
+    ark_server_pubkey_hex: manifest.ark_server_pubkey_hex || "",
+    slot_interval_secs: Number(manifest.slot_interval_secs),
+    oracle_quorum_threshold: Number(manifest.oracle_quorum_threshold),
+    oracle_pubkeys_hex: manifest.oracle_pubkeys_hex,
+    early_exit_fee_bps: Number(manifest.early_exit_fee_bps || 0),
+    requester_pubkey_hex: requester,
+    target_slot_epoch: slot,
+    exit_request_sig_hex: hex.encode(sig),
+    dispute_mode: disputeMode,
+  };
+
+  const locks = [];
+  const errors = [];
+  await Promise.all(
+    oracles.map(async (o) => {
+      const pub = String(o.pubkey || "").trim().toLowerCase();
+      try {
+        const res = await request(pub, params);
+        if (!res || Number(res.target_slot_epoch) !== slot) {
+          throw new Error(`Oracle returned mismatched lock slot ${res?.target_slot_epoch}`);
+        }
+        locks.push({ pubkey: pub, lock: res });
+      } catch (err) {
+        errors.push(`${o.name || pub.slice(0, 8)}: ${err.message}`);
+      }
+    })
+  );
+
+  return {
+    targetSlotEpoch: slot,
+    manifestHashHex,
+    locks,
+    errors,
+    exitRequestSigHex: hex.encode(sig),
+  };
+}
+
+/**
+ * The message for a v6 Blind Oracle exit that is still waiting for its price slot: Phase 1 locked
+ * the slot, and Phase 2 can only run once `targetSlotEpoch` has passed. `null` for any other result.
+ */
+export function blindExitWaitMessage(res, nowSecs = Math.floor(Date.now() / 1000)) {
+  if (res?.status !== "waiting_slot") return null;
+  const slot = Number(res.targetSlotEpoch);
+  const waitSecs = Number.isFinite(slot) ? Math.max(0, slot - nowSecs) : Math.max(0, Number(res.waitSecs) || 0);
+  const mins = Math.max(1, Math.ceil(waitSecs / 60));
+  const locked = Number(res.lockedCount) || 0;
+  const at = Number.isFinite(slot) ? new Date(slot * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+  return `⏳ Exit requested: ${locked} Nostracle${locked === 1 ? "" : "s"} locked the price slot${at ? ` of ${at}` : ""}. Press the button again in about ${mins} min to settle at that slot's price.`;
 }

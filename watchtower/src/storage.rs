@@ -89,9 +89,21 @@ pub struct DisputeManifest {
     /// v5: LP DefaultVtxo scriptPubKey hex for offchain Ark dispute payouts.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lp_ark_script_hex: String,
-    /// v5: Arkade server x-only pubkey hex included in v5 offchain dispute leaves.
+    /// v5: Arkade server x-only pubkey hex included in v5/v6 offchain dispute leaves.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ark_server_pubkey_hex: String,
+    /// v6 Blind Oracles: attestation slot interval in seconds (default 600).
+    #[serde(default)]
+    pub slot_interval_secs: u64,
+    /// v6 Blind Oracles: quorum threshold k.
+    #[serde(default)]
+    pub oracle_quorum_threshold: u8,
+    /// v6 Blind Oracles: sorted lowercase oracle x-only pubkeys in the contract's quorum.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oracle_pubkeys_hex: Vec<String>,
+    /// v6 Blind Oracles: optional early forced-exit fee (0..=100 bps of notional) before `ends_at`.
+    #[serde(default)]
+    pub early_exit_fee_bps: u16,
 }
 
 fn default_manifest_version() -> u8 {

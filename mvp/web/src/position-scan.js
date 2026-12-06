@@ -48,6 +48,7 @@ export function buildContractScript({
   serverXOnly,
   exitDelaySecs,
   offchainDisputeV5 = false,
+  blindOracleV6 = false,
   partyLeaves = true,
 }) {
   const settleClosure = MultisigTapscript.encode({ pubkeys: [userPubXOnly, lpPubXOnly, serverXOnly] });
@@ -64,7 +65,8 @@ export function buildContractScript({
           k,
           exitDelaySecs,
           partyLeaves ? [userPubXOnly, lpPubXOnly] : null,
-          partyLeaves && offchainDisputeV5 ? serverXOnly : null
+          partyLeaves && (offchainDisputeV5 || blindOracleV6) ? serverXOnly : null,
+          blindOracleV6
         )
       : null;
   const leaves = [settleClosure.script, exitClosure.script];

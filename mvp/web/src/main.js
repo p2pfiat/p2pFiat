@@ -211,6 +211,7 @@ import {
   planCombinedContactSend,
   computeCombinedLnDebit,
 } from "./contact-send.js";
+import { blindExitWaitMessage } from "./dispute-exit.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
 import { networkBadgeLabel, summarizeArkSwitchWarning, isMainnetNetwork, MAINNET_WARNING, inferArkNetwork } from "./ark-config.js";
 import {
@@ -2689,6 +2690,13 @@ function renderPositions() {
         const res = await walletTx.run(`Force closing ${id} on Ark`, () =>
           appWallet.forceOffchainDisputeExit(id, spots[cur] || spots.USD || null)
         );
+        const waitMsg = blindExitWaitMessage(res);
+        if (waitMsg) {
+          showToast(waitMsg, 9000);
+          btn.disabled = false;
+          btn.textContent = origLabel;
+          return;
+        }
         closeRefusedMap.delete(id);
         showToast(
           `⚡ ${res.signedCount}/${res.totalOracles} Nostracles settled ${id} offchain on Ark: +${res.userPayoutSats.toLocaleString()} sats in Spending BTC`,
@@ -2736,6 +2744,17 @@ function renderPositions() {
       btn.textContent = "Signing…";
       try {
         const res = await appWallet.forceDisputeExit(id, spots[cur] || spots.USD || null);
+        const waitMsg = blindExitWaitMessage(res);
+        if (waitMsg) {
+          if (pendingId) {
+            pendingDeltas.remove(pendingId);
+            renderPendingDeltas();
+          }
+          showToast(waitMsg, 9000);
+          btn.disabled = false;
+          btn.textContent = origLabel;
+          return;
+        }
         if (pendingId) {
           if (!res?.broadcastTxid) pendingDeltas.remove(pendingId);
           else pendingDeltas.updateAmount(pendingId, { stable: 0, long: 0 });

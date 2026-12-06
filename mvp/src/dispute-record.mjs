@@ -6,8 +6,10 @@ import { hex } from "@scure/base";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { computeEventId } from "./offerbook.mjs";
 import { buildDisputeTx } from "../web/src/dispute-exit.js";
+import { computeDisputeManifestHash, computeExitRequestHash } from "../web/src/dispute-manifest.js";
 
 export const DISPUTE_RECORD_KIND = 8881;
+export const EXIT_REQUEST_RECORD_KIND = 8882;
 
 /** The records in `events` that a quorum oracle signed itself, for this coin. */
 export function parseDisputeRecords(events, outpoint, oracles) {
@@ -83,9 +85,60 @@ export function boundTransactions(manifest, records, ask) {
   }));
 }
 
-/** Read the record events of a coin from the relays; unreachable relays are skipped. */
-export async function fetchDisputeRecords(outpoint, relays, authors, timeoutMs = 8_000) {
+/**
+ * Verified Phase-1 `kind: 8882` Blind Exit locks published by quorum oracles for `outpoint`.
+ * Validates Nostr event id & sig, manifest hash, and the requester's BIP-340 exit request sig.
+ */
+export function parseBlindExitRequests(events, outpoint, oracles, manifest) {
+  const keys = new Set((oracles || []).map((o) => String(o.pubkey).toLowerCase()));
+  const targetOutpoint = String(outpoint || "").trim().toLowerCase();
+  const manifestHashHex = manifest ? hex.encode(computeDisputeManifestHash(manifest)) : null;
+  const userPk = manifest ? String(manifest.user_pubkey_hex || "").trim().toLowerCase() : null;
+  const lpPk = manifest ? String(manifest.lp_pubkey_hex || "").trim().toLowerCase() : null;
+  const out = [];
+  for (const ev of events || []) {
+    try {
+      const evPub = String(ev.pubkey || "").toLowerCase();
+      if (ev.kind !== EXIT_REQUEST_RECORD_KIND || !keys.has(evPub) || computeEventId(ev) !== ev.id) continue;
+      if (!schnorr.verify(hex.decode(ev.sig), hex.decode(ev.id), hex.decode(evPub))) continue;
+      const r = JSON.parse(ev.content);
+      if (
+        r.type !== "p2pfiat-exit-request" ||
+        String(r.oracle_pubkey_hex || "").trim().toLowerCase() !== evPub ||
+        String(r.vtxo_outpoint || "").trim().toLowerCase() !== targetOutpoint
+      ) {
+        continue;
+      }
+      const reqPub = String(r.requester_pubkey_hex || "").trim().toLowerCase();
+      if (userPk && lpPk && reqPub !== userPk && reqPub !== lpPk) continue;
+      const mHash = String(r.manifest_hash_hex || "").trim().toLowerCase();
+      if (manifestHashHex && mHash !== manifestHashHex) continue;
+      const slot = Number(r.target_slot_epoch);
+      if (!Number.isInteger(slot) || slot <= 0) continue;
+      const exitDigest = computeExitRequestHash(mHash, reqPub, slot);
+      if (!schnorr.verify(hex.decode(String(r.exit_request_sig_hex || "").trim()), exitDigest, hex.decode(reqPub))) {
+        continue;
+      }
+      out.push({
+        ...r,
+        vtxo_outpoint: targetOutpoint,
+        oracle_pubkey_hex: evPub,
+        requester_pubkey_hex: reqPub,
+        target_slot_epoch: slot,
+        manifest_hash_hex: mHash,
+      });
+    } catch {
+      // ignore malformed or unverified record
+    }
+  }
+  return out;
+}
+
+async function fetchRecordsByKind(kind, outpoint, relays, authors, timeoutMs) {
   const found = new Map();
+  if (!relays?.length || !authors?.length) return [];
+  const normalizedOutpoint = String(outpoint || "").trim().toLowerCase();
+  const normalizedAuthors = authors.map((a) => String(a).trim().toLowerCase());
   await Promise.all(
     relays.map(
       (url) =>
@@ -101,7 +154,14 @@ export async function fetchDisputeRecords(outpoint, relays, authors, timeoutMs =
           const timer = setTimeout(done, timeoutMs);
           try {
             ws = new WebSocket(url);
-            ws.onopen = () => ws.send(JSON.stringify(["REQ", "rec", { kinds: [DISPUTE_RECORD_KIND], authors, "#x": [outpoint], limit: 100 }]));
+            ws.onopen = () =>
+              ws.send(
+                JSON.stringify([
+                  "REQ",
+                  `rec-${kind}`,
+                  { kinds: [kind], authors: normalizedAuthors, "#x": [normalizedOutpoint], limit: 100 },
+                ])
+              );
             ws.onerror = done;
             ws.onclose = done;
             ws.onmessage = (msg) => {
@@ -116,4 +176,14 @@ export async function fetchDisputeRecords(outpoint, relays, authors, timeoutMs =
     )
   );
   return [...found.values()];
+}
+
+/** Read the record events of a coin from the relays; unreachable relays are skipped. */
+export async function fetchDisputeRecords(outpoint, relays, authors, timeoutMs = 8_000) {
+  return fetchRecordsByKind(DISPUTE_RECORD_KIND, outpoint, relays, authors, timeoutMs);
+}
+
+/** Read Phase-1 `kind: 8882` Blind Exit lock events of a coin from the relays. */
+export async function fetchBlindExitRequests(outpoint, relays, authors, timeoutMs = 4_000) {
+  return fetchRecordsByKind(EXIT_REQUEST_RECORD_KIND, outpoint, relays, authors, timeoutMs);
 }

@@ -13,8 +13,21 @@ import { hex } from "@scure/base";
 import { secsLeft } from "../web/src/vtxo-refresh.js";
 import { manifestSigValid } from "../web/src/contract-check.js";
 import { userEquitySats } from "../web/src/settle-check.js";
-import { accrualEnd, disputeLeavesFromTapTree } from "../web/src/dispute-manifest.js";
-import { buildDisputeTx, collectDisputeSigs, finalizeDisputeTx, oraclesSigned } from "../web/src/dispute-exit.js";
+import {
+  accrualEnd,
+  computeBlindSlotPrice,
+  DEFAULT_BLIND_SLOT_SECS,
+  disputeLeavesFromTapTree,
+  nextBlindSlotEpoch,
+} from "../web/src/dispute-manifest.js";
+import {
+  buildDisputeTx,
+  collectDisputeSigs,
+  finalizeDisputeTx,
+  oraclesSigned,
+  requestBlindExit,
+} from "../web/src/dispute-exit.js";
+import { fetchSlotAttestationProofs } from "./nostracle-client.mjs";
 import { boundTransactions, parseDisputeRecords } from "./dispute-record.mjs";
 
 const HOUR = 3_600;
@@ -84,10 +97,15 @@ export function exitDecision(pos, { coin, spot, cost, asked = false, maxCost = 0
   const no = (why) => ({ exit: false, why });
   const m = pos.disputeManifest;
   if (pos.status !== "open") return no("not open");
-  if (nowSecs < termEnd(pos)) return no("the term has not ended");
   if (!coin || coin.isSpent) return no("the contract coin is not there");
   const left = secsLeft(coin, nowSecs);
   if (!coin.isUnrolled && (coin.isSwept || (left !== null && left <= 0))) return no("the coin has expired");
+  const isV6 = Number(m?.manifest_version) >= 6;
+  const lpIsShort = String(m?.side || pos.side || "short").toLowerCase() === "long";
+  const nearExpiry24h = left !== null && left < 24 * HOUR;
+  if (nowSecs < termEnd(pos) && !(isV6 && (lpIsShort || nearExpiry24h))) {
+    return no("the term has not ended");
+  }
   if (!m || m.vtxo_outpoint !== `${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`) return no("no manifest for this coin");
   if (!manifestSigValid(m, m.user_manifest_sig_hex, m.user_pubkey_hex) || !manifestSigValid(m, m.lp_manifest_sig_hex, m.lp_pubkey_hex)) {
     return no("the manifest lacks a signature");
@@ -134,6 +152,9 @@ export function createForcedExits({
   bumper,
   esplora,
   requestSig,
+  requestExit = null,
+  fetchSlotProofs = null,
+  relays = [],
   getSpot,
   records = async () => [],
   lpPubHex = "",
@@ -303,13 +324,56 @@ export function createForcedExits({
     if (Number(tip.mediantime) < Number(st.block_time) + Number(pos.exitDelaySecs) + CSV_MARGIN_SECS) return;
 
     // the first attempt's time and price are kept: an oracle that signed is bound to that tx
-    let { disputeTimestamp, spot } = pos.forcedExit;
-    if (!disputeTimestamp) {
-      spot = await getSpot(String(pos.disputeManifest.currency).toUpperCase());
+    const manifest = pos.disputeManifest;
+    let { disputeTimestamp, spot, targetSlotEpoch } = pos.forcedExit;
+    let slotAttestations = null;
+    if (Number(manifest?.manifest_version) >= 6) {
+      if (!targetSlotEpoch) {
+        if (typeof requestExit !== "function" || typeof signAsLp !== "function") {
+          return say(id, "blind oracle v6 exit requires requestExit and signAsLp hooks");
+        }
+        const nextSlot = nextBlindSlotEpoch(nowSecs(), manifest.slot_interval_secs || DEFAULT_BLIND_SLOT_SECS);
+        const phase1 = await requestBlindExit({
+          manifest,
+          requesterPubHex: lpPubHex,
+          signExitRequest: signAsLp,
+          targetSlotEpoch: nextSlot,
+          disputeMode: "l1",
+          oracles: pos.oracleQuorum.oracles,
+          request: requestExit,
+        });
+        if (phase1.locks.length < Number(pos.oracleQuorum?.threshold || 2)) {
+          return say(id, `blind exit request locked only ${phase1.locks.length} oracles (${phase1.errors.join("; ")})`);
+        }
+        setExit(id, { targetSlotEpoch: nextSlot });
+        return say(id, `blind exit slot ${nextSlot} requested; waiting for slot attestation`);
+      }
+      if (nowSecs() < Number(targetSlotEpoch)) {
+        return; // wait for future slot epoch to mature
+      }
+      const fetched = await (fetchSlotProofs || fetchSlotAttestationProofs)({
+        oraclePubsHex: manifest.oracle_pubkeys_hex || pos.oracleQuorum.oracles.map((o) => o.pubkey),
+        currency: manifest.currency,
+        slotEpoch: Number(targetSlotEpoch),
+        relays,
+      });
+      slotAttestations = fetched.proofs;
+      spot = computeBlindSlotPrice([...fetched.pricesByOracle.values()]);
+      disputeTimestamp = Number(targetSlotEpoch);
+      if (pos.forcedExit.spot !== spot || pos.forcedExit.disputeTimestamp !== disputeTimestamp) {
+        setExit(id, { disputeTimestamp, spot });
+      }
+    } else if (!disputeTimestamp) {
+      spot = await getSpot(String(manifest.currency).toUpperCase());
       disputeTimestamp = nowSecs();
       setExit(id, { disputeTimestamp, spot });
     }
-    const built = buildDisputeTx(pos.disputeManifest, { disputeTimestamp, spot, csvSequence: Number(pos.disputeCsvSequence) });
+    const built = buildDisputeTx(manifest, {
+      disputeTimestamp,
+      spot,
+      csvSequence: Number(pos.disputeCsvSequence),
+      ...(targetSlotEpoch ? { targetSlotEpoch: Number(targetSlotEpoch), slotAttestations } : {}),
+    });
     const quorum = pos.oracleQuorum;
     const ask = {
       manifest: pos.disputeManifest,

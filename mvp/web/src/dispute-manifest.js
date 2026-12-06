@@ -12,6 +12,8 @@
 // party signs the payout transaction itself, so no separate consent is needed.
 // v5 (`p2pfiat/dispute-manifest/v5`) extends v4 with Ark offchain dispute leaves (`party + k oracles + server`,
 // no CSV) and binds `user_ark_script_hex`, `lp_ark_script_hex`, and `ark_server_pubkey_hex`.
+// v6 (`p2pfiat/dispute-manifest/v6`) enables Blind Oracles: two-phase future-slot commitment + NIP-88/89
+// attestations, zero ±1% price drift band, short-side any-time exit with yield, and long-side post-term exit.
 import { CSVMultisigTapscript, MultisigTapscript, VtxoScript } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
 import { hex } from "@scure/base";
@@ -23,7 +25,11 @@ export const MANIFEST_TAG_V2 = "p2pfiat/dispute-manifest/v2";
 export const MANIFEST_TAG_V3 = "p2pfiat/dispute-manifest/v3";
 export const MANIFEST_TAG_V4 = "p2pfiat/dispute-manifest/v4";
 export const MANIFEST_TAG_V5 = "p2pfiat/dispute-manifest/v5";
+export const MANIFEST_TAG_V6 = "p2pfiat/dispute-manifest/v6";
 export const EXIT_CONSENT_TAG = "p2pfiat/exit-consent/v1";
+export const EXIT_REQUEST_TAG_V6 = "p2pfiat/exit-request/v6";
+export const DEFAULT_BLIND_SLOT_SECS = 600;
+export const MAX_EARLY_EXIT_FEE_BPS = 100;
 
 const enc = new TextEncoder();
 
@@ -65,11 +71,12 @@ export function disputeLeafHashesHex(scripts) {
  */
 export function computeDisputeManifestHash(m) {
   const version = Number(m.manifest_version);
-  const multi = version >= 2 && version <= 5;
+  const multi = version >= 2 && version <= 6;
   const disputeField = multi
     ? [...(m.dispute_leaf_hashes_hex || [])].map((h) => String(h).trim().toLowerCase()).sort().join(",")
     : String(m.dispute_script_hex).trim().toLowerCase();
   const low = (v) => String(v ?? "").trim().toLowerCase();
+  const sortedOracles = [...(m.oracle_pubkeys_hex || [])].map((p) => low(p)).filter(Boolean).sort().join(",");
   const canonical = [
     String(m.contract_id).trim(),
     low(m.vtxo_outpoint),
@@ -87,10 +94,63 @@ export function computeDisputeManifestHash(m) {
     low(m.lp_payout_script_hex),
     ...(version >= 3 ? [String(Number(m.ends_at))] : []),
     ...(version >= 5 ? [low(m.user_ark_script_hex), low(m.lp_ark_script_hex), low(m.ark_server_pubkey_hex)] : []),
+    ...(version >= 6
+      ? [
+          String(Number(m.slot_interval_secs)),
+          String(Number(m.oracle_quorum_threshold)),
+          sortedOracles,
+          String(Number(m.early_exit_fee_bps || 0)),
+        ]
+      : []),
   ].join("|");
   const tag =
-    { 2: MANIFEST_TAG_V2, 3: MANIFEST_TAG_V3, 4: MANIFEST_TAG_V4, 5: MANIFEST_TAG_V5 }[version] || MANIFEST_TAG_V1;
+    {
+      2: MANIFEST_TAG_V2,
+      3: MANIFEST_TAG_V3,
+      4: MANIFEST_TAG_V4,
+      5: MANIFEST_TAG_V5,
+      6: MANIFEST_TAG_V6,
+    }[version] || MANIFEST_TAG_V1;
   return taggedHash(tag, enc.encode(canonical));
+}
+
+/** What a requester signs in Blind Oracles v6 Phase 1 (`request_exit`) to lock a future price slot. */
+export function computeExitRequestHash(manifestHashHex, requesterPubHex, targetSlotEpoch) {
+  const low = (v) => String(v ?? "").trim().toLowerCase();
+  const msg = `${low(manifestHashHex)}|${low(requesterPubHex)}|${Number(targetSlotEpoch)}`;
+  return taggedHash(EXIT_REQUEST_TAG_V6, enc.encode(msg));
+}
+
+/** Next future `slotIntervalSecs`-aligned epoch strictly >= `nowSecs + minLeadSecs`. */
+export function nextBlindSlotEpoch(nowSecs, slotIntervalSecs = DEFAULT_BLIND_SLOT_SECS, minLeadSecs = 30) {
+  const step = Math.max(1, Math.floor(Number(slotIntervalSecs || DEFAULT_BLIND_SLOT_SECS)));
+  const floor = Math.floor(Number(nowSecs)) + Math.max(0, Math.floor(Number(minLeadSecs || 0)));
+  return Math.ceil(floor / step) * step;
+}
+
+/**
+ * Deterministic quorum price aggregation for Blind Oracles v6 (matches Rust `nostracle::blind`):
+ * - 2 attestations: arithmetic mean `(a + b) / 2`, rejecting if `|b - a| / mean > 0.01`
+ * - >= 3 attestations: median (middle value for odd length, average of two middle values for even)
+ */
+export function computeBlindSlotPrice(prices) {
+  const sorted = [...(prices || [])]
+    .map((p) => Number(p))
+    .filter((p) => Number.isFinite(p) && p > 0)
+    .sort((a, b) => a - b);
+  if (sorted.length < 2) {
+    throw new Error(`Blind oracle quorum needs >= 2 valid slot attestations (got ${sorted.length})`);
+  }
+  if (sorted.length === 2) {
+    const [a, b] = sorted;
+    const mean = (a + b) / 2;
+    if (Math.abs(b - a) / mean > 0.01) {
+      throw new Error(`2 blind oracle slot prices diverge by > 1%: ${a} vs ${b}`);
+    }
+    return mean;
+  }
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
 /** What the user signs to force an exit before a v3 contract's term ends. */
@@ -122,7 +182,14 @@ function kCombinations(items, k, start = 0) {
  * per party, with that key first: the oracles alone cannot spend the contract. Without, the older
  * leaves with oracle keys only.
  */
-export function buildDisputeLeaves(oraclePubsHex, threshold, exitDelaySecs, parties = null, serverXOnly = null) {
+export function buildDisputeLeaves(
+  oraclePubsHex,
+  threshold,
+  exitDelaySecs,
+  parties = null,
+  serverXOnly = null,
+  blindOracleV6 = false
+) {
   const normalized = oraclePubsHex.map((p) => p.trim().toLowerCase());
   const partyKeys = parties ? parties.map((p) => hex.encode(p)) : [null];
   const l1Leaves = partyKeys.flatMap((party) =>
@@ -165,7 +232,7 @@ export function buildDisputeLeaves(oraclePubsHex, threshold, exitDelaySecs, part
     leafHashesHex: disputeLeafHashesHex(allLeaves.map((l) => l.script)),
     threshold,
     csvSequence: (1 << 22) | Number(BigInt(exitDelaySecs) / 512n),
-    version: parties ? (serverPubHex ? 5 : 4) : 3,
+    version: parties ? (serverPubHex ? (blindOracleV6 ? 6 : 5) : 4) : 3,
   };
 }
 

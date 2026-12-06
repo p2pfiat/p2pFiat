@@ -45,14 +45,15 @@ const MANIFEST_TAG_V2: &[u8] = b"p2pfiat/dispute-manifest/v2";
 const MANIFEST_TAG_V3: &[u8] = b"p2pfiat/dispute-manifest/v3";
 const MANIFEST_TAG_V4: &[u8] = b"p2pfiat/dispute-manifest/v4";
 const MANIFEST_TAG_V5: &[u8] = b"p2pfiat/dispute-manifest/v5";
+const MANIFEST_TAG_V6: &[u8] = b"p2pfiat/dispute-manifest/v6";
 
 /// Deterministic BIP-340 tagged hash of a Contract Manifest, matching
 /// `nostracle::dispute::compute_manifest_hash` and `mvp/web/src/dispute-manifest.js`:
-/// v1 over `dispute_script_hex`, v2..v5 over the sorted, comma-joined committed leaf hashes, v3..v5
-/// also over `ends_at`, and v5 over `user_ark_script_hex`, `lp_ark_script_hex`, and
-/// `ark_server_pubkey_hex`.
+/// v1 over `dispute_script_hex`, v2..v6 over the sorted, comma-joined committed leaf hashes, v3..v6
+/// also over `ends_at`, v5..v6 over `user_ark_script_hex`, `lp_ark_script_hex`, and
+/// `ark_server_pubkey_hex`, and v6 over Blind Oracle slot interval, threshold, and oracle keys.
 pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
-    let (tag, dispute_field) = if matches!(m.manifest_version, 2..=5) {
+    let (tag, dispute_field) = if matches!(m.manifest_version, 2..=6) {
         let mut hashes: Vec<String> = m
             .dispute_leaf_hashes_hex
             .iter()
@@ -60,6 +61,7 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
             .collect();
         hashes.sort();
         let tag = match m.manifest_version {
+            6 => MANIFEST_TAG_V6,
             5 => MANIFEST_TAG_V5,
             4 => MANIFEST_TAG_V4,
             3 => MANIFEST_TAG_V3,
@@ -99,6 +101,21 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
             m.ark_server_pubkey_hex.trim().to_lowercase(),
         ));
     }
+    if m.manifest_version >= 6 {
+        let mut oracles: Vec<String> = m
+            .oracle_pubkeys_hex
+            .iter()
+            .map(|p| p.trim().to_lowercase())
+            .collect();
+        oracles.sort();
+        canonical.push_str(&format!(
+            "|{}|{}|{}|{}",
+            m.slot_interval_secs,
+            m.oracle_quorum_threshold,
+            oracles.join(","),
+            m.early_exit_fee_bps,
+        ));
+    }
     let tag_hash = sha256::Hash::hash(tag);
     let mut preimage = Vec::with_capacity(64 + canonical.len());
     preimage.extend_from_slice(tag_hash.as_byte_array());
@@ -110,7 +127,7 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
 /// Cryptographically verify BOTH User and LP BIP-340 signatures on a `DisputeManifest`.
 pub fn verify_dispute_manifest(m: &DisputeManifest) -> Result<()> {
     ensure!(
-        matches!(m.manifest_version, 1..=5),
+        matches!(m.manifest_version, 1..=6),
         "unsupported manifest_version {}",
         m.manifest_version
     );
@@ -120,6 +137,15 @@ pub fn verify_dispute_manifest(m: &DisputeManifest) -> Result<()> {
                 && !m.lp_ark_script_hex.trim().is_empty()
                 && !m.ark_server_pubkey_hex.trim().is_empty(),
             "v5 manifest requires user_ark_script_hex, lp_ark_script_hex, and ark_server_pubkey_hex"
+        );
+    }
+    if m.manifest_version >= 6 {
+        ensure!(
+            m.slot_interval_secs > 0
+                && m.oracle_quorum_threshold >= 2
+                && m.oracle_pubkeys_hex.len() >= usize::from(m.oracle_quorum_threshold)
+                && m.early_exit_fee_bps <= 100,
+            "v6 manifest requires slot_interval_secs > 0, oracle_quorum_threshold >= 2, full oracle_pubkeys_hex, and early_exit_fee_bps <= 100"
         );
     }
     let secp = Secp256k1::verification_only();
@@ -682,6 +708,10 @@ mod tests {
             user_ark_script_hex: String::new(),
             lp_ark_script_hex: String::new(),
             ark_server_pubkey_hex: String::new(),
+            slot_interval_secs: 0,
+            oracle_quorum_threshold: 0,
+            oracle_pubkeys_hex: Vec::new(),
+            early_exit_fee_bps: 0,
         };
         let digest = compute_manifest_hash(&manifest);
         let msg = Message::from_digest(digest);
@@ -876,6 +906,10 @@ mod tests {
             user_ark_script_hex: String::new(),
             lp_ark_script_hex: String::new(),
             ark_server_pubkey_hex: String::new(),
+            slot_interval_secs: 0,
+            oracle_quorum_threshold: 0,
+            oracle_pubkeys_hex: Vec::new(),
+            early_exit_fee_bps: 0,
         };
         let msg = Message::from_digest(compute_manifest_hash(&manifest));
         manifest.user_manifest_sig_hex = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &user_kp).serialize());
@@ -1145,6 +1179,10 @@ mod tests {
             user_ark_script_hex: String::new(),
             lp_ark_script_hex: String::new(),
             ark_server_pubkey_hex: String::new(),
+            slot_interval_secs: 0,
+            oracle_quorum_threshold: 0,
+            oracle_pubkeys_hex: Vec::new(),
+            early_exit_fee_bps: 0,
         };
         let v3 = DisputeManifest { manifest_version: 3, ends_at: 1_795_086_400, ..m.clone() };
         let v4 = DisputeManifest { manifest_version: 4, ..v3.clone() };
@@ -1154,6 +1192,13 @@ mod tests {
             lp_ark_script_hex: format!("5120{}", "77".repeat(32)),
             ark_server_pubkey_hex: "88".repeat(32),
             ..v4.clone()
+        };
+        let v6 = DisputeManifest {
+            manifest_version: 6,
+            slot_interval_secs: 600,
+            oracle_quorum_threshold: 2,
+            oracle_pubkeys_hex: vec!["cc".repeat(32), "aa".repeat(32), "BB".repeat(32)],
+            ..v5.clone()
         };
         assert_eq!(
             hex::encode(compute_manifest_hash(&m)),
@@ -1171,6 +1216,11 @@ mod tests {
         assert_eq!(
             hex::encode(compute_manifest_hash(&v5)),
             "dc4f75b389beb2c65faf244513a7a7d22573c5159625998c0fbfcbee31535341"
+        );
+        // v6 Blind Oracles, shared with `nostracle::blind` and `mvp/test/blind-oracles-v6.test.mjs`
+        assert_eq!(
+            hex::encode(compute_manifest_hash(&v6)),
+            "0b7fbd001c22d348872c741cd5084a5f5d2438fd7a5cc377e7a30500a81a4e59"
         );
     }
 
