@@ -242,6 +242,18 @@ export function parseOfferTiers(
 }
 
 /**
+ * The offer tiers an LP serves: `offerTiers` when given, else a primary tier built from the
+ * `termSecs`, `fundingRateBpsPerDay` and `spreadBps` options plus any `LP_EXTRA_OFFERS`.
+ */
+export function resolveOfferTiers(
+  { offerTiers = null, termSecs, fundingRateBpsPerDay, spreadBps } = {},
+  extraOffers = process.env.LP_EXTRA_OFFERS
+) {
+  if (Array.isArray(offerTiers) && offerTiers.length > 0) return [...offerTiers];
+  return parseOfferTiers(extraOffers, { termSecs, fundingRateBpsPerDay, spreadBps });
+}
+
+/**
  * Filter stored LP positions for the `positions` RPC so NIP-17 callers can query
  * only their own positions (staying well within NIP-44's 65 KB plaintext limit).
  */
@@ -406,11 +418,7 @@ export async function createLpServer({
   spreadBps = Number(process.env.LP_SPREAD_BPS || 1),
   fundingRateBpsPerDay = Number(process.env.LP_FUNDING_BPS || 3),
   termSecs: defaultTermSecs = Number(process.env.LP_TERM_SECS || 86_400),
-  offerTiers = parseOfferTiers(process.env.LP_EXTRA_OFFERS, {
-    termSecs: Number(process.env.LP_TERM_SECS || 86_400),
-    fundingRateBpsPerDay: Number(process.env.LP_FUNDING_BPS || 3),
-    spreadBps: Number(process.env.LP_SPREAD_BPS || 1),
-  }),
+  offerTiers = null,
   oracleQuorum = parseNostracleQuorumEnv(),
   relays: configuredRelays = [],
   relayTopUp = false,
@@ -426,10 +434,7 @@ export async function createLpServer({
   const bootLog = (step, msg) => {
     if (logStartup) console.log(`[LP boot ${step}] ${msg}`);
   };
-  const tiers =
-    Array.isArray(offerTiers) && offerTiers.length > 0
-      ? [...offerTiers]
-      : [{ termSecs: defaultTermSecs, fundingRateBpsPerDay, spreadBps }];
+  const tiers = resolveOfferTiers({ offerTiers, termSecs: defaultTermSecs, fundingRateBpsPerDay, spreadBps });
   const findTierForTerm = (reqTermSecs) => {
     const n = Number(reqTermSecs);
     return tiers.find((t) => t.termSecs === n) || tiers[0];

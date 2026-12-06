@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomEvenKey } from "../src/crypto.mjs";
-import { parseOfferTiers } from "../src/lp.mjs";
+import { parseOfferTiers, resolveOfferTiers } from "../src/lp.mjs";
 import {
   createSignedOfferEvent,
   LocalOrderBook as NodeOrderBook,
@@ -85,4 +85,19 @@ test("LocalOrderBook keeps multiple term offers per LP without double-counting o
     assert.equal(price.verifiedLpCount, 1);
     assert.equal(price.totalVerifiedSats, 200_000, "verified liquidity must not be double-counted");
   }
+});
+
+test("resolveOfferTiers builds the primary tier from the LP's options, not only from the environment", () => {
+  // no LP_EXTRA_OFFERS: one tier with the spread, funding and term that were passed in
+  assert.deepEqual(resolveOfferTiers({ termSecs: 3_600, fundingRateBpsPerDay: 2, spreadBps: 4 }, undefined), [
+    { termSecs: 3_600, fundingRateBpsPerDay: 2, spreadBps: 4 },
+  ]);
+  // LP_EXTRA_OFFERS adds tiers; one without its own spread takes the passed spread
+  assert.deepEqual(resolveOfferTiers({ termSecs: 86_400, fundingRateBpsPerDay: 3, spreadBps: 4 }, "3600:0.27"), [
+    { termSecs: 86_400, fundingRateBpsPerDay: 3, spreadBps: 4 },
+    { termSecs: 3_600, fundingRateBpsPerDay: 0.27, spreadBps: 4 },
+  ]);
+  // explicit offerTiers win
+  const given = [{ termSecs: 600, fundingRateBpsPerDay: 1, spreadBps: 9 }];
+  assert.deepEqual(resolveOfferTiers({ offerTiers: given, spreadBps: 4 }, "3600:0.27"), given);
 });
