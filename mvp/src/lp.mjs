@@ -109,7 +109,7 @@ import {
   DEFAULT_PRICE_NEGOTIATION_ENABLED,
   DEFAULT_PRICE_TOLERANCE_PCT,
   sanitizePriceNegotiation,
-  negotiateMidpointSpot,
+  compareClientSpot,
 } from "../web/src/price-negotiation.js";
 import {
   buildCooperativeL1CloseTx,
@@ -993,7 +993,7 @@ export async function createLpServer({
       if (notional > maxNotional) throw new RpcError(400, `at most ${maxNotional} ${currency} per position`);
       const tier = findTierForTerm(termSecs);
       const spot = await requireSpot(currency);
-      const priceNeg = negotiateMidpointSpot({
+      const priceNeg = compareClientSpot({
         lpSpot: spot.price,
         clientSpot: Number(body.clientSpot || 0),
         lpEnabled: priceNegCfg.enabled,
@@ -1004,7 +1004,7 @@ export async function createLpServer({
             : true,
         clientMaxDiffPct: body.clientSpotTolerancePct ?? priceNegCfg.maxDiffPct,
       });
-      const agreedSpot = priceNeg.spot;
+      const agreedSpot = spot.price; // never the client's figure: priceNeg only compares
       const effectiveSpot =
         side === "long"
           ? Math.round(agreedSpot * (1 + tier.spreadBps / 10_000))
@@ -1796,7 +1796,7 @@ export async function createLpServer({
       const side = pos.side === "long" ? "long" : "short";
       const notional = Number(pos.notional ?? pos.notionalUsd);
       const spot = await requireSpot(cur);
-      const priceNegotiation = negotiateMidpointSpot({
+      const priceNegotiation = compareClientSpot({
         lpSpot: spot.price,
         clientSpot: Number(clientSpot || 0),
         lpEnabled: priceNegCfg.enabled,
@@ -1807,7 +1807,7 @@ export async function createLpServer({
             : true,
         clientMaxDiffPct: clientSpotTolerancePct ?? priceNegCfg.maxDiffPct,
       });
-      const closeSpotUsd = priceNegotiation.spot;
+      const closeSpotUsd = spot.price; // never the client's figure: priceNegotiation only compares
       const elapsedSecs = fundedSecs(pos);
       const defaultSideFunding = side === "long" ? -fundingRateBpsPerDay : fundingRateBpsPerDay;
       const fundingBps = Number(pos.fundingRateBpsPerDay ?? defaultSideFunding);

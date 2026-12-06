@@ -7,16 +7,16 @@ import {
   sanitizePriceNegotiation,
   loadPriceNegotiation,
   savePriceNegotiation,
-  negotiateMidpointSpot,
+  compareClientSpot,
   effectiveSpotDriftPct,
   computeSpotDriftCost,
 } from "../web/src/price-negotiation.js";
 import { checkSpotDrift } from "../web/src/settle-check.js";
 import { fetchSpotReadings } from "../web/src/spot-methodology.js";
 
-test("price negotiation defaults ON at 0.1% and persists cleanly", () => {
+test("price check defaults ON at 2% and persists cleanly", () => {
   assert.equal(DEFAULT_PRICE_NEGOTIATION_ENABLED, true);
-  assert.equal(DEFAULT_PRICE_TOLERANCE_PCT, 0.1);
+  assert.equal(DEFAULT_PRICE_TOLERANCE_PCT, 2.0);
 
   const mem = new Map();
   const storage = {
@@ -24,88 +24,61 @@ test("price negotiation defaults ON at 0.1% and persists cleanly", () => {
     setItem: (k, v) => mem.set(k, String(v)),
   };
 
-  assert.deepEqual(loadPriceNegotiation(storage), { enabled: true, maxDiffPct: 0.1 });
+  assert.deepEqual(loadPriceNegotiation(storage), { enabled: true, maxDiffPct: 2.0 });
 
   const saved = savePriceNegotiation({ enabled: false, maxDiffPct: 99 }, storage);
   assert.deepEqual(saved, { enabled: false, maxDiffPct: MAX_PRICE_TOLERANCE_PCT });
   assert.deepEqual(loadPriceNegotiation(storage), { enabled: false, maxDiffPct: MAX_PRICE_TOLERANCE_PCT });
 
   assert.deepEqual(sanitizePriceNegotiation({ enabled: true, maxDiffPct: -1 }), { enabled: true, maxDiffPct: 0 });
-  assert.deepEqual(sanitizePriceNegotiation({ enabled: true, maxDiffPct: NaN }), { enabled: true, maxDiffPct: 0.1 });
+  assert.deepEqual(sanitizePriceNegotiation({ enabled: true, maxDiffPct: NaN }), { enabled: true, maxDiffPct: 2.0 });
 });
 
-test("negotiateMidpointSpot settles on midpoint (40002 vs 40000 -> 40001) within min tolerance", () => {
-  // User's exact example: LP 40,002 vs Wallet 40,000, both allow 0.1% -> 40,001
-  const exact = negotiateMidpointSpot({
-    lpSpot: 40_002,
-    clientSpot: 40_000,
-    lpEnabled: true,
-    lpMaxDiffPct: 0.1,
-    clientEnabled: true,
-    clientMaxDiffPct: 0.1,
-  });
-  assert.equal(exact.negotiated, true);
-  assert.equal(exact.spot, 40_001);
+test("compareClientSpot never lets the client's spot set the price", () => {
+  // A client that reports its price just inside the tolerance, in its own favour, gains nothing.
+  for (const clientSpot of [40_000 * 0.981, 40_000 * 1.019, 39_999, 40_001]) {
+    const r = compareClientSpot({ lpSpot: 40_000, clientSpot, lpMaxDiffPct: 2, clientMaxDiffPct: 2 });
+    assert.equal(r.spot, 40_000);
+    assert.equal(r.checked, true);
+    assert.equal(r.exceededTolerance, false);
+  }
 
-  // Respects stricter side: LP 0.1%, Client 0.05%, diff = 0.08% -> rejected, falls back to lpSpot
-  const stricter = negotiateMidpointSpot({
+  // The stricter side's tolerance applies: diff 0.08% vs client 0.05% -> exceeded, price unchanged.
+  const stricter = compareClientSpot({
     lpSpot: 40_032,
     clientSpot: 40_000,
-    lpEnabled: true,
     lpMaxDiffPct: 0.1,
-    clientEnabled: true,
     clientMaxDiffPct: 0.05,
   });
-  assert.equal(stricter.negotiated, false);
   assert.equal(stricter.exceededTolerance, true);
   assert.equal(stricter.spot, 40_032);
 
-  // Out-of-tolerance spoofed price (40000 vs 35000) -> rejected safely
-  const spoofed = negotiateMidpointSpot({
-    lpSpot: 40_000,
-    clientSpot: 35_000,
-    lpEnabled: true,
-    lpMaxDiffPct: 0.1,
-    clientEnabled: true,
-    clientMaxDiffPct: 0.1,
-  });
-  assert.equal(spoofed.negotiated, false);
+  // A spoofed price far away is flagged, price unchanged.
+  const spoofed = compareClientSpot({ lpSpot: 40_000, clientSpot: 35_000 });
   assert.equal(spoofed.exceededTolerance, true);
   assert.equal(spoofed.spot, 40_000);
 
-  // Disabled on either side -> no midpoint negotiation
-  const disabled = negotiateMidpointSpot({
-    lpSpot: 40_002,
-    clientSpot: 40_000,
-    lpEnabled: true,
-    clientEnabled: false,
-  });
-  assert.equal(disabled.negotiated, false);
+  // Disabled on either side or no client spot -> no check.
+  const disabled = compareClientSpot({ lpSpot: 40_002, clientSpot: 30_000, clientEnabled: false });
+  assert.equal(disabled.checked, false);
+  assert.equal(disabled.exceededTolerance, false);
   assert.equal(disabled.spot, 40_002);
+  assert.equal(compareClientSpot({ lpSpot: 40_000 }).checked, false);
+  assert.throws(() => compareClientSpot({ lpSpot: 0, clientSpot: 1 }), /positive/);
 });
 
-test("effectiveSpotDriftPct enforces strict tolerance in checkSpotDrift (accepts midpoint, rejects out-of-range LP spot)", () => {
-  assert.equal(effectiveSpotDriftPct({ enabled: true, maxDiffPct: 0.1 }, 2.0), 0.1);
+test("effectiveSpotDriftPct keeps the wallet's 2% bound by default and allows a stricter one", () => {
+  assert.equal(effectiveSpotDriftPct({ enabled: true, maxDiffPct: DEFAULT_PRICE_TOLERANCE_PCT }, 2.0), 2.0);
   assert.equal(effectiveSpotDriftPct({ enabled: false, maxDiffPct: 0.1 }, 2.0), 0.1);
   assert.equal(effectiveSpotDriftPct({ enabled: true, maxDiffPct: 2.0 }, 1.5), 1.5);
 
   const clientSpot = 40_000;
-  const maxDriftPct = effectiveSpotDriftPct({ enabled: true, maxDiffPct: 0.1 }, 2.0);
-  const maxDriftOff = effectiveSpotDriftPct({ enabled: false, maxDiffPct: 0.1 }, 2.0);
+  const def = effectiveSpotDriftPct({ enabled: true, maxDiffPct: DEFAULT_PRICE_TOLERANCE_PCT }, 2.0);
+  assert.doesNotThrow(() => checkSpotDrift("open", 40_400, clientSpot, def)); // 1%
+  assert.throws(() => checkSpotDrift("open", 41_000, clientSpot, def), /deviates 2\.50%/);
 
-  // Negotiated midpoint (40001 vs 40000 = 0.0025% <= 0.1%) is accepted cleanly.
-  const neg = negotiateMidpointSpot({ lpSpot: 40_002, clientSpot, lpMaxDiffPct: 0.1, clientMaxDiffPct: 0.1 });
-  assert.equal(neg.spot, 40_001);
-  assert.doesNotThrow(() => checkSpotDrift("open", neg.spot, clientSpot, maxDriftPct));
-  assert.doesNotThrow(() => checkSpotDrift("close", neg.spot, clientSpot, maxDriftPct));
-
-  // Out-of-tolerance un-negotiated LP spot (40100 vs 40000 = 0.25% > 0.1%) is strictly refused whether midpoint is on or off.
-  const tooFar = negotiateMidpointSpot({ lpSpot: 40_100, clientSpot, lpMaxDiffPct: 0.1, clientMaxDiffPct: 0.1 });
-  assert.equal(tooFar.exceededTolerance, true);
-  assert.equal(tooFar.spot, 40_100);
-  assert.throws(() => checkSpotDrift("open", tooFar.spot, clientSpot, maxDriftPct), /deviates 0\.25%/);
-  assert.throws(() => checkSpotDrift("close", tooFar.spot, clientSpot, maxDriftPct), /deviates 0\.25%/);
-  assert.throws(() => checkSpotDrift("open", tooFar.spot, clientSpot, maxDriftOff), /deviates 0\.25%/);
+  const strict = effectiveSpotDriftPct({ enabled: true, maxDiffPct: 0.1 }, 2.0);
+  assert.throws(() => checkSpotDrift("close", 40_100, clientSpot, strict), /deviates 0\.25%/);
 });
 
 test("computeSpotDriftCost computes implied USD/EUR cost and directional impact accurately", () => {
@@ -188,10 +161,16 @@ test("fetchSpotReadings drops slow straggler feeds instead of waiting for full t
   assert.ok(elapsed < 800, `expected early resolve under 800ms, got ${elapsed}ms`);
   assert.ok(abortedSignals >= 1, "expected hanging feed signal to be aborted");
 
-  // Single fast feed + 3 slow feeds resolves shortly after softTimeoutMs (80ms)
+  // One fast feed + slow feeds: the soft timeout does not stop at a single reading (the LP
+  // needs 2), it waits for a second feed and then stops.
   const oneFastFetch = (url) => {
     if (url.includes("coinbase.com")) {
       return Promise.resolve({ ok: true, json: async () => ({ data: { amount: "40050" } }) });
+    }
+    if (url.includes("kraken.com")) {
+      return new Promise((resolve) =>
+        setTimeout(() => resolve({ ok: true, json: async () => ({ result: { XXBTZUSD: { c: ["40060"] } } }) }), 300)
+      );
     }
     return new Promise(() => {});
   };
@@ -204,7 +183,17 @@ test("fetchSpotReadings drops slow straggler feeds instead of waiting for full t
     quorumGraceMs: 20,
   });
   const elapsed2 = Date.now() - t1;
-  assert.equal(res2.sources, 1);
-  assert.equal(res2.price, 40_050);
-  assert.ok(elapsed2 < 800, `expected soft-timeout resolve under 800ms, got ${elapsed2}ms`);
+  assert.equal(res2.sources, 2);
+  assert.ok(elapsed2 >= 250, `expected to wait for the second feed, got ${elapsed2}ms`);
+  assert.ok(elapsed2 < 1_500, `expected to stop soon after the second feed, got ${elapsed2}ms`);
+
+  // A single feed only: the soft timeout keeps waiting, and the hard timeout returns that one reading.
+  const onlyOne = (url) =>
+    url.includes("coinbase.com")
+      ? Promise.resolve({ ok: true, json: async () => ({ data: { amount: "40050" } }) })
+      : new Promise(() => {});
+  const t2 = Date.now();
+  const res3 = await fetchSpotReadings("USD", { fetchFn: onlyOne, timeoutMs: 400, softTimeoutMs: 80, quorumGraceMs: 20 });
+  assert.equal(res3.sources, 1);
+  assert.ok(Date.now() - t2 >= 350, "expected to wait until the hard timeout");
 });

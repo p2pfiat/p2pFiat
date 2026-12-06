@@ -5259,9 +5259,6 @@ async function fetchQuoteUi() {
           action: "open",
         })
       : null;
-    const midHint = q.priceNegotiation?.negotiated
-      ? ` <span class="muted" title="Midpoint of LP (${sym}${Number(q.priceNegotiation.lpSpot).toLocaleString()}) and wallet (${sym}${Number(q.priceNegotiation.clientSpot).toLocaleString()})">🤝 midpoint</span>`
-      : "";
     const mismatchBanner = q.priceNegotiation?.exceededTolerance
       ? `<br/><span class="accent-red">⚠ <strong>No price agreement:</strong> LP ${sym}${Number(q.priceNegotiation.lpSpot).toLocaleString()} vs wallet ${sym}${Number(q.priceNegotiation.clientSpot).toLocaleString()} (${q.priceNegotiation.diffPct.toFixed(2)}% &gt; ${q.priceNegotiation.maxDiffPct}% limit · ~${fmtSmallFiat(driftCost?.impliedCostFiat || 0)} impact)</span> <button type="button" class="link-btn" id="quote-open-price-settings">⚙ Change ${q.priceNegotiation.maxDiffPct}% in Settings</button>`
       : "";
@@ -5281,7 +5278,7 @@ async function fetchQuoteUi() {
             }</span>`
         : `<span class="accent-red"><strong>${fmtSmallFiat(netTermFiat)}</strong> total cost over ${termLabel}</span>`;
     $("quote-box").innerHTML = `
-      LP: <strong>${escapeHtml(q.lpName || selected.lpName)}</strong> · Entry: <strong>${sym}${effEntry.toLocaleString()}</strong>${midHint} · Term: <strong>${termLabel}</strong>${liqLine}<br/>
+      LP: <strong>${escapeHtml(q.lpName || selected.lpName)}</strong> · Entry: <strong>${sym}${effEntry.toLocaleString()}</strong> · Term: <strong>${termLabel}</strong>${liqLine}<br/>
       Entry fee: <strong>${fmtSmallFiat(entryFeeFiat)}</strong> (${spreadPct}%) · <span class="${funding >= 0 ? "accent-green" : "accent-red"}"><strong>${fmtYield(funding)}</strong></span><br/>
       ${termLabel} ${side === "long" ? "funding" : "yield"}: <strong class="${termYieldFiat >= 0 ? "accent-green" : "accent-red"}">${termYieldFiat >= 0 ? "+" : ""}${fmtSmallFiat(termYieldFiat)}</strong> · ${netHint}<br/>
       <span class="muted">Your margin: ${q.userCollateralSats.toLocaleString()} sats · LP matches: ${q.lpCollateralSats.toLocaleString()} sats</span>${mismatchBanner}
@@ -8212,8 +8209,8 @@ async function boot() {
       $("price-neg-pct").value = String(saved.maxDiffPct);
       showToast(
         saved.enabled
-          ? `Midpoint price negotiation enabled (max ${saved.maxDiffPct}%)`
-          : "Midpoint price negotiation disabled"
+          ? `Spot price check enabled (max ${saved.maxDiffPct}% difference)`
+          : `Spot price check by the LP disabled (wallet still refuses quotes over ${saved.maxDiffPct}%)`
       );
       fetchQuoteUi();
     };

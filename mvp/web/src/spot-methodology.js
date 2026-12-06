@@ -211,6 +211,9 @@ export async function fetchSpotReadings(
     softTimeoutMs = DEFAULT_SOFT_TIMEOUT_MS,
     quorumCount = 3,
     quorumGraceMs = DEFAULT_QUORUM_GRACE_MS,
+    // After the soft timeout, stop early only once this many feeds answered. The LP needs
+    // 2 sources for a price, so stopping at 1 would turn a slow second feed into "no price".
+    minEarlyReadings = 2,
     minPrice = MIN_VALID_BTC_SPOT,
     filterOutliers = true,
     onReading = null,
@@ -247,7 +250,7 @@ export async function fetchSpotReadings(
     if (settled) return;
     readings.push({ name, price });
     onReading?.({ name, currency: cur, price });
-    if (softExpired) {
+    if (softExpired && readings.length >= minEarly) {
       if (quorumGraceMs > 0) {
         if (!graceTimer) graceTimer = setTimeout(finish, quorumGraceMs);
       } else {
@@ -260,11 +263,12 @@ export async function fetchSpotReadings(
     }
   };
 
+  const minEarly = Math.max(1, Math.floor(Number(minEarlyReadings) || 1));
   const effSoft = Math.max(0, Math.min(Number(softTimeoutMs || 0), Number(timeoutMs || 0)));
   if (effSoft > 0 && effSoft < timeoutMs) {
     softTimer = setTimeout(() => {
       softExpired = true;
-      if (readings.length > 0) finish();
+      if (readings.length >= minEarly) finish();
     }, effSoft);
   }
   hardTimer = setTimeout(finish, Math.max(10, Number(timeoutMs || 4_000)));

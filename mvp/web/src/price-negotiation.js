@@ -1,10 +1,10 @@
-// Pure midpoint spot price negotiation with configurable tolerance on both LP and Web Wallet.
-// Default ON with 0.1% max deviation so tiny timing differences (e.g. $40,002 vs $40,000) settle
-// cleanly at the exact midpoint ($40,001) on open and close.
+// Spot price check between LP and wallet, on open and close. Each side prices at its own spot;
+// the other side's spot is only compared against it. Default ON with a 2% max difference, the
+// same bound the wallet has always applied to an LP quote.
 
 export const LS_PRICE_NEGOTIATION = "p2pfiat_price_negotiation";
 export const DEFAULT_PRICE_NEGOTIATION_ENABLED = true;
-export const DEFAULT_PRICE_TOLERANCE_PCT = 0.1;
+export const DEFAULT_PRICE_TOLERANCE_PCT = 2.0;
 export const MAX_PRICE_TOLERANCE_PCT = 2.0;
 
 /** Normalizes price negotiation settings `{ enabled, maxDiffPct }`. */
@@ -47,11 +47,12 @@ export function savePriceNegotiation(cfg, storage = globalThis.localStorage) {
 }
 
 /**
- * Negotiates the midpoint between `lpSpot` and `clientSpot` when both sides enable negotiation
- * and their percentage difference is within `min(lpMaxDiffPct, clientMaxDiffPct)`.
- * Rejects out-of-range client spots to protect against stale or spoofed counterparty prices.
+ * Compares the counterparty's spot with our own. The price always stays our own spot (`lpSpot`):
+ * the counterparty's figure is only checked, never used to set the price, so it cannot shift the
+ * deal in its favour. `exceededTolerance` is set when both sides enable the check and the
+ * difference exceeds `min(lpMaxDiffPct, clientMaxDiffPct)`.
  */
-export function negotiateMidpointSpot({
+export function compareClientSpot({
   lpSpot,
   clientSpot = 0,
   lpEnabled = DEFAULT_PRICE_NEGOTIATION_ENABLED,
@@ -67,7 +68,8 @@ export function negotiateMidpointSpot({
   if (!lpEnabled || !clientEnabled || !(client > 0)) {
     return {
       spot: lp,
-      negotiated: false,
+      checked: false,
+      exceededTolerance: false,
       lpSpot: lp,
       clientSpot: client > 0 ? client : 0,
       diffPct: 0,
@@ -79,23 +81,10 @@ export function negotiateMidpointSpot({
   const clTol = sanitizePriceNegotiation({ enabled: clientEnabled, maxDiffPct: clientMaxDiffPct }).maxDiffPct;
   const effectiveMaxDiffPct = Math.min(lpTol, clTol);
   const diffPct = (Math.abs(lp - client) / lp) * 100;
-
-  if (diffPct <= effectiveMaxDiffPct + 1e-9) {
-    const agreed = Math.round(((lp + client) / 2) * 100) / 100;
-    return {
-      spot: agreed,
-      negotiated: true,
-      lpSpot: lp,
-      clientSpot: client,
-      diffPct,
-      maxDiffPct: effectiveMaxDiffPct,
-    };
-  }
-
   return {
     spot: lp,
-    negotiated: false,
-    exceededTolerance: true,
+    checked: true,
+    exceededTolerance: diffPct > effectiveMaxDiffPct + 1e-9,
     lpSpot: lp,
     clientSpot: client,
     diffPct,
@@ -105,8 +94,8 @@ export function negotiateMidpointSpot({
 
 /**
  * Returns the maximum allowed spot price deviation (%) for wallet-side `checkSpotDrift`
- * enforcement: always respects `cfg.maxDiffPct` (default 0.1%, capped by `fallbackPct`),
- * even if midpoint averaging (`enabled`) is turned off.
+ * enforcement: always respects `cfg.maxDiffPct` (default 2%, capped by `fallbackPct`),
+ * even if the LP-side check (`enabled`) is turned off.
  */
 export function effectiveSpotDriftPct(cfg = loadPriceNegotiation(), fallbackPct = 2.0) {
   const fb = Number.isFinite(Number(fallbackPct)) && Number(fallbackPct) > 0 ? Number(fallbackPct) : 2.0;

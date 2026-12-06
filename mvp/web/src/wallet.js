@@ -85,7 +85,7 @@ import { checkQuoteOracles } from "./oracle-choice.js";
 import {
   loadPriceNegotiation,
   savePriceNegotiation,
-  negotiateMidpointSpot,
+  compareClientSpot,
   effectiveSpotDriftPct,
   computeSpotDriftCost,
 } from "./price-negotiation.js";
@@ -2070,7 +2070,7 @@ export class BrowserP2pFiatWallet {
 
     const peerSpotUsd = await this._independentSpot(pos);
     const negCfg = loadPriceNegotiation();
-    const priceNegotiation = negotiateMidpointSpot({
+    const priceNegotiation = compareClientSpot({
       lpSpot: peerSpotUsd,
       clientSpot: Number(params.clientSpot || 0),
       lpEnabled: negCfg.enabled,
@@ -2086,7 +2086,7 @@ export class BrowserP2pFiatWallet {
         `Spot price difference ${priceNegotiation.diffPct.toFixed(3)}% (LP $${priceNegotiation.lpSpot} vs wallet $${priceNegotiation.clientSpot}) exceeds allowed ${priceNegotiation.maxDiffPct}% tolerance`
       );
     }
-    const closeSpotUsd = priceNegotiation.spot;
+    const closeSpotUsd = peerSpotUsd; // never the requester's figure
     const nowSecs = Math.floor(Date.now() / 1000);
     const { requesterPayout, responderPayout, accruedInterestUsd } = computeP2pCloseSplit({
       pos,
