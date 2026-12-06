@@ -141,3 +141,62 @@ test("a health check that reached no relay says nothing about the LP", () => {
   assert.equal(lpHealthFailureVerdict(new Error("HTTP 502")), "offline");
   assert.equal(lpHealthFailureVerdict(null), "offline");
 });
+
+test("createWarmCache with accept preserves last valid spot on unreliable fetch and bounds getFresh", async () => {
+  let nowMs = 10_000;
+  let nextSpot = { price: 82_000, sources: 3, currency: "USD" };
+  const cache = createWarmCache({
+    ttlMs: 15_000,
+    now: () => nowMs,
+    accept: (v) => spotHasPrice(v, 2),
+    fetcher: async () => nextSpot,
+  });
+
+  // Unaccepted prime/fetch must not populate cache
+  cache.prime({ price: 95_000, sources: 0, currency: "USD" });
+  assert.equal(cache.peek(), null);
+
+  await cache.refreshNow();
+  assert.deepEqual(cache.getFresh(30_000), { price: 82_000, sources: 3, currency: "USD" });
+
+  // A subsequent unreliable reading (0 or 1 source) must not clobber the cached price
+  nowMs += 20_000;
+  nextSpot = { price: 95_000, sources: 0, currency: "USD" };
+  const latest = await cache.refreshNow();
+  assert.equal(latest.sources, 0);
+  assert.deepEqual(cache.getFresh(30_000), { price: 82_000, sources: 3, currency: "USD" });
+
+  // Past 30s fallback window, getFresh returns null
+  nowMs += 15_000;
+  assert.equal(cache.getFresh(30_000), null);
+});
+
+test("refreshFresh never returns a cached spot older than maxAgeMs, even when the fetcher throws", async () => {
+  let nowMs = 10_000;
+  let fail = false;
+  const cache = createWarmCache({
+    ttlMs: 15_000,
+    now: () => nowMs,
+    accept: (v) => spotHasPrice(v, 2),
+    fetcher: async () => {
+      if (fail) throw new Error("all feeds down");
+      return { price: 82_000, sources: 3, currency: "USD" };
+    },
+  });
+
+  assert.deepEqual(await cache.refreshFresh(30_000), { price: 82_000, sources: 3, currency: "USD" });
+
+  // Within 30 s, a failing fetch falls back to the last good price.
+  fail = true;
+  nowMs += 20_000;
+  assert.deepEqual(await cache.refreshFresh(30_000), { price: 82_000, sources: 3, currency: "USD" });
+
+  // An hour later, refreshNow() still hands back the old price, but refreshFresh() does not.
+  nowMs += 3_600_000;
+  assert.equal((await cache.refreshNow()).price, 82_000);
+  assert.equal(await cache.refreshFresh(30_000), null);
+
+  // Once the feeds answer again, the new price is served.
+  fail = false;
+  assert.equal((await cache.refreshFresh(30_000)).price, 82_000);
+});

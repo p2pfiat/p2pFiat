@@ -199,12 +199,6 @@ function withUserSig(manifest, sigHex) {
   return { ...manifest, user_manifest_sig_hex: String(sigHex).toLowerCase() };
 }
 
-async function requireSpot(currency) {
-  const spot = await fetchBtcSpot(currency);
-  if (!hasPrice(spot)) throw new RpcError(503, `no reliable BTC/${currency} price right now; try again later`);
-  return spot;
-}
-
 function parseNostracleQuorumEnv() {
   const raw = process.env.NOSTRACLE_NPUBS;
   if (!raw) return DEFAULT_NOSTRACLE_QUORUM;
@@ -501,8 +495,25 @@ export async function createLpServer({
     lastKnownBal = bal;
     return bal;
   }
-  const spotCacheUsd = createWarmCache({ fetcher: () => fetchBtcSpot("USD"), ttlMs: 15_000 });
-  const spotCacheEur = createWarmCache({ fetcher: () => fetchBtcSpot("EUR"), ttlMs: 15_000 });
+  const SPOT_FALLBACK_MAX_AGE_MS = 30_000;
+  const spotCacheUsd = createWarmCache({
+    fetcher: () => fetchBtcSpot("USD"),
+    ttlMs: 15_000,
+    accept: hasPrice,
+  });
+  const spotCacheEur = createWarmCache({
+    fetcher: () => fetchBtcSpot("EUR"),
+    ttlMs: 15_000,
+    accept: hasPrice,
+  });
+  async function requireSpot(currency) {
+    const cur = String(currency || "USD").toUpperCase();
+    const cache = cur === "USD" ? spotCacheUsd : cur === "EUR" ? spotCacheEur : null;
+    // Through the cache: a fresh price, else the last good one if at most 30 s old, never older.
+    const spot = cache ? await cache.refreshFresh(SPOT_FALLBACK_MAX_AGE_MS) : await fetchBtcSpot(cur);
+    if (hasPrice(spot)) return spot;
+    throw new RpcError(503, `no reliable BTC/${cur} price right now; try again later`);
+  }
   const balanceCache = createWarmCache({ fetcher: () => getArkBalance(), ttlMs: 10_000 });
   let cachedArkAddress = "";
   const getCachedArkAddress = async () => {
@@ -607,12 +618,10 @@ export async function createLpServer({
     // paused: the last offers expire by themselves
     if (isPaused()) return { event: null, events: [], relayResult: { okRelays: [], failedRelays: [] }, paused: true };
     const [spotUsd, spotEur, bal] = await Promise.all([
-      fetchBtcSpot("USD"),
-      fetchBtcSpot("EUR"),
+      spotCacheUsd.refreshFresh(SPOT_FALLBACK_MAX_AGE_MS),
+      spotCacheEur.refreshFresh(SPOT_FALLBACK_MAX_AGE_MS),
       balanceForOffer(),
     ]);
-    if (hasPrice(spotUsd)) spotCacheUsd.prime(spotUsd);
-    if (hasPrice(spotEur)) spotCacheEur.prime(spotEur);
     const spotsByCur = {
       ...(hasPrice(spotUsd) ? { USD: spotUsd.price } : {}),
       ...(hasPrice(spotEur) ? { EUR: spotEur.price } : {}),

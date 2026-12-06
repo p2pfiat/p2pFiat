@@ -207,7 +207,7 @@ export async function fetchSpotReadings(
   {
     browserOnly = false,
     fetchFn = fetch,
-    timeoutMs = 4_000,
+    timeoutMs = 8_000,
     softTimeoutMs = DEFAULT_SOFT_TIMEOUT_MS,
     quorumCount = 3,
     quorumGraceMs = DEFAULT_QUORUM_GRACE_MS,
@@ -271,7 +271,7 @@ export async function fetchSpotReadings(
       if (readings.length >= minEarly) finish();
     }, effSoft);
   }
-  hardTimer = setTimeout(finish, Math.max(10, Number(timeoutMs || 4_000)));
+  hardTimer = setTimeout(finish, Math.max(10, Number(timeoutMs || 8_000)));
 
   const directTask = Promise.allSettled(
     directFeeds.map(async (f) => {
