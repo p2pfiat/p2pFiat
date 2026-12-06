@@ -104,7 +104,7 @@ import {
   contributionOf,
 } from "../web/src/pending-recovery.js";
 import { fetchLatestNostracleAnnouncement } from "./nostracle-client.mjs";
-import { createWarmCache } from "../web/src/lp-health-cache.js";
+import { createWarmCache, spotHasPrice } from "../web/src/lp-health-cache.js";
 import {
   buildCooperativeL1CloseTx,
   computeL1CloseFeeSats,
@@ -132,7 +132,7 @@ async function esploraFetch(url, body) {
 }
 // The LP prices nothing with fewer sources than this: fetchBtcSpot then returns a fallback price.
 const MIN_SPOT_SOURCES = 2;
-const hasPrice = (spot) => spot.sources >= MIN_SPOT_SOURCES;
+const hasPrice = (spot) => spotHasPrice(spot, MIN_SPOT_SOURCES);
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {

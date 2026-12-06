@@ -55,6 +55,14 @@ export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now }) {
 }
 
 /**
+ * True when `spot` (a `fetchBtcSpot` result) has at least `minSources` sources. A warm cache that
+ * has not answered yet holds `null`: that is no price, not an error.
+ */
+export function spotHasPrice(spot, minSources) {
+  return Number(spot?.sources || 0) >= minSources;
+}
+
+/**
  * Pure resolver for `#lp-status` pill text, CSS class, and boolean reachability.
  * Treats an LP as online immediately upon receiving a live Nostr orderbook offer or a
  * `/health` response even when BTC spot feeds are still warming up / unaligned.
@@ -88,6 +96,16 @@ export function resolveLpStatusPill({
       text: `${name}${nip17} online`,
       cls: "pill ok",
       online: true,
+    };
+  }
+
+  // A failed /health beats an offer: the offer only says the LP published once, not that it
+  // answers now. While a new check runs, an offer may still show the LP as reachable.
+  if (lpOnlineEntry?.online === false && !checking) {
+    return {
+      text: `${name} offline`,
+      cls: "pill err",
+      online: false,
     };
   }
 
