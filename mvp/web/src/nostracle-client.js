@@ -4,8 +4,11 @@
 
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { hex, bech32 } from "@scure/base";
+import { hex, base64, bech32 } from "@scure/base";
 import { withLegacyReadRelays } from "./offerbook.js";
+
+export const KIND_ORACLE_ANNOUNCEMENT = 88;
+export const KIND_ORACLE_ATTESTATION = 89;
 
 export const P2PFIAT_CURATOR_NPUB =
   "npub1p2ppegcr9j875e2d76vzn9za9s3rd6npgvde8d5cwjza8c80en3sj72l43";
@@ -321,4 +324,388 @@ export async function fetchCuratedWatchtowerList(
   timeoutMs = 3500
 ) {
   return fetchCuratedNip51List(WATCHTOWER_LIST_D_TAG, "Watchtower", relays, curatorNpubOrHex, timeoutMs);
+}
+
+const dec = new TextDecoder();
+
+function readU16BE(buf, off) {
+  return ((buf[off] << 8) | buf[off + 1]) >>> 0;
+}
+
+function readU32BE(buf, off) {
+  return (((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0);
+}
+
+function readBigSize(buf, off) {
+  const first = buf[off];
+  if (first < 0xfd) return { value: first, next: off + 1 };
+  if (first === 0xfd) return { value: readU16BE(buf, off + 1), next: off + 3 };
+  if (first === 0xfe) return { value: readU32BE(buf, off + 1), next: off + 5 };
+  throw new Error("BigSize u64 not supported in announcement descriptor");
+}
+
+function verifyNostrEventSig(ev) {
+  if (!ev || typeof ev !== "object") throw new Error("Missing Nostr event");
+  const serialized = JSON.stringify([0, ev.pubkey, ev.created_at, ev.kind, ev.tags, ev.content]);
+  const expectedId = hex.encode(sha256(enc.encode(serialized)));
+  if (expectedId !== String(ev.id || "").toLowerCase()) {
+    throw new Error("Nostr event id mismatch");
+  }
+  if (!schnorr.verify(hex.decode(ev.sig), hex.decode(expectedId), hex.decode(ev.pubkey))) {
+    throw new Error("Invalid Nostr BIP-340 event signature");
+  }
+}
+
+/**
+ * Parse and cryptographically verify a kormir `OracleAnnouncement` from a Nostr `kind: 88`
+ * event's base64 content.
+ */
+export function parseKormirAnnouncement(base64Content) {
+  const bytes = base64.decode(String(base64Content || "").trim());
+  if (bytes.length < 104) throw new Error("kormir announcement too short");
+
+  const sig = bytes.subarray(0, 64);
+  const oraclePubXOnly = bytes.subarray(64, 96);
+  const oracleEventBytes = bytes.subarray(96);
+
+  const annHash = taggedHash("DLC/oracle/announcement/v0", oracleEventBytes);
+  if (!schnorr.verify(sig, annHash, oraclePubXOnly)) {
+    throw new Error("Invalid kormir announcement BIP-340 signature");
+  }
+
+  let off = 96;
+  const numNonces = readU16BE(bytes, off);
+  off += 2;
+  if (numNonces === 0 || off + numNonces * 32 + 4 > bytes.length) {
+    throw new Error(`Invalid nonce count ${numNonces}`);
+  }
+  const noncesHex = [];
+  for (let i = 0; i < numNonces; i++) {
+    noncesHex.push(hex.encode(bytes.subarray(off, off + 32)));
+    off += 32;
+  }
+
+  const maturityEpoch = readU32BE(bytes, off);
+  off += 4;
+
+  const descType = readBigSize(bytes, off);
+  off = descType.next;
+  const descLen = readBigSize(bytes, off);
+  off = descLen.next;
+  const descEnd = off + descLen.value;
+
+  let unit = "USD";
+  let numDigits = numNonces;
+  let base = 2;
+  let isSigned = false;
+  if (descType.value === 55306 && descEnd <= bytes.length) {
+    let dOff = off;
+    base = readU16BE(bytes, dOff);
+    dOff += 2;
+    isSigned = bytes[dOff] !== 0;
+    dOff += 1;
+    const unitLen = readU16BE(bytes, dOff);
+    dOff += 2;
+    unit = dec.decode(bytes.subarray(dOff, dOff + unitLen));
+    dOff += unitLen;
+    dOff += 4;
+    numDigits = readU16BE(bytes, dOff);
+  }
+  off = descEnd;
+
+  const eventIdLen = readU16BE(bytes, off);
+  off += 2;
+  const eventId = dec.decode(bytes.subarray(off, off + eventIdLen));
+
+  return {
+    announcementSigHex: hex.encode(sig),
+    oraclePubkeyHex: hex.encode(oraclePubXOnly),
+    noncesHex,
+    maturityEpoch,
+    base,
+    isSigned,
+    unit,
+    numDigits,
+    eventId,
+  };
+}
+
+/**
+ * Parse a kormir `OracleAttestation` from a Nostr `kind: 89` event's base64 content.
+ */
+export function parseKormirAttestation(base64Content) {
+  const bytes = base64.decode(String(base64Content || "").trim());
+  if (bytes.length < 38) throw new Error("kormir attestation too short");
+
+  let off = 0;
+  const eventIdLen = readU16BE(bytes, off);
+  off += 2;
+  const eventId = dec.decode(bytes.subarray(off, off + eventIdLen));
+  off += eventIdLen;
+
+  const oraclePubkeyHex = hex.encode(bytes.subarray(off, off + 32));
+  off += 32;
+
+  const numSigs = readU16BE(bytes, off);
+  off += 2;
+  const signaturesHex = [];
+  for (let i = 0; i < numSigs; i++) {
+    signaturesHex.push(hex.encode(bytes.subarray(off, off + 64)));
+    off += 64;
+  }
+
+  const numOutcomes = readU16BE(bytes, off);
+  off += 2;
+  const outcomes = [];
+  for (let i = 0; i < numOutcomes; i++) {
+    const len = readU16BE(bytes, off);
+    off += 2;
+    outcomes.push(dec.decode(bytes.subarray(off, off + len)));
+    off += len;
+  }
+
+  return { eventId, oraclePubkeyHex, signaturesHex, outcomes };
+}
+
+/**
+ * Verify a `(kind: 88, kind: 89)` pair for `expectedEventId` and `expectedSlotEpoch`, returning
+ * `{ oraclePubkeyHex, price, proof }`.
+ */
+export function verifySlotAttestationProof({
+  announcementEvent,
+  attestationEvent,
+  expectedEventId,
+  expectedSlotEpoch,
+  allowedOracles = null,
+}) {
+  if (Number(announcementEvent?.kind) !== KIND_ORACLE_ANNOUNCEMENT) {
+    throw new Error("Announcement event is not kind 88");
+  }
+  if (Number(attestationEvent?.kind) !== KIND_ORACLE_ATTESTATION) {
+    throw new Error("Attestation event is not kind 89");
+  }
+  verifyNostrEventSig(announcementEvent);
+  verifyNostrEventSig(attestationEvent);
+
+  const eTags = (attestationEvent.tags || [])
+    .filter((t) => Array.isArray(t) && t[0] === "e")
+    .map((t) => String(t[1] || "").toLowerCase());
+  if (!eTags.includes(String(announcementEvent.id).toLowerCase())) {
+    throw new Error("Attestation e-tag does not reference announcement id");
+  }
+
+  const ann = parseKormirAnnouncement(announcementEvent.content);
+  if (ann.eventId !== expectedEventId) {
+    throw new Error(`Announcement event_id ${ann.eventId} != ${expectedEventId}`);
+  }
+  if (Number(ann.maturityEpoch) !== Number(expectedSlotEpoch)) {
+    throw new Error(`Announcement maturity ${ann.maturityEpoch} != ${expectedSlotEpoch}`);
+  }
+  if (allowedOracles && !allowedOracles.has(ann.oraclePubkeyHex)) {
+    throw new Error(`Oracle ${ann.oraclePubkeyHex} not in allowed quorum`);
+  }
+
+  const att = parseKormirAttestation(attestationEvent.content);
+  if (att.eventId !== ann.eventId || att.oraclePubkeyHex !== ann.oraclePubkeyHex) {
+    throw new Error("Attestation does not match announcement event_id / oracle key");
+  }
+  if (
+    att.outcomes.length === 0 ||
+    att.outcomes.length !== att.signaturesHex.length ||
+    att.outcomes.length > ann.noncesHex.length
+  ) {
+    throw new Error("Attestation digit/signature count mismatch");
+  }
+
+  const pubBytes = hex.decode(att.oraclePubkeyHex);
+  for (let i = 0; i < att.outcomes.length; i++) {
+    const bit = att.outcomes[i];
+    if (bit !== "0" && bit !== "1") {
+      throw new Error(`Unexpected binary outcome digit: ${bit}`);
+    }
+    const sigHex = att.signaturesHex[i];
+    if (sigHex.slice(0, 64) !== ann.noncesHex[i]) {
+      throw new Error(`Attestation nonce mismatch at digit ${i}`);
+    }
+    const msg = taggedHash("DLC/oracle/attestation/v0", enc.encode(bit));
+    if (!schnorr.verify(hex.decode(sigHex), msg, pubBytes)) {
+      throw new Error(`Invalid BIP-340 attestation signature at digit ${i}`);
+    }
+  }
+
+  const price = Number.parseInt(att.outcomes.join(""), 2);
+  if (!Number.isFinite(price) || price <= 0) {
+    throw new Error(`Invalid attested price ${price}`);
+  }
+
+  return {
+    oraclePubkeyHex: ann.oraclePubkeyHex,
+    price,
+    proof: {
+      announcement_event_json: JSON.stringify(announcementEvent),
+      attestation_event_json: JSON.stringify(attestationEvent),
+    },
+  };
+}
+
+/**
+ * Fetch & cryptographically verify `kind: 88` + `kind: 89` proofs from Nostr relays for a
+ * Blind Oracle slot `btc<cur>-<slotEpoch>`.
+ */
+export async function fetchSlotAttestationProofs({
+  oraclePubsHex,
+  currency = "USD",
+  slotEpoch,
+  relays,
+  timeoutMs = 5000,
+}) {
+  const normalized = [...new Set((oraclePubsHex || []).map((p) => String(p).trim().toLowerCase()).filter(Boolean))];
+  const expectedEventId = `btc${String(currency || "USD").trim().toLowerCase()}-${Number(slotEpoch)}`;
+  if (normalized.length === 0 || !relays?.length) {
+    return { eventId: expectedEventId, proofs: [], pricesByOracle: new Map() };
+  }
+  const allowed = new Set(normalized);
+  const readRelays = withLegacyReadRelays(relays);
+
+  // Step 1: fetch matching kind:88 announcements for the target slot
+  const annById = new Map();
+  await Promise.all(
+    readRelays.map(
+      (relayUrl) =>
+        new Promise((resolve) => {
+          let ws;
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            try { ws?.close(); } catch {}
+            resolve();
+          };
+          const timer = setTimeout(finish, timeoutMs);
+          try {
+            ws = new WebSocket(relayUrl);
+            const subId = `ann-${Math.random().toString(16).slice(2, 8)}`;
+            ws.onopen = () => {
+              ws.send(
+                JSON.stringify([
+                  "REQ",
+                  subId,
+                  { kinds: [KIND_ORACLE_ANNOUNCEMENT], authors: normalized, limit: 250 },
+                ])
+              );
+            };
+            ws.onmessage = (msg) => {
+              try {
+                const frame = JSON.parse(String(msg.data));
+                if (frame[0] === "EVENT" && frame[2]?.kind === KIND_ORACLE_ANNOUNCEMENT) {
+                  const ev = frame[2];
+                  if (annById.has(ev.id)) return;
+                  verifyNostrEventSig(ev);
+                  const ann = parseKormirAnnouncement(ev.content);
+                  if (
+                    ann.eventId === expectedEventId &&
+                    Number(ann.maturityEpoch) === Number(slotEpoch) &&
+                    allowed.has(ann.oraclePubkeyHex)
+                  ) {
+                    annById.set(ev.id, { ev, ann });
+                  }
+                } else if (frame[0] === "EOSE") {
+                  clearTimeout(timer);
+                  finish();
+                }
+              } catch {}
+            };
+            ws.onerror = () => { clearTimeout(timer); finish(); };
+            ws.onclose = () => { clearTimeout(timer); finish(); };
+          } catch {
+            clearTimeout(timer);
+            finish();
+          }
+        })
+    )
+  );
+
+  const annIds = [...annById.keys()];
+  if (annIds.length === 0) {
+    return { eventId: expectedEventId, proofs: [], pricesByOracle: new Map() };
+  }
+
+  // Step 2: fetch kind:89 attestations referencing those kind:88 announcement ids
+  const attEvents = [];
+  await Promise.all(
+    readRelays.map(
+      (relayUrl) =>
+        new Promise((resolve) => {
+          let ws;
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            try { ws?.close(); } catch {}
+            resolve();
+          };
+          const timer = setTimeout(finish, timeoutMs);
+          try {
+            ws = new WebSocket(relayUrl);
+            const subId = `att-${Math.random().toString(16).slice(2, 8)}`;
+            ws.onopen = () => {
+              ws.send(
+                JSON.stringify([
+                  "REQ",
+                  subId,
+                  { kinds: [KIND_ORACLE_ATTESTATION], "#e": annIds, limit: 50 },
+                ])
+              );
+            };
+            ws.onmessage = (msg) => {
+              try {
+                const frame = JSON.parse(String(msg.data));
+                if (frame[0] === "EVENT" && frame[2]?.kind === KIND_ORACLE_ATTESTATION) {
+                  attEvents.push(frame[2]);
+                } else if (frame[0] === "EOSE") {
+                  clearTimeout(timer);
+                  finish();
+                }
+              } catch {}
+            };
+            ws.onerror = () => { clearTimeout(timer); finish(); };
+            ws.onclose = () => { clearTimeout(timer); finish(); };
+          } catch {
+            clearTimeout(timer);
+            finish();
+          }
+        })
+    )
+  );
+
+  const verifiedByOracle = new Map();
+  for (const attEv of attEvents) {
+    const eTagIds = (attEv.tags || [])
+      .filter((t) => Array.isArray(t) && t[0] === "e")
+      .map((t) => t[1]);
+    for (const annId of eTagIds) {
+      const entry = annById.get(annId);
+      if (!entry) continue;
+      try {
+        const verified = verifySlotAttestationProof({
+          announcementEvent: entry.ev,
+          attestationEvent: attEv,
+          expectedEventId,
+          expectedSlotEpoch: slotEpoch,
+          allowedOracles: allowed,
+        });
+        if (!verifiedByOracle.has(verified.oraclePubkeyHex)) {
+          verifiedByOracle.set(verified.oraclePubkeyHex, verified);
+        }
+      } catch {}
+    }
+  }
+
+  const proofs = [];
+  const pricesByOracle = new Map();
+  for (const [pk, entry] of verifiedByOracle.entries()) {
+    proofs.push(entry.proof);
+    pricesByOracle.set(pk, entry.price);
+  }
+  return { eventId: expectedEventId, proofs, pricesByOracle };
 }

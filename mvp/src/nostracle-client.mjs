@@ -9,6 +9,11 @@ import { hex, base64 } from "@scure/base";
 import { N, taggedHash, bytesToBigInt } from "./crypto.mjs";
 import { DEFAULT_RELAYS } from "./offerbook.mjs";
 
+export {
+  verifySlotAttestationProof,
+  fetchSlotAttestationProofs,
+} from "../web/src/nostracle-client.js";
+
 export const KIND_ORACLE_ANNOUNCEMENT = 88;
 export const KIND_ORACLE_ATTESTATION = 89;
 

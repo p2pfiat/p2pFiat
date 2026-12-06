@@ -1,0 +1,512 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { CSVMultisigTapscript, Transaction, verifyTapscriptSignatures } from "@arkade-os/sdk";
+import { hex, base64 } from "@scure/base";
+import { schnorr } from "@noble/curves/secp256k1.js";
+import { keyFromHex, schnorrSign, taggedHash } from "../src/crypto.mjs";
+import { buildDefaultArkScript, buildDlcContractScript, buildDisputeManifest } from "../src/contract.mjs";
+import { checkManifest, payoutScriptHex } from "../web/src/contract-check.js";
+import {
+  computeBlindSlotPrice,
+  computeDisputeManifestHash,
+  computeExitRequestHash,
+  DEFAULT_BLIND_SLOT_SECS,
+  disputeLeavesFromTapTree,
+  nextBlindSlotEpoch,
+} from "../web/src/dispute-manifest.js";
+import {
+  attachOffchainDisputeSigs,
+  collectDisputeSigs,
+  collectOffchainDisputeSigs,
+  finalizeDisputeTx,
+  buildDisputeTx,
+  oraclesSigned,
+  requestBlindExit,
+} from "../web/src/dispute-exit.js";
+import { verifySlotAttestationProof } from "../web/src/nostracle-client.js";
+import { exitDecision } from "../src/lp-exit.mjs";
+
+const enc = new TextEncoder();
+
+function makeMockSlotProof({ oracleKey, eventId, slotEpoch, unit, priceInt }) {
+  // Build deterministic minimal Nostr kind:88 + kind:89 pair matching kormir binary format
+  const privBytes = hex.decode(oracleKey.privHex);
+  const pubBytes = hex.decode(oracleKey.pubHex);
+  const bits = priceInt.toString(2).padStart(20, "0").split("");
+  const nonces = bits.map((_, i) => keyFromHex(((i + 10) * 7).toString(16).padStart(64, "1").slice(0, 64)));
+
+  // OracleEvent TLV descriptor: DigitDecomposition (55306)
+  const unitBytes = enc.encode(unit.toUpperCase());
+  const descPayload = new Uint8Array(2 + 1 + 2 + unitBytes.length + 4 + 2);
+  const dvDesc = new DataView(descPayload.buffer);
+  dvDesc.setUint16(0, 2, false);
+  dvDesc.setUint8(2, 0);
+  dvDesc.setUint16(3, unitBytes.length, false);
+  descPayload.set(unitBytes, 5);
+  dvDesc.setInt32(5 + unitBytes.length, 0, false);
+  dvDesc.setUint16(9 + unitBytes.length, bits.length, false);
+
+  const eventIdBytes = enc.encode(eventId);
+  // BigSize(55306) = [0xfd, 0xd8, 0x0a], BigSize(descPayload.length) = [descPayload.length]
+  const eventBytesLen = 2 + bits.length * 32 + 4 + 3 + 1 + descPayload.length + 2 + eventIdBytes.length;
+  const eventBytes = new Uint8Array(eventBytesLen);
+  const dvEv = new DataView(eventBytes.buffer);
+  let off = 0;
+  dvEv.setUint16(off, bits.length, false);
+  off += 2;
+  for (const n of nonces) {
+    eventBytes.set(n.pubXOnly, off);
+    off += 32;
+  }
+  dvEv.setUint32(off, slotEpoch, false);
+  off += 4;
+  eventBytes.set([0xfd, 0xd8, 0x0a, descPayload.length], off);
+  off += 4;
+  eventBytes.set(descPayload, off);
+  off += descPayload.length;
+  dvEv.setUint16(off, eventIdBytes.length, false);
+  off += 2;
+  eventBytes.set(eventIdBytes, off);
+
+  const annSig = schnorrSign(oracleKey, taggedHash("DLC/oracle/announcement/v0", eventBytes));
+  const annBytes = new Uint8Array(64 + 32 + eventBytes.length);
+  annBytes.set(annSig, 0);
+  annBytes.set(pubBytes, 64);
+  annBytes.set(eventBytes, 96);
+
+  const signNostr = (kind, tags, content) => {
+    const created_at = slotEpoch;
+    const raw = JSON.stringify([0, oracleKey.pubHex, created_at, kind, tags, content]);
+    const id = hex.encode(sha256Utf8(raw));
+    const sig = hex.encode(schnorr.sign(hex.decode(id), privBytes));
+    return { id, pubkey: oracleKey.pubHex, created_at, kind, tags, content, sig };
+  };
+
+  const annEvent = signNostr(88, [["n", "BTC"], ["n", unit.toUpperCase()]], base64.encode(annBytes));
+
+  // Attestation bytes: u16 eventIdLen + eventId + 32B pub + u16 numSigs + 64*numSigs + u16 numOutcomes + outcomes
+  const attParts = [];
+  const pushU16 = (v) => {
+    const b = new Uint8Array(2);
+    new DataView(b.buffer).setUint16(0, v, false);
+    attParts.push(b);
+  };
+  pushU16(eventIdBytes.length);
+  attParts.push(eventIdBytes);
+  attParts.push(pubBytes);
+  pushU16(bits.length);
+  for (let i = 0; i < bits.length; i++) {
+    const msgHash = taggedHash("DLC/oracle/attestation/v0", enc.encode(bits[i]));
+    // Use standard schnorr.sign when nonce is nonces[i]: we verify nonces[i] prefix by building exact kormir sig
+    const kBytes = hex.decode(nonces[i].privHex);
+    attParts.push(schnorrSigWithNonce(privBytes, kBytes, pubBytes, msgHash));
+  }
+  pushU16(bits.length);
+  for (const b of bits) {
+    const bb = enc.encode(b);
+    pushU16(bb.length);
+    attParts.push(bb);
+  }
+  const attTotal = attParts.reduce((s, p) => s + p.length, 0);
+  const attBytes = new Uint8Array(attTotal);
+  let ao = 0;
+  for (const p of attParts) {
+    attBytes.set(p, ao);
+    ao += p.length;
+  }
+  const attEvent = signNostr(
+    89,
+    [
+      ["e", annEvent.id],
+      ["n", "BTC"],
+      ["n", unit.toUpperCase()],
+    ],
+    base64.encode(attBytes)
+  );
+  return { annEvent, attEvent };
+}
+
+import { sha256 } from "@noble/hashes/sha2.js";
+function sha256Utf8(s) {
+  return sha256(enc.encode(s));
+}
+
+function schnorrSigWithNonce(privBytes, kBytes, pubXOnly, msgHash) {
+  const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+  const P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+  const b2i = (b) => BigInt("0x" + hex.encode(b));
+  const i2b = (v) => hex.decode(v.toString(16).padStart(64, "0"));
+  let d = b2i(privBytes);
+  const pubPt = schnorr.Point.fromBytes(Uint8Array.from([0x02, ...pubXOnly]));
+  if (schnorr.Point.BASE.multiply(d).y !== pubPt.y) d = N - d;
+  let k = b2i(kBytes) % N;
+  const R = schnorr.Point.BASE.multiply(k);
+  if (R.y % 2n !== 0n) k = N - k;
+  const rBytes = i2b(R.x);
+  const e = b2i(taggedHash("BIP0340/challenge", rBytes, pubXOnly, msgHash)) % N;
+  const s = (k + e * d) % N;
+  return Uint8Array.from([...rBytes, ...i2b(s)]);
+}
+
+function setupV6Fixture({ side = "short", currency = "USD" } = {}) {
+  const userKey = keyFromHex("11".repeat(32));
+  const lpKey = keyFromHex("22".repeat(32));
+  const serverKey = keyFromHex("33".repeat(32));
+  const o1 = keyFromHex("a1".repeat(32));
+  const o2 = keyFromHex("a2".repeat(32));
+  const o3 = keyFromHex("a3".repeat(32));
+  const oracleQuorum = {
+    threshold: 2,
+    oracles: [
+      { name: "O1", pubkey: o1.pubHex },
+      { name: "O2", pubkey: o2.pubHex },
+      { name: "O3", pubkey: o3.pubHex },
+    ],
+  };
+  const exitDelaySecs = 512;
+  const openedAt = 1_795_000_200; // 600s aligned
+  const endsAt = openedAt + 86_400;
+  const userArk = buildDefaultArkScript(userKey.pubXOnly, serverKey.pubXOnly, exitDelaySecs);
+  const lpArk = buildDefaultArkScript(lpKey.pubXOnly, serverKey.pubXOnly, exitDelaySecs);
+  const checkpointTapscript = CSVMultisigTapscript.encode({
+    timelock: { type: "seconds", value: BigInt(exitDelaySecs) },
+    pubkeys: [serverKey.pubXOnly],
+  });
+
+  const { vtxoScript, disputeClosure } = buildDlcContractScript(
+    userKey.pubXOnly,
+    lpKey.pubXOnly,
+    serverKey.pubXOnly,
+    exitDelaySecs,
+    oracleQuorum,
+    { blindOracleV6: true }
+  );
+
+  const txid = "dd".repeat(32);
+  const manifest = buildDisputeManifest({
+    contractId: "pos-v6-1",
+    txid,
+    currency,
+    side,
+    totalSats: 200_000,
+    notional: 100,
+    openedAt,
+    fundingBps: side === "long" ? -3 : 3,
+    userPubHex: userKey.pubHex,
+    lpKey,
+    contractScript: vtxoScript,
+    disputeClosure,
+    endsAt,
+    userArkScriptHex: hex.encode(userArk.pkScript),
+    lpArkScriptHex: hex.encode(lpArk.pkScript),
+    arkServerPubkeyHex: serverKey.pubHex,
+    slotIntervalSecs: DEFAULT_BLIND_SLOT_SECS,
+    oracleQuorumThreshold: 2,
+    oraclePubkeysHex: oracleQuorum.oracles.map((o) => o.pubkey),
+  });
+  manifest.user_manifest_sig_hex = hex.encode(schnorrSign(userKey, computeDisputeManifestHash(manifest)));
+
+  return {
+    userKey,
+    lpKey,
+    serverKey,
+    oracles: [o1, o2, o3],
+    oracleQuorum,
+    exitDelaySecs,
+    openedAt,
+    endsAt,
+    checkpointTapscript,
+    vtxoScript,
+    disputeClosure,
+    txid,
+    manifest,
+  };
+}
+
+test("v6 manifest hash matches cross-language vector in nostracle and watchtower", () => {
+  const m = {
+    contract_id: "pos-vector-1",
+    vtxo_outpoint: `${"aa".repeat(32)}:0`,
+    currency: "USD",
+    side: "short",
+    total_collateral_sats: 333_334,
+    notional_fiat: 100.0,
+    opened_at: 1_795_000_000,
+    funding_rate_bps_per_day: 3.0,
+    user_pubkey_hex: "11".repeat(32),
+    lp_pubkey_hex: "22".repeat(32),
+    vtxo_pk_script_hex: `5120${"33".repeat(32)}`,
+    dispute_script_hex: "51",
+    user_payout_script_hex: `5120${"44".repeat(32)}`,
+    lp_payout_script_hex: `5120${"55".repeat(32)}`,
+    manifest_version: 6,
+    dispute_leaf_hashes_hex: ["bb".repeat(32), "aa".repeat(32), "CC".repeat(32)],
+    ends_at: 1_795_086_400,
+    user_ark_script_hex: `5120${"66".repeat(32)}`,
+    lp_ark_script_hex: `5120${"77".repeat(32)}`,
+    ark_server_pubkey_hex: "88".repeat(32),
+    slot_interval_secs: 600,
+    oracle_quorum_threshold: 2,
+    oracle_pubkeys_hex: ["cc".repeat(32), "aa".repeat(32), "BB".repeat(32)],
+  };
+  assert.equal(
+    hex.encode(computeDisputeManifestHash(m)),
+    "cc85360c5b74f92a0c837a8490d4743522839a8697533c6dacfe7d25a25339d8"
+  );
+});
+
+test("nextBlindSlotEpoch and computeBlindSlotPrice enforce quorum, 1% 2-oracle spread, and median", () => {
+  assert.equal(nextBlindSlotEpoch(1_795_000_200, 600, 30), 1_795_000_800);
+  assert.equal(nextBlindSlotEpoch(1_795_000_780, 600, 30), 1_795_001_400);
+
+  // 1 oracle rejected
+  assert.throws(() => computeBlindSlotPrice([100_000]), />= 2/);
+  // 2 oracles within 1% -> float mean
+  assert.equal(computeBlindSlotPrice([100_000, 100_500]), 100_250);
+  // 2 oracles > 1% -> rejected
+  assert.throws(() => computeBlindSlotPrice([100_000, 102_000]), /> 1%/);
+  // 3 oracles -> median drops manipulated outlier
+  assert.equal(computeBlindSlotPrice([99_900, 100_100, 150_000]), 100_100);
+  // 4 oracles -> average of middle two
+  assert.equal(computeBlindSlotPrice([99_900, 100_000, 100_200, 140_000]), 100_100);
+});
+
+test("checkManifest validates v6 fields and rejects tampering", () => {
+  const f = setupV6Fixture({ side: "short", currency: "EUR" });
+  assert.equal(f.manifest.manifest_version, 6);
+
+  const expected = {
+    contractId: "pos-v6-1",
+    outpoint: `${f.txid}:0`,
+    currency: "EUR",
+    side: "short",
+    totalSats: 200_000,
+    notional: 100,
+    fundingBps: 3,
+    userPubHex: f.userKey.pubHex,
+    lpPubHex: f.lpKey.pubHex,
+    pkScriptHex: hex.encode(f.vtxoScript.pkScript),
+    leafHashesHex: f.disputeClosure.leafHashesHex,
+    nowSecs: f.openedAt,
+    endsAt: f.endsAt,
+    version: 6,
+    userArkScriptHex: f.manifest.user_ark_script_hex,
+    lpArkScriptHex: f.manifest.lp_ark_script_hex,
+    arkServerPubkeyHex: f.serverKey.pubHex,
+    slotIntervalSecs: 600,
+    oracleQuorumThreshold: 2,
+    oraclePubkeysHex: f.oracles.map((o) => o.pubHex),
+  };
+  checkManifest(f.manifest, expected);
+
+  assert.throws(
+    () => checkManifest({ ...f.manifest, slot_interval_secs: 60 }, expected),
+    /slot interval/
+  );
+  assert.throws(
+    () => checkManifest({ ...f.manifest, oracle_quorum_threshold: 1 }, expected),
+    /oracle quorum threshold/
+  );
+  assert.throws(
+    () => checkManifest({ ...f.manifest, oracle_pubkeys_hex: [f.oracles[0].pubHex, f.oracles[1].pubHex] }, expected),
+    /oracle pubkeys/
+  );
+});
+
+test("Blind Oracles Phase 1 + Phase 2 settle on Ark offchain & L1 with Round-2 fallback and exact EUR yield", async () => {
+  const f = setupV6Fixture({ side: "short", currency: "EUR" });
+  const targetSlot = f.openedAt + 43_200; // exact 12h into 24h term
+
+  // Phase 1: requestBlindExit signs EXIT_REQUEST_TAG_V6 and locks all 3 oracles
+  const exitReqLocks = new Map();
+  const phase1 = await requestBlindExit({
+    manifest: f.manifest,
+    requesterPubHex: f.userKey.pubHex,
+    signExitRequest: (h) => schnorrSign(f.userKey, h),
+    targetSlotEpoch: targetSlot,
+    disputeMode: "ark",
+    oracles: f.oracleQuorum.oracles,
+    request: async (pub, params) => {
+      const digest = computeExitRequestHash(
+        hex.encode(computeDisputeManifestHash(f.manifest)),
+        params.requester_pubkey_hex,
+        params.target_slot_epoch
+      );
+      assert.ok(
+        schnorr.verify(
+          hex.decode(params.exit_request_sig_hex),
+          digest,
+          hex.decode(params.requester_pubkey_hex)
+        )
+      );
+      const lock = { target_slot_epoch: params.target_slot_epoch, locked: true };
+      exitReqLocks.set(pub, lock);
+      return lock;
+    },
+  });
+  assert.equal(phase1.locks.length, 3);
+  assert.equal(phase1.targetSlotEpoch, targetSlot);
+
+  // Verify Kormir kind:88 + kind:89 slot attestation proofs in JS
+  const eventId = `btceur-${targetSlot}`;
+  const prices = [60_000, 60_200, 59_800]; // median = 60_000 EUR
+  const proofs = [];
+  const verifiedPrices = [];
+  for (let i = 0; i < 3; i++) {
+    const { annEvent, attEvent } = makeMockSlotProof({
+      oracleKey: f.oracles[i],
+      eventId,
+      slotEpoch: targetSlot,
+      unit: "EUR",
+      priceInt: prices[i],
+    });
+    const decoded = verifySlotAttestationProof({
+      announcementEvent: annEvent,
+      attestationEvent: attEvent,
+      expectedEventId: eventId,
+      expectedSlotEpoch: targetSlot,
+      allowedOracles: new Set(f.oracles.map((o) => o.pubHex)),
+    });
+    assert.equal(decoded.price, prices[i]);
+    proofs.push(decoded.proof);
+    verifiedPrices.push(decoded.price);
+  }
+  const spotPrice = computeBlindSlotPrice(verifiedPrices);
+  assert.equal(spotPrice, 60_000);
+
+  // Phase 2 (Ark offchain): O1 is offline -> Round-2 automatically picks [user, O2, O3, server] leaf!
+  const leaves = disputeLeavesFromTapTree({
+    tapTreeHex: hex.encode(f.vtxoScript.encode()),
+    pkScriptHex: hex.encode(f.vtxoScript.pkScript),
+    oracleQuorum: f.oracleQuorum,
+    serverPubHex: f.serverKey.pubHex,
+  });
+  const byPub = new Map(f.oracles.map((k) => [k.pubHex, k]));
+  const res = await collectOffchainDisputeSigs({
+    manifest: f.manifest,
+    disputeTimestamp: targetSlot,
+    spot: spotPrice,
+    tapTreeHex: hex.encode(f.vtxoScript.encode()),
+    checkpointTapscript: f.checkpointTapscript,
+    leaves,
+    oracles: f.oracleQuorum.oracles,
+    partyPubHex: f.userKey.pubHex,
+    signParty: (h) => schnorrSign(f.userKey, h),
+    targetSlotEpoch: targetSlot,
+    slotAttestations: proofs,
+    request: async (pub, params) => {
+      assert.equal(params.manifest_version, 6);
+      assert.equal(params.target_slot_epoch, targetSlot);
+      assert.equal(params.slot_attestations.length, 3);
+      if (pub === f.oracles[0].pubHex) throw new Error("oracle 1 offline");
+      const ok = byPub.get(pub);
+      return {
+        ark_signature_hex: hex.encode(schnorrSign(ok, hex.decode(params.ark_sighash_hex))),
+        ck_signature_hex: hex.encode(schnorrSign(ok, hex.decode(params.ck_sighash_hex))),
+      };
+    },
+  });
+
+  assert.equal(res.oracleSigsByPub.size, 2);
+  assert.equal(res.usedFallbackLeaf, true);
+  // Short gets 100 EUR + 12h * 3 bps/day (= 100.015 EUR) at 60,000 EUR/BTC = 166,692 sats!
+  assert.equal(Number(res.built.userSats), 166_692);
+  assert.equal(Number(res.built.lpSats), 200_000 - 166_692);
+
+  // Add server sig and verify real BIP-342 tapscript verification on both Ark tx and checkpoint tx
+  const { signedArkTx, signedCk } = attachOffchainDisputeSigs({
+    built: res.built,
+    leaf: res.leaf,
+    partyPubHex: f.userKey.pubHex,
+    partyArkSig: res.partyArkSig,
+    partyCkSig: res.partyCkSig,
+    oracleSigsByPub: res.oracleSigsByPub,
+  });
+  const leafHash = f.vtxoScript.findLeaf(res.leaf.scriptHex)[0];
+  signedArkTx.updateInput(0, {
+    tapScriptSig: [
+      ...(signedArkTx.getInput(0).tapScriptSig || []),
+      [
+        { pubKey: f.serverKey.pubXOnly, leafHash: hex.decode(res.leaf.leafHashHex) },
+        schnorrSign(f.serverKey, res.built.arkSighash),
+      ],
+    ],
+  });
+  signedCk.updateInput(0, {
+    tapScriptSig: [
+      ...(signedCk.getInput(0).tapScriptSig || []),
+      [
+        { pubKey: f.serverKey.pubXOnly, leafHash: hex.decode(res.leaf.leafHashHex) },
+        schnorrSign(f.serverKey, res.built.ckSighash),
+      ],
+    ],
+  });
+  const requiredKeysHex = [
+    f.userKey.pubHex,
+    ...res.leaf.pubkeysHex,
+    f.serverKey.pubHex,
+  ];
+  verifyTapscriptSignatures(signedCk, 0, requiredKeysHex);
+  verifyTapscriptSignatures(signedArkTx, 0, requiredKeysHex);
+
+  // Strict 1-of-3 rejection on L1 path
+  const l1Leaves = leaves.filter((l) => l.mode === "l1" && l.partyPubHex === f.userKey.pubHex);
+  const builtL1 = buildDisputeTx(f.manifest, {
+    disputeTimestamp: targetSlot,
+    spot: spotPrice,
+    csvSequence: (1 << 22) | 1,
+    targetSlotEpoch: targetSlot,
+    slotAttestations: proofs,
+  });
+  const onlyOneRes = await collectDisputeSigs({
+    manifest: f.manifest,
+    built: builtL1,
+    leaves: l1Leaves,
+    controlBlockHex: l1Leaves[0].controlBlockHex,
+    oracles: f.oracleQuorum.oracles,
+    partyPubHex: f.userKey.pubHex,
+    signParty: (h) => schnorrSign(f.userKey, h),
+    request: async (pub, params) => {
+      if (pub !== f.oracles[0].pubHex) throw new Error("offline");
+      return { signature_hex: hex.encode(schnorrSign(byPub.get(pub), hex.decode(params.sighash_hex))) };
+    },
+  });
+  assert.equal(oraclesSigned(onlyOneRes), 1);
+  assert.throws(
+    () => finalizeDisputeTx(builtL1, onlyOneRes.leaf, onlyOneRes.sigsByOracle),
+    /needs all 3 of its oracles to sign|Missing 64-byte/
+  );
+
+  // LP side exit policy: blocked mid-term when user is short (LP is long), allowed when coin < 24h left or after term
+  const basePos = {
+    status: "open",
+    side: "short",
+    totalCollateralSats: 200_000,
+    notionalUsd: 100,
+    openedAt: f.openedAt,
+    termSecs: 86_400,
+    vtxoTxid: f.txid,
+    vtxoVout: 0,
+    disputeManifest: f.manifest,
+  };
+  const midCoinHealthy = {
+    isSpent: false,
+    isUnrolled: false,
+    isSwept: false,
+    expiresAt: (targetSlot + 48 * 3600) * 1000,
+  };
+  assert.equal(
+    exitDecision(basePos, { coin: midCoinHealthy, spot: 60_000, cost: 1_000, asked: true, maxCost: 5_000, nowSecs: targetSlot }).exit,
+    false
+  );
+  const midCoinExpiring = {
+    isSpent: false,
+    isUnrolled: false,
+    isSwept: false,
+    expiresAt: (targetSlot + 12 * 3600) * 1000,
+  };
+  assert.equal(
+    exitDecision(basePos, { coin: midCoinExpiring, spot: 60_000, cost: 1_000, asked: true, maxCost: 5_000, nowSecs: targetSlot }).exit,
+    true
+  );
+});

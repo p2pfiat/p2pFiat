@@ -50,7 +50,7 @@ import {
   nip44Decrypt,
 } from "./nip17.js";
 import { BACKUP_RELAYS } from "./relay-pool.js";
-import { computeKormirOutcomePoint } from "./nostracle-client.js";
+import { computeKormirOutcomePoint, fetchSlotAttestationProofs } from "./nostracle-client.js";
 import {
   mergeRecoveredLpPositions,
   buildPendingPosition,
@@ -130,10 +130,13 @@ import {
 } from "./position-scan.js";
 import { applyWatchtowerReply, bountyForCollateral, positionBountySats, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
+  computeBlindSlotPrice,
   computeDisputeManifestHash,
+  DEFAULT_BLIND_SLOT_SECS,
   disputeLeafHashHex,
   disputeLeavesFromTapTree,
   exitConsentHash,
+  nextBlindSlotEpoch,
 } from "./dispute-manifest.js";
 import {
   buildDisputeTx,
@@ -143,6 +146,7 @@ import {
   collectOffchainDisputeSigs,
   attachOffchainDisputeSigs,
   oraclesSigned,
+  requestBlindExit,
   DISPUTE_RPC_TIMEOUT_MS,
 } from "./dispute-exit.js";
 import {
@@ -2812,12 +2816,14 @@ export class BrowserP2pFiatWallet {
     const userCk = Transaction.fromPSBT(base64.decode(prop.userCkB64));
     // Rebuild the contract from our own key and the quoted oracles; nothing the LP sends is trusted
     const lpPubHex = String(prop.lpPubHex || prop.disputeManifest?.lp_pubkey_hex || "").toLowerCase();
-    const isV5 = Number(prop.disputeManifest?.manifest_version) >= 5;
+    const manifestVer = Number(prop.disputeManifest?.manifest_version || 4);
+    const isV5 = manifestVer >= 5;
+    const isV6 = manifestVer >= 6;
     const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
       this.userKey.pubXOnly,
       hex.decode(lpPubHex),
       q.oracleQuorum,
-      { offchainDisputeV5: isV5 }
+      { offchainDisputeV5: isV5, blindOracleV6: isV6 }
     );
     const contractPkHex = hex.encode(contractScript.pkScript);
     for (const [what, got, want] of [
@@ -2869,7 +2875,7 @@ export class BrowserP2pFiatWallet {
         leafHashesHex: disputeClosure.leafHashesHex,
         nowSecs: Math.floor(Date.now() / 1000),
         termSecs: Number(q.termSecs || 86_400),
-        ...(isV5 ? { version: 5, ...this._manifestArkExpected(lpPubHex) } : {}),
+        ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, q.oracleQuorum),
       });
       preSignedManifest = {
         ...prop.disputeManifest,
@@ -3051,7 +3057,23 @@ export class BrowserP2pFiatWallet {
     };
   }
 
-  _buildContract(userPubXOnly, lpPubXOnly, quorum, { offchainDisputeV5 = false } = {}) {
+  _manifestVersionExpected(lpPubHex, manifest, quorum) {
+    const ver = Number(manifest?.manifest_version || 4);
+    if (ver < 5) return {};
+    return {
+      version: ver,
+      ...this._manifestArkExpected(lpPubHex),
+      ...(ver >= 6
+        ? {
+            slotIntervalSecs: Number(manifest?.slot_interval_secs || DEFAULT_BLIND_SLOT_SECS),
+            oracleQuorumThreshold: Number(quorum?.threshold),
+            oraclePubkeysHex: (quorum?.oracles || []).map((o) => o.pubkey),
+          }
+        : {}),
+    };
+  }
+
+  _buildContract(userPubXOnly, lpPubXOnly, quorum, { offchainDisputeV5 = false, blindOracleV6 = false } = {}) {
     return buildContractScript({
       userPubXOnly,
       lpPubXOnly,
@@ -3059,6 +3081,7 @@ export class BrowserP2pFiatWallet {
       serverXOnly: this.serverXOnly,
       exitDelaySecs: this.exitDelaySecs,
       offchainDisputeV5,
+      blindOracleV6,
     });
   }
 
@@ -3191,9 +3214,12 @@ export class BrowserP2pFiatWallet {
     // The contract of the new term, built here from our own key and the same oracles: an older
     // contract moves to one that the oracles alone cannot spend
     const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
-    const isV5 = Number(prop.disputeManifest?.manifest_version) >= 5;
+    const rollManifestVer = Number(prop.disputeManifest?.manifest_version || 4);
+    const isV5 = rollManifestVer >= 5;
+    const isV6 = rollManifestVer >= 6;
     const next = this._buildContract(this.userKey.pubXOnly, hex.decode(lpPubHex), pos.oracleQuorum, {
       offchainDisputeV5: isV5,
+      blindOracleV6: isV6,
     });
     if (!next.disputeClosure) throw new Error("This contract has no oracles; close it and lock again");
     const newPkScriptHex = hex.encode(next.contractScript.pkScript);
@@ -3238,7 +3264,7 @@ export class BrowserP2pFiatWallet {
       leafHashesHex: next.disputeClosure.leafHashesHex,
       nowSecs,
       termSecs,
-      ...(isV5 ? { version: 5, ...this._manifestArkExpected(lpPubHex) } : {}),
+      ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, pos.oracleQuorum),
     });
     this._checkExitSuite(prop.exitSuite, { txid: arkTx.id, totalSats: newTotalSats, lpPubHex, lean: true });
 
@@ -3539,7 +3565,7 @@ export class BrowserP2pFiatWallet {
       ...(Number(pos.disputeManifest?.manifest_version) >= 3
         ? { endsAt: Number(pos.disputeManifest.ends_at), version: Number(pos.disputeManifest.manifest_version) }
         : {}),
-      ...(Number(pos.disputeManifest?.manifest_version) >= 5 ? this._manifestArkExpected(lpPubHex) : {}),
+      ...this._manifestVersionExpected(lpPubHex, pos.disputeManifest, pos.oracleQuorum),
     });
     const suite = papers.exitSuite;
     if (pos.exitSuite?.refund && !suite?.refund?.tx_hex) throw new Error("LP sent no refund transaction — refusing to sign");
@@ -4170,6 +4196,67 @@ export class BrowserP2pFiatWallet {
     }
   }
 
+  async _resolveBlindV6SlotAndAttestations(positionId, pos, oracles, peer, disputeMode) {
+    const manifest = pos.disputeManifest;
+    const threshold = Number(pos.oracleQuorum?.threshold || manifest.oracle_quorum_threshold || 2);
+    const nowSecs = Math.floor(Date.now() / 1000);
+    let pendingBlind = pos.pendingBlindExit;
+    if (!pendingBlind) {
+      const targetSlotEpoch = nextBlindSlotEpoch(
+        nowSecs,
+        manifest.slot_interval_secs || DEFAULT_BLIND_SLOT_SECS
+      );
+      const phase1 = await requestBlindExit({
+        manifest,
+        requesterPubHex: this.userKey.pubHex,
+        signExitRequest: (h) => schnorrSign(this.userKey, h),
+        targetSlotEpoch,
+        disputeMode,
+        oracles,
+        request: (pub, params) => peer.request(pub, "request_exit", params, DISPUTE_RPC_TIMEOUT_MS),
+      });
+      if (phase1.locks.length < threshold) {
+        throw new Error(
+          `Only ${phase1.locks.length}/${threshold} Nostracles locked Blind Exit slot ${targetSlotEpoch} (${phase1.errors.join("; ")})`
+        );
+      }
+      pendingBlind = { targetSlotEpoch, locks: phase1.locks, disputeMode, requestedAt: nowSecs };
+      const map = loadPositions();
+      if (map[positionId]) {
+        map[positionId].pendingBlindExit = pendingBlind;
+        savePositions(map);
+      }
+      pos.pendingBlindExit = pendingBlind;
+    }
+
+    const targetSlotEpoch = Number(pendingBlind.targetSlotEpoch);
+    if (nowSecs < targetSlotEpoch) {
+      return {
+        waiting: true,
+        targetSlotEpoch,
+        waitSecs: targetSlotEpoch - nowSecs,
+        lockedCount: (pendingBlind.locks || []).length,
+      };
+    }
+
+    const oraclePubsHex = manifest.oracle_pubkeys_hex?.length
+      ? manifest.oracle_pubkeys_hex
+      : oracles.map((o) => o.pubkey);
+    const fetched = await fetchSlotAttestationProofs({
+      oraclePubsHex,
+      currency: manifest.currency,
+      slotEpoch: targetSlotEpoch,
+      relays: savedRelayList(),
+    });
+    const spotPrice = computeBlindSlotPrice([...fetched.pricesByOracle.values()]);
+    return {
+      waiting: false,
+      targetSlotEpoch,
+      spotPrice,
+      slotAttestations: fetched.proofs,
+    };
+  }
+
   /**
    * Emergency On-Demand Mid-Term Dispute Exit via Leaf 2 (`k-of-n` Nostracle BIP-342 quorum).
    * Used if the LP goes offline mid-term or BTC drops >= 50% (early liquidation).
@@ -4194,17 +4281,48 @@ export class BrowserP2pFiatWallet {
       throw new Error("This position lacks a 2-party signed dispute manifest (re-open or roll to enable)");
     }
 
+    const peer = this.getNip17Peer();
+    if (peer.sockets.size === 0) {
+      const ok = await peer.connect();
+      if (ok === 0) throw new Error("Could not connect to Nostr relays for dispute RPC");
+    }
+    const oracles = pos.oracleQuorum.oracles;
+    const threshold = Number(pos.oracleQuorum.threshold || 2);
+
+    const isV6 = Number(manifest.manifest_version) >= 6;
+    let blindRes = null;
+    if (isV6) {
+      blindRes = await this._resolveBlindV6SlotAndAttestations(positionId, pos, oracles, peer, "l1");
+      if (blindRes.waiting) {
+        return {
+          status: "waiting_slot",
+          targetSlotEpoch: blindRes.targetSlotEpoch,
+          waitSecs: blindRes.waitSecs,
+          lockedCount: blindRes.lockedCount,
+        };
+      }
+    }
+
     // A Nostracle that signed a dispute tx for this coin refuses every other tx for it (its
     // anti-cherry-pick lock). The tx is fixed by (timestamp, spot), so the first attempt's values
     // are kept and reused on every retry; otherwise one interrupted attempt would lock the
     // signing Nostracles to a tx this wallet can never rebuild.
     const pending = pos.pendingDispute;
-    const disputeTimestamp = pending ? Number(pending.disputeTimestamp) : Math.floor(Date.now() / 1000);
-    const liveSpot = pending ? Number(pending.spot) : Number(spotPrice || pos.openSpotPrice || pos.openSpotUsd);
+    const disputeTimestamp = isV6
+      ? blindRes.targetSlotEpoch
+      : pending
+        ? Number(pending.disputeTimestamp)
+        : Math.floor(Date.now() / 1000);
+    const liveSpot = isV6
+      ? blindRes.spotPrice
+      : pending
+        ? Number(pending.spot)
+        : Number(spotPrice || pos.openSpotPrice || pos.openSpotUsd);
     const built = buildDisputeTx(manifest, {
       disputeTimestamp,
       spot: liveSpot,
       csvSequence: Number(pos.disputeCsvSequence) || ((1 << 22) | Math.floor(Number(pos.exitDelaySecs || 512) / 512)),
+      ...(isV6 ? { targetSlotEpoch: blindRes.targetSlotEpoch, slotAttestations: blindRes.slotAttestations } : {}),
     });
     if (!pending) {
       pos.pendingDispute = { disputeTimestamp, spot: liveSpot, at: Date.now() };
@@ -4216,14 +4334,6 @@ export class BrowserP2pFiatWallet {
     if (Number(manifest.manifest_version) === 3 && isUser) {
       built.params.user_exit_sig_hex = hex.encode(schnorrSign(this.userKey, exitConsentHash(manifest)));
     }
-
-    const peer = this.getNip17Peer();
-    if (peer.sockets.size === 0) {
-      const ok = await peer.connect();
-      if (ok === 0) throw new Error("Could not connect to Nostr relays for dispute RPC");
-    }
-    const oracles = pos.oracleQuorum.oracles;
-    const threshold = Number(pos.oracleQuorum.threshold || 2);
     const { leaf, sigsByOracle, errors, signedAny, usedFallbackLeaf } = await collectDisputeSigs({
       manifest,
       built,
@@ -4310,18 +4420,6 @@ export class BrowserP2pFiatWallet {
       throw new Error("Missing Arkade checkpointTapscript");
     }
 
-    const pending = pos.pendingDispute;
-    const disputeTimestamp = pending ? Number(pending.disputeTimestamp) : Math.floor(Date.now() / 1000);
-    const liveSpot = pending ? Number(pending.spot) : Number(spotPrice || pos.openSpotPrice || pos.openSpotUsd);
-    if (!Number.isFinite(liveSpot) || liveSpot <= 0) {
-      throw new Error("Live BTC spot price unavailable for offchain dispute exit");
-    }
-    if (!pending) {
-      pos.pendingDispute = { disputeTimestamp, spot: liveSpot, at: Date.now() };
-      map[positionId] = pos;
-      savePositions(map);
-    }
-
     const peer = this.getNip17Peer();
     if (peer.sockets.size === 0) {
       const ok = await peer.connect();
@@ -4330,6 +4428,40 @@ export class BrowserP2pFiatWallet {
     const oracles = pos.oracleQuorum?.oracles || [];
     const threshold = Number(pos.oracleQuorum?.threshold || 2);
     const checkpointTapscript = CSVMultisigTapscript.decode(hex.decode(this.info.checkpointTapscript));
+
+    const isV6 = Number(manifest.manifest_version) >= 6;
+    let blindRes = null;
+    if (isV6) {
+      blindRes = await this._resolveBlindV6SlotAndAttestations(positionId, pos, oracles, peer, "ark");
+      if (blindRes.waiting) {
+        return {
+          status: "waiting_slot",
+          targetSlotEpoch: blindRes.targetSlotEpoch,
+          waitSecs: blindRes.waitSecs,
+          lockedCount: blindRes.lockedCount,
+        };
+      }
+    }
+
+    const pending = pos.pendingDispute;
+    const disputeTimestamp = isV6
+      ? blindRes.targetSlotEpoch
+      : pending
+        ? Number(pending.disputeTimestamp)
+        : Math.floor(Date.now() / 1000);
+    const liveSpot = isV6
+      ? blindRes.spotPrice
+      : pending
+        ? Number(pending.spot)
+        : Number(spotPrice || pos.openSpotPrice || pos.openSpotUsd);
+    if (!Number.isFinite(liveSpot) || liveSpot <= 0) {
+      throw new Error("Live BTC spot price unavailable for offchain dispute exit");
+    }
+    if (!pending) {
+      pos.pendingDispute = { disputeTimestamp, spot: liveSpot, at: Date.now() };
+      map[positionId] = pos;
+      savePositions(map);
+    }
 
     const {
       leaf,
@@ -4351,6 +4483,7 @@ export class BrowserP2pFiatWallet {
       request: (pub, params) => peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS),
       partyPubHex: this.userKey.pubHex,
       signParty: (sighash) => schnorrSign(this.userKey, sighash),
+      ...(isV6 ? { targetSlotEpoch: blindRes.targetSlotEpoch, slotAttestations: blindRes.slotAttestations } : {}),
     });
 
     if (!signedAny) {
@@ -4392,6 +4525,8 @@ export class BrowserP2pFiatWallet {
       userPayoutSats: Number(built.userSats),
       lpPayoutSats: Number(built.lpSats),
     };
+    delete closed.pendingDispute;
+    delete closed.pendingBlindExit;
     const latest = loadPositions();
     latest[positionId] = closed;
     savePositions(latest);

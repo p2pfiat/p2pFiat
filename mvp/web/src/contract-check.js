@@ -84,6 +84,28 @@ export function checkManifest(m, expected) {
     same("LP Ark script", m.lp_ark_script_hex, expected.lpArkScriptHex);
     same("Ark server key", m.ark_server_pubkey_hex, expected.arkServerPubkeyHex);
   }
+  if (version >= 6) {
+    if (!(Number(m.slot_interval_secs) > 0)) {
+      refuse("slot interval", m.slot_interval_secs, "> 0");
+    }
+    if (expected.slotIntervalSecs !== undefined && Number(m.slot_interval_secs) !== Number(expected.slotIntervalSecs)) {
+      refuse("slot interval", m.slot_interval_secs, expected.slotIntervalSecs);
+    }
+    const oraclesList = [...(m.oracle_pubkeys_hex || [])].map(low).filter(Boolean).sort();
+    const k = Number(m.oracle_quorum_threshold);
+    if (!Number.isInteger(k) || k < 2 || k > oraclesList.length) {
+      refuse("oracle quorum threshold", m.oracle_quorum_threshold, `2..=${oraclesList.length}`);
+    }
+    if (
+      expected.oracleQuorumThreshold !== undefined &&
+      k !== Number(expected.oracleQuorumThreshold)
+    ) {
+      refuse("oracle quorum threshold", k, expected.oracleQuorumThreshold);
+    }
+    if (expected.oraclePubkeysHex !== undefined) {
+      same("oracle pubkeys", oraclesList.join(","), [...expected.oraclePubkeysHex].map(low).sort().join(","));
+    }
+  }
   if (!manifestSigValid(m, m.lp_manifest_sig_hex, expected.lpPubHex)) {
     throw new Error("LP dispute manifest signature is invalid — refusing to sign");
   }
