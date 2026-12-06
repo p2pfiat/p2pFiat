@@ -12,6 +12,7 @@ import {
   pruneLog,
   recordPositions,
   saveActivity,
+  splitRecentActivityRows,
   stampPrices,
 } from "../web/src/activity.js";
 
@@ -127,4 +128,20 @@ test("storage survives bad data and the log is capped", () => {
   mem.set("p2pfiat_activity_log", "[broken");
   assert.deepEqual(loadActivity(storage), {});
   assert.deepEqual(Object.keys(pruneLog({ x: { at: 1 }, y: { at: 3 }, z: { at: 2 } }, 2)), ["y", "z"]);
+});
+
+test("splitRecentActivityRows keeps 5 most recent items visible and puts older items in older", () => {
+  const items = [1, 2, 3, 4, 5, 6, 7];
+  assert.deepEqual(splitRecentActivityRows(items, 5), {
+    recent: [1, 2, 3, 4, 5],
+    older: [6, 7],
+  });
+  assert.deepEqual(splitRecentActivityRows([1, 2, 3], 5), {
+    recent: [1, 2, 3],
+    older: [],
+  });
+  assert.deepEqual(splitRecentActivityRows([], 5), {
+    recent: [],
+    older: [],
+  });
 });
