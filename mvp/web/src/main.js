@@ -7402,6 +7402,47 @@ async function boot() {
     };
   });
 
+  const INVITE_APP_URL = "https://p2pfiat.github.io/";
+  const INVITE_SHARE_TEXT = "Try p2pFiat — self-custody USD/EUR backed by BTC on Arkade";
+  const inviteModal = $("invite-modal");
+  const closeInviteModal = () => inviteModal?.classList.add("hidden");
+  const openInviteModal = async () => {
+    if (!inviteModal) return;
+    if ($("invite-url-text")) $("invite-url-text").textContent = INVITE_APP_URL;
+    const shareBtn = $("invite-share-btn");
+    if (shareBtn) shareBtn.classList.toggle("hidden", typeof navigator?.share !== "function");
+    inviteModal.classList.remove("hidden");
+    const canvas = $("invite-qr-canvas");
+    if (canvas) {
+      try {
+        await QRCode.toCanvas(canvas, INVITE_APP_URL, {
+          width: 200,
+          margin: 1,
+          errorCorrectionLevel: "M",
+        });
+      } catch {}
+    }
+  };
+  $("invite-open-btn")?.addEventListener("click", openInviteModal);
+  $("invite-close-btn")?.addEventListener("click", closeInviteModal);
+  $("invite-done-btn")?.addEventListener("click", closeInviteModal);
+  inviteModal?.addEventListener("click", (e) => {
+    if (e.target === inviteModal) closeInviteModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && inviteModal && !inviteModal.classList.contains("hidden")) {
+      closeInviteModal();
+    }
+  });
+  $("invite-share-btn")?.addEventListener("click", async () => {
+    if (typeof navigator?.share !== "function") return;
+    try {
+      await navigator.share({ title: "p2pFiat", text: INVITE_SHARE_TEXT, url: INVITE_APP_URL });
+    } catch (err) {
+      if (err?.name !== "AbortError") showToast(`Share failed: ${err?.message || err}`, 3500);
+    }
+  });
+
   document.querySelectorAll(".chip[data-usd]").forEach((chip) => {
     chip.onclick = () => {
       document.querySelectorAll(".chip[data-usd]").forEach((c) => c.classList.remove("active"));

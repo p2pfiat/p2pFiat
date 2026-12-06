@@ -1515,3 +1515,27 @@ body.wallet-busy [data-recover-tx] {
   justify-content: flex-end;
   gap: 6px;
 }
+
+.invite-card {
+  padding: 13px 16px;
+}
+.invite-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.invite-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 0.84rem;
+}
+.invite-copy .muted {
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+.invite-row .btn {
+  flex-shrink: 0;
+}
