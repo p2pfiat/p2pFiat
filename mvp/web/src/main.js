@@ -19,6 +19,7 @@ import {
   resolveIncomingPendingDeltas,
 } from "./pending-deltas.js";
 import { loadBalanceSnapshot, saveBalanceSnapshot } from "./balance-cache.js";
+import { resolveLpStatusPill } from "./lp-health-cache.js";
 import { initPwaInstallPrompt } from "./pwa-install.js";
 import {
   createLiveSpotTracker,
@@ -1675,6 +1676,7 @@ async function verifyOrderBookPof(force = false) {
 }
 
 let relayTopUpTimer = null;
+let orderBookRefreshTimer = null;
 
 function startOrderBookSubscription() {
   relaySub?.close();
@@ -1687,7 +1689,13 @@ function startOrderBookSubscription() {
     onUpdate: () => {
       renderOrderBook();
       verifyOrderBookPof(false);
-      refresh();
+      refreshSelectedLpHealth().catch(() => {});
+      if (!orderBookRefreshTimer) {
+        orderBookRefreshTimer = setTimeout(() => {
+          orderBookRefreshTimer = null;
+          refresh();
+        }, 1_200);
+      }
     },
     onStatus: (s) => {
       statuses = s;
@@ -4883,9 +4891,106 @@ async function autoSyncWatchtower() {
   }
 }
 
+const lpHealthInFlight = new Map(); // lpKey -> Promise<boolean>
+const lastLpHealthOk = new Map(); // lpKey -> { health, atMs }
+const LP_HEALTH_FRESH_MS = 10_000;
+
+function applyLpStatusPillUi({ selected, health = null, checking = false } = {}) {
+  const pill = $("lp-status");
+  if (!pill) return;
+  const pk = String(selected?.pubkey || "").trim().toLowerCase();
+  const orderBookHasOffer = Boolean(
+    pk && orderBook?.getOffers?.().some((o) => String(o?.pubkey || "").toLowerCase() === pk)
+  );
+  const res = resolveLpStatusPill({
+    selected,
+    health,
+    orderBookHasOffer,
+    lpOnlineEntry: pk ? lpOnlineMap.get(pk) : null,
+    checking,
+    fallbackText: noLiveOfferText({
+      answered: orderBook.relaysAnswered,
+      lastSeen: orderBook.getLastSeenLp(),
+    }),
+  });
+  pill.textContent = res.text;
+  pill.className = res.cls;
+}
+
+async function refreshSelectedLpHealth({ force = false } = {}) {
+  if (!appWallet) return false;
+  const selected = getSelectedLp();
+  if (!selected?.url && !selected?.pubkey) {
+    applyLpStatusPillUi({ selected });
+    if ($("open-btn")) $("open-btn").disabled = true;
+    return false;
+  }
+  const key = selected.pubkey || selected.url;
+  const pk = String(selected.pubkey || "").trim().toLowerCase();
+  const cached = lastLpHealthOk.get(key);
+  if (!force && cached && Date.now() - cached.atMs < LP_HEALTH_FRESH_MS) {
+    applyLpStatusPillUi({ selected, health: cached.health, checking: false });
+    if ($("open-btn")) $("open-btn").disabled = !arkOnlineState;
+    return true;
+  }
+  if (lpHealthInFlight.has(key)) return lpHealthInFlight.get(key);
+
+  applyLpStatusPillUi({ selected, health: cached?.health || null, checking: true });
+
+  const task = (async () => {
+    let lpOk = false;
+    try {
+      const health = await appWallet.fetchLpHealth(selected);
+      lastLpHealthOk.set(key, { health, atMs: Date.now() });
+      if (health.oracleQuorum?.oracles?.length) renderNostracles(health.oracleQuorum);
+      noteSpot("USD", health.spotUsd);
+      noteSpot("EUR", health.spotEur);
+      const prevOnline = pk ? lpOnlineMap.get(pk)?.online : undefined;
+      if (pk) lpOnlineMap.set(pk, { online: true, checkedAt: Date.now() });
+      applyLpStatusPillUi({ selected, health, checking: false });
+      if (prevOnline !== true) renderPositions();
+      lpOk = true;
+      const lpSyncKey = `${appWallet.userKey?.pubHex || ""}:${key}`;
+      if (!syncedLpKeys.has(lpSyncKey)) {
+        syncedLpKeys.add(lpSyncKey);
+        appWallet
+          .syncPositionsFromLp(selected)
+          .then((syncRes) => {
+            if (syncRes?.recoveredCount > 0) {
+              renderPositions();
+              tickInterest();
+              showToast(
+                `↻ Recovered ${syncRes.recoveredCount} open position${syncRes.recoveredCount === 1 ? "" : "s"} from ${health.lpName || selected.lpName}`,
+                6000
+              );
+            }
+          })
+          .catch(() => {
+            syncedLpKeys.delete(lpSyncKey);
+          });
+      }
+    } catch {
+      const prevOnline = pk ? lpOnlineMap.get(pk)?.online : undefined;
+      if (pk) lpOnlineMap.set(pk, { online: false, checkedAt: Date.now() });
+      applyLpStatusPillUi({ selected, health: null, checking: false });
+      if (prevOnline !== false) renderPositions();
+      lpOk = false;
+    } finally {
+      lpHealthInFlight.delete(key);
+      if ($("open-btn")) $("open-btn").disabled = !lpOk || !arkOnlineState;
+    }
+    return lpOk;
+  })();
+
+  lpHealthInFlight.set(key, task);
+  return task;
+}
+
 async function refresh() {
   if (!appWallet) return;
   try {
+    // Probe LP health in parallel with Arkade/Esplora so slow chain calls never delay LP status.
+    const lpHealthPromise = refreshSelectedLpHealth();
     const [arkSt, addrs, bal, vaultBal, history, vtxos] = await Promise.all([
       appWallet.checkArkStatus(),
       appWallet.getAddresses(),
@@ -4974,48 +5079,7 @@ async function refresh() {
     }
 
     const selected = getSelectedLp();
-    let lpOk = false;
-    if (!selected.url && !selected.pubkey) {
-      $("lp-status").textContent = noLiveOfferText({
-        answered: orderBook.relaysAnswered,
-        lastSeen: orderBook.getLastSeenLp(),
-      });
-      $("lp-status").className = "pill muted-pill";
-    } else {
-      try {
-        const health = await appWallet.fetchLpHealth(selected);
-        if (health.oracleQuorum?.oracles?.length) renderNostracles(health.oracleQuorum);
-        noteSpot("USD", health.spotUsd);
-        noteSpot("EUR", health.spotEur);
-        $("lp-status").textContent = `${health.lpName || selected.lpName}${selected.preferNip17 ? " (NIP-17)" : ""}: ${Number(health.arkBalance?.available || 0).toLocaleString()} sats`;
-        $("lp-status").className = "pill ok";
-        if (selected?.pubkey) lpOnlineMap.set(selected.pubkey.toLowerCase(), { online: true, checkedAt: Date.now() });
-        lpOk = true;
-        const lpSyncKey = `${appWallet.userKey?.pubHex || ""}:${selected.pubkey || selected.url}`;
-        if (!syncedLpKeys.has(lpSyncKey)) {
-          syncedLpKeys.add(lpSyncKey);
-          appWallet
-            .syncPositionsFromLp(selected)
-            .then((syncRes) => {
-              if (syncRes?.recoveredCount > 0) {
-                renderPositions();
-                tickInterest();
-                showToast(
-                  `↻ Recovered ${syncRes.recoveredCount} open position${syncRes.recoveredCount === 1 ? "" : "s"} from ${health.lpName || selected.lpName}`,
-                  6000
-                );
-              }
-            })
-            .catch(() => {
-              syncedLpKeys.delete(lpSyncKey);
-            });
-        }
-      } catch {
-        $("lp-status").textContent = `${selected.lpName} offline`;
-        $("lp-status").className = "pill err";
-        if (selected?.pubkey) lpOnlineMap.set(selected.pubkey.toLowerCase(), { online: false, checkedAt: Date.now() });
-      }
-    }
+    const lpOk = await lpHealthPromise;
 
     if (selected?.pubkey) {
       refreshLpStatusFeed(selected).catch(() => {});
@@ -5059,6 +5123,10 @@ async function fetchQuoteUi() {
   $("quote-box").textContent = `Fetching live ${side === "long" ? "2× Long BTC" : cur} quote from ${selected.lpName}…`;
   try {
     const q = await appWallet.requestQuote(amt, selected, cur, side);
+    if (selected?.pubkey) {
+      lpOnlineMap.set(String(selected.pubkey).toLowerCase(), { online: true, checkedAt: Date.now() });
+      applyLpStatusPillUi({ selected, health: lastLpHealthOk.get(selected.pubkey || selected.url)?.health || null });
+    }
     const sp = Number(q.spotPrice ?? q.spotUsd);
     noteSpot(cur, sp);
     $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
@@ -8277,6 +8345,10 @@ async function boot() {
     return;
   }
   updateArkStatusUi(appWallet.arkOnline !== false);
+  // Pre-warm NIP-17 relay socket & immediately check LP reachability before Arkade scans finish.
+  appWallet.getNip17Peer?.()?.connect?.().catch(() => {});
+  refreshSelectedLpHealth().catch(() => {});
+  checkOpenPositionLps().catch(() => {});
   if (typeof appWallet?.wallet?.notifyIncomingFunds === "function") {
     appWallet.wallet
       .notifyIncomingFunds((funds) => {
