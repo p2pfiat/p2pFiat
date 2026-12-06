@@ -109,10 +109,11 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
             .collect();
         oracles.sort();
         canonical.push_str(&format!(
-            "|{}|{}|{}",
+            "|{}|{}|{}|{}",
             m.slot_interval_secs,
             m.oracle_quorum_threshold,
             oracles.join(","),
+            m.early_exit_fee_bps,
         ));
     }
     let tag_hash = sha256::Hash::hash(tag);
@@ -140,8 +141,11 @@ pub fn verify_dispute_manifest(m: &DisputeManifest) -> Result<()> {
     }
     if m.manifest_version >= 6 {
         ensure!(
-            m.slot_interval_secs > 0 && m.oracle_quorum_threshold >= 2 && m.oracle_pubkeys_hex.len() >= usize::from(m.oracle_quorum_threshold),
-            "v6 manifest requires slot_interval_secs > 0, oracle_quorum_threshold >= 2, and full oracle_pubkeys_hex"
+            m.slot_interval_secs > 0
+                && m.oracle_quorum_threshold >= 2
+                && m.oracle_pubkeys_hex.len() >= usize::from(m.oracle_quorum_threshold)
+                && m.early_exit_fee_bps <= 100,
+            "v6 manifest requires slot_interval_secs > 0, oracle_quorum_threshold >= 2, full oracle_pubkeys_hex, and early_exit_fee_bps <= 100"
         );
     }
     let secp = Secp256k1::verification_only();
@@ -707,6 +711,7 @@ mod tests {
             slot_interval_secs: 0,
             oracle_quorum_threshold: 0,
             oracle_pubkeys_hex: Vec::new(),
+            early_exit_fee_bps: 0,
         };
         let digest = compute_manifest_hash(&manifest);
         let msg = Message::from_digest(digest);
@@ -904,6 +909,7 @@ mod tests {
             slot_interval_secs: 0,
             oracle_quorum_threshold: 0,
             oracle_pubkeys_hex: Vec::new(),
+            early_exit_fee_bps: 0,
         };
         let msg = Message::from_digest(compute_manifest_hash(&manifest));
         manifest.user_manifest_sig_hex = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &user_kp).serialize());
@@ -1176,6 +1182,7 @@ mod tests {
             slot_interval_secs: 0,
             oracle_quorum_threshold: 0,
             oracle_pubkeys_hex: Vec::new(),
+            early_exit_fee_bps: 0,
         };
         let v3 = DisputeManifest { manifest_version: 3, ends_at: 1_795_086_400, ..m.clone() };
         let v4 = DisputeManifest { manifest_version: 4, ..v3.clone() };
@@ -1213,7 +1220,7 @@ mod tests {
         // v6 Blind Oracles, shared with `nostracle::blind` and `mvp/test/blind-oracles-v6.test.mjs`
         assert_eq!(
             hex::encode(compute_manifest_hash(&v6)),
-            "cc85360c5b74f92a0c837a8490d4743522839a8697533c6dacfe7d25a25339d8"
+            "0b7fbd001c22d348872c741cd5084a5f5d2438fd7a5cc377e7a30500a81a4e59"
         );
     }
 

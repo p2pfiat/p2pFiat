@@ -3068,6 +3068,9 @@ export class BrowserP2pFiatWallet {
             slotIntervalSecs: Number(manifest?.slot_interval_secs || DEFAULT_BLIND_SLOT_SECS),
             oracleQuorumThreshold: Number(quorum?.threshold),
             oraclePubkeysHex: (quorum?.oracles || []).map((o) => o.pubkey),
+            ...(Number(manifest?.early_exit_fee_bps || 0) <= 100
+              ? {}
+              : { earlyExitFeeBps: 100 }),
           }
         : {}),
     };

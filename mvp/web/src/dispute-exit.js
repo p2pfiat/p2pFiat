@@ -39,9 +39,16 @@ function computeDisputeSplit(manifest, { disputeTimestamp, spot, minerFeeSats })
     return raw < DUST ? DUST : raw > maxOut ? maxOut : raw;
   };
   const isLong = String(manifest.side || "short").toLowerCase() === "long";
+  const earlyFeeBps = Number(manifest.early_exit_fee_bps || 0);
+  const earlyFeeFiat =
+    Number(manifest.manifest_version || 1) >= 6 &&
+    earlyFeeBps > 0 &&
+    Number(disputeTimestamp) < Number(manifest.ends_at)
+      ? notional * (earlyFeeBps / 10_000)
+      : 0;
   const userSats = isLong
-    ? distributable - clampSats(Math.max(0.01, notional - accrued))
-    : clampSats(Math.max(0.01, notional + accrued));
+    ? distributable - clampSats(Math.max(0.01, notional - accrued - earlyFeeFiat))
+    : clampSats(Math.max(0.01, notional + accrued - earlyFeeFiat));
   const lpSats = distributable - userSats;
   return { total, userSats, lpSats };
 }
@@ -89,6 +96,7 @@ function baseDisputeParams(
           slot_interval_secs: Number(manifest.slot_interval_secs),
           oracle_quorum_threshold: Number(manifest.oracle_quorum_threshold),
           oracle_pubkeys_hex: manifest.oracle_pubkeys_hex,
+          early_exit_fee_bps: Number(manifest.early_exit_fee_bps || 0),
           ...(targetSlotEpoch !== null && targetSlotEpoch !== undefined
             ? { target_slot_epoch: Number(targetSlotEpoch) }
             : {}),
@@ -613,6 +621,7 @@ export async function requestBlindExit({
     slot_interval_secs: Number(manifest.slot_interval_secs),
     oracle_quorum_threshold: Number(manifest.oracle_quorum_threshold),
     oracle_pubkeys_hex: manifest.oracle_pubkeys_hex,
+    early_exit_fee_bps: Number(manifest.early_exit_fee_bps || 0),
     requester_pubkey_hex: requester,
     target_slot_epoch: slot,
     exit_request_sig_hex: hex.encode(sig),

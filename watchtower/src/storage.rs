@@ -101,6 +101,9 @@ pub struct DisputeManifest {
     /// v6 Blind Oracles: sorted lowercase oracle x-only pubkeys in the contract's quorum.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oracle_pubkeys_hex: Vec<String>,
+    /// v6 Blind Oracles: optional early forced-exit fee (0..=100 bps of notional) before `ends_at`.
+    #[serde(default)]
+    pub early_exit_fee_bps: u16,
 }
 
 fn default_manifest_version() -> u8 {

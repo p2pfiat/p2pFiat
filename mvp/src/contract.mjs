@@ -167,6 +167,7 @@ export function buildDisputeManifest({
   slotIntervalSecs = DEFAULT_BLIND_SLOT_SECS,
   oracleQuorumThreshold = null,
   oraclePubkeysHex = null,
+  earlyExitFeeBps = 0,
 }) {
   const version = endsAt ? disputeClosure.version : 2;
   const fields = {
@@ -201,6 +202,7 @@ export function buildDisputeManifest({
           oracle_pubkeys_hex: [...(oraclePubkeysHex || disputeClosure.allOraclePubsHex || [])]
             .map((p) => String(p).trim().toLowerCase())
             .sort(),
+          early_exit_fee_bps: Number(earlyExitFeeBps || 0),
         }
       : {}),
     dispute_script_hex: disputeClosure.scriptHex,

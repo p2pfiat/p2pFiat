@@ -24,6 +24,8 @@ import {
   requestBlindExit,
 } from "../web/src/dispute-exit.js";
 import { verifySlotAttestationProof } from "../web/src/nostracle-client.js";
+import { parseBlindExitRequests } from "../src/dispute-record.mjs";
+import { createBlindExitWatcher } from "../src/lp-blind-watch.mjs";
 import { exitDecision } from "../src/lp-exit.mjs";
 
 const enc = new TextEncoder();
@@ -248,10 +250,11 @@ test("v6 manifest hash matches cross-language vector in nostracle and watchtower
     slot_interval_secs: 600,
     oracle_quorum_threshold: 2,
     oracle_pubkeys_hex: ["cc".repeat(32), "aa".repeat(32), "BB".repeat(32)],
+    early_exit_fee_bps: 0,
   };
   assert.equal(
     hex.encode(computeDisputeManifestHash(m)),
-    "cc85360c5b74f92a0c837a8490d4743522839a8697533c6dacfe7d25a25339d8"
+    "0b7fbd001c22d348872c741cd5084a5f5d2438fd7a5cc377e7a30500a81a4e59"
   );
 });
 
@@ -311,6 +314,13 @@ test("checkManifest validates v6 fields and rejects tampering", () => {
     () => checkManifest({ ...f.manifest, oracle_pubkeys_hex: [f.oracles[0].pubHex, f.oracles[1].pubHex] }, expected),
     /oracle pubkeys/
   );
+  assert.throws(
+    () => checkManifest({ ...f.manifest, early_exit_fee_bps: 101 }, expected),
+    /early exit fee bps/
+  );
+  const m25 = { ...f.manifest, early_exit_fee_bps: 25 };
+  m25.lp_manifest_sig_hex = hex.encode(schnorrSign(f.lpKey, computeDisputeManifestHash(m25)));
+  checkManifest(m25, { ...expected, earlyExitFeeBps: 25 });
 });
 
 test("Blind Oracles Phase 1 + Phase 2 settle on Ark offchain & L1 with Round-2 fallback and exact EUR yield", async () => {
@@ -509,4 +519,170 @@ test("Blind Oracles Phase 1 + Phase 2 settle on Ark offchain & L1 with Round-2 f
     exitDecision(basePos, { coin: midCoinExpiring, spot: 60_000, cost: 1_000, asked: true, maxCost: 5_000, nowSecs: targetSlot }).exit,
     true
   );
+});
+
+test("anti-abuse hardening: early_exit_fee_bps, kind:8882 parsing, 1-oracle grief escalation & LP auto-settle", async () => {
+  const f = setupV6Fixture({ side: "short", currency: "USD" });
+  const targetSlot = f.openedAt + 43_200; // 12h before ends_at
+
+  // 1. early_exit_fee_bps deducts before ends_at, zero at/after ends_at
+  const feeManifest = { ...f.manifest, early_exit_fee_bps: 25 };
+  const builtEarlyFee = buildDisputeTx(feeManifest, {
+    disputeTimestamp: targetSlot,
+    spot: 100_000,
+    csvSequence: (1 << 22) | 1,
+  });
+  const builtNoFee = buildDisputeTx(f.manifest, {
+    disputeTimestamp: targetSlot,
+    spot: 100_000,
+    csvSequence: (1 << 22) | 1,
+  });
+  assert.ok(builtEarlyFee.userSats < builtNoFee.userSats, "25 bps early exit fee reduces short payout mid-term");
+  const builtAtMaturity = buildDisputeTx(feeManifest, {
+    disputeTimestamp: f.endsAt,
+    spot: 100_000,
+    csvSequence: (1 << 22) | 1,
+  });
+  const builtAtMaturityNoFee = buildDisputeTx(f.manifest, {
+    disputeTimestamp: f.endsAt,
+    spot: 100_000,
+    csvSequence: (1 << 22) | 1,
+  });
+  assert.equal(builtAtMaturity.userSats, builtAtMaturityNoFee.userSats, "early exit fee is zero at maturity");
+
+  // 2. parseBlindExitRequests verifies valid kind:8882 event and rejects forged signatures
+  const mHashHex = hex.encode(computeDisputeManifestHash(f.manifest));
+  const exitSigHex = hex.encode(
+    schnorrSign(f.userKey, computeExitRequestHash(mHashHex, f.userKey.pubHex, targetSlot))
+  );
+  const makeKind8882 = (oracleKey, overrideContent = {}) => {
+    const contentObj = {
+      type: "p2pfiat-exit-request",
+      vtxo_outpoint: f.manifest.vtxo_outpoint,
+      contract_id: f.manifest.contract_id,
+      manifest_hash_hex: mHashHex,
+      oracle_pubkey_hex: oracleKey.pubHex,
+      requester_pubkey_hex: f.userKey.pubHex,
+      target_slot_epoch: targetSlot,
+      exit_request_sig_hex: exitSigHex,
+      locked_at: targetSlot - 300,
+      dispute_mode: "ark",
+      ...overrideContent,
+    };
+    const content = JSON.stringify(contentObj);
+    const created_at = targetSlot - 300;
+    const tags = [["x", f.manifest.vtxo_outpoint]];
+    const raw = JSON.stringify([0, oracleKey.pubHex, created_at, 8882, tags, content]);
+    const id = hex.encode(sha256Utf8(raw));
+    const sig = hex.encode(schnorr.sign(hex.decode(id), hex.decode(oracleKey.privHex)));
+    return { id, pubkey: oracleKey.pubHex, created_at, kind: 8882, tags, content, sig };
+  };
+  const valid8882 = makeKind8882(f.oracles[0]);
+  const forged8882 = makeKind8882(f.oracles[1], { exit_request_sig_hex: "00".repeat(64) });
+  const parsedLocks = parseBlindExitRequests([valid8882, forged8882], f.manifest.vtxo_outpoint, f.oracleQuorum.oracles, f.manifest);
+  assert.equal(parsedLocks.length, 1);
+  assert.equal(parsedLocks[0].oracle_pubkey_hex, f.oracles[0].pubHex);
+
+  // 3. createBlindExitWatcher: escalates 1-oracle griefing lock to O2/O3, then auto-settles Phase 2 as LP
+  let simNow = targetSlot - 120;
+  let submittedCkTx = null;
+  let finalized = false;
+  let memPos = {
+    positionId: "pos-v6-1",
+    status: "open",
+    side: "short",
+    vtxoTxid: f.txid,
+    vtxoVout: 0,
+    contractTapTreeHex: hex.encode(f.vtxoScript.encode()),
+    contractPkScriptHex: hex.encode(f.vtxoScript.pkScript),
+    oracleQuorum: f.oracleQuorum,
+    disputeManifest: f.manifest,
+  };
+  const mockStore = {
+    read: () => ({ positions: { [memPos.positionId]: memPos } }),
+    update: (fn) => fn({ positions: { [memPos.positionId]: memPos } }),
+  };
+  const escalatedTo = [];
+  const relaysEvents = [valid8882];
+  const watcher = createBlindExitWatcher({
+    store: mockStore,
+    arkProvider: {
+      submitTx: async (arkB64, cks) => {
+        submittedCkTx = { arkB64, cks };
+        const ck = Transaction.fromPSBT(base64.decode(cks[0]));
+        const leaves = disputeLeavesFromTapTree({
+          tapTreeHex: memPos.contractTapTreeHex,
+          pkScriptHex: memPos.contractPkScriptHex,
+          oracleQuorum: f.oracleQuorum,
+          serverPubHex: f.serverKey.pubHex,
+        });
+        const lpLeaf = leaves.find((l) => l.mode === "ark" && l.partyPubHex === f.lpKey.pubHex);
+        // server signs the checkpoint for the chosen leaf
+        const sighash = ck.preimageWitnessV1(
+          0,
+          [f.vtxoScript.pkScript],
+          0,
+          [200_000n],
+          -1,
+          lpLeaf.script,
+          0xc0
+        );
+        ck.updateInput(0, {
+          tapScriptSig: [
+            ...(ck.getInput(0).tapScriptSig || []),
+            [{ pubKey: f.serverKey.pubXOnly, leafHash: hex.decode(lpLeaf.leafHashHex) }, schnorrSign(f.serverKey, sighash)],
+          ],
+        });
+        const parsedArk = Transaction.fromPSBT(base64.decode(arkB64));
+        return { arkTxid: parsedArk.id, signedCheckpointTxs: [base64.encode(ck.toPSBT())] };
+      },
+      finalizeTx: async () => {
+        finalized = true;
+      },
+    },
+    lpKey: f.lpKey,
+    serverXOnly: f.serverKey.pubXOnly,
+    checkpointTapscript: f.checkpointTapscript,
+    fetchExitRequests: async () => relaysEvents,
+    requestExit: async (pub, params) => {
+      escalatedTo.push(pub);
+      assert.equal(params.exit_request_sig_hex, exitSigHex);
+      return { target_slot_epoch: targetSlot };
+    },
+    fetchSlotProofs: async () => ({
+      proofs: [],
+      pricesByOracle: new Map([
+        [f.oracles[0].pubHex, 100_000],
+        [f.oracles[1].pubHex, 100_000],
+        [f.oracles[2].pubHex, 100_000],
+      ]),
+    }),
+    requestDisputeSig: async (pub, params) => {
+      const ok = f.oracles.find((o) => o.pubHex === pub);
+      return {
+        ark_signature_hex: hex.encode(schnorrSign(ok, hex.decode(params.ark_sighash_hex))),
+        ck_signature_hex: hex.encode(schnorrSign(ok, hex.decode(params.ck_sighash_hex))),
+      };
+    },
+    nowSecs: () => simNow,
+    log: { log: () => {}, warn: () => {} },
+  });
+
+  // Step A: guard refuses cooperative close when even 1 oracle locked kind:8882
+  assert.equal(await watcher.hasActiveBlindExit(memPos), true);
+
+  // Step B: partial 1-oracle lock triggers escalation to O2 + O3
+  const step1 = await watcher.checkPosition(memPos);
+  assert.equal(step1.status, "locked");
+  assert.deepEqual(escalatedTo.sort(), [f.oracles[1].pubHex, f.oracles[2].pubHex].sort());
+  assert.equal(memPos.blindExitLock.lockedOracles.length, 3);
+
+  // Step C: once slot matures, LP watcher automatically settles offchain and closes the contract
+  simNow = targetSlot + 5;
+  const step2 = await watcher.checkPosition(memPos);
+  assert.equal(step2.status, "settled");
+  assert.equal(finalized, true);
+  assert.ok(submittedCkTx?.arkB64);
+  assert.equal(memPos.status, "closed");
+  assert.equal(memPos.settledBlindExit, true);
 });

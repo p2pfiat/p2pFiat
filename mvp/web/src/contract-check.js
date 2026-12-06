@@ -105,6 +105,13 @@ export function checkManifest(m, expected) {
     if (expected.oraclePubkeysHex !== undefined) {
       same("oracle pubkeys", oraclesList.join(","), [...expected.oraclePubkeysHex].map(low).sort().join(","));
     }
+    const feeBps = Number(m.early_exit_fee_bps || 0);
+    if (!Number.isInteger(feeBps) || feeBps < 0 || feeBps > 100) {
+      refuse("early exit fee bps", m.early_exit_fee_bps, "0..=100");
+    }
+    if (expected.earlyExitFeeBps !== undefined && feeBps !== Number(expected.earlyExitFeeBps)) {
+      refuse("early exit fee bps", feeBps, expected.earlyExitFeeBps);
+    }
   }
   if (!manifestSigValid(m, m.lp_manifest_sig_hex, expected.lpPubHex)) {
     throw new Error("LP dispute manifest signature is invalid — refusing to sign");

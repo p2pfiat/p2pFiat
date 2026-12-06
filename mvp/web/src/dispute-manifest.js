@@ -29,6 +29,7 @@ export const MANIFEST_TAG_V6 = "p2pfiat/dispute-manifest/v6";
 export const EXIT_CONSENT_TAG = "p2pfiat/exit-consent/v1";
 export const EXIT_REQUEST_TAG_V6 = "p2pfiat/exit-request/v6";
 export const DEFAULT_BLIND_SLOT_SECS = 600;
+export const MAX_EARLY_EXIT_FEE_BPS = 100;
 
 const enc = new TextEncoder();
 
@@ -98,6 +99,7 @@ export function computeDisputeManifestHash(m) {
           String(Number(m.slot_interval_secs)),
           String(Number(m.oracle_quorum_threshold)),
           sortedOracles,
+          String(Number(m.early_exit_fee_bps || 0)),
         ]
       : []),
   ].join("|");

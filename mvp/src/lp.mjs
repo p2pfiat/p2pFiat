@@ -75,6 +75,7 @@ import { Nip17Peer } from "./nip17.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { checkOpenProposal, checkUserOpenSigs, createProposals, OPEN_TTL_MS, QUOTE_TTL_SECS } from "./proposals.mjs";
 import { createForcedExits } from "./lp-exit.mjs";
+import { createBlindExitWatcher } from "./lp-blind-watch.mjs";
 import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
 import { buildOverview } from "./lp-overview.mjs";
@@ -117,6 +118,7 @@ const ARK_URL = process.env.ARK_URL || "https://mutinynet.arkade.sh";
 const ESPLORA_URL = process.env.ESPLORA_URL || "https://mutinynet.com/api";
 const ENABLE_BLIND_ORACLE_V6 = process.env.BLIND_ORACLE_V6 === "1";
 const ENABLE_OFFCHAIN_DISPUTE_V5 = process.env.OFFCHAIN_DISPUTE_V5 === "1" || ENABLE_BLIND_ORACLE_V6;
+const EARLY_EXIT_FEE_BPS = Math.min(100, Math.max(0, Math.round(Number(process.env.LP_EARLY_EXIT_FEE_BPS || 0))));
 const DUST = 350n;
 
 async function esploraFetch(url, body) {
@@ -869,6 +871,7 @@ export async function createLpServer({
             slotIntervalSecs: pos.disputeManifest?.slot_interval_secs,
             oracleQuorumThreshold: pos.disputeManifest?.oracle_quorum_threshold,
             oraclePubkeysHex: pos.disputeManifest?.oracle_pubkeys_hex,
+            earlyExitFeeBps: pos.disputeManifest?.early_exit_fee_bps ?? EARLY_EXIT_FEE_BPS,
           }
         : {}),
     });
@@ -967,6 +970,7 @@ export async function createLpServer({
         arkUrl: ARK_URL,
         offchainDisputeV5: ENABLE_OFFCHAIN_DISPUTE_V5,
         blindOracleV6: ENABLE_BLIND_ORACLE_V6,
+        earlyExitFeeBps: EARLY_EXIT_FEE_BPS,
         lpPubkey: lpKey.pubHex,
         lpArkAddress: arkAddress,
         // 0: spot still warming / no reliable price yet (LP is still online)
@@ -1185,6 +1189,7 @@ export async function createLpServer({
                 arkServerPubkeyHex: hex.encode(serverXOnly),
               }
             : {}),
+          ...(useV6 ? { earlyExitFeeBps: EARLY_EXIT_FEE_BPS } : {}),
         });
       }
       const liveAnn =
@@ -1685,6 +1690,7 @@ export async function createLpServer({
               arkServerPubkeyHex: hex.encode(serverXOnly),
             }
           : {}),
+        ...(useV6 ? { earlyExitFeeBps: EARLY_EXIT_FEE_BPS } : {}),
       });
       const disputeSpec = buildDisputeSpec(newScript, disputeClosure, posQuorum);
       const primaryOracle = posQuorum?.oracles?.[0];
@@ -1833,6 +1839,9 @@ export async function createLpServer({
       const pos = store.read().positions[body.positionId];
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
+      if (await blindWatcher.hasActiveBlindExit(pos)) {
+        throw new RpcError(409, "Blind Oracle exit already requested for this contract — settle at slot price");
+      }
 
       const { closeSpotUsd, accruedInterestUsd, userPayout, lpPayout } = await priceClosePosition(
         pos,
@@ -2423,6 +2432,26 @@ export async function createLpServer({
     forcedExits.tick().catch((err) => console.warn(`  LP exit        : ${err?.message || err}`));
   }, 3 * 60_000);
   exitTimer.unref?.();
+  const blindWatcher = createBlindExitWatcher({
+    store,
+    arkProvider,
+    relays: [...relays],
+    lpKey,
+    serverXOnly,
+    checkpointTapscript,
+    requestExit: (pub, params) => {
+      if (!nip17Peer) throw new Error("no Nostr relays");
+      return nip17Peer.request(pub, "request_exit", params, DISPUTE_RPC_TIMEOUT_MS);
+    },
+    requestDisputeSig: (pub, params) => {
+      if (!nip17Peer) throw new Error("no Nostr relays");
+      return nip17Peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS);
+    },
+  });
+  const blindWatchTimer = setInterval(() => {
+    blindWatcher.tick().catch((err) => console.warn(`  Blind watch    : ${err?.message || err}`));
+  }, 30_000);
+  blindWatchTimer.unref?.();
   const startedAt = Math.floor(Date.now() / 1000);
   const adminChannel = serveAdmin(path.join(dataDir, "admin"), {
     ...forcedExits.commands,
@@ -2508,6 +2537,7 @@ export async function createLpServer({
       clearInterval(settleTimer);
       clearInterval(finalizeRetryTimer);
       clearInterval(exitTimer);
+      clearInterval(blindWatchTimer);
       adminChannel.close();
       clearTimeout(bootFinalizeTimer);
       clearTimeout(bootSettleTimer);
