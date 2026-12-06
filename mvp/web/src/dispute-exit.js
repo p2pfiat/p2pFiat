@@ -653,3 +653,17 @@ export async function requestBlindExit({
     exitRequestSigHex: hex.encode(sig),
   };
 }
+
+/**
+ * The message for a v6 Blind Oracle exit that is still waiting for its price slot: Phase 1 locked
+ * the slot, and Phase 2 can only run once `targetSlotEpoch` has passed. `null` for any other result.
+ */
+export function blindExitWaitMessage(res, nowSecs = Math.floor(Date.now() / 1000)) {
+  if (res?.status !== "waiting_slot") return null;
+  const slot = Number(res.targetSlotEpoch);
+  const waitSecs = Number.isFinite(slot) ? Math.max(0, slot - nowSecs) : Math.max(0, Number(res.waitSecs) || 0);
+  const mins = Math.max(1, Math.ceil(waitSecs / 60));
+  const locked = Number(res.lockedCount) || 0;
+  const at = Number.isFinite(slot) ? new Date(slot * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+  return `⏳ Exit requested: ${locked} Nostracle${locked === 1 ? "" : "s"} locked the price slot${at ? ` of ${at}` : ""}. Press the button again in about ${mins} min to settle at that slot's price.`;
+}
