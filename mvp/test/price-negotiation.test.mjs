@@ -1,0 +1,139 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  DEFAULT_PRICE_NEGOTIATION_ENABLED,
+  DEFAULT_PRICE_TOLERANCE_PCT,
+  MAX_PRICE_TOLERANCE_PCT,
+  sanitizePriceNegotiation,
+  loadPriceNegotiation,
+  savePriceNegotiation,
+  negotiateMidpointSpot,
+} from "../web/src/price-negotiation.js";
+import { fetchSpotReadings } from "../web/src/spot-methodology.js";
+
+test("price negotiation defaults ON at 0.1% and persists cleanly", () => {
+  assert.equal(DEFAULT_PRICE_NEGOTIATION_ENABLED, true);
+  assert.equal(DEFAULT_PRICE_TOLERANCE_PCT, 0.1);
+
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+
+  assert.deepEqual(loadPriceNegotiation(storage), { enabled: true, maxDiffPct: 0.1 });
+
+  const saved = savePriceNegotiation({ enabled: false, maxDiffPct: 99 }, storage);
+  assert.deepEqual(saved, { enabled: false, maxDiffPct: MAX_PRICE_TOLERANCE_PCT });
+  assert.deepEqual(loadPriceNegotiation(storage), { enabled: false, maxDiffPct: MAX_PRICE_TOLERANCE_PCT });
+
+  assert.deepEqual(sanitizePriceNegotiation({ enabled: true, maxDiffPct: -1 }), { enabled: true, maxDiffPct: 0 });
+  assert.deepEqual(sanitizePriceNegotiation({ enabled: true, maxDiffPct: NaN }), { enabled: true, maxDiffPct: 0.1 });
+});
+
+test("negotiateMidpointSpot settles on midpoint (40002 vs 40000 -> 40001) within min tolerance", () => {
+  // User's exact example: LP 40,002 vs Wallet 40,000, both allow 0.1% -> 40,001
+  const exact = negotiateMidpointSpot({
+    lpSpot: 40_002,
+    clientSpot: 40_000,
+    lpEnabled: true,
+    lpMaxDiffPct: 0.1,
+    clientEnabled: true,
+    clientMaxDiffPct: 0.1,
+  });
+  assert.equal(exact.negotiated, true);
+  assert.equal(exact.spot, 40_001);
+
+  // Respects stricter side: LP 0.1%, Client 0.05%, diff = 0.08% -> rejected, falls back to lpSpot
+  const stricter = negotiateMidpointSpot({
+    lpSpot: 40_032,
+    clientSpot: 40_000,
+    lpEnabled: true,
+    lpMaxDiffPct: 0.1,
+    clientEnabled: true,
+    clientMaxDiffPct: 0.05,
+  });
+  assert.equal(stricter.negotiated, false);
+  assert.equal(stricter.exceededTolerance, true);
+  assert.equal(stricter.spot, 40_032);
+
+  // Out-of-tolerance spoofed price (40000 vs 35000) -> rejected safely
+  const spoofed = negotiateMidpointSpot({
+    lpSpot: 40_000,
+    clientSpot: 35_000,
+    lpEnabled: true,
+    lpMaxDiffPct: 0.1,
+    clientEnabled: true,
+    clientMaxDiffPct: 0.1,
+  });
+  assert.equal(spoofed.negotiated, false);
+  assert.equal(spoofed.exceededTolerance, true);
+  assert.equal(spoofed.spot, 40_000);
+
+  // Disabled on either side -> no midpoint negotiation
+  const disabled = negotiateMidpointSpot({
+    lpSpot: 40_002,
+    clientSpot: 40_000,
+    lpEnabled: true,
+    clientEnabled: false,
+  });
+  assert.equal(disabled.negotiated, false);
+  assert.equal(disabled.spot, 40_002);
+});
+
+test("fetchSpotReadings drops slow straggler feeds instead of waiting for full timeoutMs", async () => {
+  let abortedSignals = 0;
+  const mockFetch = (url, opts) => {
+    opts?.signal?.addEventListener?.("abort", () => {
+      abortedSignals++;
+    });
+    if (url.includes("coinbase.com")) {
+      return Promise.resolve({ ok: true, json: async () => ({ data: { amount: "40000" } }) });
+    }
+    if (url.includes("kraken.com")) {
+      return Promise.resolve({ ok: true, json: async () => ({ result: { XXBTZUSD: { c: ["40010"] } } }) });
+    }
+    if (url.includes("bitstamp.net")) {
+      return Promise.resolve({ ok: true, json: async () => ({ last: "40020" }) });
+    }
+    // DIA hangs forever unless aborted
+    return new Promise((resolve) => {
+      setTimeout(() => resolve({ ok: true, json: async () => ({ Price: 99999 }) }), 10_000);
+    });
+  };
+
+  const t0 = Date.now();
+  const res = await fetchSpotReadings("USD", {
+    fetchFn: mockFetch,
+    timeoutMs: 4_000,
+    softTimeoutMs: 1_000,
+    quorumCount: 3,
+    quorumGraceMs: 40,
+  });
+  const elapsed = Date.now() - t0;
+
+  assert.equal(res.sources, 3);
+  assert.equal(res.price, 40_010); // median of 40000, 40010, 40020
+  assert.ok(elapsed < 800, `expected early resolve under 800ms, got ${elapsed}ms`);
+  assert.ok(abortedSignals >= 1, "expected hanging feed signal to be aborted");
+
+  // Single fast feed + 3 slow feeds resolves shortly after softTimeoutMs (80ms)
+  const oneFastFetch = (url) => {
+    if (url.includes("coinbase.com")) {
+      return Promise.resolve({ ok: true, json: async () => ({ data: { amount: "40050" } }) });
+    }
+    return new Promise(() => {});
+  };
+  const t1 = Date.now();
+  const res2 = await fetchSpotReadings("USD", {
+    fetchFn: oneFastFetch,
+    timeoutMs: 4_000,
+    softTimeoutMs: 80,
+    quorumCount: 3,
+    quorumGraceMs: 20,
+  });
+  const elapsed2 = Date.now() - t1;
+  assert.equal(res2.sources, 1);
+  assert.equal(res2.price, 40_050);
+  assert.ok(elapsed2 < 800, `expected soft-timeout resolve under 800ms, got ${elapsed2}ms`);
+});

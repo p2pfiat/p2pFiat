@@ -105,6 +105,12 @@ import {
 } from "../web/src/pending-recovery.js";
 import { fetchLatestNostracleAnnouncement } from "./nostracle-client.mjs";
 import {
+  DEFAULT_PRICE_NEGOTIATION_ENABLED,
+  DEFAULT_PRICE_TOLERANCE_PCT,
+  sanitizePriceNegotiation,
+  negotiateMidpointSpot,
+} from "../web/src/price-negotiation.js";
+import {
   buildCooperativeL1CloseTx,
   computeL1CloseFeeSats,
   finalizeCooperativeL1CloseTx,
@@ -423,7 +429,14 @@ export async function createLpServer({
   logStartup = false,
   publishStatusNotes = false,
   maxNotional = Number(process.env.LP_MAX_NOTIONAL || 100),
+  priceNegotiationEnabled = process.env.LP_PRICE_NEGOTIATION_ENABLED !== "0" &&
+    process.env.LP_PRICE_NEGOTIATION_ENABLED !== "false",
+  priceTolerancePct = Number(process.env.LP_PRICE_TOLERANCE_PCT ?? DEFAULT_PRICE_TOLERANCE_PCT),
 } = {}) {
+  const priceNegCfg = sanitizePriceNegotiation({
+    enabled: priceNegotiationEnabled,
+    maxDiffPct: priceTolerancePct,
+  });
   // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
   const relays = [...configuredRelays];
   const relayPool = createRelayPool({ configured: configuredRelays });
@@ -921,6 +934,7 @@ export async function createLpServer({
           EUR: hasPrice(spotEur) ? spotEur.price : 0,
         },
         spotSources: spotUsd.sources,
+        priceNegotiation: priceNegCfg,
         arkBalance: { available: bal.available, settled: bal.settled, preconfirmed: bal.preconfirmed },
         openPositions: Object.values(store.read().positions).filter((p) => p.status === "open").length,
       };
@@ -958,10 +972,22 @@ export async function createLpServer({
       if (notional > maxNotional) throw new RpcError(400, `at most ${maxNotional} ${currency} per position`);
       const tier = findTierForTerm(termSecs);
       const spot = await requireSpot(currency);
+      const priceNeg = negotiateMidpointSpot({
+        lpSpot: spot.price,
+        clientSpot: Number(body.clientSpot || 0),
+        lpEnabled: priceNegCfg.enabled,
+        lpMaxDiffPct: priceNegCfg.maxDiffPct,
+        clientEnabled:
+          body.clientSpotTolerancePct !== undefined
+            ? body.clientSpotTolerancePct !== null && Number(body.clientSpotTolerancePct) >= 0
+            : true,
+        clientMaxDiffPct: body.clientSpotTolerancePct ?? priceNegCfg.maxDiffPct,
+      });
+      const agreedSpot = priceNeg.spot;
       const effectiveSpot =
         side === "long"
-          ? Math.round(spot.price * (1 + tier.spreadBps / 10_000))
-          : Math.round(spot.price * (1 - tier.spreadBps / 10_000));
+          ? Math.round(agreedSpot * (1 + tier.spreadBps / 10_000))
+          : Math.round(agreedSpot * (1 - tier.spreadBps / 10_000));
       const sideFundingBps = side === "long" ? -tier.fundingRateBpsPerDay : tier.fundingRateBpsPerDay;
       const userCollateralSats = Math.max(1_000, Math.round((notional / effectiveSpot) * 1e8));
       const lpCollateralSats = userCollateralSats;
@@ -975,9 +1001,10 @@ export async function createLpServer({
         pair,
         notional,
         notionalUsd: notional,
-        spotPrice: spot.price,
-        spotUsd: spot.price,
+        spotPrice: agreedSpot,
+        spotUsd: agreedSpot,
         effectiveSpotUsd: effectiveSpot,
+        priceNegotiation: priceNeg,
         spreadBps: tier.spreadBps,
         termSecs,
         fundingRateBpsPerDay: sideFundingBps,
@@ -1743,12 +1770,23 @@ export async function createLpServer({
       });
     }
 
-    async function priceClosePosition(pos, distributableSats) {
+    async function priceClosePosition(pos, distributableSats, { clientSpot = 0, clientSpotTolerancePct } = {}) {
       const cur = (pos.currency || "USD").toUpperCase();
       const side = pos.side === "long" ? "long" : "short";
       const notional = Number(pos.notional ?? pos.notionalUsd);
       const spot = await requireSpot(cur);
-      const closeSpotUsd = spot.price;
+      const priceNegotiation = negotiateMidpointSpot({
+        lpSpot: spot.price,
+        clientSpot: Number(clientSpot || 0),
+        lpEnabled: priceNegCfg.enabled,
+        lpMaxDiffPct: priceNegCfg.maxDiffPct,
+        clientEnabled:
+          clientSpotTolerancePct !== undefined
+            ? clientSpotTolerancePct !== null && Number(clientSpotTolerancePct) >= 0
+            : true,
+        clientMaxDiffPct: clientSpotTolerancePct ?? priceNegCfg.maxDiffPct,
+      });
+      const closeSpotUsd = priceNegotiation.spot;
       const elapsedSecs = fundedSecs(pos);
       const defaultSideFunding = side === "long" ? -fundingRateBpsPerDay : fundingRateBpsPerDay;
       const fundingBps = Number(pos.fundingRateBpsPerDay ?? defaultSideFunding);
@@ -1766,7 +1804,7 @@ export async function createLpServer({
         userPayout = computeFiatPayoutSats(effectiveNotionalUsd, closeSpotUsd, distributableSats, DUST);
         lpPayout = distributableSats - userPayout;
       }
-      return { closeSpotUsd, accruedInterestUsd, userPayout, lpPayout };
+      return { closeSpotUsd, accruedInterestUsd, userPayout, lpPayout, priceNegotiation };
     }
 
     if (method === "close/propose") {
@@ -1775,9 +1813,13 @@ export async function createLpServer({
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
 
-      const { closeSpotUsd, accruedInterestUsd, userPayout, lpPayout } = await priceClosePosition(
+      const { closeSpotUsd, accruedInterestUsd, userPayout, lpPayout, priceNegotiation } = await priceClosePosition(
         pos,
-        BigInt(pos.totalCollateralSats)
+        BigInt(pos.totalCollateralSats),
+        {
+          clientSpot: Number(body.clientSpot || 0),
+          clientSpotTolerancePct: body.clientSpotTolerancePct,
+        }
       );
 
       const contractScript = VtxoScript.decode(hex.decode(pos.contractTapTreeHex));
@@ -1827,6 +1869,7 @@ export async function createLpServer({
       return {
         positionId: pos.positionId,
         closeSpotUsd,
+        priceNegotiation,
         accruedInterestUsd,
         userPayoutSats: Number(userPayout),
         lpPayoutSats: Number(lpPayout),

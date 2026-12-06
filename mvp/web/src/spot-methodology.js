@@ -10,6 +10,8 @@ export const MIN_VALID_BTC_SPOT = 1_000;
 export const SPOT_OUTLIER_MAX_DEV = 0.05; // drop >5% outlier readings when >=3 exist
 export const FX_OUTLIER_MAX_DEV = 0.01; // 1% max spread on EUR/USD cross-rate feeds
 export const MIN_FX_FEEDS = 3;
+export const DEFAULT_SOFT_TIMEOUT_MS = 1_200; // drop slow stragglers once fast feeds arrive
+export const DEFAULT_QUORUM_GRACE_MS = 250; // extra window after quorum before dropping stragglers
 
 export const DIA_BTC_USD_URL =
   "https://api.diadata.org/v1/assetQuotation/Bitcoin/0x0000000000000000000000000000000000000000";
@@ -171,8 +173,17 @@ export const EUR_USD_FX_FEEDS = [
   },
 ];
 
-async function fetchJsonSafe(fetchFn, url, timeoutMs) {
+async function fetchJsonSafe(fetchFn, url, timeoutMs, batchSignal = null) {
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const onBatchAbort = () => {
+    try {
+      ctrl?.abort();
+    } catch {}
+  };
+  if (ctrl && batchSignal) {
+    if (batchSignal.aborted) ctrl.abort();
+    else batchSignal.addEventListener("abort", onBatchAbort, { once: true });
+  }
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
     const res = await fetchFn(url, ctrl ? { signal: ctrl.signal } : undefined);
@@ -182,12 +193,14 @@ async function fetchJsonSafe(fetchFn, url, timeoutMs) {
     return null;
   } finally {
     if (timer) clearTimeout(timer);
+    if (batchSignal) batchSignal.removeEventListener?.("abort", onBatchAbort);
   }
 }
 
 /**
  * Concurrently fetch direct BTC spot feeds + (for EUR) DIA USD cross-converted via the
- * 3-feed EUR/USD median rate, then aggregate with outlier filtering + median.
+ * 3-feed EUR/USD median rate, dropping slow straggler feeds early once fast feeds answer,
+ * then aggregate with outlier filtering + median.
  */
 export async function fetchSpotReadings(
   currency = "USD",
@@ -195,6 +208,9 @@ export async function fetchSpotReadings(
     browserOnly = false,
     fetchFn = fetch,
     timeoutMs = 4_000,
+    softTimeoutMs = DEFAULT_SOFT_TIMEOUT_MS,
+    quorumCount = 3,
+    quorumGraceMs = DEFAULT_QUORUM_GRACE_MS,
     minPrice = MIN_VALID_BTC_SPOT,
     filterOutliers = true,
     onReading = null,
@@ -203,17 +219,65 @@ export async function fetchSpotReadings(
   const cur = normCur(currency);
   const directFeeds = directSpotFeedsFor(cur, { browserOnly });
   const readings = [];
+  const batchCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+
+  let settled = false;
+  let softExpired = false;
+  let graceTimer = null;
+  let softTimer = null;
+  let hardTimer = null;
+  let resolveWait;
+  const waitPromise = new Promise((resolve) => {
+    resolveWait = resolve;
+  });
+
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(graceTimer);
+    clearTimeout(softTimer);
+    clearTimeout(hardTimer);
+    try {
+      batchCtrl?.abort();
+    } catch {}
+    resolveWait();
+  };
+
+  const recordReading = (name, price) => {
+    if (settled) return;
+    readings.push({ name, price });
+    onReading?.({ name, currency: cur, price });
+    if (softExpired) {
+      if (quorumGraceMs > 0) {
+        if (!graceTimer) graceTimer = setTimeout(finish, quorumGraceMs);
+      } else {
+        finish();
+      }
+      return;
+    }
+    if (quorumCount > 0 && readings.length >= quorumCount && !graceTimer) {
+      graceTimer = setTimeout(finish, quorumGraceMs);
+    }
+  };
+
+  const effSoft = Math.max(0, Math.min(Number(softTimeoutMs || 0), Number(timeoutMs || 0)));
+  if (effSoft > 0 && effSoft < timeoutMs) {
+    softTimer = setTimeout(() => {
+      softExpired = true;
+      if (readings.length > 0) finish();
+    }, effSoft);
+  }
+  hardTimer = setTimeout(finish, Math.max(10, Number(timeoutMs || 4_000)));
 
   const directTask = Promise.allSettled(
     directFeeds.map(async (f) => {
       const url = f.url(cur);
       if (!url) return;
-      const json = await fetchJsonSafe(fetchFn, url, timeoutMs);
-      if (!json) return;
+      const json = await fetchJsonSafe(fetchFn, url, timeoutMs, batchCtrl?.signal);
+      if (!json || settled) return;
       const price = parseFeedSpot(f, json, cur);
       if (price >= minPrice) {
-        readings.push({ name: f.name, price });
-        onReading?.({ name: f.name, currency: cur, price });
+        recordReading(f.name, price);
       }
     })
   );
@@ -224,9 +288,10 @@ export async function fetchSpotReadings(
       ? (async () => {
           const diaFeed = DIRECT_SPOT_FEEDS.find((f) => f.name === "DIA");
           const [diaJson, ...fxJsons] = await Promise.all([
-            fetchJsonSafe(fetchFn, DIA_BTC_USD_URL, timeoutMs),
-            ...EUR_USD_FX_FEEDS.map((fx) => fetchJsonSafe(fetchFn, fx.url, timeoutMs)),
+            fetchJsonSafe(fetchFn, DIA_BTC_USD_URL, timeoutMs, batchCtrl?.signal),
+            ...EUR_USD_FX_FEEDS.map((fx) => fetchJsonSafe(fetchFn, fx.url, timeoutMs, batchCtrl?.signal)),
           ]);
+          if (settled) return;
           const diaUsd = diaJson && diaFeed ? parseFeedSpot(diaFeed, diaJson, "USD") : 0;
           const fxVals = EUR_USD_FX_FEEDS.map((fx, i) => {
             try {
@@ -237,23 +302,23 @@ export async function fetchSpotReadings(
           });
           fxRate = usdPerEurRate(fxVals);
           if (diaUsd >= minPrice && fxRate !== null) {
-            const diaEur = diaUsd / fxRate;
-            readings.push({ name: "DIA", price: diaEur });
-            onReading?.({ name: "DIA", currency: "EUR", price: diaEur });
+            recordReading("DIA", diaUsd / fxRate);
           }
         })()
       : Promise.resolve();
 
-  await Promise.all([directTask, diaEurTask]);
+  Promise.all([directTask, diaEurTask]).then(finish, finish);
+  await waitPromise;
 
+  const snapshot = readings.slice();
   const agg = aggregateSpotPrices(
-    readings.map((r) => r.price),
+    snapshot.map((r) => r.price),
     { filterOutliers }
   );
 
   return {
     currency: cur,
-    readings,
+    readings: snapshot,
     fxRate,
     keptPrices: agg.kept,
     droppedCount: agg.droppedCount,

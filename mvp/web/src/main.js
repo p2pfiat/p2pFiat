@@ -80,6 +80,8 @@ import {
   getExitCacheNostrStatus,
   restoreFromBackupKey,
   createFreshNostrWallet,
+  loadPriceNegotiation,
+  savePriceNegotiation,
 } from "./wallet.js";
 import { formatByteSize, clearExitCacheNostrMeta } from "./exit-cache-nostr.js";
 import {
@@ -5058,10 +5060,15 @@ async function fetchQuoteUi() {
   const sym = curSym(cur);
   $("quote-box").textContent = `Fetching live ${side === "long" ? "2× Long BTC" : cur} quote from ${selected.lpName}…`;
   try {
-    const q = await appWallet.requestQuote(amt, selected, cur, side);
+    const q = await appWallet.requestQuote(amt, selected, cur, side, {
+      clientSpot: spots[cur] || 0,
+    });
     const sp = Number(q.spotPrice ?? q.spotUsd);
     noteSpot(cur, sp);
     $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
+    const midHint = q.priceNegotiation?.negotiated
+      ? ` <span class="muted" title="Midpoint of LP (${sym}${Number(q.priceNegotiation.lpSpot).toLocaleString()}) and wallet (${sym}${Number(q.priceNegotiation.clientSpot).toLocaleString()})">🤝 midpoint</span>`
+      : "";
     const funding = q.fundingRateBpsPerDay ?? (side === "long" ? -3 : 3);
     const liqLine =
       side === "long"
@@ -5092,7 +5099,7 @@ async function fetchQuoteUi() {
             }</span>`
         : `<span class="accent-red"><strong>${fmtSmallFiat(netTermFiat)}</strong> total cost over ${termLabel}</span>`;
     $("quote-box").innerHTML = `
-      LP: <strong>${escapeHtml(q.lpName || selected.lpName)}</strong> · Entry: <strong>${sym}${effEntry.toLocaleString()}</strong> · Term: <strong>${termLabel}</strong>${liqLine}<br/>
+      LP: <strong>${escapeHtml(q.lpName || selected.lpName)}</strong> · Entry: <strong>${sym}${effEntry.toLocaleString()}</strong>${midHint} · Term: <strong>${termLabel}</strong>${liqLine}<br/>
       Entry fee: <strong>${fmtSmallFiat(entryFeeFiat)}</strong> (${spreadPct}%) · <span class="${funding >= 0 ? "accent-green" : "accent-red"}"><strong>${fmtYield(funding)}</strong></span><br/>
       ${termLabel} ${side === "long" ? "funding" : "yield"}: <strong class="${termYieldFiat >= 0 ? "accent-green" : "accent-red"}">${termYieldFiat >= 0 ? "+" : ""}${fmtSmallFiat(termYieldFiat)}</strong> · ${netHint}<br/>
       <span class="muted">Your margin: ${q.userCollateralSats.toLocaleString()} sats · LP matches: ${q.lpCollateralSats.toLocaleString()} sats</span>
@@ -7981,6 +7988,31 @@ async function boot() {
       showToast(e.message, 4000);
     }
   };
+
+  if ($("price-neg-enabled") && $("price-neg-pct")) {
+    const syncPriceNegUi = () => {
+      const curCfg = loadPriceNegotiation();
+      $("price-neg-enabled").checked = curCfg.enabled;
+      $("price-neg-pct").value = String(curCfg.maxDiffPct);
+    };
+    const savePriceNegFromUi = () => {
+      const saved = savePriceNegotiation({
+        enabled: $("price-neg-enabled").checked,
+        maxDiffPct: Number($("price-neg-pct").value),
+      });
+      $("price-neg-enabled").checked = saved.enabled;
+      $("price-neg-pct").value = String(saved.maxDiffPct);
+      showToast(
+        saved.enabled
+          ? `Midpoint price negotiation enabled (max ${saved.maxDiffPct}%)`
+          : "Midpoint price negotiation disabled"
+      );
+      fetchQuoteUi();
+    };
+    syncPriceNegUi();
+    $("price-neg-enabled").onchange = savePriceNegFromUi;
+    $("save-price-neg-btn")?.addEventListener("click", savePriceNegFromUi);
+  }
 
   $("quorum-select").onchange = () => {
     const saved = setQuorumPreset($("quorum-select").value);

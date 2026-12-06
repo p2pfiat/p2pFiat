@@ -83,6 +83,12 @@ import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
 import { checkQuoteOracles } from "./oracle-choice.js";
 import {
+  loadPriceNegotiation,
+  savePriceNegotiation,
+  negotiateMidpointSpot,
+} from "./price-negotiation.js";
+export { loadPriceNegotiation, savePriceNegotiation };
+import {
   SETTLE_MAX_DRIFT_PCT,
   accruedFiat,
   carriedAfterRoll,
@@ -2060,7 +2066,20 @@ export class BrowserP2pFiatWallet {
       myArkPubHex: this.userKey.pubHex,
     });
 
-    const closeSpotUsd = await this._independentSpot(pos);
+    const peerSpotUsd = await this._independentSpot(pos);
+    const negCfg = loadPriceNegotiation();
+    const priceNegotiation = negotiateMidpointSpot({
+      lpSpot: peerSpotUsd,
+      clientSpot: Number(params.clientSpot || 0),
+      lpEnabled: negCfg.enabled,
+      lpMaxDiffPct: negCfg.maxDiffPct,
+      clientEnabled:
+        params.clientSpotTolerancePct !== undefined
+          ? params.clientSpotTolerancePct !== null && Number(params.clientSpotTolerancePct) >= 0
+          : true,
+      clientMaxDiffPct: params.clientSpotTolerancePct ?? negCfg.maxDiffPct,
+    });
+    const closeSpotUsd = priceNegotiation.spot;
     const nowSecs = Math.floor(Date.now() / 1000);
     const { requesterPayout, responderPayout, accruedInterestUsd } = computeP2pCloseSplit({
       pos,
@@ -2613,7 +2632,16 @@ export class BrowserP2pFiatWallet {
     return { promotedCount, droppedCount };
   }
 
-  async requestQuote(notional, target = getLpUrl(), currency = "USD", side = "short") {
+  _clientSpotParams(spot) {
+    const cfg = loadPriceNegotiation();
+    if (!cfg.enabled || !(Number(spot) > 0)) return {};
+    return {
+      clientSpot: Number(spot),
+      clientSpotTolerancePct: cfg.maxDiffPct,
+    };
+  }
+
+  async requestQuote(notional, target = getLpUrl(), currency = "USD", side = "short", { clientSpot = 0 } = {}) {
     const t = this._normalizeTarget(target);
     return this.callLp(t, "quote", {
       currency: String(currency || "USD").toUpperCase(),
@@ -2621,6 +2649,7 @@ export class BrowserP2pFiatWallet {
       notional,
       notionalUsd: notional,
       ...(t.termSecs ? { termSecs: t.termSecs } : {}),
+      ...this._clientSpotParams(clientSpot),
     });
   }
 
@@ -2629,13 +2658,13 @@ export class BrowserP2pFiatWallet {
     const cur = String(currency || "USD").toUpperCase();
     const posSide = side === "long" ? "long" : "short";
     const t = this._normalizeTarget(target);
-    const q = await this.requestQuote(notional, t, cur, posSide);
     const liveSpot = await this._independentSpot({
       currency: cur,
       lpUrl: t.url || "",
       lpPubkey: t.pubkey || null,
       lpTransport: t.url && !t.preferNip17 ? "http" : "nostr-nip17",
     });
+    const q = await this.requestQuote(notional, t, cur, posSide, { clientSpot: liveSpot });
     checkSpotDrift("open", q.spotPrice ?? q.spotUsd, liveSpot);
     checkQuote(q, { notional, side: posSide, currency: cur, termSecs: t.termSecs });
     checkQuoteOracles({
@@ -3755,7 +3784,10 @@ export class BrowserP2pFiatWallet {
     };
 
     const liveSpot = await this._independentSpot(pos);
-    const prop = await this.callLp(target, "close/propose", { positionId });
+    const prop = await this.callLp(target, "close/propose", {
+      positionId,
+      ...this._clientSpotParams(liveSpot),
+    });
     checkSpotDrift("close", prop.closeSpotUsd, liveSpot);
     const arkTx = Transaction.fromPSBT(base64.decode(prop.arkTxB64));
     const ck = Transaction.fromPSBT(base64.decode(prop.ckB64));
