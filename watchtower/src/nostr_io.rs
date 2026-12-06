@@ -215,6 +215,155 @@ pub async fn connect_client(keys: Keys, relays: &[String]) -> Result<Client> {
     Ok(client)
 }
 
+pub type ChunkBuf = HashMap<(PublicKey, String), (usize, BTreeMap<usize, String>)>;
+
+fn incoming_gift_wrap_filter(own_pk: PublicKey, now: u64) -> Filter {
+    // NIP-59 randomizes gift-wrap timestamps up to 2 days into the past.
+    let since = Timestamp::from(now.saturating_sub(3 * 86400));
+    Filter::new()
+        .kind(Kind::GiftWrap)
+        .pubkey(own_pk)
+        .since(since)
+}
+
+/// Subscribe persistently to incoming NIP-17 GiftWraps addressed to this watchtower.
+pub async fn subscribe_incoming_packages(
+    client: &Client,
+    own_pk: PublicKey,
+    now: u64,
+) -> Result<SubscriptionId> {
+    let filter = incoming_gift_wrap_filter(own_pk, now);
+    let output = client.subscribe(filter, None).await?;
+    Ok(output.val)
+}
+
+/// Process a single incoming NIP-17 GiftWrap addressed to this watchtower,
+/// returning `true` when a new exit package was registered.
+pub async fn handle_incoming_gift_wrap(
+    client: &Client,
+    wt: &WatchtowerService,
+    wrap: &Event,
+    chunk_buf: &mut ChunkBuf,
+    now: u64,
+) -> Result<bool> {
+    let Ok(gift) = client.unwrap_gift_wrap(wrap).await else {
+        return Ok(false);
+    };
+    let Ok(req) = serde_json::from_str::<WatchtowerRequest>(&gift.rumor.content) else {
+        return Ok(false);
+    };
+    let maybe_pkg: Option<Box<crate::storage::WatchtowerPackage>> = match req {
+        WatchtowerRequest::RequestFaucet { address } => {
+            let sender_hex = gift.sender.to_hex();
+            if wt.storage.get_faucet_claim(&sender_hex).is_some() {
+                return Ok(false);
+            }
+            let reply = match wt.send_mutinynet_faucet(&sender_hex, &address).await {
+                Ok((txid, amount_sats)) => WatchtowerReply::FaucetSent {
+                    txid,
+                    amount_sats,
+                    address,
+                },
+                Err(e) => {
+                    log::warn!("faucet request from {} rejected: {e:#}", &sender_hex[..12]);
+                    WatchtowerReply::Rejected {
+                        package_id: "faucet".to_string(),
+                        reason: format!("{e:#}"),
+                        vtxo_outpoint: String::new(),
+                    }
+                }
+            };
+            let _ = client
+                .send_private_msg(gift.sender, serde_json::to_string(&reply)?, [])
+                .await;
+            return Ok(false);
+        }
+        WatchtowerRequest::RegisterPackage { package } => Some(package),
+        WatchtowerRequest::RegisterPackageChunk {
+            package_id,
+            chunk_index,
+            total_chunks,
+            data,
+        } => {
+            if total_chunks == 0 || total_chunks > 32 || chunk_index >= total_chunks {
+                return Ok(false);
+            }
+            let entry = chunk_buf
+                .entry((gift.sender, package_id.clone()))
+                .or_insert_with(|| (total_chunks, BTreeMap::new()));
+            if entry.0 != total_chunks {
+                return Ok(false);
+            }
+            entry.1.insert(chunk_index, data);
+            if entry.1.len() < total_chunks {
+                None
+            } else {
+                let assembled: String = (0..total_chunks)
+                    .filter_map(|i| entry.1.get(&i).map(String::as_str))
+                    .collect();
+                chunk_buf.remove(&(gift.sender, package_id.clone()));
+                match serde_json::from_str::<crate::storage::WatchtowerPackage>(&assembled) {
+                    Ok(pkg) => Some(Box::new(pkg)),
+                    Err(e) => {
+                        log::debug!("invalid chunked package {package_id}: {e:#}");
+                        None
+                    }
+                }
+            }
+        }
+    };
+
+    let Some(package) = maybe_pkg else {
+        return Ok(false);
+    };
+    let pkg_id = package.id.clone();
+    let vtxo_outpoint = package.vtxo_outpoint.clone();
+    let bounty_sats = package.bounty.amount_sats;
+    // relays hand out old messages at every look: answer each once, and only while it is fresh
+    let sent_at = gift.rumor.created_at.as_secs();
+    let answer = now.saturating_sub(sent_at) <= ANSWER_WITHIN_SECS
+        && wt.answered.lock().unwrap().insert(wrap.id.to_hex());
+    let mut is_new = false;
+    let reply = match wt.register_new_package(*package, now) {
+        Ok((role, new)) => {
+            is_new = new;
+            let role_str = match role {
+                WatchtowerRole::Primary => "primary".to_string(),
+                WatchtowerRole::Backup { csv_blocks } => {
+                    format!("backup(csv={csv_blocks})")
+                }
+            };
+            if new {
+                log::info!(
+                    "registered package {pkg_id} ({vtxo_outpoint}) via NIP-17 ({role_str}, bounty {bounty_sats} sats)"
+                );
+            }
+            WatchtowerReply::Registered {
+                package_id: pkg_id,
+                role: role_str,
+                bounty_sats,
+                vtxo_outpoint,
+            }
+        }
+        Err(e) => {
+            if answer {
+                log::warn!("rejected package {pkg_id} ({vtxo_outpoint}): {e:#}");
+            }
+            WatchtowerReply::Rejected {
+                package_id: pkg_id,
+                reason: format!("{e:#}"),
+                vtxo_outpoint,
+            }
+        }
+    };
+    if answer {
+        let _ = client
+            .send_private_msg(gift.sender, serde_json::to_string(&reply)?, [])
+            .await;
+    }
+    Ok(is_new)
+}
+
 /// Scan incoming NIP-17 GiftWraps addressed to this watchtower, register valid
 /// exit packages, and send NIP-17 replies back to the sender.
 pub async fn process_incoming_packages(
@@ -223,129 +372,15 @@ pub async fn process_incoming_packages(
     now: u64,
 ) -> Result<usize> {
     let own_pk = wt.wallet.nostr_keys().public_key();
-    // NIP-59 randomizes gift-wrap timestamps up to 2 days into the past.
-    let since = Timestamp::from(now.saturating_sub(3 * 86400));
-    let filter = Filter::new()
-        .kind(Kind::GiftWrap)
-        .pubkey(own_pk)
-        .since(since);
+    let filter = incoming_gift_wrap_filter(own_pk, now);
     let wraps = client.fetch_events(filter, Duration::from_secs(10)).await?;
     let mut registered = 0;
-    let mut chunk_buf: HashMap<(PublicKey, String), (usize, BTreeMap<usize, String>)> =
-        HashMap::new();
+    let mut chunk_buf: ChunkBuf = HashMap::new();
 
     for wrap in wraps.iter() {
-        let Ok(gift) = client.unwrap_gift_wrap(wrap).await else { continue };
-        let Ok(req) = serde_json::from_str::<WatchtowerRequest>(&gift.rumor.content) else {
-            continue;
-        };
-        let maybe_pkg: Option<Box<crate::storage::WatchtowerPackage>> = match req {
-            WatchtowerRequest::RequestFaucet { address } => {
-                let sender_hex = gift.sender.to_hex();
-                if wt.storage.get_faucet_claim(&sender_hex).is_some() {
-                    continue;
-                }
-                let reply = match wt.send_mutinynet_faucet(&sender_hex, &address).await {
-                    Ok((txid, amount_sats)) => WatchtowerReply::FaucetSent {
-                        txid,
-                        amount_sats,
-                        address,
-                    },
-                    Err(e) => {
-                        log::warn!("faucet request from {} rejected: {e:#}", &sender_hex[..12]);
-                        WatchtowerReply::Rejected {
-                            package_id: "faucet".to_string(),
-                            reason: format!("{e:#}"),
-                            vtxo_outpoint: String::new(),
-                        }
-                    }
-                };
-                let _ = client
-                    .send_private_msg(gift.sender, serde_json::to_string(&reply)?, [])
-                    .await;
-                continue;
-            }
-            WatchtowerRequest::RegisterPackage { package } => Some(package),
-            WatchtowerRequest::RegisterPackageChunk {
-                package_id,
-                chunk_index,
-                total_chunks,
-                data,
-            } => {
-                if total_chunks == 0 || total_chunks > 32 || chunk_index >= total_chunks {
-                    continue;
-                }
-                let entry = chunk_buf
-                    .entry((gift.sender, package_id.clone()))
-                    .or_insert_with(|| (total_chunks, BTreeMap::new()));
-                if entry.0 != total_chunks {
-                    continue;
-                }
-                entry.1.insert(chunk_index, data);
-                if entry.1.len() < total_chunks {
-                    None
-                } else {
-                    let assembled: String = (0..total_chunks)
-                        .filter_map(|i| entry.1.get(&i).map(String::as_str))
-                        .collect();
-                    chunk_buf.remove(&(gift.sender, package_id.clone()));
-                    match serde_json::from_str::<crate::storage::WatchtowerPackage>(&assembled) {
-                        Ok(pkg) => Some(Box::new(pkg)),
-                        Err(e) => {
-                            log::debug!("invalid chunked package {package_id}: {e:#}");
-                            None
-                        }
-                    }
-                }
-            }
-        };
-
-        let Some(package) = maybe_pkg else { continue };
-        let pkg_id = package.id.clone();
-        let vtxo_outpoint = package.vtxo_outpoint.clone();
-        let bounty_sats = package.bounty.amount_sats;
-        // relays hand out old messages at every look: answer each once, and only while it is fresh
-        let sent_at = gift.rumor.created_at.as_secs();
-        let answer = now.saturating_sub(sent_at) <= ANSWER_WITHIN_SECS
-            && wt.answered.lock().unwrap().insert(wrap.id.to_hex());
-        let reply = match wt.register_new_package(*package, now) {
-            Ok((role, new)) => {
-                registered += usize::from(new);
-                let role_str = match role {
-                    WatchtowerRole::Primary => "primary".to_string(),
-                    WatchtowerRole::Backup { csv_blocks } => {
-                        format!("backup(csv={csv_blocks})")
-                    }
-                };
-                if new {
-                    log::info!(
-                        "registered package {pkg_id} ({vtxo_outpoint}) via NIP-17 ({role_str}, bounty {bounty_sats} sats)"
-                    );
-                }
-                WatchtowerReply::Registered {
-                    package_id: pkg_id,
-                    role: role_str,
-                    bounty_sats,
-                    vtxo_outpoint,
-                }
-            }
-            Err(e) => {
-                if answer {
-                    log::warn!("rejected package {pkg_id} ({vtxo_outpoint}): {e:#}");
-                }
-                WatchtowerReply::Rejected {
-                    package_id: pkg_id,
-                    reason: format!("{e:#}"),
-                    vtxo_outpoint,
-                }
-            }
-        };
-        if !answer {
-            continue;
+        if handle_incoming_gift_wrap(client, wt, wrap, &mut chunk_buf, now).await? {
+            registered += 1;
         }
-        let _ = client
-            .send_private_msg(gift.sender, serde_json::to_string(&reply)?, [])
-            .await;
     }
     Ok(registered)
 }

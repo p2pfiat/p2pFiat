@@ -7,7 +7,8 @@ use ark_watchtower::service::{now, WatchtowerService};
 use ark_watchtower::storage::{WatchtowerPackage, WatchtowerStorage};
 use ark_watchtower::wallet::{parse_network, WatchtowerWallet};
 use clap::{Parser, Subcommand};
-use std::collections::HashMap;
+use nostr_sdk::prelude::{EventId, Kind, RelayPoolNotification};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -128,7 +129,7 @@ async fn main() -> Result<()> {
             let http = reqwest::Client::builder()
                 .user_agent(concat!("ark-watchtower/", env!("CARGO_PKG_VERSION")))
                 .build()?;
-            loop {
+            if once {
                 let t = now();
                 let mut attestations = HashMap::new();
                 let mut dispute_txs = HashMap::new();
@@ -138,24 +139,110 @@ async fn main() -> Result<()> {
                             log::warn!("NIP-17 intake: {e:#}");
                         }
                     }
-                    match nostr_io::fetch_external_attestations(client, &svc).await {
-                        Ok(map) => attestations = map,
-                        Err(e) => log::warn!("fetch oracle attestations: {e:#}"),
-                    }
-                    match nostr_io::resolve_pending_disputes(client, &http, &svc, t).await {
-                        Ok(map) => dispute_txs = map,
-                        Err(e) => log::warn!("resolve Leaf 2 disputes: {e:#}"),
+                    if svc.has_active_contracts() {
+                        match nostr_io::fetch_external_attestations(client, &svc).await {
+                            Ok(map) => attestations = map,
+                            Err(e) => log::warn!("fetch oracle attestations: {e:#}"),
+                        }
+                        match nostr_io::resolve_pending_disputes(client, &http, &svc, t).await {
+                            Ok(map) => dispute_txs = map,
+                            Err(e) => log::warn!("resolve Leaf 2 disputes: {e:#}"),
+                        }
                     }
                 }
                 if let Err(e) = svc.tick_with_disputes(&attestations, &dispute_txs, t).await {
                     log::error!("watchtower tick: {e:#}");
                 }
-                if once {
-                    break;
+                return Ok(());
+            }
+
+            let mut notifications = if accept_nostr {
+                if let Some(client) = &nostr {
+                    nostr_io::subscribe_incoming_packages(
+                        client,
+                        svc.wallet.nostr_keys().public_key(),
+                        now(),
+                    )
+                    .await?;
+                    Some(client.notifications())
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+
+            let mut seen_wraps: HashSet<EventId> = HashSet::new();
+            let mut chunk_buf: nostr_io::ChunkBuf = HashMap::new();
+            let mut tick_interval = tokio::time::interval(tick);
+            tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
                 tokio::select! {
-                    _ = tokio::time::sleep(tick) => {}
-                    _ = tokio::signal::ctrl_c() => { log::info!("shutting down"); break; }
+                    recv = async {
+                        match notifications.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match recv {
+                            Ok(RelayPoolNotification::Event { event, .. })
+                                if event.kind == Kind::GiftWrap =>
+                            {
+                                if seen_wraps.len() >= 10_000 {
+                                    seen_wraps.clear();
+                                }
+                                if seen_wraps.insert(event.id) {
+                                    if let Some(client) = &nostr {
+                                        if let Err(e) = nostr_io::handle_incoming_gift_wrap(
+                                            client,
+                                            &svc,
+                                            &event,
+                                            &mut chunk_buf,
+                                            now(),
+                                        )
+                                        .await
+                                        {
+                                            log::warn!("NIP-17 intake: {e:#}");
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                log::warn!("NIP-17 notification stream lagged by {n} message(s)");
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                log::warn!("NIP-17 notification stream closed");
+                                notifications = None;
+                            }
+                        }
+                    }
+                    _ = tick_interval.tick() => {
+                        if !svc.has_active_contracts() {
+                            continue;
+                        }
+                        let t = now();
+                        let mut attestations = HashMap::new();
+                        let mut dispute_txs = HashMap::new();
+                        if let Some(client) = &nostr {
+                            match nostr_io::fetch_external_attestations(client, &svc).await {
+                                Ok(map) => attestations = map,
+                                Err(e) => log::warn!("fetch oracle attestations: {e:#}"),
+                            }
+                            match nostr_io::resolve_pending_disputes(client, &http, &svc, t).await {
+                                Ok(map) => dispute_txs = map,
+                                Err(e) => log::warn!("resolve Leaf 2 disputes: {e:#}"),
+                            }
+                        }
+                        if let Err(e) = svc.tick_with_disputes(&attestations, &dispute_txs, t).await {
+                            log::error!("watchtower tick: {e:#}");
+                        }
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        log::info!("shutting down");
+                        break;
+                    }
                 }
             }
         }

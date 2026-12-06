@@ -69,6 +69,7 @@ import {
   createSignedOfferEvent,
   createSignedStatusNote,
   publishOfferToRelays,
+  publishEventsToRelays,
 } from "./offerbook.mjs";
 import { Nip17Peer } from "./nip17.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
@@ -426,7 +427,7 @@ export async function createLpServer({
   relays: configuredRelays = [],
   relayTopUp = false,
   publicUrl,
-  publishIntervalMs = 45_000,
+  publishIntervalMs = 120_000,
   logStartup = false,
   publishStatusNotes = false,
   maxNotional = Number(process.env.LP_MAX_NOTIONAL || 100),
@@ -627,6 +628,7 @@ export async function createLpServer({
     const failedRelays = [];
     const liveNip17Relays =
       nip17Peer?.getConnectedRelays?.().length > 0 ? nip17Peer.getConnectedRelays() : relays;
+    const offerTtlSecs = Math.max(300, Math.ceil((publishIntervalMs / 1000) * 2.5));
 
     for (const pair of pairs) {
       const currency = pair.includes("-") ? pair.split("-")[1].toUpperCase() : "USD";
@@ -639,40 +641,46 @@ export async function createLpServer({
         const rail = `arkade-${String(info.network || "mutinynet").toLowerCase()}`;
         const dTag =
           tier.termSecs === 86_400 ? `p2pfiat:v1:${pair}:${rail}` : `p2pfiat:v1:${pair}:${rail}:${tier.termSecs}s`;
-        const event = createSignedOfferEvent(lpKey, {
-          lpName,
-          pair,
-          currency,
-          rail,
-          dTag,
-          spotPrice,
-          spotUsd: spotPrice,
-          bidPrice,
-          askPrice,
-          bidUsd: bidPrice,
-          askUsd: askPrice,
-          spreadBps: tier.spreadBps,
-          fundingRateBpsPerDay: tier.fundingRateBpsPerDay,
-          minNotionalUsd: 1,
-          maxNotionalUsd: maxNotional,
-          availableLiquiditySats: Number(bal.available || 0),
-          termSecs: tier.termSecs,
-          endpointUrl,
-          transports,
-          nip17Relays: liveNip17Relays,
-          oracleQuorum,
-        });
+        const event = createSignedOfferEvent(
+          lpKey,
+          {
+            lpName,
+            pair,
+            currency,
+            rail,
+            dTag,
+            spotPrice,
+            spotUsd: spotPrice,
+            bidPrice,
+            askPrice,
+            bidUsd: bidPrice,
+            askUsd: askPrice,
+            spreadBps: tier.spreadBps,
+            fundingRateBpsPerDay: tier.fundingRateBpsPerDay,
+            minNotionalUsd: 1,
+            maxNotionalUsd: maxNotional,
+            availableLiquiditySats: Number(bal.available || 0),
+            termSecs: tier.termSecs,
+            endpointUrl,
+            transports,
+            nip17Relays: liveNip17Relays,
+            oracleQuorum,
+          },
+          { ttlSecs: offerTtlSecs }
+        );
         if (!latestOfferEvents[pair] || tier.termSecs === tiers[0].termSecs) {
           latestOfferEvents[pair] = event;
         }
         latestOfferEvents[`${pair}:${tier.termSecs}`] = event;
         events.push(event);
-        if (relays.length > 0) {
-          const res = await publishOfferToRelays(event, relays);
-          for (const r of res.okRelays) okRelaySet.add(r);
-          failedRelays.push(...res.failedRelays);
-        }
       }
+    }
+    if (relays.length > 0 && events.length > 0) {
+      const res = nip17Peer
+        ? await nip17Peer.publishEvents(events, { relays })
+        : await publishEventsToRelays(events, relays);
+      for (const r of res.okRelays) okRelaySet.add(r);
+      failedRelays.push(...res.failedRelays);
     }
     if (relayTopUp) topUpRelays(okRelaySet);
     return {
@@ -2310,7 +2318,7 @@ export async function createLpServer({
         })
         .catch((err) => {
           const msg = err?.message || String(err);
-          // log each new error once, not every 45 s
+          // log each new error once, not on every publish
           if (msg !== lastPublishError) console.warn(`[LP offers] publish failed: ${msg}`);
           lastPublishError = msg;
         });
@@ -2323,7 +2331,9 @@ export async function createLpServer({
       return { okRelays: [], failedRelays: [], skipped: true };
     }
     const note = createSignedStatusNote(lpKey, text, { status });
-    const res = await publishOfferToRelays(note, relays, 4_000);
+    const res = nip17Peer
+      ? await nip17Peer.publishEvents([note], { relays, timeoutMs: 4_000 })
+      : await publishOfferToRelays(note, relays, 4_000);
     if (logStartup) {
       console.log(
         `  LP status note : [${status}] published to ${res.okRelays.length}/${relays.length} relays`
