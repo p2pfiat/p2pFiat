@@ -104,6 +104,7 @@ import {
   contributionOf,
 } from "../web/src/pending-recovery.js";
 import { fetchLatestNostracleAnnouncement } from "./nostracle-client.mjs";
+import { createWarmCache, spotHasPrice } from "../web/src/lp-health-cache.js";
 import {
   DEFAULT_PRICE_NEGOTIATION_ENABLED,
   DEFAULT_PRICE_TOLERANCE_PCT,
@@ -137,7 +138,7 @@ async function esploraFetch(url, body) {
 }
 // The LP prices nothing with fewer sources than this: fetchBtcSpot then returns a fallback price.
 const MIN_SPOT_SOURCES = 2;
-const hasPrice = (spot) => spot.sources >= MIN_SPOT_SOURCES;
+const hasPrice = (spot) => spotHasPrice(spot, MIN_SPOT_SOURCES);
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -499,13 +500,28 @@ export async function createLpServer({
     lastKnownBal = bal;
     return bal;
   }
+  const spotCacheUsd = createWarmCache({ fetcher: () => fetchBtcSpot("USD"), ttlMs: 15_000 });
+  const spotCacheEur = createWarmCache({ fetcher: () => fetchBtcSpot("EUR"), ttlMs: 15_000 });
+  const balanceCache = createWarmCache({ fetcher: () => getArkBalance(), ttlMs: 10_000 });
+  let cachedArkAddress = "";
+  const getCachedArkAddress = async () => {
+    if (cachedArkAddress) return cachedArkAddress;
+    cachedArkAddress = await wallet.getAddress().catch(() => "");
+    return cachedArkAddress;
+  };
+  spotCacheUsd.getNonBlocking();
+  spotCacheEur.getNonBlocking();
+  getCachedArkAddress();
   if (logStartup) {
     const bootBal = await getArkBalance().catch(() => ({ available: 0, settled: 0, preconfirmed: 0 }));
+    balanceCache.prime(bootBal);
     const openCount = Object.values(store.read().positions || {}).filter((p) => p.status === "open").length;
     bootLog(
       "3/4",
       `Wallet ready (available: ${Number(bootBal.available || 0).toLocaleString()} sats, open positions: ${openCount}); connecting to ${relays.length} Nostr relay(s)...`
     );
+  } else {
+    balanceCache.getNonBlocking();
   }
   // Exit steps of the LP's own coins; a coin's chain never changes, so each is asked once.
   const stepsOf = new Map();
@@ -594,6 +610,8 @@ export async function createLpServer({
       fetchBtcSpot("EUR"),
       balanceForOffer(),
     ]);
+    if (hasPrice(spotUsd)) spotCacheUsd.prime(spotUsd);
+    if (hasPrice(spotEur)) spotCacheEur.prime(spotEur);
     const spotsByCur = {
       ...(hasPrice(spotUsd) ? { USD: spotUsd.price } : {}),
       ...(hasPrice(spotEur) ? { EUR: spotEur.price } : {}),
@@ -902,12 +920,14 @@ export async function createLpServer({
     }
 
     if (method === "health") {
-      const [spotUsd, spotEur, bal, arkAddress] = await Promise.all([
-        fetchBtcSpot("USD"),
-        fetchBtcSpot("EUR"),
-        getArkBalance(),
-        wallet.getAddress(),
-      ]);
+      // Never block /health on 4s external exchange spot feeds; serve warm cache and refresh in background.
+      const spotUsd = spotCacheUsd.getNonBlocking();
+      const spotEur = spotCacheEur.getNonBlocking();
+      const bal =
+        balanceCache.getNonBlocking() ||
+        lastKnownBal ||
+        (await balanceCache.refreshNow()) || { available: 0, settled: 0, preconfirmed: 0 };
+      const arkAddress = cachedArkAddress || (await getCachedArkAddress());
       return {
         ok: true,
         lpName,
@@ -926,14 +946,15 @@ export async function createLpServer({
         offchainDisputeV5: ENABLE_OFFCHAIN_DISPUTE_V5,
         lpPubkey: lpKey.pubHex,
         lpArkAddress: arkAddress,
-        // 0: no reliable price
+        // 0: spot still warming / no reliable price yet (LP is still online)
         spotUsd: hasPrice(spotUsd) ? spotUsd.price : 0,
         spotEur: hasPrice(spotEur) ? spotEur.price : 0,
+        spotReady: hasPrice(spotUsd) || hasPrice(spotEur),
         spots: {
           USD: hasPrice(spotUsd) ? spotUsd.price : 0,
           EUR: hasPrice(spotEur) ? spotEur.price : 0,
         },
-        spotSources: spotUsd.sources,
+        spotSources: spotUsd?.sources || 0,
         priceNegotiation: priceNegCfg,
         arkBalance: { available: bal.available, settled: bal.settled, preconfirmed: bal.preconfirmed },
         openPositions: Object.values(store.read().positions).filter((p) => p.status === "open").length,

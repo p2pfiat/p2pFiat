@@ -155,6 +155,16 @@ export function buildActivityRows({ txs = [], log = {}, showRolls = false, limit
   return { rows: all.slice(0, limit), rollCount: quiet.length };
 }
 
+/** Splits sorted activity rows into the `limit` most recent items and any `older` items. */
+export function splitRecentActivityRows(rows = [], limit = 5) {
+  const list = Array.isArray(rows) ? rows : [];
+  const max = Math.max(0, Math.floor(Number(limit) || 0));
+  return {
+    recent: list.slice(0, max),
+    older: list.slice(max),
+  };
+}
+
 export function loadActivity(storage = globalThis.localStorage) {
   try {
     const v = JSON.parse(storage.getItem(LS_ACTIVITY) || "{}");

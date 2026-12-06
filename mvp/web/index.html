@@ -585,8 +585,8 @@
       </section>
 
       <section class="card">
-        <div class="card-head">
-          <h2>Recent Activity</h2>
+        <div class="card-head collapsible-head open" data-collapse="activity-body" role="button" tabindex="0">
+          <h2><span class="caret">▸</span> Recent Activity</h2>
           <span style="display:flex;gap:10px;align-items:center">
             <label class="autoroll-toggle" title="Also list rolls that moved no sats. A roll that paid out yield is always listed.">
               <input type="checkbox" id="show-rolls" />
@@ -595,8 +595,10 @@
             <span id="tx-count" class="muted">0 txs</span>
           </span>
         </div>
-        <div id="tx-list" class="positions-list">
-          <div class="empty">No Arkade transactions yet.</div>
+        <div id="activity-body" class="collapsible-body">
+          <div id="tx-list" class="positions-list">
+            <div class="empty">No Arkade transactions yet.</div>
+          </div>
         </div>
       </section>
 

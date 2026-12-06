@@ -93,3 +93,16 @@ test("exit progress is saved even when the browser storage is full", () => {
   s.setSpendingExit(exiting, { stepsDone: 2 });
   assert.equal(s.getSpendingExit(exiting).stepsDone, 2);
 });
+
+test("callLp keeps the code of a NIP-17 failure, so 'no relay reached' is not read as 'LP offline'", async () => {
+  const { NIP17_NO_RELAY } = await import("../web/src/nip17.js");
+  const w = Object.create(BrowserP2pFiatWallet.prototype);
+  w._callLp = async () => {
+    throw Object.assign(new Error("Could not connect to any Nostr relay for NIP-17 RPC"), { code: NIP17_NO_RELAY });
+  };
+  await assert.rejects(w.callLp({ pubkey: "a".repeat(64) }, "health"), (err) => {
+    assert.equal(err.code, NIP17_NO_RELAY);
+    assert.match(err.message, /Could not connect/);
+    return true;
+  });
+});

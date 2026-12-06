@@ -19,6 +19,7 @@ import {
   resolveIncomingPendingDeltas,
 } from "./pending-deltas.js";
 import { loadBalanceSnapshot, saveBalanceSnapshot } from "./balance-cache.js";
+import { lpHealthFailureVerdict, resolveLpStatusPill } from "./lp-health-cache.js";
 import { initPwaInstallPrompt } from "./pwa-install.js";
 import {
   createLiveSpotTracker,
@@ -140,6 +141,7 @@ import {
   priceAt,
   recordPositions,
   saveActivity,
+  splitRecentActivityRows,
   stampPrices,
 } from "./activity.js";
 import { positionBountySats, watchtowerCanProtect, watchtowerConfirmed, watchtowerRefusal, watchtowerSyncDue, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
@@ -1678,6 +1680,7 @@ async function verifyOrderBookPof(force = false) {
 }
 
 let relayTopUpTimer = null;
+let orderBookRefreshTimer = null;
 
 function startOrderBookSubscription() {
   relaySub?.close();
@@ -1690,7 +1693,13 @@ function startOrderBookSubscription() {
     onUpdate: () => {
       renderOrderBook();
       verifyOrderBookPof(false);
-      refresh();
+      refreshSelectedLpHealth().catch(() => {});
+      if (!orderBookRefreshTimer) {
+        orderBookRefreshTimer = setTimeout(() => {
+          orderBookRefreshTimer = null;
+          refresh();
+        }, 1_200);
+      }
     },
     onStatus: (s) => {
       statuses = s;
@@ -4132,7 +4141,7 @@ function activityLabel(entry, isRecv) {
 function renderHistory(txs) {
   lastHistory = Array.isArray(txs) ? txs : [];
   const showRolls = localStorage.getItem(LS_SHOW_ROLLS) === "1";
-  const { rows, rollCount } = buildActivityRows({ txs: lastHistory, log: loadActivity(), showRolls });
+  const { rows, rollCount } = buildActivityRows({ txs: lastHistory, log: loadActivity(), showRolls, limit: 50 });
   $("show-rolls").checked = showRolls;
   $("show-rolls-label").textContent = rollCount > 0 ? `Show rolls (${rollCount})` : "Show rolls";
   $("tx-count").textContent = `${rows.length} recent`;
@@ -4141,38 +4150,46 @@ function renderHistory(txs) {
     box.innerHTML = `<div class="empty">No Arkade transactions yet.</div>`;
     return;
   }
-  box.innerHTML = rows
-    .map(({ id, tx, entry, at }) => {
-      const isRecv = tx ? String(tx.type || "").toUpperCase().includes("RECEIVED") : Number(entry?.paidSats) > 0;
-      const amt = tx ? Number(tx.amount || 0) : Number(entry?.paidSats || 0);
-      const label = activityLabel(entry, isRecv);
-      const px = priceAt(entry, activeCurrency);
-      const priceText = px ? `${curSym(px.currency)}${px.price.toLocaleString()}` : "";
-      const priceTitle = `Value at the time of the transaction: 1 BTC = ${priceText}`;
-      const amountHtml =
-        tx || amt > 0
-          ? `<strong class="${isRecv ? "accent-green" : ""}">${isRecv ? "+" : "-"}${amt.toLocaleString()} sats</strong>` +
-            (px ? `<div class="muted" title="${priceTitle}">≈ ${fmtFiat((amt / 1e8) * px.price, px.currency)}</div>` : "")
-          : `<strong>${fmtFiat(Number(entry?.notional || 0), entry?.currency || "USD")}</strong>` +
-            (px ? `<div class="muted" title="${priceTitle}">at ${priceText}</div>` : "");
-      const onL1 = Boolean(tx && !tx.key?.arkTxid && !tx.key?.commitmentTxid);
-      const short = `<code>${escapeHtml(id.slice(0, 10))}…</code>`;
-      const txidHtml = id ? `<div class="muted">${txLinkHtml(id, short, { l1: onL1 }) || short}</div>` : "";
-      const when = fmtTxWhen(at);
-      const state = tx ? (tx.settled ? "settled" : "preconfirmed") : amt > 0 ? "yield paid out" : "no sats moved";
-      return `
-        <div class="tx-row">
-          <div>
-            <strong class="${label.cls}">${escapeHtml(label.text)}</strong>
-            <span class="muted">${state}${when ? ` · ${when}` : ""}</span>
-          </div>
-          <div style="text-align:right">
-            ${amountHtml}
-            ${txidHtml}
-          </div>
-        </div>`;
-    })
-    .join("");
+  const wasOlderOpen = Boolean(box.querySelector(".activity-older")?.open);
+  const renderRow = ({ id, tx, entry, at }) => {
+    const isRecv = tx ? String(tx.type || "").toUpperCase().includes("RECEIVED") : Number(entry?.paidSats) > 0;
+    const amt = tx ? Number(tx.amount || 0) : Number(entry?.paidSats || 0);
+    const label = activityLabel(entry, isRecv);
+    const px = priceAt(entry, activeCurrency);
+    const priceText = px ? `${curSym(px.currency)}${px.price.toLocaleString()}` : "";
+    const priceTitle = `Value at the time of the transaction: 1 BTC = ${priceText}`;
+    const amountHtml =
+      tx || amt > 0
+        ? `<strong class="${isRecv ? "accent-green" : ""}">${isRecv ? "+" : "-"}${amt.toLocaleString()} sats</strong>` +
+          (px ? `<div class="muted" title="${priceTitle}">≈ ${fmtFiat((amt / 1e8) * px.price, px.currency)}</div>` : "")
+        : `<strong>${fmtFiat(Number(entry?.notional || 0), entry?.currency || "USD")}</strong>` +
+          (px ? `<div class="muted" title="${priceTitle}">at ${priceText}</div>` : "");
+    const onL1 = Boolean(tx && !tx.key?.arkTxid && !tx.key?.commitmentTxid);
+    const short = `<code>${escapeHtml(id.slice(0, 10))}…</code>`;
+    const txidHtml = id ? `<div class="muted">${txLinkHtml(id, short, { l1: onL1 }) || short}</div>` : "";
+    const when = fmtTxWhen(at);
+    const state = tx ? (tx.settled ? "settled" : "preconfirmed") : amt > 0 ? "yield paid out" : "no sats moved";
+    return `
+      <div class="tx-row">
+        <div>
+          <strong class="${label.cls}">${escapeHtml(label.text)}</strong>
+          <span class="muted">${state}${when ? ` · ${when}` : ""}</span>
+        </div>
+        <div style="text-align:right">
+          ${amountHtml}
+          ${txidHtml}
+        </div>
+      </div>`;
+  };
+  const { recent, older } = splitRecentActivityRows(rows, 5);
+  const recentHtml = recent.map(renderRow).join("");
+  const olderHtml = older.length
+    ? `<details class="pos-closed activity-older"${wasOlderOpen ? " open" : ""}>
+        <summary>Older activity (${older.length})</summary>
+        <div class="positions-list" style="margin-top:8px">${older.map(renderRow).join("")}</div>
+      </details>`
+    : "";
+  box.innerHTML = recentHtml + olderHtml;
 }
 
 /** The transactions behind a position: its contract coin, and its close or forced exit. */
@@ -4671,7 +4688,9 @@ async function checkOpenPositionLps() {
         try {
           await appWallet.fetchLpHealth(positionLpTarget(p));
           online = true;
-        } catch {
+        } catch (err) {
+          // no relay reached from here: leave the LP's state as it was
+          if (lpHealthFailureVerdict(err) === "unknown") return;
           online = false;
         }
         if (lpOnlineMap.get(pk)?.online !== online) changed = true;
@@ -4940,9 +4959,139 @@ async function autoSyncWatchtower() {
   }
 }
 
+const lpHealthInFlight = new Map(); // lpKey -> Promise<boolean>
+const lastLpHealthOk = new Map(); // lpKey -> { health, atMs }
+const LP_HEALTH_FRESH_MS = 10_000;
+
+function applyLpStatusPillUi({ selected, health = null, checking = false } = {}) {
+  const pill = $("lp-status");
+  if (!pill) return;
+  const pk = String(selected?.pubkey || "").trim().toLowerCase();
+  const orderBookHasOffer = Boolean(
+    pk && orderBook?.getOffers?.().some((o) => String(o?.pubkey || "").toLowerCase() === pk)
+  );
+  const res = resolveLpStatusPill({
+    selected,
+    health,
+    orderBookHasOffer,
+    lpOnlineEntry: pk ? lpOnlineMap.get(pk) : null,
+    checking,
+    fallbackText: noLiveOfferText({
+      answered: orderBook.relaysAnswered,
+      lastSeen: orderBook.getLastSeenLp(),
+    }),
+  });
+  pill.textContent = res.text;
+  pill.className = res.cls;
+}
+
+/** True when the selected LP's last health check succeeded and no later check failed. */
+function selectedLpAnswered() {
+  const sel = getSelectedLp();
+  const key = sel?.pubkey || sel?.url;
+  const ok = key ? lastLpHealthOk.get(key) : null;
+  if (!ok) return false;
+  const pk = String(sel?.pubkey || "").trim().toLowerCase();
+  const entry = pk ? lpOnlineMap.get(pk) : null;
+  return !(entry?.online === false && Number(entry.checkedAt || 0) > ok.atMs);
+}
+
+let lpHealthRetryTimer = null;
+function scheduleLpHealthRetry() {
+  if (lpHealthRetryTimer) return;
+  lpHealthRetryTimer = setTimeout(() => {
+    lpHealthRetryTimer = null;
+    refreshSelectedLpHealth().catch(() => {});
+  }, 3_000);
+}
+
+async function refreshSelectedLpHealth({ force = false } = {}) {
+  if (!appWallet) return false;
+  const selected = getSelectedLp();
+  if (!selected?.url && !selected?.pubkey) {
+    applyLpStatusPillUi({ selected });
+    if ($("open-btn")) $("open-btn").disabled = true;
+    return false;
+  }
+  const key = selected.pubkey || selected.url;
+  const pk = String(selected.pubkey || "").trim().toLowerCase();
+  const cached = lastLpHealthOk.get(key);
+  if (!force && cached && Date.now() - cached.atMs < LP_HEALTH_FRESH_MS) {
+    applyLpStatusPillUi({ selected, health: cached.health, checking: false });
+    if ($("open-btn")) $("open-btn").disabled = !arkOnlineState;
+    return true;
+  }
+  if (lpHealthInFlight.has(key)) return lpHealthInFlight.get(key);
+
+  applyLpStatusPillUi({ selected, health: cached?.health || null, checking: true });
+  // The order book may pick another LP while this check runs (e.g. the fallback LP before the
+  // first offers arrive): then its result must not overwrite the new LP's status.
+  const stillSelected = () => {
+    const now = getSelectedLp();
+    return (now?.pubkey || now?.url) === key;
+  };
+
+  const task = (async () => {
+    let lpOk = false;
+    try {
+      const health = await appWallet.fetchLpHealth(selected);
+      lastLpHealthOk.set(key, { health, atMs: Date.now() });
+      if (health.oracleQuorum?.oracles?.length) renderNostracles(health.oracleQuorum);
+      noteSpot("USD", health.spotUsd);
+      noteSpot("EUR", health.spotEur);
+      const prevOnline = pk ? lpOnlineMap.get(pk)?.online : undefined;
+      if (pk) lpOnlineMap.set(pk, { online: true, checkedAt: Date.now() });
+      if (stillSelected()) applyLpStatusPillUi({ selected, health, checking: false });
+      if (prevOnline !== true) renderPositions();
+      lpOk = true;
+      const lpSyncKey = `${appWallet.userKey?.pubHex || ""}:${key}`;
+      if (!syncedLpKeys.has(lpSyncKey)) {
+        syncedLpKeys.add(lpSyncKey);
+        appWallet
+          .syncPositionsFromLp(selected)
+          .then((syncRes) => {
+            if (syncRes?.recoveredCount > 0) {
+              renderPositions();
+              tickInterest();
+              showToast(
+                `↻ Recovered ${syncRes.recoveredCount} open position${syncRes.recoveredCount === 1 ? "" : "s"} from ${health.lpName || selected.lpName}`,
+                6000
+              );
+            }
+          })
+          .catch(() => {
+            syncedLpKeys.delete(lpSyncKey);
+          });
+      }
+    } catch (err) {
+      lpOk = false;
+      if (lpHealthFailureVerdict(err) === "unknown") {
+        // No relay reached yet (typical right after load): the LP is not known to be offline.
+        // Keep "checking…" and ask again shortly.
+        if (stillSelected()) applyLpStatusPillUi({ selected, health: null, checking: true });
+        scheduleLpHealthRetry();
+      } else {
+        const prevOnline = pk ? lpOnlineMap.get(pk)?.online : undefined;
+        if (pk) lpOnlineMap.set(pk, { online: false, checkedAt: Date.now() });
+        if (stillSelected()) applyLpStatusPillUi({ selected, health: null, checking: false });
+        if (prevOnline !== false) renderPositions();
+      }
+    } finally {
+      lpHealthInFlight.delete(key);
+      if ($("open-btn") && stillSelected()) $("open-btn").disabled = !lpOk || !arkOnlineState;
+    }
+    return lpOk;
+  })();
+
+  lpHealthInFlight.set(key, task);
+  return task;
+}
+
 async function refresh() {
   if (!appWallet) return;
   try {
+    // Probe LP health in parallel with Arkade/Esplora so slow chain calls never delay LP status.
+    const lpHealthPromise = refreshSelectedLpHealth();
     const [arkSt, addrs, bal, vaultBal, history, vtxos] = await Promise.all([
       appWallet.checkArkStatus(),
       appWallet.getAddresses(),
@@ -5031,48 +5180,7 @@ async function refresh() {
     }
 
     const selected = getSelectedLp();
-    let lpOk = false;
-    if (!selected.url && !selected.pubkey) {
-      $("lp-status").textContent = noLiveOfferText({
-        answered: orderBook.relaysAnswered,
-        lastSeen: orderBook.getLastSeenLp(),
-      });
-      $("lp-status").className = "pill muted-pill";
-    } else {
-      try {
-        const health = await appWallet.fetchLpHealth(selected);
-        if (health.oracleQuorum?.oracles?.length) renderNostracles(health.oracleQuorum);
-        noteSpot("USD", health.spotUsd);
-        noteSpot("EUR", health.spotEur);
-        $("lp-status").textContent = `${health.lpName || selected.lpName}${selected.preferNip17 ? " (NIP-17)" : ""}: ${Number(health.arkBalance?.available || 0).toLocaleString()} sats`;
-        $("lp-status").className = "pill ok";
-        if (selected?.pubkey) lpOnlineMap.set(selected.pubkey.toLowerCase(), { online: true, checkedAt: Date.now() });
-        lpOk = true;
-        const lpSyncKey = `${appWallet.userKey?.pubHex || ""}:${selected.pubkey || selected.url}`;
-        if (!syncedLpKeys.has(lpSyncKey)) {
-          syncedLpKeys.add(lpSyncKey);
-          appWallet
-            .syncPositionsFromLp(selected)
-            .then((syncRes) => {
-              if (syncRes?.recoveredCount > 0) {
-                renderPositions();
-                tickInterest();
-                showToast(
-                  `↻ Recovered ${syncRes.recoveredCount} open position${syncRes.recoveredCount === 1 ? "" : "s"} from ${health.lpName || selected.lpName}`,
-                  6000
-                );
-              }
-            })
-            .catch(() => {
-              syncedLpKeys.delete(lpSyncKey);
-            });
-        }
-      } catch {
-        $("lp-status").textContent = `${selected.lpName} offline`;
-        $("lp-status").className = "pill err";
-        if (selected?.pubkey) lpOnlineMap.set(selected.pubkey.toLowerCase(), { online: false, checkedAt: Date.now() });
-      }
-    }
+    const lpOk = await lpHealthPromise;
 
     if (selected?.pubkey) {
       refreshLpStatusFeed(selected).catch(() => {});
@@ -5090,7 +5198,8 @@ async function refresh() {
     refreshContractExpiry();
     autoSyncWatchtower();
     triggerAutoRecovery();
-    $("open-btn").disabled = !lpOk || !arkOnlineState;
+    // lpOk is the check this refresh waited for; a newer one may have answered since
+    $("open-btn").disabled = !(lpOk || selectedLpAnswered()) || !arkOnlineState;
     if (!$("spending-l1-exit-panel")?.classList.contains("hidden")) {
       renderSpendingL1Panel();
     }
@@ -5118,6 +5227,10 @@ async function fetchQuoteUi() {
     const q = await appWallet.requestQuote(amt, selected, cur, side, {
       clientSpot: spots[cur] || 0,
     });
+    if (selected?.pubkey) {
+      lpOnlineMap.set(String(selected.pubkey).toLowerCase(), { online: true, checkedAt: Date.now() });
+      applyLpStatusPillUi({ selected, health: lastLpHealthOk.get(selected.pubkey || selected.url)?.health || null });
+    }
     const sp = Number(q.spotPrice ?? q.spotUsd);
     if (!q.priceNegotiation?.exceededTolerance) {
       noteSpot(cur, sp);
@@ -5477,7 +5590,10 @@ async function boot() {
   }
 
   document.querySelectorAll("[data-collapse]").forEach((head) => {
-    head.onclick = () => toggleSection(head.getAttribute("data-collapse"));
+    head.onclick = (e) => {
+      if (e?.target?.closest?.("label, input, button, a")) return;
+      toggleSection(head.getAttribute("data-collapse"));
+    };
   });
 
   $("btn-to-fiat").onclick = () => {
@@ -8401,6 +8517,10 @@ async function boot() {
     return;
   }
   updateArkStatusUi(appWallet.arkOnline !== false);
+  // Pre-warm NIP-17 relay socket & immediately check LP reachability before Arkade scans finish.
+  appWallet.getNip17Peer?.()?.connect?.().catch(() => {});
+  refreshSelectedLpHealth().catch(() => {});
+  checkOpenPositionLps().catch(() => {});
   if (typeof appWallet?.wallet?.notifyIncomingFunds === "function") {
     appWallet.wallet
       .notifyIncomingFunds((funds) => {

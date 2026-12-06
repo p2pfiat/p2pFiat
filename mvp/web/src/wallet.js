@@ -2239,7 +2239,9 @@ export class BrowserP2pFiatWallet {
     try {
       reply = await this._callLp(targetOrUrl, method, params);
     } catch (err) {
-      throw new Error(stripMarkup(err?.message || err));
+      const clean = new Error(stripMarkup(err?.message || err));
+      if (err?.code) clean.code = err.code; // e.g. NIP17_NO_RELAY: our relays, not the LP
+      throw clean;
     }
     if (containsMarkup(reply)) throw new Error(`LP reply to ${method} contains markup — ignored`);
     return reply;
