@@ -26,6 +26,13 @@ import {
   subscribeNostracleSpots,
 } from "./live-spot.js";
 import {
+  COINGLASS_FUNDING_URL,
+  DERIBIT_FUNDING_URL,
+  fetchLiveForwardRates,
+  priceFromBpsPerDay,
+  computeP2pImpliedPricing,
+} from "./forward-rates.js";
+import {
   AUTO_ROLL_MAX_DRIFT_PCT,
   AUTO_ROLL_RETRY_MS,
   autoRollNewPositions,
@@ -94,6 +101,7 @@ import {
   fetchCuratedNostracleList,
   fetchCuratedWatchtowerList,
 } from "./nostracle-client.js";
+import { isP2pPosition, sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
@@ -184,9 +192,18 @@ import {
   parseNostrPubkeyInput,
   publishConnectBeacon,
   publishFollowUpdate,
-  sendContactNip17Message,
+  sendContactMessage,
+  contactSenderKey,
+  contactReceiveKeys,
+  ensureContactInboxAnnounced,
   subscribeContactMessages,
 } from "./contacts.js";
+import {
+  computeCombinedBalance,
+  convertContactAmount,
+  planCombinedContactSend,
+  computeCombinedLnDebit,
+} from "./contact-send.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
 import { networkBadgeLabel, summarizeArkSwitchWarning, isMainnetNetwork, MAINNET_WARNING, inferArkNetwork } from "./ark-config.js";
 import {
@@ -1500,8 +1517,9 @@ function renderOrderBook() {
         activeSide === "long" ? -Number(o.fundingRateBpsPerDay || 0) : Number(o.fundingRateBpsPerDay || 0);
       const rateLabel = activeSide === "long" ? "Funding" : "Yield";
       const termTxt = fmtTermShort(o.termSecs);
+      const feeTxt = Number(o.spreadBps || 0) > 0 ? ` · Fee ${(Number(o.spreadBps) / 100).toFixed(2)}%` : "";
       const metaLine = isP2p
-        ? `Exact ${fmtFiat(o.exactNotional ?? o.minNotionalUsd, o.currency)} · Term <strong>${termTxt}</strong> · Match → <strong>${takerSideLabel}</strong> · ${fmtYield(-Number(o.fundingRateBpsPerDay || 0))}`
+        ? `Exact ${fmtFiat(o.exactNotional ?? o.minNotionalUsd, o.currency)} · Term <strong>${termTxt}</strong> · Match → <strong>${takerSideLabel}</strong> · ${fmtYield(-Number(o.fundingRateBpsPerDay || 0))}${feeTxt}`
         : `Entry <strong>${sym}${entryPrice.toLocaleString()}</strong> · Term <strong>${termTxt}</strong> · <span class="${shownRate >= 0 ? "accent-green" : "accent-red"}">${rateLabel} ${fmtYield(shownRate)}</span> · ${o.pofVerified ? `Max VTXO ${Number(o.maxVtxoSats).toLocaleString()} sats` : `Claimed ${Number(o.availableLiquiditySats).toLocaleString()} sats`}`;
       return `
         <div class="ob-row ${isSelected ? "selected" : ""}" data-offer-key="${escapeHtml(oKey)}">
@@ -2867,7 +2885,8 @@ let contactsLoading = false;
 let contactsMainTab = "all";
 let contactsSendTab = "all";
 let contactsRecvTab = "all";
-let pendingAddrWaiter = null; // { pubHex, atMs }
+let pendingAddrWaiter = null; // { pubHex, atMs, inline? }
+let inlineContactSend = null; // { pubHex, denom, rawInput, isMax, busy, askingAddr, statusText }
 let contactMsgSub = null;
 let stopConnectScan = null;
 let stopConnectListen = null;
@@ -2986,11 +3005,12 @@ function renderAllContactLists() {
 
         const actions = document.createElement("span");
         actions.className = "contact-actions";
+        const isInlineOpen = inlineContactSend?.pubHex === c.pubHex;
         const sendBtn = document.createElement("button");
         sendBtn.type = "button";
-        sendBtn.className = "btn small primary";
-        sendBtn.textContent = "Send";
-        sendBtn.onclick = () => sendToSelectedContact(c);
+        sendBtn.className = `btn small ${isInlineOpen ? "secondary" : "primary"}`;
+        sendBtn.textContent = isInlineOpen ? "Close" : "Send";
+        sendBtn.onclick = () => toggleInlineContactSend(c);
         const recvBtn = document.createElement("button");
         recvBtn.type = "button";
         recvBtn.className = "btn small secondary";
@@ -3013,6 +3033,9 @@ function renderAllContactLists() {
 
         row.append(makePeerAvatarEl({ name: c.name || c.npub, picture: c.picture }), info, actions);
         mainListEl.appendChild(row);
+        if (isInlineOpen) {
+          mainListEl.appendChild(buildInlineContactSendEl(c));
+        }
       }
     }
   }
@@ -3162,10 +3185,9 @@ async function followContactPubkey(targetPubHex, { name = "", relayHint = "" } =
       else if (name) contactProfiles.set(cleanTarget, { name });
     }
     if (res.changed) {
-      const rpcKey = contactMessagingKey();
-      if (rpcKey) {
-        sendContactNip17Message(
-          rpcKey,
+      if (canMessageContacts()) {
+        sendContactMessage(
+          contactIdentity(),
           cleanTarget,
           buildConnectHelloPayload({
             name: nostrProfile?.name || "",
@@ -3204,26 +3226,26 @@ const CONNECT_GEO_WARNING =
   "The beacon is encrypted only with that area and the time, which anyone can try for every area.\n\n" +
   "Use QR or Sound to connect without sharing your location. Continue?";
 
-const CONTACT_MESSAGES_NEED_NSEC =
-  "Paying and requesting via contacts needs a login with your nsec for now. With a browser extension login, " +
-  "messages from contacts cannot reach this app yet. Following contacts still works.";
+const CONTACT_MESSAGES_NEED_LOGIN = "Log in to send messages to contacts.";
 
 /**
- * The key contact messages are sent and read with. Contacts write to an npub, so this only works when the
- * app's message key is the npub itself (nsec login). With a browser extension login the app reads
- * messages with a separate, unlinkable key, so contact messages would never arrive: returns null.
+ * The identity contact messages are sent and read with. An nsec login writes from its npub key; an
+ * extension login writes from its seed-derived inbox key, which it announces once (see contacts.js).
  */
-function contactMessagingKey() {
-  const id = appWallet?.authIdentity || appWallet?.nostrKey;
-  const rpcKey = appWallet?.authIdentity?.rpcKey || appWallet?.nostrKey;
-  if (!id?.pubHex || !rpcKey?.privHex || !rpcKey?.pubHex) return null;
-  return String(rpcKey.pubHex).toLowerCase() === String(id.pubHex).toLowerCase() ? rpcKey : null;
+function contactIdentity() {
+  const id = appWallet?.authIdentity;
+  if (id?.pubHex) return id;
+  const k = appWallet?.nostrKey;
+  return k?.pubHex ? { mode: "local", pubHex: k.pubHex, rpcKey: k } : null;
+}
+
+function canMessageContacts() {
+  return Boolean(contactSenderKey(contactIdentity()));
 }
 
 async function requestPaymentFromContact(contact) {
-  const rpcKey = contactMessagingKey();
-  if (!rpcKey) {
-    showToast(CONTACT_MESSAGES_NEED_NSEC, 6500);
+  if (!canMessageContacts()) {
+    showToast(CONTACT_MESSAGES_NEED_LOGIN, 5000);
     return;
   }
   const customAmt = Number($("recv-contact-amt-input")?.value || 0);
@@ -3243,7 +3265,7 @@ async function requestPaymentFromContact(contact) {
       name: nostrProfile?.name || "",
       picture: nostrProfile?.picture || "",
     });
-    await sendContactNip17Message(rpcKey, contact.pubHex, payload, getNostrRelays());
+    await sendContactMessage(contactIdentity(), contact.pubHex, payload, getNostrRelays());
     showToast(
       `📤 Sent encrypted payment request to ${contact.name || nearbyFingerprint(contact.npub)}`,
       5000
@@ -3253,15 +3275,30 @@ async function requestPaymentFromContact(contact) {
   }
 }
 
+let contactListenerGeneration = 0;
+
 function startContactMessageListener() {
   contactMsgSub?.close?.();
   contactMsgSub = null;
-  const rpcKey = contactMessagingKey();
-  if (!rpcKey) return;
+  const identity = contactIdentity();
+  const myKeys = contactReceiveKeys(identity);
+  if (myKeys.length === 0) return;
   const expectedNetwork = String(appWallet?.info?.network || "mutinynet").toLowerCase();
+  // An extension login announces its inbox once, so contacts can reach it (one signature prompt).
+  // When no relay answered, look again a little later rather than leaving the inbox unannounced.
+  const listenerGeneration = ++contactListenerGeneration;
+  const announce = (attempt) =>
+    ensureContactInboxAnnounced(identity, getNostrRelays())
+      .then((res) => {
+        if (res === "unavailable" && attempt < 4 && listenerGeneration === contactListenerGeneration) {
+          setTimeout(() => announce(attempt + 1), 30000);
+        }
+      })
+      .catch((err) => console.warn("Contact inbox announcement failed:", err?.message || err));
+  announce(1);
 
   contactMsgSub = subscribeContactMessages({
-    myKey: rpcKey,
+    myKeys,
     relays: getNostrRelays(),
     expectedNetwork,
     onMessage: (msg) => {
@@ -3276,12 +3313,33 @@ function startContactMessageListener() {
       if (msg.type === CONTACT_MSG_PAY_REQUEST) {
         incomingPayRequests.set(msg.senderPubHex, msg);
         contactVerifiedUris.set(msg.senderPubHex, msg.uri);
+        if (
+          inlineContactSend?.pubHex === msg.senderPubHex &&
+          !inlineContactSend.rawInput &&
+          msg.amountSats > 0
+        ) {
+          const sp = spots[activeCurrency] || spots.USD || 0;
+          inlineContactSend.rawInput =
+            inlineContactSend.denom === "fiat" && sp > 0
+              ? convertContactAmount({ amount: msg.amountSats, fromDenom: "sats", spot: sp })
+              : String(msg.amountSats);
+          inlineContactSend.askingAddr = false;
+          inlineContactSend.statusText = "";
+        }
         renderAllContactLists();
         const who = msg.name || contactProfiles.get(msg.senderPubHex)?.name || nearbyFingerprint(msg.senderNpub);
         const amtText = msg.amountSats > 0 ? ` (${msg.amountSats.toLocaleString()} sats)` : "";
-        showToast(`💸 Payment request from ${who}${amtText} — open Send → Send to contact`, 6500);
+        showToast(`💸 Payment request from ${who}${amtText} — open Contacts or Send`, 6500);
       } else if (msg.type === CONTACT_MSG_ADDR_RESPONSE) {
         contactVerifiedUris.set(msg.senderPubHex, msg.uri);
+        if (inlineContactSend?.pubHex === msg.senderPubHex) {
+          if (pendingAddrWaiter?.pubHex === msg.senderPubHex) pendingAddrWaiter = null;
+          inlineContactSend.askingAddr = false;
+          inlineContactSend.statusText = "";
+          renderAllContactLists();
+          showToast(`✅ Received verified address from ${msg.name || nearbyFingerprint(msg.senderNpub)}`, 4000);
+          return;
+        }
         renderAllContactLists();
         if (pendingAddrWaiter && pendingAddrWaiter.pubHex === msg.senderPubHex && !$("send-panel")?.classList.contains("hidden")) {
           pendingAddrWaiter = null;
@@ -3310,7 +3368,7 @@ function startContactMessageListener() {
               name: nostrProfile?.name || "",
               picture: nostrProfile?.picture || "",
             });
-            sendContactNip17Message(rpcKey, msg.senderPubHex, resp, getNostrRelays()).catch(() => {});
+            sendContactMessage(identity, msg.senderPubHex, resp, getNostrRelays()).catch(() => {});
           }
         } else {
           const who = msg.name || nearbyFingerprint(msg.senderNpub);
@@ -3328,6 +3386,8 @@ function startContactMessageListener() {
 
 let applySelectedContactToSend = () => {};
 let sendToSelectedContact = () => {};
+let toggleInlineContactSend = () => {};
+let buildInlineContactSendEl = () => document.createElement("div");
 
 function renderSelectedNearbyPeer(peer) {
   const box = $("send-selected-peer");
@@ -3644,10 +3704,10 @@ function parseBip21Input(raw) {
   return { l1Addr: l1Addr.trim(), ark: ark.trim(), lightning: lightning.trim(), amountSats };
 }
 
-function detectSendMode(raw) {
+function detectSendMode(raw, source = sendSource) {
   const bip21 = parseBip21Input(raw);
   if (bip21) {
-    if (sendSource === "vault") {
+    if (source === "vault") {
       return bip21.l1Addr
         ? { mode: "vault-l1", target: bip21.l1Addr, amountSats: bip21.amountSats, label: "🏦 Vault Onchain (BIP-21)", cls: "pill best" }
         : { mode: "invalid", target: "", label: "No L1 address in BIP-21", cls: "pill err" };
@@ -3664,7 +3724,7 @@ function detectSendMode(raw) {
   }
   const a = String(raw || "").trim().toLowerCase().replace(/^lightning:/, "");
   if (!a) return { mode: "none", target: "", label: "Enter address or invoice", cls: "pill muted-pill" };
-  if (sendSource === "vault") {
+  if (source === "vault") {
     if (a.startsWith("tb1") || a.startsWith("bc1") || a.startsWith("m") || a.startsWith("n") || a.startsWith("2")) {
       return { mode: "vault-l1", target: String(raw).trim(), label: "🏦 Vault Onchain (0 timelock)", cls: "pill best" };
     }
@@ -4168,20 +4228,26 @@ async function checkRenewals() {
 
 // ---- A send from the fiat wallet that still has positions to close or open (see fiat-send.js)
 
-/** Positions a fiat send may use, the ones to give up first: expiring within 4h, then lowest yield. */
+/** Positions a fiat send may use, always-online LPs before P2P peers: expiring within 4h, then lowest yield. */
 function fiatSendPositions() {
   const nowSecs = Math.floor(Date.now() / 1000);
   return Object.values(loadPositions())
     .filter((p) => canFundSend(p) && !hasLegacyDisputeLeaf(p))
     .map((p) => {
       const secsLeft = Number(p.lastRolledAt || p.openedAt || nowSecs) + Number(p.termSecs || 86_400) - nowSecs;
-      return { p, soon: secsLeft <= 4 * 3600 ? 0 : 1, secsLeft, apr: Number(p.fundingRateBpsPerDay ?? 3) };
+      return {
+        p,
+        p2p: isP2pPosition(p) ? 1 : 0,
+        soon: secsLeft <= 4 * 3600 ? 0 : 1,
+        secsLeft,
+        apr: Number(p.fundingRateBpsPerDay ?? 3),
+      };
     })
-    .sort((a, b) => a.soon - b.soon || a.apr - b.apr || a.secsLeft - b.secsLeft)
+    .sort((a, b) => a.p2p - b.p2p || a.soon - b.soon || a.apr - b.apr || a.secsLeft - b.secsLeft)
     .map((x) => x.p);
 }
 
-/** What a send from the fiat wallet can use, in the active currency: not what is in a forced exit or P2P. */
+/** What a send from the fiat wallet can use, in the active currency (excluding forced exits and longs). */
 function fiatSendable() {
   const spot = spots[activeCurrency];
   return fiatSendPositions().reduce((sum, p) => {
@@ -4259,7 +4325,25 @@ function fiatSendPreview(debit, { margin = 0 } = {}) {
 /** Where the rest is locked again: the same LP, with its current offer when there is one. */
 function fiatReopenTarget(from, notional) {
   const offers = orderBook.getOffers({ pair: `BTC-${from.currency}`, notionalFiat: notional });
-  const mine = offers.filter((o) => o.makerType !== "p2p" && o.pubkey === from.lpPubkey);
+  const lpOffers = offers.filter((o) => o.makerType !== "p2p");
+  if (isP2pPosition(from)) {
+    const offer =
+      lpOffers.find((o) => Number(o.termSecs || 86_400) === Number(from.termSecs || 86_400)) || lpOffers[0];
+    if (!offer) {
+      throw new Error(`No live LP offer available to lock the remaining ${from.currency} again`);
+    }
+    return {
+      url: offer.endpointUrl || "",
+      pubkey: offer.pubkey,
+      lpName: offer.lpName || "LP",
+      preferNip17: !offer.endpointUrl,
+      relays: Array.isArray(offer.nip17Relays) ? offer.nip17Relays : [],
+      termSecs: Number(offer.termSecs || from.termSecs || 86_400),
+      offer,
+      acceptOracles: false,
+    };
+  }
+  const mine = lpOffers.filter((o) => o.pubkey === from.lpPubkey);
   const offer = mine.find((o) => Number(o.termSecs || 86_400) === from.termSecs) || mine[0];
   return {
     url: offer ? offer.endpointUrl || "" : from.lpUrl,
@@ -4436,6 +4520,39 @@ function positionLpTarget(p) {
     lpName: p.lpName || "LP",
     relays: lpRelaysFromOffers(offers, p.lpPubkey || p.lpPubHex),
   };
+}
+
+// The LP of each open position is asked for its health every minute, so the "LP online/offline"
+// badge and the Force Exit buttons follow an LP that stops or comes back within a minute.
+// Before, the state was only refreshed on load, on actions and on ↻ Check LP.
+let lpCheckRunning = false;
+async function checkOpenPositionLps() {
+  if (lpCheckRunning || !appWallet) return;
+  lpCheckRunning = true;
+  try {
+    const byLp = new Map();
+    for (const p of Object.values(loadPositions())) {
+      const pk = String(p?.lpPubkey || p?.lpPubHex || "").trim().toLowerCase();
+      if (p?.status === "open" && pk && !byLp.has(pk)) byLp.set(pk, p);
+    }
+    let changed = false;
+    await Promise.all(
+      [...byLp].map(async ([pk, p]) => {
+        let online;
+        try {
+          await appWallet.fetchLpHealth(positionLpTarget(p));
+          online = true;
+        } catch {
+          online = false;
+        }
+        if (lpOnlineMap.get(pk)?.online !== online) changed = true;
+        lpOnlineMap.set(pk, { online, checkedAt: Date.now() });
+      })
+    );
+    if (changed) renderPositions();
+  } finally {
+    lpCheckRunning = false;
+  }
 }
 
 // The ±2% guard needs a FRESH spot: `spots` is only filled at load and on user actions,
@@ -5788,9 +5905,8 @@ async function boot() {
       return;
     }
 
-    const rpcKey = contactMessagingKey();
-    if (!rpcKey) {
-      showToast(CONTACT_MESSAGES_NEED_NSEC, 6500);
+    if (!canMessageContacts()) {
+      showToast(CONTACT_MESSAGES_NEED_LOGIN, 5000);
       return;
     }
     const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
@@ -5799,8 +5915,8 @@ async function boot() {
       $("send-contact-status").textContent = `⏳ Asked ${c.name || nearbyFingerprint(c.npub)} for their address via NIP-17…`;
     }
     try {
-      await sendContactNip17Message(
-        rpcKey,
+      await sendContactMessage(
+        contactIdentity(),
         c.pubHex,
         buildContactAddrRequestPayload({ network: net, name: nostrProfile?.name || "" }),
         getNostrRelays()
@@ -5813,6 +5929,598 @@ async function boot() {
       pendingAddrWaiter = null;
       showToast(`Address request failed: ${err?.message || err}`, 4500);
     }
+  };
+
+  async function requestContactAddrForInline(c) {
+    if (!canMessageContacts()) {
+      if (inlineContactSend?.pubHex === c.pubHex) {
+        inlineContactSend.askingAddr = false;
+        inlineContactSend.statusText = CONTACT_MESSAGES_NEED_LOGIN;
+        renderAllContactLists();
+      }
+      showToast(CONTACT_MESSAGES_NEED_LOGIN, 5000);
+      return;
+    }
+    const net = String(appWallet?.info?.network || "mutinynet").toLowerCase();
+    pendingAddrWaiter = { pubHex: c.pubHex, atMs: Date.now(), inline: true };
+    if (inlineContactSend?.pubHex === c.pubHex) {
+      inlineContactSend.askingAddr = true;
+      inlineContactSend.statusText = `⏳ Waiting for ${c.name || nearbyFingerprint(c.npub)}'s address via NIP-17…`;
+      renderAllContactLists();
+    }
+    try {
+      await sendContactMessage(
+        contactIdentity(),
+        c.pubHex,
+        buildContactAddrRequestPayload({ network: net, name: nostrProfile?.name || "" }),
+        getNostrRelays()
+      );
+      showToast(`⏳ Requested address from ${c.name || nearbyFingerprint(c.npub)} via NIP-17`, 4500);
+    } catch (err) {
+      if (pendingAddrWaiter?.pubHex === c.pubHex) pendingAddrWaiter = null;
+      if (inlineContactSend?.pubHex === c.pubHex) {
+        inlineContactSend.askingAddr = false;
+        inlineContactSend.statusText = `⚠ Address request failed: ${err?.message || err}`;
+        renderAllContactLists();
+      }
+      showToast(`Address request failed: ${err?.message || err}`, 4500);
+    }
+  }
+
+  toggleInlineContactSend = (c) => {
+    stopSendScan?.();
+    stopNearbyScan();
+    if (inlineContactSend?.pubHex === c.pubHex) {
+      if (inlineContactSend.busy) return;
+      inlineContactSend = null;
+      if (pendingAddrWaiter?.inline && pendingAddrWaiter.pubHex === c.pubHex) pendingAddrWaiter = null;
+      renderAllContactLists();
+      return;
+    }
+
+    const cachedReq = incomingPayRequests.get(c.pubHex);
+    const readyUri = cachedReq?.uri || contactVerifiedUris.get(c.pubHex) || "";
+    const cur = activeCurrency;
+    const sp = spots[cur] || 0;
+    let denom = sp > 0 ? "fiat" : "sats";
+    let rawInput = "";
+    if (cachedReq?.amountSats > 0) {
+      denom = "sats";
+      rawInput = String(cachedReq.amountSats);
+    } else if (readyUri && appWallet) {
+      const info = detectSendMode(readyUri, "spending");
+      if (info.mode === "ln" && info.target) {
+        try {
+          const lnAmt = Number(appWallet.decodeLightningInvoice(info.target).amountSats || 0);
+          if (lnAmt > 0) {
+            denom = "sats";
+            rawInput = String(lnAmt);
+          }
+        } catch {}
+      }
+    }
+
+    inlineContactSend = {
+      pubHex: c.pubHex,
+      denom,
+      rawInput,
+      isMax: false,
+      busy: false,
+      askingAddr: false,
+      statusText: "",
+    };
+    renderAllContactLists();
+    if (!readyUri) {
+      requestContactAddrForInline(c);
+    } else {
+      setTimeout(() => {
+        const inp = $("contact-inline-amt-input");
+        if (inp && !inp.readOnly) inp.focus();
+      }, 0);
+    }
+  };
+
+  // What Spending can pay itself: an L1 send also pays a fee of about 0.2% (as in sendFromFiatWallet).
+  function spendableForContactSend(availSats, mode) {
+    const avail = Math.max(0, Number(availSats) || 0);
+    return mode === "l1" ? Math.max(0, avail - Math.ceil(0.002 * avail)) : avail;
+  }
+
+  async function executeInlineContactSend(c, sendBtn) {
+    const st = inlineContactSend;
+    if (!st || st.pubHex !== c.pubHex || st.busy) return;
+    const cachedReq = incomingPayRequests.get(c.pubHex);
+    const readyUri = cachedReq?.uri || contactVerifiedUris.get(c.pubHex) || "";
+    if (!readyUri) {
+      showToast("Waiting for a verified payment address from this contact", 4000);
+      return;
+    }
+    const info = detectSendMode(readyUri, "spending");
+    const targetAddr = info.target || readyUri;
+    if (info.mode !== "ark" && info.mode !== "l1" && info.mode !== "ln") {
+      showToast("Unsupported payment address returned by contact", 4000);
+      return;
+    }
+
+    const cur = activeCurrency;
+    const plan = planCombinedContactSend({
+      rawAmount: st.rawInput,
+      denom: st.denom,
+      isMax: st.isMax,
+      availSats: spendableForContactSend(displayedAvailSats(), info.mode),
+      positions: fiatSendPositions(),
+      currency: cur,
+      spots,
+      userEquitySats,
+      minSats: info.mode === "ln" ? 1 : 350,
+      mode: info.mode,
+    });
+    if (!plan.ok) {
+      showToast(plan.error, 4000);
+      return;
+    }
+    if (walletBusyGuard()) return;
+
+    const sendDeltaMap =
+      plan.source === "combined"
+        ? {
+            ...(plan.spendingSats > 0 ? { spending: -plan.spendingSats } : {}),
+            ...(plan.stableDebitFiat > 0 ? { stable: -Math.round(plan.stableDebitFiat * 100) / 100 } : {}),
+          }
+        : { spending: -plan.payingSats };
+
+    const sendPendingId = pendingDeltas.add({
+      deltas: sendDeltaMap,
+      baseline: currentTierBalances(),
+      sticky: false,
+    });
+    renderPendingDeltas();
+    st.busy = true;
+    if (sendBtn) {
+      sendBtn.disabled = true;
+      sendBtn.textContent = "Sending…";
+    }
+
+    try {
+      await walletTx.run("Sending", async () => {
+        const pay = async (paySats) => {
+          if (sendBtn) {
+            sendBtn.textContent =
+              info.mode === "ln"
+                ? "Paying Lightning…"
+                : info.mode === "ark"
+                ? "Sending on Arkade…"
+                : "Sending to Bitcoin L1…";
+          }
+          if (info.mode === "ln") {
+            const res = await appWallet.payLightningInvoice(targetAddr);
+            showToast(`⚡ Lightning invoice paid! (${String(res.txid || res.preimage || "").slice(0, 10)}…)`, 5000);
+            return res;
+          }
+          const txid =
+            info.mode === "ark"
+              ? await appWallet.sendArk(targetAddr, paySats)
+              : await appWallet.offboardToL1(targetAddr, paySats, (ev) => {
+                  if (ev?.type && sendBtn) sendBtn.textContent = `Batch: ${ev.type}`;
+                });
+          showToast(
+            info.mode === "ark"
+              ? `Sent ${paySats.toLocaleString()} sats on Arkade (${String(txid).slice(0, 10)}…)`
+              : `Sent ${paySats.toLocaleString()} sats to Bitcoin L1 (${String(txid).slice(0, 10)}…)`
+          );
+          return { txid };
+        };
+
+        if (plan.source === "spending") {
+          await pay(plan.payingSats);
+        } else {
+          await withFiatSendLock(async () => {
+            const owner = fiatOwner();
+            if (loadFiatSend(owner)) {
+              throw new Error("An earlier send from this wallet is not finished yet (see above the balance)");
+            }
+            const allPositions = fiatSendPositions();
+            if (!allPositions.length) {
+              throw new Error(`The ${cur} wallet has no position that can be released now`);
+            }
+            if (sendBtn) sendBtn.textContent = "Checking the price…";
+            const [sample] = allPositions;
+            const freshSpot = (await fetchGuardSpot(cur, sample)).spot;
+            const freshSpots = { ...spots, [cur]: freshSpot };
+            const others = new Set(allPositions.map((p) => (p.currency || "USD").toUpperCase()).filter((o) => o !== cur));
+            for (const other of others) {
+              try {
+                const g = await fetchGuardSpot(other, sample);
+                if (g?.spot > 0) freshSpots[other] = g.spot;
+              } catch {}
+            }
+
+            const freshAvailRaw = Number((await appWallet.getBalance()).available || 0);
+            const freshAvail = Math.max(0, freshAvailRaw - autoStabilizeInFlightSats);
+
+            let lnFixedSats = 0;
+            if (info.mode === "ln") {
+              await loadLnFees();
+              try {
+                lnFixedSats = Number(appWallet.decodeLightningInvoice(targetAddr).amountSats || 0);
+              } catch {}
+            }
+            const basePayingSats = info.mode === "ln" && lnFixedSats > 0 ? lnFixedSats : plan.payingSats;
+            const targetPlanSats = info.mode === "ln" ? lnLeaving(basePayingSats) : basePayingSats;
+
+            // Spending alone pays only when it also covers the L1 fee (as in sendFromFiatWallet).
+            const directLeaving =
+              info.mode === "l1" ? targetPlanSats + Math.ceil(0.002 * freshAvail) : targetPlanSats;
+            if (freshAvail >= directLeaving) {
+              await pay(basePayingSats);
+              return;
+            }
+
+            if (sendBtn) sendBtn.textContent = "Checking the LP…";
+            const estShortfallFiat = Math.max(0, ((targetPlanSats - freshAvail) / 1e8) * freshSpot);
+            const margin = info.mode === "ln" ? lnMargin(estShortfallFiat) : 0;
+            const without = new Set();
+            const answered = new Set();
+            let freshPlan = null;
+
+            while (true) {
+              const pool = allPositions.filter((p) => !without.has(p.lpPubkey || p.lpPubHex || p.lpUrl));
+              const candidate = planCombinedContactSend({
+                rawAmount: String(targetPlanSats),
+                denom: "sats",
+                isMax: false,
+                availSats: spendableForContactSend(freshAvail, info.mode),
+                positions: pool,
+                currency: cur,
+                spots: freshSpots,
+                userEquitySats,
+                minSats: info.mode === "ln" ? 1 : 350,
+                margin,
+                mode: info.mode,
+              });
+              if (!candidate.ok) throw new Error(candidate.error);
+              freshPlan = candidate;
+              if (!candidate.fiatPlan) break;
+
+              let retry = false;
+              for (const x of candidate.fiatPlan.close) {
+                const p = loadPositions()[x.positionId];
+                const key = p.lpPubkey || p.lpPubHex || p.lpUrl;
+                if (answered.has(key)) continue;
+                try {
+                  await appWallet.fetchLpHealth(positionLpTarget(p));
+                  answered.add(key);
+                } catch {
+                  without.add(key);
+                  retry = true;
+                  break;
+                }
+              }
+              if (!retry) break;
+            }
+
+            if (!freshPlan?.fiatPlan) {
+              await pay(basePayingSats);
+              return;
+            }
+
+            const nowSecs = Math.floor(Date.now() / 1000);
+            const released = freshPlan.fiatPlan.close.reduce((sum, { positionId }) => {
+              const p = loadPositions()[positionId];
+              const pCur = (p.currency || "USD").toUpperCase();
+              return sum + userEquitySats(p, pCur === cur ? freshSpot : freshSpots[pCur], nowSecs);
+            }, 0);
+            let leaving = targetPlanSats;
+            if (info.mode === "l1") {
+              leaving += Math.ceil(0.002 * (freshAvail >= leaving ? freshAvail : freshAvail + released));
+            }
+            if (freshAvail + released < leaving) {
+              throw new Error("Combined Spending + Stable balance is not enough for this payment (including fees)");
+            }
+            let needed = 0;
+            for (const part of restToOpen(freshPlan.fiatPlan, freshPlan.fiatPlan.debit)) {
+              const q = await appWallet.checkedQuote(
+                part,
+                fiatReopenTarget(freshPlan.fiatPlan.from, part),
+                freshPlan.fiatPlan.from.currency,
+                "short"
+              );
+              needed += Number(q.userCollateralSats);
+            }
+            const missing = Math.ceil(needed * 0.997 - (freshAvail + released - leaving));
+            if (missing > 0) {
+              throw new Error(
+                `Spending has about ${missing} sats too few to lock the rest again (the LP's spread). Lower the amount slightly or send Max`
+              );
+            }
+            const maxClosedFiat = freshPlan.fiatPlan.close.reduce((sum, { positionId }) => {
+              const p = loadPositions()[positionId];
+              const pCur = (p.currency || "USD").toUpperCase();
+              const rate = pCur === cur ? 1 : freshSpot > 0 && freshSpots[pCur] > 0 ? freshSpot / freshSpots[pCur] : 0;
+              return sum + Number(p.notional ?? p.notionalUsd ?? 0) * rate;
+            }, 0);
+
+            const result = await sendFromFiat({
+              plan: freshPlan.fiatPlan,
+              spendingCovers: false,
+              send: async (coins) => {
+                try {
+                  return await pay(basePayingSats);
+                } catch (err) {
+                  if (info.mode !== "l1") {
+                    await new Promise((r) => setTimeout(r, 3_000));
+                    err.notSent = await appWallet.noneSpent(coins).catch(() => false);
+                  }
+                  throw err;
+                }
+              },
+              debitOf: (sent) =>
+                info.mode === "ln" && sent?.amount
+                  ? computeCombinedLnDebit({
+                      actualPaidSats: Number(sent.amount),
+                      availSats: freshAvail,
+                      spot: freshSpot,
+                      maxClosedFiat,
+                      fallbackDebit: freshPlan.fiatPlan.debit,
+                    })
+                  : 0,
+              wallet: fiatSendWallet(sendBtn, leaving),
+            });
+
+            if (!result.settled) {
+              showToast(`Sent, but your ${cur} balance is not lowered yet: ${result.error?.message}. The app retries.`, 9000);
+            } else {
+              const kept = result.short || result.inSpending;
+              showToast(
+                `Sent ${basePayingSats.toLocaleString()} sats. Your ${cur} Stable is ${fmtFiat(result.debit, cur)} lower` +
+                  (kept > 0 ? `; another ${fmtFiat(kept, freshPlan.fiatPlan.from.currency)} stays in Spending.` : "."),
+                kept > 0 ? 9000 : 6000
+              );
+            }
+          });
+        }
+
+        inlineContactSend = null;
+        renderAllContactLists();
+        await refresh();
+      });
+    } catch (e) {
+      pendingDeltas.remove(sendPendingId);
+      renderPendingDeltas();
+      showToast(`Send failed: ${e.message}`, 5000);
+    } finally {
+      if (inlineContactSend) inlineContactSend.busy = false;
+      pendingDeltas.remove(sendPendingId);
+      renderPendingDeltas();
+      renderAllContactLists();
+    }
+  }
+
+  buildInlineContactSendEl = (c) => {
+    const st = inlineContactSend;
+    const cur = activeCurrency;
+    const sym = curSym();
+    const sp = spots[cur] || 0;
+    const cachedReq = incomingPayRequests.get(c.pubHex);
+    const readyUri = cachedReq?.uri || contactVerifiedUris.get(c.pubHex) || "";
+    const info = readyUri ? detectSendMode(readyUri, "spending") : { mode: "none", target: "" };
+
+    let lnFixedSats = 0;
+    if (info.mode === "ln" && info.target && appWallet) {
+      try {
+        lnFixedSats = Number(appWallet.decodeLightningInvoice(info.target).amountSats || 0);
+      } catch {}
+    }
+    if (lnFixedSats > 0) {
+      st.rawInput =
+        st.denom === "fiat" && sp > 0
+          ? convertContactAmount({ amount: lnFixedSats, fromDenom: "sats", spot: sp })
+          : String(lnFixedSats);
+    }
+
+    const wrap = document.createElement("div");
+    wrap.className = "contact-inline-send";
+
+    const bal = computeCombinedBalance({
+      availSats: displayedAvailSats(),
+      positions: fiatSendPositions(),
+      currency: cur,
+      spots,
+      userEquitySats,
+    });
+
+    // 1. Header row: address status + Fiat/Sats toggle
+    const head = document.createElement("div");
+    head.className = "contact-inline-head";
+
+    const addrStatus = document.createElement("div");
+    addrStatus.className = "contact-inline-addr";
+    if (readyUri) {
+      const via = info.mode === "ln" ? "Lightning" : info.mode === "l1" ? "Bitcoin L1" : "Arkade";
+      addrStatus.textContent = `✓ Verified ${via} address ready`;
+      addrStatus.classList.add("ready");
+    } else {
+      const msg = document.createElement("span");
+      msg.textContent = st.statusText || "⏳ Waiting for verified address via NIP-17…";
+      addrStatus.appendChild(msg);
+      if (canMessageContacts()) {
+        const askAgainBtn = document.createElement("button");
+        askAgainBtn.type = "button";
+        askAgainBtn.className = "link-btn";
+        askAgainBtn.textContent = "Ask again";
+        askAgainBtn.disabled = st.busy;
+        askAgainBtn.onclick = () => requestContactAddrForInline(c);
+        addrStatus.append(" ", askAgainBtn);
+      }
+    }
+
+    const denomToggle = document.createElement("div");
+    denomToggle.className = "contact-inline-denom";
+    const fiatBtn = document.createElement("button");
+    fiatBtn.type = "button";
+    fiatBtn.className = `contact-denom-btn${st.denom === "fiat" ? " active" : ""}`;
+    fiatBtn.textContent = `${sym} ${cur}`;
+    fiatBtn.disabled = !(sp > 0) || st.busy;
+    const satsBtn = document.createElement("button");
+    satsBtn.type = "button";
+    satsBtn.className = `contact-denom-btn${st.denom === "sats" ? " active" : ""}`;
+    satsBtn.textContent = "sats";
+    satsBtn.disabled = st.busy;
+    denomToggle.append(fiatBtn, satsBtn);
+    head.append(addrStatus, denomToggle);
+
+    // 2. Combined balance line
+    const balLine = document.createElement("div");
+    balLine.className = "contact-inline-balance";
+    const maxText =
+      sp > 0
+        ? `Max: ${fmtFiat(bal.maxFiat, cur)} (${bal.maxSats.toLocaleString()} sats)`
+        : `Max: ${bal.maxSats.toLocaleString()} sats`;
+    const partsText =
+      bal.stableSats > 0
+        ? `Spending ${bal.availSats.toLocaleString()} sats + ${cur} Stable ${fmtFiat(bal.stableFiat, cur)}`
+        : `Spending ${bal.availSats.toLocaleString()} sats`;
+    balLine.textContent = `${maxText} · ${partsText}`;
+
+    // 3. Amount input + percentage chips
+    const inputRow = document.createElement("div");
+    inputRow.className = "contact-inline-input-row";
+    const amtInp = document.createElement("input");
+    amtInp.id = "contact-inline-amt-input";
+    amtInp.className = "contact-inline-input";
+    amtInp.type = "number";
+    amtInp.min = "0";
+    amtInp.inputMode = "decimal";
+    amtInp.readOnly = lnFixedSats > 0;
+    amtInp.disabled = st.busy;
+
+    const chips = document.createElement("div");
+    chips.className = "contact-inline-chips";
+    for (const [label, pct] of [
+      ["25%", 0.25],
+      ["50%", 0.5],
+      ["Max", 1],
+    ]) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "btn small secondary";
+      chip.textContent = label;
+      chip.disabled = lnFixedSats > 0 || st.busy || bal.maxSats <= 0;
+      chip.onclick = () => {
+        if (lnFixedSats > 0 || st.busy) return;
+        st.isMax = pct >= 1;
+        if (st.denom === "fiat" && sp > 0) {
+          const val = pct >= 1 ? bal.maxFiat : Math.floor(bal.maxFiat * pct * 100 + 1e-6) / 100;
+          st.rawInput = val > 0 ? val.toFixed(2) : "";
+        } else {
+          const val = pct >= 1 ? bal.maxSats : Math.floor(bal.maxSats * pct);
+          st.rawInput = val > 0 ? String(val) : "";
+        }
+        amtInp.value = st.rawInput;
+        syncInlinePreview();
+      };
+      chips.appendChild(chip);
+    }
+    inputRow.append(amtInp, chips);
+
+    // 4. Preview / route / validation line
+    const preview = document.createElement("div");
+    preview.className = "contact-inline-preview";
+
+    // 5. Actions row
+    const actions = document.createElement("div");
+    actions.className = "contact-inline-actions";
+    const sendNowBtn = document.createElement("button");
+    sendNowBtn.type = "button";
+    sendNowBtn.className = "btn small primary";
+    sendNowBtn.textContent = st.busy ? "Sending…" : "Send Now";
+    sendNowBtn.onclick = () => executeInlineContactSend(c, sendNowBtn);
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn small secondary";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.disabled = st.busy;
+    cancelBtn.onclick = () => toggleInlineContactSend(c);
+    actions.append(sendNowBtn, cancelBtn);
+
+    const syncInputAttrs = () => {
+      const isFiat = st.denom === "fiat";
+      fiatBtn.classList.toggle("active", isFiat);
+      satsBtn.classList.toggle("active", !isFiat);
+      amtInp.step = isFiat ? "0.01" : "1";
+      amtInp.placeholder = isFiat ? `Amount in ${cur} (e.g. 5.00)` : "Amount in sats (e.g. 5000)";
+      amtInp.value = st.rawInput;
+    };
+
+    const syncInlinePreview = () => {
+      const plan = planCombinedContactSend({
+        rawAmount: st.rawInput,
+        denom: st.denom,
+        isMax: st.isMax,
+        availSats: spendableForContactSend(displayedAvailSats(), info.mode),
+        positions: fiatSendPositions(),
+        currency: cur,
+        spots,
+        userEquitySats,
+        minSats: info.mode === "ln" ? 1 : 350,
+        mode: info.mode || "ark",
+      });
+      preview.classList.remove("error");
+      if (!String(st.rawInput || "").trim() && !st.isMax) {
+        preview.textContent = `Enter an amount in ${st.denom === "fiat" ? cur : "sats"} (Spending + ${cur} Stable combined).`;
+        sendNowBtn.disabled = true;
+        return;
+      }
+      if (!plan.ok) {
+        preview.classList.add("error");
+        preview.textContent = `⚠ ${plan.error}`;
+        sendNowBtn.disabled = true;
+        return;
+      }
+      const eq =
+        st.denom === "fiat"
+          ? `≈ ${plan.payingSats.toLocaleString()} sats`
+          : sp > 0
+          ? `≈ ${fmtFiat(plan.totalFiat, cur)}`
+          : "";
+      const route =
+        plan.source === "spending"
+          ? `Uses Spending BTC (${plan.spendingSats.toLocaleString()} sats)`
+          : plan.spendingSats > 0
+          ? `Uses ${plan.spendingSats.toLocaleString()} sats Spending + ~${fmtFiat(plan.stableDebitFiat, cur)} from ${cur} Stable`
+          : `Uses ~${fmtFiat(plan.stableDebitFiat, cur)} from ${cur} Stable`;
+      preview.textContent = eq ? `${eq} · ${route}` : route;
+      sendNowBtn.disabled = !readyUri || st.busy;
+    };
+
+    const switchDenom = (newDenom) => {
+      if (st.denom === newDenom || st.busy) return;
+      if (newDenom === "fiat" && !(sp > 0)) return;
+      if (st.isMax) {
+        st.rawInput = newDenom === "fiat" ? bal.maxFiat.toFixed(2) : String(bal.maxSats);
+      } else if (String(st.rawInput || "").trim()) {
+        const conv = convertContactAmount({ amount: st.rawInput, fromDenom: st.denom, spot: sp });
+        if (conv) st.rawInput = conv;
+      }
+      st.denom = newDenom;
+      syncInputAttrs();
+      syncInlinePreview();
+      if (!amtInp.readOnly) amtInp.focus();
+    };
+
+    fiatBtn.onclick = () => switchDenom("fiat");
+    satsBtn.onclick = () => switchDenom("sats");
+    amtInp.oninput = () => {
+      st.rawInput = amtInp.value;
+      st.isMax = false;
+      syncInlinePreview();
+    };
+
+    syncInputAttrs();
+    syncInlinePreview();
+    wrap.append(head, balLine, inputRow, preview, actions);
+    return wrap;
   };
 
   const setContactsViewMode = async (mode) => {
@@ -6668,6 +7376,58 @@ async function boot() {
   });
 
   let p2pSide = "short"; // independent side for P2P Order Book maker form
+  let liveForwardState = { data: null, fetchedAtMs: 0, loading: false };
+
+  function renderLiveForwardRateEl() {
+    const el = $("p2p-live-forward");
+    if (!el) return;
+    const linksHtml =
+      `<span class="p2p-live-links">` +
+      `<a href="${COINGLASS_FUNDING_URL}" target="_blank" rel="noopener noreferrer">CoinGlass ↗</a>` +
+      ` · ` +
+      `<a href="${DERIBIT_FUNDING_URL}" target="_blank" rel="noopener noreferrer">Deribit ↗</a>` +
+      `</span>`;
+    const d = liveForwardState.data;
+    if (d?.ok) {
+      const aprStr = `${d.aprPct >= 0 ? "+" : ""}${d.aprPct.toFixed(2)}% APR`;
+      const bpsStr = `${d.bpsPerDay >= 0 ? "+" : ""}${d.bpsPerDay.toFixed(1)} bps/d`;
+      const dirTxt =
+        d.direction === "longs_pay"
+          ? "Longs pay Shorts"
+          : d.direction === "shorts_pay"
+          ? "Shorts pay Longs"
+          : "Flat funding";
+      const srcTxt = d.sources.map((s) => escapeHtml(s)).join(" · ");
+      el.innerHTML =
+        `Live BTC forward (${srcTxt}): <strong>${aprStr}</strong> (${bpsStr} · ${dirTxt}) · ${linksHtml}`;
+      const liveBtn = $("p2p-preset-live");
+      if (liveBtn) liveBtn.textContent = `📈 Live (${d.aprPct.toFixed(1)}%)`;
+    } else if (liveForwardState.loading) {
+      el.innerHTML = `Live BTC forward rate: loading (Deribit · Binance · OKX)… · ${linksHtml}`;
+    } else {
+      el.innerHTML = `Live BTC forward rate unavailable — check ${linksHtml}`;
+    }
+  }
+
+  async function refreshLiveForwardRate({ force = false } = {}) {
+    const age = Date.now() - liveForwardState.fetchedAtMs;
+    if (!force && liveForwardState.data?.ok && age < 60_000) {
+      renderLiveForwardRateEl();
+      return liveForwardState.data;
+    }
+    if (liveForwardState.loading) return liveForwardState.data;
+    liveForwardState.loading = true;
+    renderLiveForwardRateEl();
+    try {
+      const data = await fetchLiveForwardRates();
+      liveForwardState.data = data;
+      liveForwardState.fetchedAtMs = Date.now();
+      return data;
+    } finally {
+      liveForwardState.loading = false;
+      renderLiveForwardRateEl();
+    }
+  }
 
   function getP2pNotionalFiat(spotPrice) {
     const raw = Number($("p2p-amt-input")?.value || 0);
@@ -6731,16 +7491,33 @@ async function boot() {
     applyP2pSideUi();
     const termDays = Number($("p2p-term-select")?.value || 1);
     const mkt = getBestMarketImplied(termDays);
-    const stepBps = preset === "beat" ? 5 : preset === "better" ? 10 : 0;
-    let deltaSign = 0;
-    if (preset === "beat") deltaSign = p2pSide === "short" ? -1 : 1;
-    if (preset === "better") deltaSign = p2pSide === "short" ? 1 : -1;
-    const price = Math.round(mkt.bestPrice * (1 + (deltaSign * stepBps) / 10_000));
+    let price;
+    if (preset === "live" && liveForwardState.data?.ok) {
+      price = priceFromBpsPerDay({
+        side: p2pSide,
+        spot: mkt.spot,
+        bpsPerDay: liveForwardState.data.bpsPerDay,
+        termDays,
+      });
+    } else {
+      const stepBps = preset === "beat" ? 5 : preset === "better" ? 10 : 0;
+      let deltaSign = 0;
+      if (preset === "beat") deltaSign = p2pSide === "short" ? -1 : 1;
+      if (preset === "better") deltaSign = p2pSide === "short" ? 1 : -1;
+      price = Math.round(mkt.bestPrice * (1 + (deltaSign * stepBps) / 10_000));
+    }
     $("p2p-price-input").value = price;
     document.querySelectorAll(".p2p-preset").forEach((b) => {
       b.classList.toggle("active", b.getAttribute("data-p2p-preset") === preset);
     });
     updateP2pPricingUi();
+    if (preset === "live" && !liveForwardState.data?.ok) {
+      refreshLiveForwardRate({ force: true }).then((d) => {
+        if (d?.ok && $("p2p-preset-live")?.classList.contains("active")) {
+          applyP2pPreset("live");
+        }
+      });
+    }
   }
 
   function updateP2pPricingUi() {
@@ -6753,7 +7530,7 @@ async function boot() {
     const sym = curSym(mkt.cur);
     $("p2p-price-label").textContent = `Your Implied Entry Price (${mkt.cur} · ${termDays}d term)`;
     $("p2p-market-ref").innerHTML =
-      `Spot: <strong>${sym}${mkt.spot.toLocaleString()}</strong> · Best Market (${mkt.lpName}, ${termDays}d): <strong>${sym}${mkt.bestPrice.toLocaleString()}</strong>`;
+      `Spot: <strong>${sym}${mkt.spot.toLocaleString()}</strong> · Best Market (${escapeHtml(mkt.lpName)}, ${termDays}d): <strong>${sym}${mkt.bestPrice.toLocaleString()}</strong>`;
 
     let userPrice = Number($("p2p-price-input").value || 0);
     if (!userPrice || userPrice <= 0) {
@@ -6761,36 +7538,57 @@ async function boot() {
       $("p2p-price-input").value = userPrice;
     }
 
-    const rawDiffBps = ((userPrice - mkt.bestPrice) / mkt.spot) * 10_000;
-    const attractivenessBps = p2pSide === "short" ? -rawDiffBps : rawDiffBps;
+    const pricing = computeP2pImpliedPricing({
+      side: p2pSide,
+      spot: mkt.spot,
+      userPrice,
+      bestMarketPrice: mkt.bestPrice,
+      termDays,
+      notionalFiat: amt,
+    });
+    const makerBpsPerDay = pricing.makerBpsPerDay;
+    const netSign = pricing.netFiat >= 0 ? "+" : "-";
+    const pctStr = `${pricing.makerTotalBps >= 0 ? "+" : ""}${(pricing.makerTotalBps / 100).toFixed(2)}%`;
+    const aprLabel = fmtYield(makerBpsPerDay);
 
-    const vsSpotBps = ((userPrice - mkt.spot) / mkt.spot) * 10_000;
-    const makerTotalBps = p2pSide === "short" ? vsSpotBps : -vsSpotBps;
-    const makerBpsPerDay = makerTotalBps / termDays;
-    const netFiat = amt * (makerTotalBps / 10_000);
-    const netSign = netFiat >= 0 ? "+" : "-";
-    const pctStr = `${makerTotalBps >= 0 ? "+" : ""}${(makerTotalBps / 100).toFixed(2)}%`;
+    const spreadBps = sanitizeP2pSpreadBps($("p2p-spread-input")?.value || 0);
+    const aprBox = $("p2p-implied-apr");
+    if (aprBox) {
+      aprBox.className = `p2p-implied-apr ${pricing.isCost ? "cost" : "yield"}`;
+      const mainApr = `${pricing.displayAprPct.toFixed(2)}% APR`;
+      const bpsText = `${makerBpsPerDay >= 0 ? "+" : ""}${makerBpsPerDay.toFixed(2)} bps/d`;
+      const cptyLabel = p2pSide === "short" ? "Counterparty 2× Long cost" : `Counterparty ${mkt.cur} yield`;
+      const cptyApr = `${pricing.counterpartyAprPct >= 0 ? "+" : ""}${pricing.counterpartyAprPct.toFixed(2)}% APR`;
+      aprBox.innerHTML =
+        `<div class="p2p-implied-apr-main">` +
+        `<span>${pricing.metricLabel}</span>` +
+        `<strong>${mainApr} <span class="muted">(${bpsText})</span></strong>` +
+        `</div>` +
+        `<div class="p2p-implied-apr-sub muted">` +
+        `Net (${termDays}d): ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr}) · ${cptyLabel}: ${cptyApr} · ${spreadBps > 0 ? `${(spreadBps / 100).toFixed(2)}% open fee` : "0% open fee (all-in P2P rate)"}` +
+        `</div>`;
+    }
 
     const guide = $("p2p-guidance");
-    const attrPct = (Math.abs(attractivenessBps) / 100).toFixed(2);
-    const aprLabel = fmtYield(makerBpsPerDay);
-    if (attractivenessBps >= 2) {
+    const attrPct = (Math.abs(pricing.attractivenessBps) / 100).toFixed(2);
+    const feeTxt = spreadBps > 0 ? ` · Open fee: ${spreadBps} bps (${(spreadBps / 100).toFixed(2)}%)` : "";
+    if (pricing.attractivenessBps >= 2) {
       guide.className = "roll-hint good";
       guide.innerHTML =
-        `🟢 <strong>More attractive than ${mkt.lpName}</strong> (+${attrPct}% better for counterparty) — likely to match quickly!<br/>` +
-        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(netFiat).toFixed(3)} (${pctStr} · ${aprLabel})</span>`;
-    } else if (attractivenessBps <= -2) {
+        `🟢 <strong>More attractive than ${escapeHtml(mkt.lpName)}</strong> (+${attrPct}% better for counterparty) — likely to match quickly!<br/>` +
+        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel}${feeTxt})</span>`;
+    } else if (pricing.attractivenessBps <= -2) {
       guide.className = "roll-hint";
       guide.innerHTML =
-        `🟠 <strong>Less attractive than ${mkt.lpName}</strong> (${attrPct}% better for you) — may wait longer to fill.<br/>` +
-        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(netFiat).toFixed(3)} (${pctStr} · ${aprLabel})</span>`;
+        `🟠 <strong>Less attractive than ${escapeHtml(mkt.lpName)}</strong> (${attrPct}% better for you) — may wait longer to fill.<br/>` +
+        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel}${feeTxt})</span>`;
     } else {
       guide.className = "roll-hint";
       guide.innerHTML =
-        `🟡 <strong>In line with best market offer</strong> (${mkt.lpName}) — fair market price.<br/>` +
-        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(netFiat).toFixed(3)} (${pctStr} · ${aprLabel})</span>`;
+        `🟡 <strong>In line with best market offer</strong> (${escapeHtml(mkt.lpName)}) — fair market price.<br/>` +
+        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel}${feeTxt})</span>`;
     }
-    return { makerBpsPerDay, termSecs: termDays * 86_400, spot: mkt.spot };
+    return { makerBpsPerDay, spreadBps, termSecs: termDays * 86_400, spot: mkt.spot };
   }
 
   document.querySelectorAll(".side-btn[data-side]").forEach((btn) => {
@@ -6837,11 +7635,13 @@ async function boot() {
       const sp = spots[activeCurrency] || spots.USD || 60000;
       const usdVal = Number($("usd-input").value || 5);
       $("p2p-amt-input").value = p2pSide === "long" ? Math.max(1000, Math.round((usdVal / sp) * 1e8)) : usdVal;
+      refreshLiveForwardRate();
       applyP2pPreset("match");
     }
   };
   $("p2p-amt-input").oninput = () => updateP2pPricingUi();
   $("p2p-term-select").onchange = () => applyP2pPreset("match");
+  $("p2p-spread-input")?.addEventListener("input", () => updateP2pPricingUi());
   $("p2p-price-input").oninput = () => {
     document.querySelectorAll(".p2p-preset").forEach((b) => b.classList.remove("active"));
     updateP2pPricingUi();
@@ -6868,6 +7668,7 @@ async function boot() {
         currency: cur,
         notional: amt,
         spotPrice: pricing.spot,
+        spreadBps: pricing.spreadBps,
         fundingRateBpsPerDay: Number(pricing.makerBpsPerDay.toFixed(2)),
         termSecs: pricing.termSecs,
         expirySecs,
@@ -7208,6 +8009,7 @@ async function boot() {
     clearAllUnrollCaches(localStorage);
     clearExitCacheNostrMeta(localStorage);
     contactMsgSub?.close?.();
+    inlineContactSend = null;
     stopContactConnectActivity();
     clearAllWalletAuth();
     showToast("Logged out — returning to sign-in…");
@@ -7467,6 +8269,14 @@ async function boot() {
   $("privkey-input").value = appWallet.userKey.privHex;
   renderNostrAccount();
   refreshNostrProfile();
+  appWallet.onP2pPositionClosed = (closed) => {
+    showToast(
+      `🤝 Peer closed P2P ${closed.positionId}: settled ${Number(closed.userPayoutSats || 0).toLocaleString()} sats at $${closed.closeSpotUsd}`,
+      6000
+    );
+    refresh().catch(() => {});
+  };
+  appWallet.ensureP2pCloseListener();
   startContactMessageListener();
   refreshContacts({ silent: true });
   restorePositionsFromNostr()
@@ -7643,6 +8453,9 @@ async function boot() {
   setInterval(finishFiatSend, 60_000);
   setInterval(checkRenewals, 60_000);
   setInterval(triggerAutoRecovery, 30_000);
+  setInterval(() => {
+    if (document.visibilityState === "visible") checkOpenPositionLps().catch(() => {});
+  }, 60_000);
 
   // Battery-friendly 10s local interest ticker (pauses automatically when tab is hidden)
   setInterval(() => {

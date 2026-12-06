@@ -23,13 +23,12 @@ const pos = (positionId, notional, extra = {}) => ({
 const plan = (positions, debit, extra = {}) => planFiatSend({ positions, debit, currency: "USD", id: "s", ...extra });
 const ids = (p) => p.close.map((x) => x.positionId);
 
-test("only open fiat positions an LP can close pay for a send", () => {
+test("only open fiat positions that can be closed cooperatively pay for a send", () => {
   assert.equal(canFundSend(pos("a", 5)), true);
-  for (const extra of [{ status: "pending" }, { status: "closed" }, { side: "long" }, { onchain: true }, { disputeBroadcastTxid: "x" }, { lpName: "P2P Match" }, { lpName: "P2P Peer" }, { lpName: "Alice (P2P)" }, { p2p: true }]) {
+  assert.equal(canFundSend(pos("a", 5, { lpName: "P2P Match", p2p: true })), true);
+  for (const extra of [{ status: "pending" }, { status: "closed" }, { side: "long" }, { onchain: true }, { pendingDispute: true }, { disputeBroadcastTxid: "x" }]) {
     assert.equal(canFundSend(pos("a", 5, extra)), false, JSON.stringify(extra));
   }
-  // the record decides, not a name an LP chose
-  assert.equal(canFundSend(pos("a", 5, { p2p: false, lpName: "P2P Peer" })), true);
 });
 
 test("an exact position is preferred: nothing to open again", () => {

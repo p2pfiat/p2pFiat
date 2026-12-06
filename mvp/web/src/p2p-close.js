@@ -1,0 +1,135 @@
+// Pure helpers for P2P Open Fee (spreadBps) pricing and trustless NIP-17 cooperative early close.
+// DOM-free so all pricing, authorization, split math, and replay guards are unit-tested in Node.
+
+import { accruedFiat, userEquitySats } from "./settle-check.js";
+
+export const MAX_P2P_SPREAD_BPS = 500;
+export const P2P_CLOSE_TTL_MS = 90_000;
+const DUST_SATS = 350n;
+
+/** Clamps user-entered P2P open fee (in bps) to `[0, MAX_P2P_SPREAD_BPS]`. */
+export function sanitizeP2pSpreadBps(spreadBps) {
+  const n = Number(spreadBps);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(MAX_P2P_SPREAD_BPS, Math.round(n));
+}
+
+/**
+ * Computes P2P quote collateral & effective entry price given taker `side`, `notional`,
+ * `spotPrice`, and optional maker Open Fee (`spreadBps`).
+ */
+export function priceP2pQuote({ side = "short", notional, spotPrice, spreadBps = 0 }) {
+  const takerSide = side === "long" ? "long" : "short";
+  const cleanSpread = sanitizeP2pSpreadBps(spreadBps);
+  const spot = Number(spotPrice || 0);
+  const amt = Number(notional || 0);
+  if (!(spot > 0)) throw new Error("Spot price must be positive");
+  if (!(amt > 0)) throw new Error("Notional must be positive");
+
+  const effectiveSpot =
+    takerSide === "long"
+      ? Math.round(spot * (1 + cleanSpread / 10_000))
+      : Math.round(spot * (1 - cleanSpread / 10_000));
+  const collatSats = Math.max(1_000, Math.round((amt / effectiveSpot) * 1e8));
+  const liquidationPrice = takerSide === "long" ? Math.round(effectiveSpot * 0.5) : 0;
+
+  return {
+    spreadBps: cleanSpread,
+    effectiveSpot,
+    userCollateralSats: collatSats,
+    lpCollateralSats: collatSats,
+    totalCollateralSats: collatSats * 2,
+    liquidationPrice,
+  };
+}
+
+/** Returns true if a local position record belongs to a peer-to-peer match. */
+export function isP2pPosition(pos) {
+  if (!pos || typeof pos !== "object") return false;
+  if (typeof pos.p2p === "boolean") return pos.p2p;
+  return /\(P2P\)$|^P2P (Peer|Match)$/.test(String(pos.lpName || "").trim());
+}
+
+/**
+ * Validates that an incoming `close/propose` NIP-17 request targets an open, cooperative P2P
+ * position and comes from the recorded counterparty Nostr pubkey.
+ */
+export function authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex }) {
+  if (!pos) throw new Error("Unknown positionId");
+  if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
+  if (!isP2pPosition(pos)) throw new Error("Position is not a P2P contract");
+  if (pos.onchain || pos.pendingDispute || pos.disputeBroadcastTxid) {
+    throw new Error("Position is in a forced exit and cannot be closed offchain");
+  }
+  const cleanSender = String(senderPubkey || "").trim().toLowerCase();
+  const expectedPeerNostr = String(pos.lpPubkey || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanSender) || cleanSender !== expectedPeerNostr) {
+    throw new Error("Unauthorized P2P close sender");
+  }
+  const cleanMyArk = String(myArkPubHex || "").trim().toLowerCase();
+  const userArk = String(pos.userPubHex || "").trim().toLowerCase();
+  const lpArk = String(pos.lpPubHex || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanMyArk) || (cleanMyArk !== userArk && cleanMyArk !== lpArk)) {
+    throw new Error("This wallet is not a party to that P2P contract");
+  }
+  const peerArkPubHex = cleanMyArk === userArk ? lpArk : userArk;
+  if (!/^[0-9a-f]{64}$/.test(peerArkPubHex)) {
+    throw new Error("Missing counterparty Arkade pubkey on P2P contract");
+  }
+  return { peerArkPubHex, myArkPubHex: cleanMyArk };
+}
+
+/**
+ * Computes exact offchain close split (Output 0 -> Requester, Output 1 -> Responder) from the
+ * Responder's own verified position record at `closeSpot`.
+ */
+export function computeP2pCloseSplit({
+  pos,
+  closeSpot,
+  nowSecs = Math.floor(Date.now() / 1000),
+}) {
+  const spot = Number(closeSpot);
+  if (!(spot > 0)) throw new Error("Invalid close spot price");
+  const total = BigInt(pos?.totalCollateralSats || 0);
+  if (total <= DUST_SATS * 2n) throw new Error("Contract total collateral too small to split");
+
+  const responderPayout = BigInt(userEquitySats(pos, spot, nowSecs));
+  const requesterPayout = total - responderPayout;
+  if (requesterPayout < DUST_SATS || responderPayout < DUST_SATS) {
+    throw new Error("Close split falls below Arkade dust floor");
+  }
+  const accruedInterestUsd = accruedFiat(pos, nowSecs);
+  return { requesterPayout, responderPayout, accruedInterestUsd };
+}
+
+/**
+ * Verifies a `close/finalize` request against the stored pending close proposal to prevent
+ * expiry, sender spoofing, tx substitution, or stale VTXO replay.
+ */
+export function verifyP2pCloseFinalize({
+  pend,
+  pos,
+  senderPubkey,
+  signedTxid,
+  nowMs = Date.now(),
+  ttlMs = P2P_CLOSE_TTL_MS,
+}) {
+  if (!pend) throw new Error("Unknown or already finalized P2P close proposal");
+  if (nowMs - Number(pend.createdAtMs || 0) > ttlMs) {
+    throw new Error("P2P close proposal expired");
+  }
+  const cleanSender = String(senderPubkey || "").trim().toLowerCase();
+  if (cleanSender !== String(pend.senderPubkey || "").toLowerCase()) {
+    throw new Error("Unauthorized P2P close finalize sender");
+  }
+  if (!signedTxid || signedTxid !== pend.arkTxid) {
+    throw new Error("Signed close transaction does not match proposed transaction");
+  }
+  if (!pos || pos.status !== "open") {
+    throw new Error("Position is no longer open");
+  }
+  if (pos.vtxoTxid !== pend.vtxoTxid) {
+    throw new Error("Position VTXO changed since close proposal");
+  }
+  return true;
+}

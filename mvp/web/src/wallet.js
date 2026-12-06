@@ -57,6 +57,14 @@ import {
   spentByTx,
 } from "./position-sync.js";
 import {
+  sanitizeP2pSpreadBps,
+  priceP2pQuote,
+  isP2pPosition,
+  authorizeP2pCloseRequest,
+  computeP2pCloseSplit,
+  verifyP2pCloseFinalize,
+} from "./p2p-close.js";
+import {
   hasLegacyDisputeLeaf,
   LEGACY_POSITION_TEXT,
 } from "./dispute-witness.js";
@@ -1499,15 +1507,25 @@ export class BrowserP2pFiatWallet {
     return this.nip17Peer;
   }
 
+  /** Ensure NIP-17 peer stays connected whenever this wallet holds an open P2P contract (so peer can close early). */
+  ensureP2pCloseListener() {
+    if (!this.nostrKey?.privHex) return;
+    const hasOpenP2p = Object.values(loadPositions()).some((p) => p?.status === "open" && isP2pPosition(p));
+    if (hasOpenP2p || this.activeP2pOrder) {
+      this.getNip17Peer().connect().catch(() => {});
+    }
+  }
+
   /**
    * Publish a live P2P Maker Order (`kind: 38384`) from this browser wallet and
-   * listen over NIP-17 for a peer Taker to match it directly (0% LP spread).
+   * listen over NIP-17 for a peer Taker to match it directly.
    */
   async postP2pOrder({
     side = "short",
     currency = "USD",
     notional = 5,
     spotPrice = 60000,
+    spreadBps = 0,
     fundingRateBpsPerDay = 3,
     termSecs = 86_400,
     expirySecs = 900,
@@ -1517,7 +1535,10 @@ export class BrowserP2pFiatWallet {
     const cur = String(currency || "USD").toUpperCase();
     const pair = `BTC-${cur}`;
     const makerSide = side === "long" ? "long" : "short";
-    const requiredSats = Math.max(1_000, Math.round((Number(notional) / Number(spotPrice)) * 1e8));
+    const takerSide = makerSide === "long" ? "short" : "long";
+    const cleanSpread = sanitizeP2pSpreadBps(spreadBps);
+    const priced = priceP2pQuote({ side: takerSide, notional, spotPrice, spreadBps: cleanSpread });
+    const requiredSats = priced.lpCollateralSats;
     const vtxos = await this.wallet.getVtxos();
     const spendable = vtxos.filter((v) => Number(v.value) >= requiredSats);
     const totalAvail = vtxos.reduce((s, v) => s + Number(v.value || 0), 0);
@@ -1533,6 +1554,7 @@ export class BrowserP2pFiatWallet {
       makerSide,
       notional: Number(notional),
       spotPrice: Number(spotPrice),
+      spreadBps: cleanSpread,
       fundingRateBpsPerDay: Number(fundingRateBpsPerDay),
       availableLiquiditySats: totalAvail,
       arkPubkey: this.userKey.pubHex,
@@ -1555,9 +1577,10 @@ export class BrowserP2pFiatWallet {
       pair,
       currency: cur,
       makerSide,
-      takerSide: makerSide === "long" ? "short" : "long",
+      takerSide,
       notional: Number(notional),
       spotPrice: Number(spotPrice),
+      spreadBps: cleanSpread,
       makerFundingBps: Number(fundingRateBpsPerDay),
       takerFundingBps: -Number(fundingRateBpsPerDay),
       termSecs: Number(termSecs || 86_400),
@@ -1594,8 +1617,28 @@ export class BrowserP2pFiatWallet {
 
   async _handleP2pMakerRpc(method, params = {}, senderPubkey = "") {
     if (containsMarkup(params)) throw new Error("request contains markup");
+
+    if (method === "close/propose") {
+      return this._handleP2pClosePropose(params, senderPubkey);
+    }
+    if (method === "close/finalize") {
+      return this._handleP2pCloseFinalize(params, senderPubkey);
+    }
+
     const ord = this.activeP2pOrder;
     if (!ord || Math.floor(Date.now() / 1000) > ord.expiresAt) {
+      if (method === "health") {
+        const cleanSender = String(senderPubkey || "").trim().toLowerCase();
+        const hasMatch = Object.values(loadPositions()).some(
+          (p) =>
+            p?.status === "open" &&
+            isP2pPosition(p) &&
+            String(p.lpPubkey || "").trim().toLowerCase() === cleanSender
+        );
+        if (hasMatch) {
+          return { ok: true, makerType: "p2p", p2pCloseReady: true };
+        }
+      }
       throw new Error("No active P2P order");
     }
 
@@ -1606,7 +1649,7 @@ export class BrowserP2pFiatWallet {
         lpName: ord.lpName,
         makerType: "p2p",
         pairs: [ord.pair],
-        spreadBps: 0,
+        spreadBps: ord.spreadBps || 0,
         fundingRateBpsPerDay: ord.takerFundingBps,
         oracleQuorum: ord.oracleQuorum,
         spotUsd: ord.currency === "USD" ? ord.spotPrice : undefined,
@@ -1621,7 +1664,12 @@ export class BrowserP2pFiatWallet {
         throw new Error(`This P2P order matches ${ord.takerSide === "long" ? "2x Long BTC" : `${ord.currency} backed by BTC`} only`);
       }
       const notional = ord.notional;
-      const collatSats = Math.max(1_000, Math.round((notional / ord.spotPrice) * 1e8));
+      const priced = priceP2pQuote({
+        side: ord.takerSide,
+        notional,
+        spotPrice: ord.spotPrice,
+        spreadBps: ord.spreadBps || 0,
+      });
       const quoteId = `p2pq-${hex.encode(crypto.getRandomValues(new Uint8Array(6)))}`;
       const quote = {
         quoteId,
@@ -1629,20 +1677,20 @@ export class BrowserP2pFiatWallet {
         makerType: "p2p",
         side: ord.takerSide,
         leverage: ord.takerSide === "long" ? 2 : 1,
-        liquidationPrice: ord.takerSide === "long" ? Math.round(ord.spotPrice * 0.5) : 0,
+        liquidationPrice: priced.liquidationPrice,
         currency: ord.currency,
         pair: ord.pair,
         notional,
         notionalUsd: notional,
         spotPrice: ord.spotPrice,
         spotUsd: ord.spotPrice,
-        effectiveSpotUsd: ord.spotPrice,
-        spreadBps: 0,
+        effectiveSpotUsd: priced.effectiveSpot,
+        spreadBps: priced.spreadBps,
         termSecs: ord.termSecs || 86_400,
         fundingRateBpsPerDay: ord.takerFundingBps,
-        userCollateralSats: collatSats,
-        lpCollateralSats: collatSats,
-        totalCollateralSats: collatSats * 2,
+        userCollateralSats: priced.userCollateralSats,
+        lpCollateralSats: priced.lpCollateralSats,
+        totalCollateralSats: priced.totalCollateralSats,
         lpPubkey: this.nostrKey.pubHex,
         oracleQuorum: ord.oracleQuorum,
         expiresAt: Math.min(ord.expiresAt, Math.floor(Date.now() / 1000) + 120),
@@ -1940,9 +1988,10 @@ export class BrowserP2pFiatWallet {
         notionalUsd: pend.quote.notional,
         openSpotPrice: pend.quote.spotPrice,
         openSpotUsd: pend.quote.spotPrice,
-        spreadBps: 0,
+        spreadBps: pend.quote.spreadBps || 0,
         fundingRateBpsPerDay: pend.quote.fundingRateBpsPerDay,
         oracleQuorum: pend.quote.oracleQuorum,
+        p2p: true,
         userCollateralSats: pend.quote.userCollateralSats,
         lpCollateralSats: pend.quote.lpCollateralSats,
         totalCollateralSats: pend.quote.totalCollateralSats,
@@ -1998,6 +2047,144 @@ export class BrowserP2pFiatWallet {
     }
 
     throw new Error(`Unsupported P2P method: ${method}`);
+  }
+
+  async _handleP2pClosePropose(params = {}, senderPubkey = "") {
+    if (!this.serverXOnly || !this.info?.checkpointTapscript || !(this.exitDelaySecs > 0n)) {
+      throw new Error("Arkade server info not ready for P2P close");
+    }
+    const pos = loadPositions()[params.positionId];
+    const { peerArkPubHex } = authorizeP2pCloseRequest({
+      pos,
+      senderPubkey,
+      myArkPubHex: this.userKey.pubHex,
+    });
+
+    const closeSpotUsd = await this._independentSpot(pos);
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const { requesterPayout, responderPayout, accruedInterestUsd } = computeP2pCloseSplit({
+      pos,
+      closeSpot: closeSpotUsd,
+      nowSecs,
+    });
+
+    const contractScript = VtxoScript.decode(hex.decode(pos.contractTapTreeHex));
+    const settleScript = hex.decode(pos.settleScriptHex);
+    const settleLeaf = contractScript.findLeaf(pos.settleScriptHex);
+    const settleLeafHash = tapLeafHash(settleScript);
+    const requesterArkScript = new DefaultVtxo.Script({
+      pubKey: hex.decode(peerArkPubHex),
+      serverPubKey: this.serverXOnly,
+      csvTimelock: { type: "seconds", value: this.exitDelaySecs },
+    });
+    const checkpointTapscript = CSVMultisigTapscript.decode(hex.decode(this.info.checkpointTapscript));
+
+    const { arkTx, checkpoints } = buildOffchainTx(
+      [
+        {
+          txid: pos.vtxoTxid,
+          vout: Number(pos.vtxoVout || 0),
+          value: Number(pos.totalCollateralSats),
+          tapLeafScript: settleLeaf,
+          tapTree: contractScript.encode(),
+        },
+      ],
+      [
+        { script: requesterArkScript.pkScript, amount: requesterPayout },
+        { script: this.userArkScript.pkScript, amount: responderPayout },
+      ],
+      checkpointTapscript
+    );
+    const ck = checkpoints[0];
+    const ckHash = tapscriptSighash(
+      ck,
+      0,
+      [contractScript.pkScript],
+      [BigInt(pos.totalCollateralSats)],
+      settleScript
+    );
+    const arkHash = tapscriptSighash(
+      arkTx,
+      0,
+      [ck.getOutput(0).script],
+      [ck.getOutput(0).amount],
+      settleScript
+    );
+    const responderArkSig = schnorrSign(this.userKey, arkHash);
+    const responderCkSig = schnorrSign(this.userKey, ckHash);
+    const ckUnsignedB64 = base64.encode(ck.toPSBT());
+
+    if (!this._p2pPendingCloses) this._p2pPendingCloses = new Map();
+    this._p2pPendingCloses.set(pos.positionId, {
+      positionId: pos.positionId,
+      senderPubkey: String(senderPubkey || "").trim().toLowerCase(),
+      peerArkPubHex,
+      vtxoTxid: pos.vtxoTxid,
+      arkTxid: arkTx.id,
+      ckUnsignedB64,
+      responderArkSig,
+      responderCkSig,
+      settleLeafHash,
+      closeSpotUsd,
+      accruedInterestUsd,
+      requesterPayoutSats: Number(requesterPayout),
+      responderPayoutSats: Number(responderPayout),
+      createdAtMs: Date.now(),
+    });
+
+    return {
+      positionId: pos.positionId,
+      closeSpotUsd,
+      accruedInterestUsd,
+      userPayoutSats: Number(requesterPayout),
+      lpPayoutSats: Number(responderPayout),
+      arkTxB64: base64.encode(arkTx.toPSBT()),
+      ckB64: ckUnsignedB64,
+    };
+  }
+
+  async _handleP2pCloseFinalize(params = {}, senderPubkey = "") {
+    const signedArkTx = Transaction.fromPSBT(base64.decode(String(params.signedArkTxB64 || "")));
+    const requesterCkSigned = Transaction.fromPSBT(base64.decode(String(params.signedCkB64 || "")));
+    const pend = this._p2pPendingCloses?.get(params.positionId);
+    const map = loadPositions();
+    const pos = map[params.positionId];
+
+    verifyP2pCloseFinalize({
+      pend,
+      pos,
+      senderPubkey,
+      signedTxid: signedArkTx.id,
+    });
+    if (requesterCkSigned.id !== Transaction.fromPSBT(base64.decode(pend.ckUnsignedB64)).id) {
+      throw new Error("Signed close checkpoint does not match proposed checkpoint");
+    }
+    verifyTapscriptSignatures(signedArkTx, 0, [pend.peerArkPubHex]);
+    verifyTapscriptSignatures(requesterCkSigned, 0, [pend.peerArkPubHex]);
+
+    this._p2pPendingCloses.delete(params.positionId);
+    attachTapscriptSig(signedArkTx, 0, this.userKey.pubXOnly, pend.settleLeafHash, pend.responderArkSig);
+
+    const sub = await this.arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [pend.ckUnsignedB64]);
+    const serverCk = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
+    attachTapscriptSig(requesterCkSigned, 0, this.userKey.pubXOnly, pend.settleLeafHash, pend.responderCkSig);
+    const finalCk = combineTapscriptSigs(requesterCkSigned, serverCk);
+    await this.arkProvider.finalizeTx(sub.arkTxid, [base64.encode(finalCk.toPSBT())]);
+
+    const closed = {
+      ...pos,
+      status: "closed",
+      closedAt: Math.floor(Date.now() / 1000),
+      closeSpotUsd: pend.closeSpotUsd,
+      accruedInterestUsd: pend.accruedInterestUsd,
+      closeTxid: sub.arkTxid,
+      userPayoutSats: pend.responderPayoutSats,
+      lpPayoutSats: pend.requesterPayoutSats,
+    };
+    map[pos.positionId] = closed;
+    savePositions(map);
+    this.onP2pPositionClosed?.(closed);
+    return { ok: true, txid: sub.arkTxid };
   }
 
   _normalizeTarget(targetOrUrl) {
@@ -2722,6 +2909,8 @@ export class BrowserP2pFiatWallet {
     pos.lpPubkey = t.pubkey || q.lpPubkey || pos.lpPubHex || null;
     pos.lpName = lpName || t.lpName || q.lpName || "LP";
     pos.lpTransport = !t.url || t.preferNip17 ? "nostr-nip17" : "http";
+    pos.p2p = q.makerType === "p2p" || Boolean(pos.p2p);
+    if (pos.p2p) this.ensureP2pCloseListener();
 
     // Co-sign pre-built DLC exit payouts (adaptor sigs) + timelocked refund tx locally
     if (prop.exitSuite) {
