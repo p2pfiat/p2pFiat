@@ -1,13 +1,13 @@
-// Spot price check between LP and wallet, on open and close. Each side prices at its own spot;
-// the other side's spot is only compared against it. Default ON with a 2% max difference, the
-// same bound the wallet has always applied to an LP quote.
+// Wallet-side price warning threshold on open and close. The LP / P2P maker always prices at
+// its own spot (taker market); the wallet warns the user when the offer deviates beyond the
+// configured % (default 2%) from the wallet's own independent spot.
 
 export const LS_PRICE_NEGOTIATION = "p2pfiat_price_negotiation";
 export const DEFAULT_PRICE_NEGOTIATION_ENABLED = true;
 export const DEFAULT_PRICE_TOLERANCE_PCT = 2.0;
 export const MAX_PRICE_TOLERANCE_PCT = 2.0;
 
-/** Normalizes price negotiation settings `{ enabled, maxDiffPct }`. */
+/** Normalizes price warning threshold settings `{ enabled, maxDiffPct }`. */
 export function sanitizePriceNegotiation({
   enabled = DEFAULT_PRICE_NEGOTIATION_ENABLED,
   maxDiffPct = DEFAULT_PRICE_TOLERANCE_PCT,
@@ -47,55 +47,8 @@ export function savePriceNegotiation(cfg, storage = globalThis.localStorage) {
 }
 
 /**
- * Compares the counterparty's spot with our own. The price always stays our own spot (`lpSpot`):
- * the counterparty's figure is only checked, never used to set the price, so it cannot shift the
- * deal in its favour. `exceededTolerance` is set when both sides enable the check and the
- * difference exceeds `min(lpMaxDiffPct, clientMaxDiffPct)`.
- */
-export function compareClientSpot({
-  lpSpot,
-  clientSpot = 0,
-  lpEnabled = DEFAULT_PRICE_NEGOTIATION_ENABLED,
-  lpMaxDiffPct = DEFAULT_PRICE_TOLERANCE_PCT,
-  clientEnabled = DEFAULT_PRICE_NEGOTIATION_ENABLED,
-  clientMaxDiffPct = DEFAULT_PRICE_TOLERANCE_PCT,
-} = {}) {
-  const lp = Number(lpSpot || 0);
-  const client = Number(clientSpot || 0);
-  if (!(lp > 0)) {
-    throw new Error("LP spot price must be positive");
-  }
-  if (!lpEnabled || !clientEnabled || !(client > 0)) {
-    return {
-      spot: lp,
-      checked: false,
-      exceededTolerance: false,
-      lpSpot: lp,
-      clientSpot: client > 0 ? client : 0,
-      diffPct: 0,
-      maxDiffPct: 0,
-    };
-  }
-
-  const lpTol = sanitizePriceNegotiation({ enabled: lpEnabled, maxDiffPct: lpMaxDiffPct }).maxDiffPct;
-  const clTol = sanitizePriceNegotiation({ enabled: clientEnabled, maxDiffPct: clientMaxDiffPct }).maxDiffPct;
-  const effectiveMaxDiffPct = Math.min(lpTol, clTol);
-  const diffPct = (Math.abs(lp - client) / lp) * 100;
-  return {
-    spot: lp,
-    checked: true,
-    exceededTolerance: diffPct > effectiveMaxDiffPct + 1e-9,
-    lpSpot: lp,
-    clientSpot: client,
-    diffPct,
-    maxDiffPct: effectiveMaxDiffPct,
-  };
-}
-
-/**
- * Returns the maximum allowed spot price deviation (%) for wallet-side `checkSpotDrift`
- * enforcement: always respects `cfg.maxDiffPct` (default 2%, capped by `fallbackPct`),
- * even if the LP-side check (`enabled`) is turned off.
+ * Returns the maximum allowed spot price deviation (%) before the wallet warns on open/close:
+ * always respects `cfg.maxDiffPct` (default 2%, capped by `fallbackPct`).
  */
 export function effectiveSpotDriftPct(cfg = loadPriceNegotiation(), fallbackPct = 2.0) {
   const fb = Number.isFinite(Number(fallbackPct)) && Number(fallbackPct) > 0 ? Number(fallbackPct) : 2.0;

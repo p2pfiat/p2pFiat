@@ -7,14 +7,13 @@ import {
   sanitizePriceNegotiation,
   loadPriceNegotiation,
   savePriceNegotiation,
-  compareClientSpot,
   effectiveSpotDriftPct,
   computeSpotDriftCost,
 } from "../web/src/price-negotiation.js";
 import { checkSpotDrift } from "../web/src/settle-check.js";
 import { fetchSpotReadings } from "../web/src/spot-methodology.js";
 
-test("price check defaults ON at 2% and persists cleanly", () => {
+test("price warning threshold defaults to 2% and persists cleanly", () => {
   assert.equal(DEFAULT_PRICE_NEGOTIATION_ENABLED, true);
   assert.equal(DEFAULT_PRICE_TOLERANCE_PCT, 2.0);
 
@@ -26,45 +25,15 @@ test("price check defaults ON at 2% and persists cleanly", () => {
 
   assert.deepEqual(loadPriceNegotiation(storage), { enabled: true, maxDiffPct: 2.0 });
 
-  const saved = savePriceNegotiation({ enabled: false, maxDiffPct: 99 }, storage);
-  assert.deepEqual(saved, { enabled: false, maxDiffPct: MAX_PRICE_TOLERANCE_PCT });
-  assert.deepEqual(loadPriceNegotiation(storage), { enabled: false, maxDiffPct: MAX_PRICE_TOLERANCE_PCT });
+  const saved = savePriceNegotiation({ enabled: true, maxDiffPct: 99 }, storage);
+  assert.deepEqual(saved, { enabled: true, maxDiffPct: MAX_PRICE_TOLERANCE_PCT });
+  assert.deepEqual(loadPriceNegotiation(storage), { enabled: true, maxDiffPct: MAX_PRICE_TOLERANCE_PCT });
+
+  const strictSaved = savePriceNegotiation({ enabled: true, maxDiffPct: 0.25 }, storage);
+  assert.deepEqual(strictSaved, { enabled: true, maxDiffPct: 0.25 });
 
   assert.deepEqual(sanitizePriceNegotiation({ enabled: true, maxDiffPct: -1 }), { enabled: true, maxDiffPct: 0 });
   assert.deepEqual(sanitizePriceNegotiation({ enabled: true, maxDiffPct: NaN }), { enabled: true, maxDiffPct: 2.0 });
-});
-
-test("compareClientSpot never lets the client's spot set the price", () => {
-  // A client that reports its price just inside the tolerance, in its own favour, gains nothing.
-  for (const clientSpot of [40_000 * 0.981, 40_000 * 1.019, 39_999, 40_001]) {
-    const r = compareClientSpot({ lpSpot: 40_000, clientSpot, lpMaxDiffPct: 2, clientMaxDiffPct: 2 });
-    assert.equal(r.spot, 40_000);
-    assert.equal(r.checked, true);
-    assert.equal(r.exceededTolerance, false);
-  }
-
-  // The stricter side's tolerance applies: diff 0.08% vs client 0.05% -> exceeded, price unchanged.
-  const stricter = compareClientSpot({
-    lpSpot: 40_032,
-    clientSpot: 40_000,
-    lpMaxDiffPct: 0.1,
-    clientMaxDiffPct: 0.05,
-  });
-  assert.equal(stricter.exceededTolerance, true);
-  assert.equal(stricter.spot, 40_032);
-
-  // A spoofed price far away is flagged, price unchanged.
-  const spoofed = compareClientSpot({ lpSpot: 40_000, clientSpot: 35_000 });
-  assert.equal(spoofed.exceededTolerance, true);
-  assert.equal(spoofed.spot, 40_000);
-
-  // Disabled on either side or no client spot -> no check.
-  const disabled = compareClientSpot({ lpSpot: 40_002, clientSpot: 30_000, clientEnabled: false });
-  assert.equal(disabled.checked, false);
-  assert.equal(disabled.exceededTolerance, false);
-  assert.equal(disabled.spot, 40_002);
-  assert.equal(compareClientSpot({ lpSpot: 40_000 }).checked, false);
-  assert.throws(() => compareClientSpot({ lpSpot: 0, clientSpot: 1 }), /positive/);
 });
 
 test("effectiveSpotDriftPct keeps the wallet's 2% bound by default and allows a stricter one", () => {
