@@ -275,12 +275,26 @@ impl WatchtowerService {
         self.tick_with_disputes(attestations, &HashMap::new(), now).await
     }
 
+    pub fn has_active_contracts(&self) -> bool {
+        self.storage.list().into_iter().any(|c| {
+            !matches!(
+                c.state,
+                WatchState::BountySwept { .. }
+                    | WatchState::SettledOffchain
+                    | WatchState::SpentOnchain
+            )
+        })
+    }
+
     pub async fn tick_with_disputes(
         &self,
         attestations: &HashMap<String, OracleAttestation>,
         dispute_txs: &HashMap<String, Transaction>,
         now: u64,
     ) -> Result<()> {
+        if !self.has_active_contracts() {
+            return Ok(());
+        }
         let tip = self.chain.tip_height().await.context("fetch bitcoin tip height")?;
         for contract in self.storage.list() {
             if let Err(e) = self
@@ -755,4 +769,96 @@ fn parse_schnorr_sig(hex_str: &str) -> Result<kormir::bitcoin::secp256k1::schnor
     let bytes = hex::decode(hex_str.trim()).context("schnorr sig is not valid hex")?;
     kormir::bitcoin::secp256k1::schnorr::Signature::from_slice(&bytes)
         .map_err(|e| anyhow!("invalid schnorr sig: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{BoxFuture, OutspendStatus, TxStatus};
+    use kormir::bitcoin::secp256k1::SecretKey;
+    use kormir::bitcoin::Network;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingFailChain {
+        calls: AtomicUsize,
+    }
+
+    impl CountingFailChain {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { calls: AtomicUsize::new(0) })
+        }
+    }
+
+    impl ChainClient for CountingFailChain {
+        fn tip_height(&self) -> BoxFuture<'_, u32> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(anyhow!("tip_height must not be called when idle")) })
+        }
+        fn tip_mediantime(&self) -> BoxFuture<'_, u64> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(anyhow!("unexpected call")) })
+        }
+        fn get_utxos(&self, _: &str) -> BoxFuture<'_, Vec<crate::wallet::WalletUtxo>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(anyhow!("unexpected call")) })
+        }
+        fn tx_status(&self, _: &str) -> BoxFuture<'_, Option<TxStatus>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(anyhow!("unexpected call")) })
+        }
+        fn outspend(&self, _: &str, _: u32) -> BoxFuture<'_, OutspendStatus> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(anyhow!("unexpected call")) })
+        }
+        fn fee_rate_sat_vb(&self, _: u16) -> BoxFuture<'_, Option<f64>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(anyhow!("unexpected call")) })
+        }
+        fn broadcast_tx(&self, _: &str) -> BoxFuture<'_, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(anyhow!("unexpected call")) })
+        }
+        fn broadcast_package(&self, _: &str, _: &str) -> BoxFuture<'_, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(anyhow!("unexpected call")) })
+        }
+    }
+
+    struct DummyIndexer;
+    impl ArkIndexerClient for DummyIndexer {
+        fn check_vtxo(&self, _: &str, _: &str, _: &str) -> BoxFuture<'_, ArkVtxoState> {
+            Box::pin(async { Ok(ArkVtxoState::Unspent) })
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_tick_skips_chain_calls_when_no_active_contracts() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = WatchtowerWallet::from_secret(
+            SecretKey::from_slice(&[7u8; 32]).unwrap(),
+            Network::Regtest,
+        );
+        let cfg = Config {
+            wallet_key_file: dir.path().join("wt.key"),
+            db_file: dir.path().join("wt.json"),
+            network: "regtest".into(),
+            esplora_url: "http://localhost:3000".into(),
+            ark_indexer_url: None,
+            relays: vec![],
+            cpfp_fee_sats: 600,
+            sweep_fee_sats: 400,
+            min_bounty_sats: 2_000,
+            min_profit_sats: 500,
+            operator_outage_secs: 0,
+            tick_secs: 30,
+            accept_nostr_packages: true,
+        };
+        let storage = WatchtowerStorage::open(&cfg.db_file).unwrap();
+        let chain = CountingFailChain::new();
+        let svc = WatchtowerService::new(cfg, wallet, storage, chain.clone(), Arc::new(DummyIndexer));
+
+        assert!(!svc.has_active_contracts());
+        svc.tick(&HashMap::new(), 1_700_000_000).await.unwrap();
+        assert_eq!(chain.calls.load(Ordering::SeqCst), 0);
+    }
 }

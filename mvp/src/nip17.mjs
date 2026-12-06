@@ -10,7 +10,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { hmac } from "@noble/hashes/hmac.js";
 import { extract as hkdfExtract, expand as hkdfExpand } from "@noble/hashes/hkdf.js";
 import { hex, base64 } from "@scure/base";
-import { computeEventId, DEFAULT_RELAYS } from "./offerbook.mjs";
+import { computeEventId, DEFAULT_RELAYS, publishEventsToRelays } from "./offerbook.mjs";
 import { randomEvenKey, schnorrSign } from "./crypto.mjs";
 
 export const KIND_DM_RUMOR = 14;
@@ -263,6 +263,7 @@ export class Nip17Peer {
     this.lastActivity = new Map();
     this.seenWrapIds = new Set();
     this.pendingReqs = new Map();
+    this.pendingPublishes = new Map();
     this.subId = `nip17-${hex.encode(randomBytes(4))}`;
     this.closed = false;
     this._healthTimer = null;
@@ -327,6 +328,21 @@ export class Nip17Peer {
           this.lastActivity.set(relayUrl, Date.now());
           try {
             const parsed = JSON.parse(String(msg.data));
+            if (Array.isArray(parsed) && parsed[0] === "OK" && typeof parsed[1] === "string") {
+              const key = `${relayUrl}\0${parsed[1]}`;
+              const pend = this.pendingPublishes.get(key);
+              if (pend) {
+                this.pendingPublishes.delete(key);
+                clearTimeout(pend.timer);
+                pend.resolve({
+                  relayUrl,
+                  eventId: parsed[1],
+                  ok: Boolean(parsed[2]),
+                  reason: String(parsed[3] || ""),
+                });
+              }
+              return;
+            }
             if (Array.isArray(parsed) && parsed[0] === "EOSE" && typeof parsed[1] === "string" && parsed[1].startsWith("hb-")) {
               ws.send(JSON.stringify(["CLOSE", parsed[1]]));
               return;
@@ -336,6 +352,13 @@ export class Nip17Peer {
         };
         ws.onerror = () => finish(false);
         ws.onclose = () => {
+          for (const [key, pend] of this.pendingPublishes.entries()) {
+            if (key.startsWith(`${relayUrl}\0`)) {
+              this.pendingPublishes.delete(key);
+              clearTimeout(pend.timer);
+              pend.resolve({ relayUrl, eventId: key.slice(relayUrl.length + 1), ok: false, reason: "closed" });
+            }
+          }
           if (this.sockets.get(relayUrl) === ws) {
             this.sockets.delete(relayUrl);
             this.lastActivity.delete(relayUrl);
@@ -374,6 +397,83 @@ export class Nip17Peer {
       if (ws && ws.readyState === 1) out.push(url);
     }
     return out;
+  }
+
+  /**
+   * Publish a batch of signed Nostr events, reusing any already-open persistent
+   * WebSocket connections and falling back to one batched socket per closed relay.
+   */
+  async publishEvents(events, { relays = this.relays, timeoutMs = 9000 } = {}) {
+    const batch = Array.isArray(events) ? events.filter(Boolean) : [];
+    const uniqueRelays = [...new Set(relays || [])];
+    if (batch.length === 0 || uniqueRelays.length === 0) {
+      return { okRelays: [], failedRelays: [] };
+    }
+
+    const openRelays = [];
+    const fallbackRelays = [];
+    for (const url of uniqueRelays) {
+      const ws = this.sockets.get(url);
+      if (ws && ws.readyState === 1) openRelays.push(url);
+      else fallbackRelays.push(url);
+    }
+
+    const openPromise = Promise.all(
+      openRelays.map(async (relayUrl) => {
+        const ws = this.sockets.get(relayUrl);
+        if (!ws || ws.readyState !== 1) {
+          return { relayUrl, ok: false, reason: "closed" };
+        }
+        const evResults = await Promise.all(
+          batch.map(
+            (ev) =>
+              new Promise((resolve) => {
+                const key = `${relayUrl}\0${ev.id}`;
+                const prev = this.pendingPublishes.get(key);
+                if (prev) {
+                  clearTimeout(prev.timer);
+                  prev.resolve({ relayUrl, eventId: ev.id, ok: false, reason: "superseded" });
+                }
+                const timer = setTimeout(() => {
+                  this.pendingPublishes.delete(key);
+                  resolve({ relayUrl, eventId: ev.id, ok: false, reason: "timeout" });
+                }, timeoutMs);
+                this.pendingPublishes.set(key, { resolve, timer });
+                try {
+                  ws.send(JSON.stringify(["EVENT", ev]));
+                } catch (err) {
+                  this.pendingPublishes.delete(key);
+                  clearTimeout(timer);
+                  resolve({ relayUrl, eventId: ev.id, ok: false, reason: err?.message || "send failed" });
+                }
+              })
+          )
+        );
+        const firstFail = evResults.find((r) => !r.ok);
+        const anyOk = evResults.some((r) => r.ok);
+        return {
+          relayUrl,
+          ok: anyOk && !firstFail,
+          reason: firstFail?.reason || "",
+        };
+      })
+    );
+
+    const fallbackPromise =
+      fallbackRelays.length > 0
+        ? publishEventsToRelays(batch, fallbackRelays, timeoutMs)
+        : Promise.resolve({ okRelays: [], failedRelays: [] });
+
+    const [openResults, fallbackRes] = await Promise.all([openPromise, fallbackPromise]);
+    const okSet = new Set([
+      ...openResults.filter((r) => r.ok).map((r) => r.relayUrl),
+      ...fallbackRes.okRelays,
+    ]);
+    const failedRelays = [
+      ...openResults.filter((r) => !r.ok),
+      ...fallbackRes.failedRelays,
+    ];
+    return { okRelays: [...okSet], failedRelays };
   }
 
   async connect(timeoutMs = 8000) {
@@ -501,6 +601,11 @@ export class Nip17Peer {
       clearInterval(this._healthTimer);
       this._healthTimer = null;
     }
+    for (const pend of this.pendingPublishes.values()) {
+      clearTimeout(pend.timer);
+      pend.resolve({ ok: false, reason: "closed" });
+    }
+    this.pendingPublishes.clear();
     for (const pend of this.pendingReqs.values()) {
       clearTimeout(pend.timer);
       pend.reject(new Error("Nip17Peer closed"));

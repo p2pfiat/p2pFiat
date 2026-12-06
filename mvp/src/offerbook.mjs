@@ -241,21 +241,30 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
 }
 
 /**
- * Publish a signed Nostr event to relays via WebSocket and wait for OK/timeout.
+ * Publish a batch of signed Nostr events to relays, opening at most one WebSocket
+ * connection per relay for the whole batch and waiting for OK/timeout on each event.
  */
-export async function publishOfferToRelays(
-  event,
+export async function publishEventsToRelays(
+  events,
   relays = DEFAULT_RELAYS,
   timeoutMs = 9000
 ) {
-  if (!relays || relays.length === 0) return { okRelays: [], failedRelays: [] };
+  const batch = Array.isArray(events) ? events.filter(Boolean) : [];
+  if (batch.length === 0 || !relays || relays.length === 0) {
+    return { okRelays: [], failedRelays: [] };
+  }
+  const uniqueRelays = [...new Set(relays)];
+  const expectedIds = new Set(batch.map((ev) => ev.id).filter(Boolean));
 
   const results = await Promise.all(
-    relays.map(
+    uniqueRelays.map(
       (relayUrl) =>
         new Promise((resolve) => {
           let settled = false;
           let ws;
+          const okIds = new Set();
+          let firstReject = "";
+          const seenIds = new Set();
           const done = (ok, reason = "") => {
             if (settled) return;
             settled = true;
@@ -265,21 +274,33 @@ export async function publishOfferToRelays(
             } catch {}
             resolve({ relayUrl, ok, reason });
           };
-          const timer = setTimeout(() => done(false, "timeout"), timeoutMs);
+          const timer = setTimeout(() => {
+            done(okIds.size > 0 && !firstReject, firstReject || "timeout");
+          }, timeoutMs);
           try {
             ws = new WebSocket(relayUrl);
             ws.onopen = () => {
-              ws.send(JSON.stringify(["EVENT", event]));
+              for (const ev of batch) {
+                ws.send(JSON.stringify(["EVENT", ev]));
+              }
             };
             ws.onmessage = (msg) => {
               try {
                 const frame = JSON.parse(String(msg.data));
-                if (Array.isArray(frame) && frame[0] === "OK" && frame[1] === event.id) {
-                  done(Boolean(frame[2]), String(frame[3] || ""));
+                if (Array.isArray(frame) && frame[0] === "OK" && expectedIds.has(frame[1])) {
+                  seenIds.add(frame[1]);
+                  if (frame[2]) {
+                    okIds.add(frame[1]);
+                  } else if (!firstReject) {
+                    firstReject = String(frame[3] || "rejected");
+                  }
+                  if (seenIds.size >= expectedIds.size) {
+                    done(okIds.size > 0 && !firstReject, firstReject);
+                  }
                 }
               } catch {}
             };
-            ws.onerror = () => done(false, "ws error");
+            ws.onerror = () => done(okIds.size > 0 && !firstReject, firstReject || "ws error");
           } catch (e) {
             done(false, e?.message || "connect failed");
           }
@@ -291,6 +312,17 @@ export async function publishOfferToRelays(
     okRelays: results.filter((r) => r.ok).map((r) => r.relayUrl),
     failedRelays: results.filter((r) => !r.ok),
   };
+}
+
+/**
+ * Publish a signed Nostr event to relays via WebSocket and wait for OK/timeout.
+ */
+export async function publishOfferToRelays(
+  event,
+  relays = DEFAULT_RELAYS,
+  timeoutMs = 9000
+) {
+  return publishEventsToRelays(event ? [event] : [], relays, timeoutMs);
 }
 
 function weightedMedian(items) {
