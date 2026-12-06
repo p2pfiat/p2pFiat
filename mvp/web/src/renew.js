@@ -96,6 +96,14 @@ export function mayRetryRenew(tries, positionId, nowMs = Date.now()) {
   );
 }
 
+/**
+ * True when a renewal failed before Arkade saw it solely because this device could not reach
+ * any Nostr relay yet: retrying as soon as relays connect does not spend batch retries.
+ */
+export function isTransientRenewRelayError(err) {
+  return err?.code === "NIP17_NO_RELAY" && Boolean(err?.beforeBatch);
+}
+
 const sameContract = (pos) => [{ scriptHex: low(pos.contractPkScriptHex), amount: Number(pos.totalCollateralSats) }];
 
 /** The contract coin of a position as an input of the intent. */

@@ -49,6 +49,7 @@ import {
   nip44Encrypt,
   nip44Decrypt,
 } from "./nip17.js";
+import { BACKUP_RELAYS } from "./relay-pool.js";
 import { computeKormirOutcomePoint } from "./nostracle-client.js";
 import {
   mergeRecoveredLpPositions,
@@ -1499,6 +1500,7 @@ export class BrowserP2pFiatWallet {
       this.nip17Peer?.close();
       this._nip17SavedRelays = saved;
       this.nip17Peer = new Nip17Peer(this.nostrKey, getNostrRelays(), {
+        fallbackRelays: () => (isRelayTopUpEnabled() ? BACKUP_RELAYS : []),
         onRequest: (method, params, senderPubkey) =>
           this._handleP2pMakerRpc(method, params, senderPubkey),
         onMessage: (msg, sender) => {
@@ -1512,6 +1514,14 @@ export class BrowserP2pFiatWallet {
       });
     }
     return this.nip17Peer;
+  }
+
+  /** Ensure the NIP-17 peer has at least one open relay (including backups if enabled). */
+  async ensureNip17Connected(extraRelays = []) {
+    if (!this.nostrKey) return 0;
+    const peer = this.getNip17Peer();
+    if (extraRelays?.length) await peer.ensureRelays(extraRelays);
+    return peer.ensureConnected();
   }
 
   /** Ensure NIP-17 peer stays connected whenever this wallet holds an open P2P contract (so peer can close early). */
@@ -2250,7 +2260,9 @@ export class BrowserP2pFiatWallet {
       return await postJson(`${t.url}/${method}`, params);
     } catch (httpErr) {
       if (t.pubkey) {
-        return this.getNip17Peer().request(t.pubkey, method, params);
+        const peer = this.getNip17Peer();
+        if (t.relays?.length) await peer.ensureRelays(t.relays);
+        return peer.request(t.pubkey, method, params);
       }
       throw httpErr;
     }

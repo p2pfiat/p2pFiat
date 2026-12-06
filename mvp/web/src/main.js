@@ -115,7 +115,7 @@ import { createAutoRecoverer } from "./auto-recover.js";
 import { marginSats, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
-import { mayRetryRenew, renewDue } from "./renew.js";
+import { isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
 import { cameraErrorText, startQrScan } from "./qr-scan.js";
 import {
   canFundSend,
@@ -4320,7 +4320,7 @@ async function recoverPayoutNow(id) {
   renderPendingDeltas();
 }
 
-async function renewPositionNow(id) {
+async function renewPositionNow(id, { auto = false } = {}) {
   if (contractCoins[loadPositions()[id]?.vtxoTxid]?.swept && appWallet.needsPayout(loadPositions()[id])) return recoverPayoutNow(id);
   showToast(`Renewing ${id}: keep this tab open, it takes up to a minute…`, 6000);
   try {
@@ -4331,12 +4331,23 @@ async function renewPositionNow(id) {
     noteRenewTry(id, null);
     showToast(`⚡ ${id} renewed for 7 days`, 6000);
   } catch (err) {
-    noteRenewTry(id, err?.message || err, Boolean(err?.beforeBatch));
-    const unsure = Boolean(loadPositions()[id]?.pendingRenew);
-    showToast(
-      `⚠ ${id} not renewed: ${err?.message || err}. ${unsure ? "Checking what Arkade did with it…" : "The position is unchanged."}`,
-      8000
-    );
+    if (isTransientRenewRelayError(err)) {
+      if (auto) {
+        console.warn(`[renew] ${id} deferred (no Nostr relay):`, err?.message || err);
+        return;
+      }
+      showToast(
+        `⚠ ${id} not renewed: ${err?.message || err}. The position is unchanged — check your connection and try again.`,
+        8000
+      );
+    } else {
+      noteRenewTry(id, err?.message || err, Boolean(err?.beforeBatch));
+      const unsure = Boolean(loadPositions()[id]?.pendingRenew);
+      showToast(
+        `⚠ ${id} not renewed: ${err?.message || err}. ${unsure ? "Checking what Arkade did with it…" : "The position is unchanged."}`,
+        8000
+      );
+    }
   }
   contractExpiryAt = 0;
   await refreshContractExpiry();
@@ -4346,6 +4357,7 @@ async function renewPositionNow(id) {
 let renewInFlight = false;
 async function checkRenewals() {
   if (!appWallet || renewInFlight || walletTx.busy()) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
   const tries = renewTries();
   const due = Object.values(loadPositions())
     .filter(
@@ -4367,7 +4379,15 @@ async function checkRenewals() {
   if (!due) return;
   renewInFlight = true;
   try {
-    await renewPositionNow(due.positionId); // one at a time: others may want the wallet too
+    const target = positionLpTarget(due);
+    if (target.preferNip17 || (!target.url && target.pubkey)) {
+      const openRelays = await appWallet.ensureNip17Connected(target.relays).catch(() => 0);
+      if (openRelays === 0) {
+        console.warn(`[renew] ${due.positionId} deferred: no Nostr relay connected yet`);
+        return;
+      }
+    }
+    await renewPositionNow(due.positionId, { auto: true }); // one at a time: others may want the wallet too
   } finally {
     renewInFlight = false;
   }
@@ -8811,6 +8831,14 @@ async function boot() {
   publicSpotTimer = setInterval(() => {
     if (document.visibilityState === "visible") startPublicSpotBootstrap();
   }, 60_000);
+  let onlineRenewTimer = null;
+  window.addEventListener("online", () => {
+    if (onlineRenewTimer) clearTimeout(onlineRenewTimer);
+    onlineRenewTimer = setTimeout(() => {
+      onlineRenewTimer = null;
+      checkRenewals();
+    }, 5_000);
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       tickInterest();
