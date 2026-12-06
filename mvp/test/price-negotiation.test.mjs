@@ -9,6 +9,7 @@ import {
   savePriceNegotiation,
   negotiateMidpointSpot,
   effectiveSpotDriftPct,
+  computeSpotDriftCost,
 } from "../web/src/price-negotiation.js";
 import { checkSpotDrift } from "../web/src/settle-check.js";
 import { fetchSpotReadings } from "../web/src/spot-methodology.js";
@@ -105,6 +106,50 @@ test("effectiveSpotDriftPct enforces strict tolerance in checkSpotDrift (accepts
   assert.throws(() => checkSpotDrift("open", tooFar.spot, clientSpot, maxDriftPct), /deviates 0\.25%/);
   assert.throws(() => checkSpotDrift("close", tooFar.spot, clientSpot, maxDriftPct), /deviates 0\.25%/);
   assert.throws(() => checkSpotDrift("open", tooFar.spot, clientSpot, maxDriftOff), /deviates 0\.25%/);
+});
+
+test("computeSpotDriftCost computes implied USD/EUR cost and directional impact accurately", () => {
+  // $100 position, $40,080 vs $40,000 -> 0.20% -> $0.20
+  const openShortUp = computeSpotDriftCost({
+    notionalFiat: 100,
+    proposedSpot: 40_080,
+    walletSpot: 40_000,
+    side: "short",
+    action: "open",
+  });
+  assert.ok(Math.abs(openShortUp.diffPct - 0.2) < 1e-9);
+  assert.equal(openShortUp.impliedCostFiat, 0.2);
+  assert.equal(openShortUp.favorable, true); // opening short at higher spot locks fewer sats
+
+  const openLongUp = computeSpotDriftCost({
+    notionalFiat: 100,
+    proposedSpot: 40_080,
+    walletSpot: 40_000,
+    side: "long",
+    action: "open",
+  });
+  assert.equal(openLongUp.impliedCostFiat, 0.2);
+  assert.equal(openLongUp.favorable, false);
+
+  const closeShortUp = computeSpotDriftCost({
+    notionalFiat: 100,
+    proposedSpot: 40_080,
+    walletSpot: 40_000,
+    side: "short",
+    action: "close",
+  });
+  assert.equal(closeShortUp.impliedCostFiat, 0.2);
+  assert.equal(closeShortUp.favorable, false); // closing short at higher spot pays fewer sats
+
+  const closeLongUp = computeSpotDriftCost({
+    notionalFiat: 100,
+    proposedSpot: 40_080,
+    walletSpot: 40_000,
+    side: "long",
+    action: "close",
+  });
+  assert.equal(closeLongUp.impliedCostFiat, 0.2);
+  assert.equal(closeLongUp.favorable, true);
 });
 
 test("fetchSpotReadings drops slow straggler feeds instead of waiting for full timeoutMs", async () => {

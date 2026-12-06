@@ -87,8 +87,9 @@ import {
   savePriceNegotiation,
   negotiateMidpointSpot,
   effectiveSpotDriftPct,
+  computeSpotDriftCost,
 } from "./price-negotiation.js";
-export { loadPriceNegotiation, savePriceNegotiation };
+export { loadPriceNegotiation, savePriceNegotiation, computeSpotDriftCost };
 import {
   SETTLE_MAX_DRIFT_PCT,
   accruedFiat,
@@ -2080,9 +2081,9 @@ export class BrowserP2pFiatWallet {
           : true,
       clientMaxDiffPct: params.clientSpotTolerancePct ?? negCfg.maxDiffPct,
     });
-    if (priceNegotiation?.exceededTolerance) {
+    if (priceNegotiation?.exceededTolerance && !params.acceptLpSpot) {
       throw new Error(
-        `Spot price difference ${priceNegotiation.diffPct.toFixed(3)}% exceeds allowed ${priceNegotiation.maxDiffPct}% tolerance`
+        `Spot price difference ${priceNegotiation.diffPct.toFixed(3)}% (LP $${priceNegotiation.lpSpot} vs wallet $${priceNegotiation.clientSpot}) exceeds allowed ${priceNegotiation.maxDiffPct}% tolerance`
       );
     }
     const closeSpotUsd = priceNegotiation.spot;
@@ -2638,16 +2639,26 @@ export class BrowserP2pFiatWallet {
     return { promotedCount, droppedCount };
   }
 
-  _clientSpotParams(spot) {
+  _clientSpotParams(spot, overrideTolerancePct = null) {
     const cfg = loadPriceNegotiation();
-    if (!cfg.enabled || !(Number(spot) > 0)) return {};
+    const tol =
+      overrideTolerancePct != null && Number.isFinite(Number(overrideTolerancePct)) && Number(overrideTolerancePct) >= 0
+        ? Math.min(SETTLE_MAX_DRIFT_PCT, Number(overrideTolerancePct))
+        : cfg.maxDiffPct;
+    if ((!cfg.enabled && overrideTolerancePct == null) || !(Number(spot) > 0)) return {};
     return {
       clientSpot: Number(spot),
-      clientSpotTolerancePct: cfg.maxDiffPct,
+      clientSpotTolerancePct: tol,
     };
   }
 
-  async requestQuote(notional, target = getLpUrl(), currency = "USD", side = "short", { clientSpot = 0 } = {}) {
+  async requestQuote(
+    notional,
+    target = getLpUrl(),
+    currency = "USD",
+    side = "short",
+    { clientSpot = 0, clientSpotTolerancePct = null } = {}
+  ) {
     const t = this._normalizeTarget(target);
     return this.callLp(t, "quote", {
       currency: String(currency || "USD").toUpperCase(),
@@ -2655,12 +2666,12 @@ export class BrowserP2pFiatWallet {
       notional,
       notionalUsd: notional,
       ...(t.termSecs ? { termSecs: t.termSecs } : {}),
-      ...this._clientSpotParams(clientSpot),
+      ...this._clientSpotParams(clientSpot, clientSpotTolerancePct),
     });
   }
 
   /** A quote that passes every check an opening makes before it touches coins. */
-  async checkedQuote(notional, target, currency = "USD", side = "short") {
+  async checkedQuote(notional, target, currency = "USD", side = "short", { maxDriftPct = null } = {}) {
     const cur = String(currency || "USD").toUpperCase();
     const posSide = side === "long" ? "long" : "short";
     const t = this._normalizeTarget(target);
@@ -2670,9 +2681,36 @@ export class BrowserP2pFiatWallet {
       lpPubkey: t.pubkey || null,
       lpTransport: t.url && !t.preferNip17 ? "http" : "nostr-nip17",
     });
-    const q = await this.requestQuote(notional, t, cur, posSide, { clientSpot: liveSpot });
-    const maxDriftPct = effectiveSpotDriftPct(loadPriceNegotiation(), SETTLE_MAX_DRIFT_PCT);
-    checkSpotDrift("open", q.spotPrice ?? q.spotUsd, liveSpot, maxDriftPct);
+    const allowedPct =
+      maxDriftPct != null && Number.isFinite(Number(maxDriftPct)) && Number(maxDriftPct) >= 0
+        ? Math.min(SETTLE_MAX_DRIFT_PCT, Number(maxDriftPct))
+        : effectiveSpotDriftPct(loadPriceNegotiation(), SETTLE_MAX_DRIFT_PCT);
+    const q = await this.requestQuote(notional, t, cur, posSide, {
+      clientSpot: liveSpot,
+      clientSpotTolerancePct: allowedPct,
+    });
+    const propSpot = Number(q.spotPrice ?? q.spotUsd);
+    try {
+      checkSpotDrift("open", propSpot, liveSpot, allowedPct);
+    } catch (err) {
+      err.spotMismatch = {
+        action: "open",
+        lpSpot: Number(q.priceNegotiation?.lpSpot || propSpot),
+        walletSpot: liveSpot,
+        limitPct: allowedPct,
+        notionalFiat: Number(q.notional ?? q.notionalUsd ?? notional),
+        currency: cur,
+        side: posSide,
+        ...computeSpotDriftCost({
+          notionalFiat: Number(q.notional ?? q.notionalUsd ?? notional),
+          proposedSpot: Number(q.priceNegotiation?.lpSpot || propSpot),
+          walletSpot: liveSpot,
+          side: posSide,
+          action: "open",
+        }),
+      };
+      throw err;
+    }
     checkQuote(q, { notional, side: posSide, currency: cur, termSecs: t.termSecs });
     checkQuoteOracles({
       quoteQuorum: q.oracleQuorum,
@@ -2750,7 +2788,7 @@ export class BrowserP2pFiatWallet {
     const t = this._normalizeTarget(target);
     let q;
     if (opts.minNotional) ({ q, notional } = await this._quoteForCoins(notional, opts.minNotional, t, cur, posSide));
-    else q = await this.checkedQuote(notional, t, cur, posSide);
+    else q = await this.checkedQuote(notional, t, cur, posSide, { maxDriftPct: opts.maxDriftPct ?? null });
     // Pick and reserve together: a coin used by another transaction in progress is skipped.
     let userVtxo = this._coins.pick(await this.wallet.getVtxos(), q.userCollateralSats);
     if (userVtxo && !outlivesTerm(userVtxo, q.termSecs)) {
@@ -3779,7 +3817,7 @@ export class BrowserP2pFiatWallet {
     return { settled: false, position: pos };
   }
 
-  async closePosition(positionId) {
+  async closePosition(positionId, { maxDriftPct = null, acceptLpSpot = false } = {}) {
     const map = loadPositions();
     const pos = map[positionId];
     if (!pos) throw new Error("Unknown position");
@@ -3791,12 +3829,62 @@ export class BrowserP2pFiatWallet {
     };
 
     const liveSpot = await this._independentSpot(pos);
-    const prop = await this.callLp(target, "close/propose", {
-      positionId,
-      ...this._clientSpotParams(liveSpot),
-    });
-    const maxDriftPct = effectiveSpotDriftPct(loadPriceNegotiation(), SETTLE_MAX_DRIFT_PCT);
-    checkSpotDrift("close", prop.closeSpotUsd, liveSpot, maxDriftPct);
+    const allowedPct =
+      maxDriftPct != null && Number.isFinite(Number(maxDriftPct)) && Number(maxDriftPct) >= 0
+        ? Math.min(SETTLE_MAX_DRIFT_PCT, Number(maxDriftPct))
+        : effectiveSpotDriftPct(loadPriceNegotiation(), SETTLE_MAX_DRIFT_PCT);
+    let prop;
+    try {
+      prop = await this.callLp(target, "close/propose", {
+        positionId,
+        ...this._clientSpotParams(liveSpot, allowedPct),
+        ...(acceptLpSpot ? { acceptLpSpot: true } : {}),
+      });
+    } catch (err) {
+      const m = String(err?.message || "").match(/Spot price difference ([0-9.]+)% \(LP \$([0-9.]+) vs wallet \$([0-9.]+)\) exceeds allowed ([0-9.]+)% tolerance/);
+      if (m) {
+        const lpSpot = Number(m[2]);
+        err.spotMismatch = {
+          action: "close",
+          lpSpot,
+          walletSpot: liveSpot,
+          limitPct: allowedPct,
+          notionalFiat: Number(pos.notional ?? pos.notionalUsd ?? 0),
+          currency: (pos.currency || "USD").toUpperCase(),
+          side: pos.side === "long" ? "long" : "short",
+          ...computeSpotDriftCost({
+            notionalFiat: Number(pos.notional ?? pos.notionalUsd ?? 0),
+            proposedSpot: lpSpot,
+            walletSpot: liveSpot,
+            side: pos.side === "long" ? "long" : "short",
+            action: "close",
+          }),
+        };
+      }
+      throw err;
+    }
+    try {
+      checkSpotDrift("close", prop.closeSpotUsd, liveSpot, allowedPct);
+    } catch (err) {
+      const lpSpot = Number(prop.priceNegotiation?.lpSpot || prop.closeSpotUsd);
+      err.spotMismatch = {
+        action: "close",
+        lpSpot,
+        walletSpot: liveSpot,
+        limitPct: allowedPct,
+        notionalFiat: Number(pos.notional ?? pos.notionalUsd ?? 0),
+        currency: (pos.currency || "USD").toUpperCase(),
+        side: pos.side === "long" ? "long" : "short",
+        ...computeSpotDriftCost({
+          notionalFiat: Number(pos.notional ?? pos.notionalUsd ?? 0),
+          proposedSpot: lpSpot,
+          walletSpot: liveSpot,
+          side: pos.side === "long" ? "long" : "short",
+          action: "close",
+        }),
+      };
+      throw err;
+    }
     const arkTx = Transaction.fromPSBT(base64.decode(prop.arkTxB64));
     const ck = Transaction.fromPSBT(base64.decode(prop.ckB64));
     const settleScript = hex.decode(pos.settleScriptHex);

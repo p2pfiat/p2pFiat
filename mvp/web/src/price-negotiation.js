@@ -113,3 +113,34 @@ export function effectiveSpotDriftPct(cfg = loadPriceNegotiation(), fallbackPct 
   const clean = sanitizePriceNegotiation(cfg);
   return Math.min(fb, clean.maxDiffPct);
 }
+
+/**
+ * Computes percentage spot difference, implied USD/EUR notional cost of accepting `proposedSpot`
+ * instead of `walletSpot`, and whether the difference favors the user (`open`/`close`, `short`/`long`).
+ */
+export function computeSpotDriftCost({
+  notionalFiat = 0,
+  proposedSpot = 0,
+  walletSpot = 0,
+  side = "short",
+  action = "open",
+} = {}) {
+  const prop = Number(proposedSpot || 0);
+  const wal = Number(walletSpot || 0);
+  const amt = Math.abs(Number(notionalFiat || 0));
+  if (!(prop > 0) || !(wal > 0)) {
+    return { diffPct: 0, impliedCostFiat: 0, favorable: false };
+  }
+  const diffPct = (Math.abs(prop - wal) / wal) * 100;
+  const impliedCostFiat = Math.round(amt * (diffPct / 100) * 10_000) / 10_000;
+  const isLong = side === "long";
+  const isClose = action === "close";
+  const favorable = isClose
+    ? isLong
+      ? prop > wal
+      : prop < wal
+    : isLong
+      ? prop < wal
+      : prop > wal;
+  return { diffPct, impliedCostFiat, favorable };
+}

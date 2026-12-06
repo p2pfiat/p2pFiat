@@ -1821,10 +1821,10 @@ export async function createLpServer({
           clientSpotTolerancePct: body.clientSpotTolerancePct,
         }
       );
-      if (priceNegotiation?.exceededTolerance) {
+      if (priceNegotiation?.exceededTolerance && !body.acceptLpSpot) {
         throw new RpcError(
           409,
-          `Spot price difference ${priceNegotiation.diffPct.toFixed(3)}% exceeds allowed ${priceNegotiation.maxDiffPct}% tolerance`
+          `Spot price difference ${priceNegotiation.diffPct.toFixed(3)}% (LP $${priceNegotiation.lpSpot} vs wallet $${priceNegotiation.clientSpot}) exceeds allowed ${priceNegotiation.maxDiffPct}% tolerance`
         );
       }
 
