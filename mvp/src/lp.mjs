@@ -1821,6 +1821,12 @@ export async function createLpServer({
           clientSpotTolerancePct: body.clientSpotTolerancePct,
         }
       );
+      if (priceNegotiation?.exceededTolerance) {
+        throw new RpcError(
+          409,
+          `Spot price difference ${priceNegotiation.diffPct.toFixed(3)}% exceeds allowed ${priceNegotiation.maxDiffPct}% tolerance`
+        );
+      }
 
       const contractScript = VtxoScript.decode(hex.decode(pos.contractTapTreeHex));
       const settleScript = hex.decode(pos.settleScriptHex);

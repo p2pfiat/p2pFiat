@@ -5064,10 +5064,14 @@ async function fetchQuoteUi() {
       clientSpot: spots[cur] || 0,
     });
     const sp = Number(q.spotPrice ?? q.spotUsd);
-    noteSpot(cur, sp);
-    $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
+    if (!q.priceNegotiation?.exceededTolerance) {
+      noteSpot(cur, sp);
+      $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
+    }
     const midHint = q.priceNegotiation?.negotiated
       ? ` <span class="muted" title="Midpoint of LP (${sym}${Number(q.priceNegotiation.lpSpot).toLocaleString()}) and wallet (${sym}${Number(q.priceNegotiation.clientSpot).toLocaleString()})">🤝 midpoint</span>`
+      : q.priceNegotiation?.exceededTolerance
+      ? ` <span class="accent-red" title="LP spot differs ${Number(q.priceNegotiation.diffPct).toFixed(3)}% from your wallet spot (limit ${q.priceNegotiation.maxDiffPct}%)">⚠ Spot diff ${Number(q.priceNegotiation.diffPct).toFixed(2)}% &gt; ${q.priceNegotiation.maxDiffPct}% limit</span>`
       : "";
     const funding = q.fundingRateBpsPerDay ?? (side === "long" ? -3 : 3);
     const liqLine =

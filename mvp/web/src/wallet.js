@@ -86,6 +86,7 @@ import {
   loadPriceNegotiation,
   savePriceNegotiation,
   negotiateMidpointSpot,
+  effectiveSpotDriftPct,
 } from "./price-negotiation.js";
 export { loadPriceNegotiation, savePriceNegotiation };
 import {
@@ -2079,6 +2080,11 @@ export class BrowserP2pFiatWallet {
           : true,
       clientMaxDiffPct: params.clientSpotTolerancePct ?? negCfg.maxDiffPct,
     });
+    if (priceNegotiation?.exceededTolerance) {
+      throw new Error(
+        `Spot price difference ${priceNegotiation.diffPct.toFixed(3)}% exceeds allowed ${priceNegotiation.maxDiffPct}% tolerance`
+      );
+    }
     const closeSpotUsd = priceNegotiation.spot;
     const nowSecs = Math.floor(Date.now() / 1000);
     const { requesterPayout, responderPayout, accruedInterestUsd } = computeP2pCloseSplit({
@@ -2665,7 +2671,8 @@ export class BrowserP2pFiatWallet {
       lpTransport: t.url && !t.preferNip17 ? "http" : "nostr-nip17",
     });
     const q = await this.requestQuote(notional, t, cur, posSide, { clientSpot: liveSpot });
-    checkSpotDrift("open", q.spotPrice ?? q.spotUsd, liveSpot);
+    const maxDriftPct = effectiveSpotDriftPct(loadPriceNegotiation(), SETTLE_MAX_DRIFT_PCT);
+    checkSpotDrift("open", q.spotPrice ?? q.spotUsd, liveSpot, maxDriftPct);
     checkQuote(q, { notional, side: posSide, currency: cur, termSecs: t.termSecs });
     checkQuoteOracles({
       quoteQuorum: q.oracleQuorum,
@@ -3788,7 +3795,8 @@ export class BrowserP2pFiatWallet {
       positionId,
       ...this._clientSpotParams(liveSpot),
     });
-    checkSpotDrift("close", prop.closeSpotUsd, liveSpot);
+    const maxDriftPct = effectiveSpotDriftPct(loadPriceNegotiation(), SETTLE_MAX_DRIFT_PCT);
+    checkSpotDrift("close", prop.closeSpotUsd, liveSpot, maxDriftPct);
     const arkTx = Transaction.fromPSBT(base64.decode(prop.arkTxB64));
     const ck = Transaction.fromPSBT(base64.decode(prop.ckB64));
     const settleScript = hex.decode(pos.settleScriptHex);
