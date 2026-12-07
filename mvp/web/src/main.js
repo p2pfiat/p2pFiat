@@ -4748,7 +4748,12 @@ async function settleBlindExit(id) {
       pending.disputeMode === "ark"
         ? await walletTx.run(`Force closing ${id} on Ark`, () => appWallet.forceOffchainDisputeExit(id, spot))
         : await appWallet.forceDisputeExit(id, spot);
-    if (res?.status === "waiting_slot") return;
+    if (res?.status === "waiting_slot") {
+      // A new slot was locked (the old one was never priced): show its countdown.
+      st.attempts = 0;
+      renderPositions();
+      return;
+    }
     blindSettleState.delete(id);
     closeRefusedMap.delete(id);
     showToast(

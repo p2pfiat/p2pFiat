@@ -4199,7 +4199,7 @@ export class BrowserP2pFiatWallet {
     }
   }
 
-  async _resolveBlindV6SlotAndAttestations(positionId, pos, oracles, peer, disputeMode) {
+  async _resolveBlindV6SlotAndAttestations(positionId, pos, oracles, peer, disputeMode, retried = false) {
     const manifest = pos.disputeManifest;
     const threshold = Number(pos.oracleQuorum?.threshold || manifest.oracle_quorum_threshold || 2);
     const nowSecs = Math.floor(Date.now() / 1000);
@@ -4251,6 +4251,25 @@ export class BrowserP2pFiatWallet {
       slotEpoch: targetSlotEpoch,
       relays: savedRelayList(),
     });
+    const slotSecs = Number(manifest.slot_interval_secs || DEFAULT_BLIND_SLOT_SECS);
+    if (
+      !retried &&
+      fetched.pricesByOracle.size < threshold &&
+      nowSecs >= targetSlotEpoch + slotSecs
+    ) {
+      // The Nostracles never priced this slot: drop the lock and ask for a new slot.
+      // They let a lock on an unpriced slot be replaced once the slot plus one interval has passed.
+      console.warn(
+        `Blind Exit slot ${targetSlotEpoch} has ${fetched.pricesByOracle.size}/${threshold} prices; requesting a new slot`
+      );
+      const map = loadPositions();
+      if (map[positionId]) {
+        delete map[positionId].pendingBlindExit;
+        savePositions(map);
+      }
+      delete pos.pendingBlindExit;
+      return this._resolveBlindV6SlotAndAttestations(positionId, pos, oracles, peer, disputeMode, true);
+    }
     const spotPrice = computeBlindSlotPrice([...fetched.pricesByOracle.values()]);
     return {
       waiting: false,
