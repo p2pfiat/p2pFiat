@@ -4262,13 +4262,15 @@ export class BrowserP2pFiatWallet {
       console.warn(
         `Blind Exit slot ${targetSlotEpoch} has ${fetched.pricesByOracle.size}/${threshold} prices; requesting a new slot`
       );
-      const map = loadPositions();
-      if (map[positionId]) {
-        delete map[positionId].pendingBlindExit;
-        savePositions(map);
-      }
+      // Keep the stored lock until the new one is in place: Phase 1 overwrites it on success.
+      const stale = pos.pendingBlindExit;
       delete pos.pendingBlindExit;
-      return this._resolveBlindV6SlotAndAttestations(positionId, pos, oracles, peer, disputeMode, true);
+      try {
+        return await this._resolveBlindV6SlotAndAttestations(positionId, pos, oracles, peer, disputeMode, true);
+      } catch (err) {
+        pos.pendingBlindExit = stale;
+        throw new Error(`Blind Exit slot ${targetSlotEpoch} got no price and a new slot could not be locked: ${err.message}`);
+      }
     }
     const spotPrice = computeBlindSlotPrice([...fetched.pricesByOracle.values()]);
     return {
