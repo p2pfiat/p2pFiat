@@ -10,9 +10,87 @@ import { computeDisputeManifestHash } from "./dispute-manifest.js";
 
 /** A manifest or refund may be dated at most this far from the wallet's clock. */
 export const MAX_CLOCK_SKEW_SECS = 600;
+/** Default delay after `endsAt` before the pre-signed last-price refund unlocks (24 hours). */
+export const REFUND_GRACE_SECS = 24 * 3600;
 const DUST = 350n;
 
 const low = (v) => String(v ?? "").trim().toLowerCase();
+
+/** Unix timestamp at which the pre-signed last-price refund becomes valid (after term end). */
+export function computeRefundLockTime({
+  endsAt = 0,
+  openedAt = 0,
+  termSecs = 86_400,
+  graceSecs = REFUND_GRACE_SECS,
+} = {}) {
+  const end = Number(endsAt) > 0 ? Number(endsAt) : Number(openedAt || 0) + Number(termSecs || 86_400);
+  return Math.floor(end + Number(graceSecs || 0));
+}
+
+/**
+ * Compute deterministic last-price refund outputs `(userSats, lpSats)` from open/roll terms.
+ * Allocates full fiat/BTC equity at `spotPrice` (with carried + term interest) and splits any
+ * watchtower bounty 50/50, clamped so both parties stay above `dust`.
+ */
+export function computeRefundSplit({
+  totalSats,
+  bountySats = 0n,
+  notional = 0,
+  spotPrice = 0,
+  side = "short",
+  carriedInterest = 0,
+  fundingBps = 0,
+  termSecs = 0,
+  dust = DUST,
+}) {
+  const total = BigInt(totalSats);
+  const bounty = BigInt(bountySats || 0n);
+  const dustBig = BigInt(dust);
+  const distributable = total - bounty;
+  if (distributable < dustBig * 2n) {
+    throw new Error("Insufficient collateral after watchtower bounty for refund split");
+  }
+  const n = Number(notional);
+  const s = Number(spotPrice);
+  if (!(n > 0) || !(s > 0)) {
+    const half = distributable / 2n;
+    return { userSats: half, lpSats: distributable - half };
+  }
+  const isLong = String(side || "short").toLowerCase() === "long";
+  const secs = Math.max(0, Number(termSecs || 0));
+  const termInterest = secs > 0 ? n * (Number(fundingBps || 0) / 10_000) * (secs / 86_400) : 0;
+  const totalInterest = Number(carriedInterest || 0) + termInterest;
+  const fiatTarget = Math.max(0.01, isLong ? n - totalInterest : n + totalInterest);
+  const rawFiatSats = BigInt(Math.round((fiatTarget / s) * 1e8));
+  const clamp = (val, lo, hi) => (val < lo ? lo : val > hi ? hi : val);
+  const clampedFiat = clamp(rawFiatSats, dustBig, total - dustBig);
+  const userFull = isLong ? total - clampedFiat : clampedFiat;
+  const userSats = clamp(userFull - bounty / 2n, dustBig, distributable - dustBig);
+  return { userSats, lpSats: distributable - userSats };
+}
+
+/** True when `sigHex` is `pubHex`'s valid BIP-340 signature over the Leaf 1 refund transaction. */
+export function refundSigValid({ txHex, contractPkScriptHex, totalSats, exitScriptHex, pubHex, sigHex }) {
+  try {
+    const tx = btc.Transaction.fromRaw(hex.decode(low(txHex)), {
+      allowUnknownInputs: true,
+      allowUnknownOutputs: true,
+      disableScriptCheck: true,
+    });
+    const sighash = tx.preimageWitnessV1(
+      0,
+      [hex.decode(low(contractPkScriptHex))],
+      btc.SigHash.DEFAULT,
+      [BigInt(totalSats)],
+      -1,
+      hex.decode(low(exitScriptHex)),
+      0xc0
+    );
+    return schnorr.verify(hex.decode(low(sigHex)), sighash, hex.decode(low(pubHex)));
+  } catch {
+    return false;
+  }
+}
 
 /** The onchain address script (key path) a party is paid to in a dispute or refund. */
 export function payoutScriptHex(pubXOnly) {
@@ -119,8 +197,9 @@ export function checkManifest(m, expected) {
 }
 
 /**
- * Throws unless the refund gives the user half the pool (after the bounty) and cannot be used
- * soon. `expected`: { outpoint, totalSats, maxBountySats, userPubHex, lpPubHex, minLockTime }.
+ * Throws unless the refund pays each party its agreed last-price (or legacy 50/50) share after the
+ * bounty, is locked within the expected post-term window, and (when provided) carries a valid
+ * counterparty Schnorr signature.
  */
 export function checkRefundTx(txHex, expected) {
   const refuse = (why) => {
@@ -142,6 +221,9 @@ export function checkRefundTx(txHex, expected) {
   // a final sequence would switch the lock time off
   if (Number(input.sequence) >= 0xfffffffe) refuse("is not time-locked");
   if (Number(tx.lockTime) < Number(expected.minLockTime)) refuse("can be used too early");
+  if (expected.maxLockTime != null && Number(tx.lockTime) > Number(expected.maxLockTime)) {
+    refuse("is locked too far in the future");
+  }
   if (tx.outputsLength < 2 || tx.outputsLength > 3) refuse("has unexpected outputs");
   const total = BigInt(expected.totalSats);
   const [user, lp] = [tx.getOutput(0), tx.getOutput(1)];
@@ -149,7 +231,34 @@ export function checkRefundTx(txHex, expected) {
   if (hex.encode(user.script) !== payoutScriptHex(expected.userPubHex)) refuse("does not pay the user");
   if (hex.encode(lp.script) !== payoutScriptHex(expected.lpPubHex)) refuse("does not pay the LP");
   if (bounty > BigInt(expected.maxBountySats)) refuse("pays too large a bounty");
-  if (BigInt(user.amount) < (total - bounty) / 2n - 1n) refuse("pays the user too little");
+  if (BigInt(user.amount) + BigInt(lp.amount) + bounty !== total) refuse("amounts do not match total collateral");
+  if (expected.notional && expected.spotPrice) {
+    const { userSats, lpSats } = computeRefundSplit({
+      totalSats: total,
+      bountySats: bounty,
+      notional: expected.notional,
+      spotPrice: expected.spotPrice,
+      side: expected.side || "short",
+      carriedInterest: expected.carriedInterest || 0,
+      fundingBps: expected.fundingBps || 0,
+      termSecs: expected.termSecs || 0,
+    });
+    if (BigInt(user.amount) < userSats - 2n) refuse("pays the user too little");
+    if (BigInt(lp.amount) < lpSats - 2n) refuse("pays the LP too little");
+  } else {
+    if (BigInt(user.amount) < (total - bounty) / 2n - 1n) refuse("pays the user too little");
+  }
+  if (expected.lpSigHex && expected.contractPkScriptHex && expected.exitScriptHex) {
+    const ok = refundSigValid({
+      txHex,
+      contractPkScriptHex: expected.contractPkScriptHex,
+      totalSats: total,
+      exitScriptHex: expected.exitScriptHex,
+      pubHex: expected.lpPubHex,
+      sigHex: expected.lpSigHex,
+    });
+    if (!ok) refuse("LP signature is invalid");
+  }
 }
 
 /**
@@ -183,7 +292,7 @@ export function checkQuote(q, { notional, side, currency, termSecs }) {
   if (String(q.currency || "USD").toUpperCase() !== currency) refuse("currency");
   if (termSecs && q.termSecs && Number(q.termSecs) !== Number(termSecs)) refuse("term");
   const fair = Math.max(1_000, (Number(notional) / Number(q.spotPrice ?? q.spotUsd)) * 1e8);
-  if (!(user > 0 && user <= fair * 1.02 + 1 && user >= fair * 0.98 - 1)) refuse("collateral");
+  if (!(user > 0 && user <= fair * 1.005 + 1 && user >= fair * 0.995 - 1)) refuse("collateral");
   if (!(lp >= user) || Number(q.totalCollateralSats) !== user + lp) refuse("LP collateral");
 }
 

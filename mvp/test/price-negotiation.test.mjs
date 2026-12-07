@@ -13,9 +13,9 @@ import {
 import { checkSpotDrift } from "../web/src/settle-check.js";
 import { fetchSpotReadings } from "../web/src/spot-methodology.js";
 
-test("price warning threshold defaults to 2% and persists cleanly", () => {
+test("price warning threshold defaults to 0.5% and persists cleanly", () => {
   assert.equal(DEFAULT_PRICE_NEGOTIATION_ENABLED, true);
-  assert.equal(DEFAULT_PRICE_TOLERANCE_PCT, 2.0);
+  assert.equal(DEFAULT_PRICE_TOLERANCE_PCT, 0.5);
 
   const mem = new Map();
   const storage = {
@@ -23,7 +23,7 @@ test("price warning threshold defaults to 2% and persists cleanly", () => {
     setItem: (k, v) => mem.set(k, String(v)),
   };
 
-  assert.deepEqual(loadPriceNegotiation(storage), { enabled: true, maxDiffPct: 2.0 });
+  assert.deepEqual(loadPriceNegotiation(storage), { enabled: true, maxDiffPct: 0.5 });
 
   const saved = savePriceNegotiation({ enabled: true, maxDiffPct: 99 }, storage);
   assert.deepEqual(saved, { enabled: true, maxDiffPct: MAX_PRICE_TOLERANCE_PCT });
@@ -33,18 +33,19 @@ test("price warning threshold defaults to 2% and persists cleanly", () => {
   assert.deepEqual(strictSaved, { enabled: true, maxDiffPct: 0.25 });
 
   assert.deepEqual(sanitizePriceNegotiation({ enabled: true, maxDiffPct: -1 }), { enabled: true, maxDiffPct: 0 });
-  assert.deepEqual(sanitizePriceNegotiation({ enabled: true, maxDiffPct: NaN }), { enabled: true, maxDiffPct: 2.0 });
+  assert.deepEqual(sanitizePriceNegotiation({ enabled: true, maxDiffPct: NaN }), { enabled: true, maxDiffPct: 0.5 });
 });
 
-test("effectiveSpotDriftPct keeps the wallet's 2% bound by default and allows a stricter one", () => {
-  assert.equal(effectiveSpotDriftPct({ enabled: true, maxDiffPct: DEFAULT_PRICE_TOLERANCE_PCT }, 2.0), 2.0);
+test("effectiveSpotDriftPct keeps the wallet's 0.5% bound by default and allows an override up to 2%", () => {
+  assert.equal(effectiveSpotDriftPct({ enabled: true, maxDiffPct: DEFAULT_PRICE_TOLERANCE_PCT }, 0.5), 0.5);
   assert.equal(effectiveSpotDriftPct({ enabled: false, maxDiffPct: 0.1 }, 2.0), 0.1);
   assert.equal(effectiveSpotDriftPct({ enabled: true, maxDiffPct: 2.0 }, 1.5), 1.5);
 
   const clientSpot = 40_000;
-  const def = effectiveSpotDriftPct({ enabled: true, maxDiffPct: DEFAULT_PRICE_TOLERANCE_PCT }, 2.0);
-  assert.doesNotThrow(() => checkSpotDrift("open", 40_400, clientSpot, def)); // 1%
-  assert.throws(() => checkSpotDrift("open", 41_000, clientSpot, def), /deviates 2\.50%/);
+  const def = effectiveSpotDriftPct({ enabled: true, maxDiffPct: DEFAULT_PRICE_TOLERANCE_PCT }, MAX_PRICE_TOLERANCE_PCT);
+  assert.doesNotThrow(() => checkSpotDrift("open", 40_160, clientSpot, def)); // 0.4%
+  assert.throws(() => checkSpotDrift("open", 40_400, clientSpot, def), /deviates 1\.00%/);
+  assert.throws(() => checkSpotDrift("open", 41_000, clientSpot, MAX_PRICE_TOLERANCE_PCT), /deviates 2\.50%/);
 
   const strict = effectiveSpotDriftPct({ enabled: true, maxDiffPct: 0.1 }, 2.0);
   assert.throws(() => checkSpotDrift("close", 40_100, clientSpot, strict), /deviates 0\.25%/);

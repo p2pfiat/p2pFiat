@@ -74,7 +74,7 @@ import {
 import { Nip17Peer } from "./nip17.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { checkOpenProposal, checkUserOpenSigs, createProposals, OPEN_TTL_MS, QUOTE_TTL_SECS } from "./proposals.mjs";
-import { createForcedExits } from "./lp-exit.mjs";
+import { createForcedExits, fetchUnrollCacheEntry } from "./lp-exit.mjs";
 import { createBlindExitWatcher } from "./lp-blind-watch.mjs";
 import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
@@ -84,7 +84,12 @@ import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { chainHops, outlivesTerm, refreshPlan } from "../web/src/vtxo-refresh.js";
-import { manifestNotional, manifestSigValid } from "../web/src/contract-check.js";
+import {
+  computeRefundLockTime,
+  manifestNotional,
+  manifestSigValid,
+  refundSigValid,
+} from "../web/src/contract-check.js";
 import { accrualEnd } from "../web/src/dispute-manifest.js";
 import { accruedFiat, userEquitySats } from "../web/src/settle-check.js";
 import {
@@ -194,6 +199,30 @@ function withUserSig(manifest, sigHex) {
     throw new RpcError(400, "user manifest signature is invalid");
   }
   return { ...manifest, user_manifest_sig_hex: String(sigHex).toLowerCase() };
+}
+
+/**
+ * The exit suite with the user's refund signature attached: both parties (and any watchtower)
+ * need both signatures on the post-term last-price refund tx if the oracles later vanish.
+ */
+function withUserRefundSig(exitSuite, sigHex, { contractPkScriptHex, totalCollateralSats, exitScriptHex, userPubHex }) {
+  if (!exitSuite?.refund || !sigHex) return exitSuite;
+  if (
+    !refundSigValid({
+      txHex: exitSuite.refund.tx_hex,
+      contractPkScriptHex,
+      totalSats: totalCollateralSats,
+      exitScriptHex,
+      pubHex: userPubHex,
+      sigHex,
+    })
+  ) {
+    throw new RpcError(400, "user refund signature is invalid");
+  }
+  return {
+    ...exitSuite,
+    refund: { ...exitSuite.refund, user_sig: String(sigHex).toLowerCase() },
+  };
 }
 
 function parseNostracleQuorumEnv() {
@@ -734,9 +763,32 @@ export async function createLpServer({
     throw new RpcError(503, `Arkade finalize pending for ${arkTxid} (${msg}); the LP keeps retrying`);
   }
 
+  async function cachePositionUnroll(positionId) {
+    if (!positionId) return null;
+    const pos = store.read().positions?.[positionId];
+    if (!pos || pos.status !== "open" || !pos.vtxoTxid) return null;
+    if (pos.unrollCache?.txid === pos.vtxoTxid && pos.unrollCache?.chain?.length) return pos.unrollCache;
+    const entry = await fetchUnrollCacheEntry(indexerProvider, pos.vtxoTxid, Number(pos.vtxoVout || 0)).catch(
+      () => null
+    );
+    if (!entry) return null;
+    store.update((d) => {
+      const cur = d.positions?.[positionId];
+      if (cur && cur.status === "open" && cur.vtxoTxid === entry.txid) {
+        cur.unrollCache = entry;
+      }
+    });
+    return entry;
+  }
+
   /** Apply a finalized tx's position change and drop its pending record; returns the position. */
   function applyFinalized(arkTxid) {
-    return store.update((d) => applyPendingFinalize(d, arkTxid));
+    const rec = store.read().pendingFinalizes?.[arkTxid];
+    const pos = store.update((d) => applyPendingFinalize(d, arkTxid));
+    if (rec && ["open", "roll", "renew"].includes(rec.kind) && rec.positionId) {
+      cachePositionUnroll(rec.positionId).catch(() => {});
+    }
+    return pos;
   }
 
   /** A contract of an open position is closed, not refunded. */
@@ -795,8 +847,15 @@ export async function createLpServer({
             console.log(
               `  LP recover     : promoted submitted position ${pos.positionId} (${pos.vtxoTxid.slice(0, 14)}...) to open (found on Arkade)`
             );
+            cachePositionUnroll(pos.positionId).catch(() => {});
           }
         } catch {}
+      }
+      const needCache = Object.values(store.read().positions || {}).filter(
+        (p) => p?.status === "open" && p.vtxoTxid && (!p.unrollCache || p.unrollCache.txid !== p.vtxoTxid)
+      );
+      for (const pos of needCache.slice(0, 4)) {
+        await cachePositionUnroll(pos.positionId).catch(() => {});
       }
     } finally {
       finalizeRetryBusy = false;
@@ -875,7 +934,13 @@ export async function createLpServer({
           }
         : {}),
     });
-    const now = Math.floor(Date.now() / 1000);
+    const openedAt = Number(pos.lastRolledAt || pos.openedAt);
+    const renewTermSecs = Number(pos.termSecs || tiers[0].termSecs);
+    const endsAt =
+      Number(pos.disputeManifest?.manifest_version) >= 3 && pos.disputeManifest?.ends_at
+        ? Number(pos.disputeManifest.ends_at)
+        : openedAt + renewTermSecs;
+    const refundLockTime = computeRefundLockTime({ endsAt });
     const exitSuite = buildLpExitSuite({
       vtxoTxid: txid,
       vtxoVout: 0,
@@ -889,9 +954,12 @@ export async function createLpServer({
       userPubXOnly,
       lpKey,
       oraclePubHex: quorum.oracles[0].pubkey,
-      oracleEventId: `btc${(pos.currency || "USD").toLowerCase()}-${now + Number(pos.termSecs || tiers[0].termSecs)}`,
+      oracleEventId: `btc${(pos.currency || "USD").toLowerCase()}-${endsAt}`,
       watchtowerPubHex: watchtowerPubHex || lpKey.pubHex,
-      refundLockTime: now + 7 * 86_400,
+      refundLockTime,
+      carriedInterestUsd: Number(pos.carriedInterestUsd || 0),
+      fundingRateBpsPerDay: Number(pos.fundingRateBpsPerDay ?? defaultSideFunding),
+      termSecs: Math.max(0, endsAt - openedAt),
       includeAdaptorPayouts: false,
       disputeSpec: buildDisputeSpec(contractScript, disputeClosure, quorum),
     });
@@ -1161,9 +1229,10 @@ export async function createLpServer({
       const openedAt = Math.floor(Date.now() / 1000);
       const primaryOracle = (quote.oracleQuorum || oracleQuorum)?.oracles?.[0];
       const cur = (quote.currency || "USD").toUpperCase();
-      const maturityEpoch = openedAt + Number(quote.termSecs || 86_400);
-      const oracleEventId = `btc${cur.toLowerCase()}-${maturityEpoch}`;
-      const refundLockTime = openedAt + 7 * 86_400;
+      const openTermSecs = Number(quote.termSecs || tiers[0].termSecs);
+      const endsAt = openedAt + openTermSecs;
+      const oracleEventId = `btc${cur.toLowerCase()}-${endsAt}`;
+      const refundLockTime = computeRefundLockTime({ endsAt });
       const useLeanDisputeMode = Boolean(disputeClosure);
       let disputeManifest = null;
       if (useLeanDisputeMode) {
@@ -1181,7 +1250,7 @@ export async function createLpServer({
           lpKey,
           contractScript,
           disputeClosure,
-          endsAt: openedAt + Number(quote.termSecs || tiers[0].termSecs),
+          endsAt,
           ...(useV5
             ? {
                 userArkScriptHex: hex.encode(userArkScript.pkScript),
@@ -1219,6 +1288,9 @@ export async function createLpServer({
             announcement: liveAnn,
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
             refundLockTime,
+            carriedInterestUsd: 0,
+            fundingRateBpsPerDay: quote.fundingRateBpsPerDay,
+            termSecs: openTermSecs,
             includeAdaptorPayouts: !useLeanDisputeMode,
             disputeSpec: useLeanDisputeMode ? buildDisputeSpec(contractScript, disputeClosure, posQuorum) : null,
           })
@@ -1282,6 +1354,12 @@ export async function createLpServer({
         throw new RpcError(err.status, err.message);
       }
       const disputeManifest = withUserSig(pend.disputeManifest, body.userManifestSigHex);
+      const exitSuite = withUserRefundSig(pend.exitSuite, body.userRefundSigHex, {
+        contractPkScriptHex: pend.contractScriptHex,
+        totalCollateralSats: pend.quote.totalCollateralSats,
+        exitScriptHex: pend.exitScriptHex,
+        userPubHex: pend.userPubHex,
+      });
       attachTapscriptSig(signedArkTx, 1, lpKey.pubXOnly, lpDefaultLeafHash, pend.lpArkSig);
 
       pend.submitting = true; // its coin stays promised meanwhile
@@ -1330,6 +1408,7 @@ export async function createLpServer({
         disputeControlBlockHex: pend.disputeControlBlockHex,
         disputeCsvSequence: pend.disputeCsvSequence,
         disputeManifest,
+        exitSuite,
         exitDelaySecs: Number(exitDelaySecs),
       };
       // Persist right after submitTx (as "submitted", with the signed checkpoints), so the
@@ -1520,6 +1599,12 @@ export async function createLpServer({
       // without both manifest signatures the LP could not force an exit of the new coin
       if (!body.userManifestSigHex) throw new RpcError(400, "the manifest signature is missing");
       const disputeManifest = withUserSig(s.papers.disputeManifest, body.userManifestSigHex);
+      const exitSuite = withUserRefundSig(s.papers.exitSuite, body.userRefundSigHex, {
+        contractPkScriptHex: s.pos.contractPkScriptHex,
+        totalCollateralSats: s.pos.totalCollateralSats,
+        exitScriptHex: s.pos.exitScriptHex,
+        userPubHex: s.pos.userPubHex,
+      });
       if (s.forfeited) throw new RpcError(409, "already done");
       if (tx) {
         try {
@@ -1541,6 +1626,7 @@ export async function createLpServer({
             vtxoTxid: txid,
             vtxoVout: 0,
             disputeManifest,
+            exitSuite,
             renewedTxid: txid,
             renewedAt: Math.floor(Date.now() / 1000),
             renewCount: Number(s.pos.renewCount || 0) + 1,
@@ -1694,8 +1780,8 @@ export async function createLpServer({
       });
       const disputeSpec = buildDisputeSpec(newScript, disputeClosure, posQuorum);
       const primaryOracle = posQuorum?.oracles?.[0];
-      const oracleEventId = `btc${cur.toLowerCase()}-${Math.floor(Date.now() / 1000) + termSecs}`;
-      const refundLockTime = Math.floor(Date.now() / 1000) + 7 * 86_400;
+      const oracleEventId = `btc${cur.toLowerCase()}-${rolledAt + termSecs}`;
+      const refundLockTime = computeRefundLockTime({ endsAt: rolledAt + termSecs });
       const exitSuite = primaryOracle
         ? buildLpExitSuite({
             vtxoTxid: arkTx.id,
@@ -1713,6 +1799,9 @@ export async function createLpServer({
             oracleEventId,
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
             refundLockTime,
+            carriedInterestUsd: newCarriedInterestUsd,
+            fundingRateBpsPerDay: newFundingRateBpsPerDay,
+            termSecs,
             includeAdaptorPayouts: false,
             disputeSpec,
           })
@@ -1775,6 +1864,12 @@ export async function createLpServer({
         txid: signedArkTx.id,
       });
       const disputeManifest = withUserSig(pend.disputeManifest, body.userManifestSigHex);
+      const exitSuite = withUserRefundSig(pend.exitSuite, body.userRefundSigHex, {
+        contractPkScriptHex: pend.contract.contractPkScriptHex,
+        totalCollateralSats: pend.newTotalCollateralSats,
+        exitScriptHex: pend.contract.exitScriptHex,
+        userPubHex: pend.pos.userPubHex,
+      });
       attachTapscriptSig(signedArkTx, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpArkSig);
 
       const sub = await arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [pend.ckUnsignedB64]);
@@ -1799,6 +1894,7 @@ export async function createLpServer({
           fundingRateBpsPerDay: pend.newFundingRateBpsPerDay,
           lastRolledAt: pend.rolledAt,
           disputeManifest,
+          exitSuite,
           rollCount: Number(cur.rollCount || 0) + 1,
           lastRollInterestUsd: pend.accruedInterestUsd,
           carriedInterestUsd: pend.newCarriedInterestUsd,
@@ -1927,6 +2023,7 @@ export async function createLpServer({
           closeSpotUsd: pend.closeSpotUsd,
           accruedInterestUsd: pend.accruedInterestUsd,
           closeTxid: sub.arkTxid,
+          unrollCache: undefined,
           userPayoutSats: pend.userPayoutSats,
           lpPayoutSats: pend.lpPayoutSats,
         },
@@ -2070,6 +2167,7 @@ export async function createLpServer({
           closeSpotUsd: pend.closeSpotUsd,
           accruedInterestUsd: pend.accruedInterestUsd,
           closeTxid: broadcastTxid || finalized.txid,
+          unrollCache: undefined,
           userPayoutSats: pend.userPayoutSats,
           lpPayoutSats: pend.lpPayoutSats,
         });

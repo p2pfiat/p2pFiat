@@ -1,10 +1,10 @@
 // Wallet-side price warning threshold on open and close. The LP / P2P maker always prices at
 // its own spot (taker market); the wallet warns the user when the offer deviates beyond the
-// configured % (default 2%) from the wallet's own independent spot.
+// configured % (default 0.5%) from the wallet's own independent spot.
 
 export const LS_PRICE_NEGOTIATION = "p2pfiat_price_negotiation";
 export const DEFAULT_PRICE_NEGOTIATION_ENABLED = true;
-export const DEFAULT_PRICE_TOLERANCE_PCT = 2.0;
+export const DEFAULT_PRICE_TOLERANCE_PCT = 0.5;
 export const MAX_PRICE_TOLERANCE_PCT = 2.0;
 
 /** Normalizes price warning threshold settings `{ enabled, maxDiffPct }`. */
@@ -48,10 +48,13 @@ export function savePriceNegotiation(cfg, storage = globalThis.localStorage) {
 
 /**
  * Returns the maximum allowed spot price deviation (%) before the wallet warns on open/close:
- * always respects `cfg.maxDiffPct` (default 2%, capped by `fallbackPct`).
+ * always respects `cfg.maxDiffPct` (default 0.5%, capped by `fallbackPct`).
  */
-export function effectiveSpotDriftPct(cfg = loadPriceNegotiation(), fallbackPct = 2.0) {
-  const fb = Number.isFinite(Number(fallbackPct)) && Number(fallbackPct) > 0 ? Number(fallbackPct) : 2.0;
+export function effectiveSpotDriftPct(cfg = loadPriceNegotiation(), fallbackPct = DEFAULT_PRICE_TOLERANCE_PCT) {
+  const fb =
+    Number.isFinite(Number(fallbackPct)) && Number(fallbackPct) > 0
+      ? Number(fallbackPct)
+      : DEFAULT_PRICE_TOLERANCE_PCT;
   const clean = sanitizePriceNegotiation(cfg);
   return Math.min(fb, clean.maxDiffPct);
 }

@@ -476,7 +476,7 @@
         <div class="action-row">
           <button id="open-btn" class="btn primary">Lock USD Now</button>
         </div>
-        <label class="autoroll-toggle lock-autoroll" title="New positions roll by themselves at 50% of the term, while this app is open and after a price check (±2%). A P2P order cannot roll.">
+        <label class="autoroll-toggle lock-autoroll" title="New positions roll by themselves at 50% of the term, while this app is open and after a price check (±0.5%). A P2P order cannot roll.">
           <input id="lock-autoroll" type="checkbox" checked />
           <span>Auto-Roll (50%)</span>
         </label>
@@ -819,11 +819,11 @@
             <div class="field">
               <label for="price-neg-pct">Price Warning Threshold (%)</label>
               <div class="copy-row">
-                <input id="price-neg-pct" type="number" min="0" max="2" step="0.05" value="2" placeholder="2" />
+                <input id="price-neg-pct" type="number" min="0" max="2" step="0.05" value="0.5" placeholder="0.5" />
                 <button id="save-price-neg-btn" class="btn small" type="button">Save %</button>
               </div>
               <div class="muted" style="font-size:0.73rem;margin-top:4px;line-height:1.35">
-                Warn before opening or closing when the LP's price differs from your wallet's spot by more than this % (default <strong>2%</strong>). Offers within this threshold proceed without a warning.
+                Warn before opening or closing when the LP's price differs from your wallet's spot by more than this % (default <strong>0.5%</strong>). Offers within this threshold proceed without a warning.
               </div>
             </div>
 
