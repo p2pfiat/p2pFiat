@@ -570,6 +570,50 @@ export function verifySlotAttestationProof({
   };
 }
 
+/** Attestations for a slot are looked for in this window after it (a Nostracle may attest late). */
+export const SLOT_ATTESTATION_WINDOW_SECS = 6 * 3600;
+
+/** Run one REQ on every relay; resolve with the events seen (deduplicated by id) at EOSE or timeout. */
+function queryRelays(relayUrls, filter, timeoutMs) {
+  const byId = new Map();
+  return Promise.all(
+    relayUrls.map(
+      (relayUrl) =>
+        new Promise((resolve) => {
+          let ws;
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            try { ws?.close(); } catch {}
+            resolve();
+          };
+          const timer = setTimeout(finish, timeoutMs);
+          try {
+            ws = new WebSocket(relayUrl);
+            const subId = `q-${Math.random().toString(16).slice(2, 8)}`;
+            ws.onopen = () => ws.send(JSON.stringify(["REQ", subId, filter]));
+            ws.onmessage = (msg) => {
+              try {
+                const frame = JSON.parse(String(msg.data));
+                if (frame[0] === "EVENT" && frame[2]?.id && !byId.has(frame[2].id)) {
+                  byId.set(frame[2].id, frame[2]);
+                } else if (frame[0] === "EOSE") {
+                  finish();
+                }
+              } catch {}
+            };
+            ws.onerror = finish;
+            ws.onclose = finish;
+          } catch {
+            finish();
+          }
+        })
+    )
+  ).then(() => [...byId.values()]);
+}
+
 /**
  * Fetch & cryptographically verify `kind: 88` + `kind: 89` proofs from Nostr relays for a
  * Blind Oracle slot `btc<cur>-<slotEpoch>`.
@@ -589,116 +633,47 @@ export async function fetchSlotAttestationProofs({
   const allowed = new Set(normalized);
   const readRelays = withLegacyReadRelays(relays);
 
-  // Step 1: fetch matching kind:88 announcements for the target slot
-  const annById = new Map();
-  await Promise.all(
-    readRelays.map(
-      (relayUrl) =>
-        new Promise((resolve) => {
-          let ws;
-          let done = false;
-          const finish = () => {
-            if (done) return;
-            done = true;
-            try { ws?.close(); } catch {}
-            resolve();
-          };
-          const timer = setTimeout(finish, timeoutMs);
-          try {
-            ws = new WebSocket(relayUrl);
-            const subId = `ann-${Math.random().toString(16).slice(2, 8)}`;
-            ws.onopen = () => {
-              ws.send(
-                JSON.stringify([
-                  "REQ",
-                  subId,
-                  { kinds: [KIND_ORACLE_ANNOUNCEMENT], authors: normalized, limit: 250 },
-                ])
-              );
-            };
-            ws.onmessage = (msg) => {
-              try {
-                const frame = JSON.parse(String(msg.data));
-                if (frame[0] === "EVENT" && frame[2]?.kind === KIND_ORACLE_ANNOUNCEMENT) {
-                  const ev = frame[2];
-                  if (annById.has(ev.id)) return;
-                  verifyNostrEventSig(ev);
-                  const ann = parseKormirAnnouncement(ev.content);
-                  if (
-                    ann.eventId === expectedEventId &&
-                    Number(ann.maturityEpoch) === Number(slotEpoch) &&
-                    allowed.has(ann.oraclePubkeyHex)
-                  ) {
-                    annById.set(ev.id, { ev, ann });
-                  }
-                } else if (frame[0] === "EOSE") {
-                  clearTimeout(timer);
-                  finish();
-                }
-              } catch {}
-            };
-            ws.onerror = () => { clearTimeout(timer); finish(); };
-            ws.onclose = () => { clearTimeout(timer); finish(); };
-          } catch {
-            clearTimeout(timer);
-            finish();
-          }
-        })
-    )
+  // Step 1: the kind:89 attestations published shortly after the slot. Query by time, not by
+  // "newest N announcements": a slot's announcement can be days old (an hourly slot is announced
+  // two days ahead) and fall outside any recent window.
+  const attCandidates = await queryRelays(
+    readRelays,
+    {
+      kinds: [KIND_ORACLE_ATTESTATION],
+      authors: normalized,
+      since: Number(slotEpoch),
+      until: Number(slotEpoch) + SLOT_ATTESTATION_WINDOW_SECS,
+      limit: 500,
+    },
+    timeoutMs
   );
-
-  const annIds = [...annById.keys()];
-  if (annIds.length === 0) {
+  const attEvents = [];
+  const annIdSet = new Set();
+  for (const ev of attCandidates) {
+    try {
+      if (!allowed.has(String(ev.pubkey).toLowerCase())) continue;
+      if (parseKormirAttestation(ev.content).eventId !== expectedEventId) continue;
+    } catch {
+      continue;
+    }
+    attEvents.push(ev);
+    for (const t of ev.tags || []) {
+      if (Array.isArray(t) && t[0] === "e" && /^[0-9a-f]{64}$/i.test(String(t[1]))) {
+        annIdSet.add(String(t[1]).toLowerCase());
+      }
+    }
+  }
+  if (annIdSet.size === 0) {
     return { eventId: expectedEventId, proofs: [], pricesByOracle: new Map() };
   }
 
-  // Step 2: fetch kind:89 attestations referencing those kind:88 announcement ids
-  const attEvents = [];
-  await Promise.all(
-    readRelays.map(
-      (relayUrl) =>
-        new Promise((resolve) => {
-          let ws;
-          let done = false;
-          const finish = () => {
-            if (done) return;
-            done = true;
-            try { ws?.close(); } catch {}
-            resolve();
-          };
-          const timer = setTimeout(finish, timeoutMs);
-          try {
-            ws = new WebSocket(relayUrl);
-            const subId = `att-${Math.random().toString(16).slice(2, 8)}`;
-            ws.onopen = () => {
-              ws.send(
-                JSON.stringify([
-                  "REQ",
-                  subId,
-                  { kinds: [KIND_ORACLE_ATTESTATION], "#e": annIds, limit: 50 },
-                ])
-              );
-            };
-            ws.onmessage = (msg) => {
-              try {
-                const frame = JSON.parse(String(msg.data));
-                if (frame[0] === "EVENT" && frame[2]?.kind === KIND_ORACLE_ATTESTATION) {
-                  attEvents.push(frame[2]);
-                } else if (frame[0] === "EOSE") {
-                  clearTimeout(timer);
-                  finish();
-                }
-              } catch {}
-            };
-            ws.onerror = () => { clearTimeout(timer); finish(); };
-            ws.onclose = () => { clearTimeout(timer); finish(); };
-          } catch {
-            clearTimeout(timer);
-            finish();
-          }
-        })
-    )
-  );
+  // Step 2: the kind:88 announcements those attestations reference, by id.
+  const annById = new Map();
+  for (const ev of await queryRelays(readRelays, { ids: [...annIdSet] }, timeoutMs)) {
+    if (ev?.kind === KIND_ORACLE_ANNOUNCEMENT && !annById.has(ev.id)) {
+      annById.set(ev.id, { ev });
+    }
+  }
 
   const verifiedByOracle = new Map();
   for (const attEv of attEvents) {
