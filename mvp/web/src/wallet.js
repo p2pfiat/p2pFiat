@@ -88,6 +88,7 @@ import {
   savePriceNegotiation,
   effectiveSpotDriftPct,
   computeSpotDriftCost,
+  MAX_PRICE_TOLERANCE_PCT,
 } from "./price-negotiation.js";
 export { loadPriceNegotiation, savePriceNegotiation, effectiveSpotDriftPct, computeSpotDriftCost };
 import {
@@ -104,6 +105,9 @@ import {
   checkQuote,
   checkRefundTx,
   checkRollRate,
+  computeRefundLockTime,
+  computeRefundSplit,
+  refundSigValid,
   rollRateBase,
   manifestNotional,
   payoutScriptHex,
@@ -180,7 +184,7 @@ import {
   saveExitCacheNostrMeta,
   clearExitCacheNostrMeta,
 } from "./exit-cache-nostr.js";
-import { verifyCooperativeL1CloseProposal, publishL1Close } from "./l1-close.js";
+import { verifyCooperativeL1CloseProposal, publishL1Close, finalizeRefundTx } from "./l1-close.js";
 import { clearAllBalanceSnapshots } from "./balance-cache.js";
 import {
   DEFAULT_ARK_URL,
@@ -1855,12 +1859,22 @@ export class BrowserP2pFiatWallet {
         const [exitCtrlObj] = contractScript.findLeaf(hex.encode(exitClosure.script));
         const exitCtrlHex = hex.encode(btc.TaprootControlBlock.encode(exitCtrlObj));
         const csvSequence = (1 << 22) | Number(BigInt(this.exitDelaySecs) / 512n);
-        const refundLockTime = openedAt + 7 * 86_400;
-        const halfAmt = distributable / 2n;
+        const p2pTermSecs = Number(quote.termSecs || 86_400);
+        const refundLockTime = computeRefundLockTime({ endsAt: openedAt + p2pTermSecs });
+        const { userSats: refundUserAmt, lpSats: refundLpAmt } = computeRefundSplit({
+          totalSats: total,
+          bountySats: bountyAmt,
+          notional: quote.notional ?? quote.notionalUsd,
+          spotPrice: quote.spotPrice ?? quote.spotUsd,
+          side: quote.side || "short",
+          carriedInterest: 0,
+          fundingBps: quote.fundingRateBpsPerDay,
+          termSecs: p2pTermSecs,
+        });
         const refundTx = new btc.Transaction({ version: 2, lockTime: refundLockTime });
         refundTx.addInput({ txid: arkTx.id, index: 0, sequence: csvSequence });
-        refundTx.addOutput({ script: hex.decode(userPayoutScriptHex), amount: halfAmt });
-        refundTx.addOutput({ script: hex.decode(lpPayoutScriptHex), amount: distributable - halfAmt });
+        refundTx.addOutput({ script: hex.decode(userPayoutScriptHex), amount: refundUserAmt });
+        refundTx.addOutput({ script: hex.decode(lpPayoutScriptHex), amount: refundLpAmt });
         if (bountyAmt > 0n) {
           refundTx.addOutput({ script: bountyScript.pkScript, amount: bountyAmt });
         }
@@ -1874,7 +1888,7 @@ export class BrowserP2pFiatWallet {
         const primaryOracle = posQuorum?.oracles?.[0];
         exitSuite = {
           oracle_pubkey: primaryOracle?.pubkey || null,
-          oracle_event_id: `btc${(quote.currency || "USD").toLowerCase()}-${openedAt + Number(quote.termSecs || 86_400)}`,
+          oracle_event_id: `btc${(quote.currency || "USD").toLowerCase()}-${openedAt + p2pTermSecs}`,
           exit_control_block: exitCtrlHex,
           exit_csv: 0,
           exit_csv_seconds: Number(this.exitDelaySecs),
@@ -1883,6 +1897,8 @@ export class BrowserP2pFiatWallet {
           refund: {
             tx_hex: refundTxHex,
             refund_height: refundLockTime,
+            user_amt_sats: Number(refundUserAmt),
+            lp_amt_sats: Number(refundLpAmt),
             user_sig: null,
             lp_sig: hex.encode(schnorrSign(this.userKey, refundHash)),
           },
@@ -2030,11 +2046,24 @@ export class BrowserP2pFiatWallet {
       };
 
       // Save Maker's mirror position locally (including Leaf 2 disputeManifest & exitSuite)
+      let verifiedRefundUserSig = pend.exitSuite?.refund?.user_sig || null;
+      if (pend.exitSuite?.refund && params.userRefundSigHex) {
+        const refOk = refundSigValid({
+          txHex: pend.exitSuite.refund.tx_hex,
+          contractPkScriptHex: pend.contractPkScriptHex,
+          totalSats: pend.quote.totalCollateralSats,
+          exitScriptHex: pend.exitScriptHex,
+          pubHex: pend.takerPubHex,
+          sigHex: params.userRefundSigHex,
+        });
+        if (!refOk) throw new Error("Taker refund signature is invalid");
+        verifiedRefundUserSig = String(params.userRefundSigHex).toLowerCase();
+      }
       const makerExitSuite = pend.exitSuite
         ? {
             ...pend.exitSuite,
             refund: pend.exitSuite.refund
-              ? { ...pend.exitSuite.refund, user_sig: params.userRefundSigHex || pend.exitSuite.refund.user_sig }
+              ? { ...pend.exitSuite.refund, user_sig: verifiedRefundUserSig }
               : null,
           }
         : null;
@@ -2054,6 +2083,7 @@ export class BrowserP2pFiatWallet {
       const map = loadPositions();
       map[makerPos.positionId] = makerPos;
       savePositions(map);
+      this.cachePositionUnroll(makerPos).catch(() => {});
 
       // Auto-register Maker's mirror position with Watchtower if configured
       const makerWt = getWatchtowerPubkey();
@@ -2671,8 +2701,8 @@ export class BrowserP2pFiatWallet {
     ]);
     const allowedPct =
       maxDriftPct != null && Number.isFinite(Number(maxDriftPct)) && Number(maxDriftPct) >= 0
-        ? Math.min(SETTLE_MAX_DRIFT_PCT, Number(maxDriftPct))
-        : effectiveSpotDriftPct(loadPriceNegotiation(), SETTLE_MAX_DRIFT_PCT);
+        ? Math.min(MAX_PRICE_TOLERANCE_PCT, Number(maxDriftPct))
+        : effectiveSpotDriftPct(loadPriceNegotiation(), MAX_PRICE_TOLERANCE_PCT);
     const propSpot = Number(q.spotPrice ?? q.spotUsd);
     try {
       checkSpotDrift("open", propSpot, liveSpot, allowedPct);
@@ -2884,7 +2914,25 @@ export class BrowserP2pFiatWallet {
         ),
       };
     }
-    this._checkExitSuite(prop.exitSuite, { txid: arkTx.id, totalSats: q.totalCollateralSats, lpPubHex, lean: Boolean(disputeClosure) });
+    const openAtSecs = Number(prop.openedAt || prop.disputeManifest?.opened_at || Math.floor(Date.now() / 1000));
+    const openEndsAt = Number(prop.disputeManifest?.ends_at || openAtSecs + Number(q.termSecs || 86_400));
+    const openRefundLock = computeRefundLockTime({ endsAt: openEndsAt });
+    this._checkExitSuite(prop.exitSuite, {
+      txid: arkTx.id,
+      totalSats: q.totalCollateralSats,
+      lpPubHex,
+      lean: Boolean(disputeClosure),
+      notional: Number(q.notional ?? q.notionalUsd),
+      spotPrice: Number(q.spotPrice ?? q.spotUsd),
+      side: posSide,
+      carriedInterest: 0,
+      fundingBps: Number(q.fundingRateBpsPerDay ?? 0),
+      termSecs: Number(q.termSecs || 86_400),
+      minLockTime: openRefundLock - MAX_CLOCK_SKEW_SECS,
+      maxLockTime: openRefundLock + MAX_CLOCK_SKEW_SECS,
+      contractPkScriptHex: prop.contractPkScriptHex,
+      exitScriptHex: prop.exitScriptHex,
+    });
     let preSignedRefundSigHex = null;
     if (prop.exitSuite?.refund?.tx_hex && prop.exitScriptHex) {
       const refHash = exitTxSighash(
@@ -3028,6 +3076,7 @@ export class BrowserP2pFiatWallet {
     const map = loadPositions();
     map[pos.positionId] = pos;
     savePositions(map);
+    this.cachePositionUnroll(pos).catch(() => {});
 
     // Automatically register keyless Watchtower package via NIP-17 if configured in Settings
     const wtPub = getWatchtowerPubkey();
@@ -3159,18 +3208,44 @@ export class BrowserP2pFiatWallet {
     return Number((await this._spotGuard?.(pos)) || 0);
   }
 
-  /** Nothing in the exit suite is signed unseen: only the refund, and only the agreed one. */
-  _checkExitSuite(suite, { txid, totalSats, lpPubHex, lean }) {
+  /** Nothing in the exit suite is signed unseen: only the last-price post-term refund, verified end-to-end. */
+  _checkExitSuite(
+    suite,
+    {
+      txid,
+      totalSats,
+      lpPubHex,
+      lean,
+      notional = 0,
+      spotPrice = 0,
+      side = "short",
+      carriedInterest = 0,
+      fundingBps = 0,
+      termSecs = 0,
+      minLockTime,
+      maxLockTime,
+      contractPkScriptHex = "",
+      exitScriptHex = "",
+    }
+  ) {
     if (!suite) return;
     if (lean && suite.payouts?.length) throw new Error("LP sent unexpected payout transactions — refusing to sign");
     if (!suite.refund?.tx_hex) return;
+    const defaultMinLock = Math.floor(Date.now() / 1000) + 7 * 86_400 - MAX_CLOCK_SKEW_SECS;
     checkRefundTx(suite.refund.tx_hex, {
       outpoint: `${txid}:0`,
       totalSats,
       maxBountySats: bountyForCollateral(totalSats),
       userPubHex: this.userKey.pubHex,
       lpPubHex,
-      minLockTime: Math.floor(Date.now() / 1000) + 7 * 86_400 - MAX_CLOCK_SKEW_SECS,
+      minLockTime: minLockTime ?? defaultMinLock,
+      ...(maxLockTime != null ? { maxLockTime } : {}),
+      ...(notional > 0 && spotPrice > 0
+        ? { notional, spotPrice, side, carriedInterest, fundingBps, termSecs }
+        : {}),
+      ...(suite.refund.lp_sig && contractPkScriptHex && exitScriptHex
+        ? { lpSigHex: suite.refund.lp_sig, contractPkScriptHex, exitScriptHex }
+        : {}),
     });
   }
 
@@ -3269,7 +3344,24 @@ export class BrowserP2pFiatWallet {
       termSecs,
       ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, pos.oracleQuorum),
     });
-    this._checkExitSuite(prop.exitSuite, { txid: arkTx.id, totalSats: newTotalSats, lpPubHex, lean: true });
+    const rollEndsAt = Number(prop.disputeManifest?.ends_at || nowSecs + termSecs);
+    const rollRefundLock = computeRefundLockTime({ endsAt: rollEndsAt });
+    this._checkExitSuite(prop.exitSuite, {
+      txid: arkTx.id,
+      totalSats: newTotalSats,
+      lpPubHex,
+      lean: true,
+      notional: Number(pos.notional ?? pos.notionalUsd),
+      spotPrice: Number(prop.rollSpotUsd),
+      side: pos.side || "short",
+      carriedInterest: carried,
+      fundingBps: newRate,
+      termSecs,
+      minLockTime: rollRefundLock - MAX_CLOCK_SKEW_SECS,
+      maxLockTime: rollRefundLock + MAX_CLOCK_SKEW_SECS,
+      contractPkScriptHex: newPkScriptHex,
+      exitScriptHex: hex.encode(next.exitClosure.script),
+    });
 
     return {
       positionId,
@@ -3334,12 +3426,24 @@ export class BrowserP2pFiatWallet {
     attachTapscriptSig(arkTx, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, arkHash));
     attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
 
+    let preSignedRefundSigHex = null;
+    if (prop.exitSuite?.refund?.tx_hex) {
+      const refHash = exitTxSighash(
+        prop.exitSuite.refund.tx_hex,
+        hex.decode(newPkScriptHex),
+        newTotalSats,
+        next.exitClosure.script
+      );
+      preSignedRefundSigHex = hex.encode(schnorrSign(this.userKey, refHash));
+    }
+
     try {
       await this.callLp(target, "roll/finalize", {
         positionId,
         signedArkTxB64: base64.encode(arkTx.toPSBT()),
         signedCkB64: base64.encode(ck.toPSBT()),
         userManifestSigHex: disputeManifest?.user_manifest_sig_hex,
+        userRefundSigHex: preSignedRefundSigHex || undefined,
       });
     } catch (err) {
       // the reply may be lost while the roll went through
@@ -3394,13 +3498,17 @@ export class BrowserP2pFiatWallet {
       let signedRefund = prop.exitSuite.refund;
       if (signedRefund) {
         const refHash = exitTxSighash(signedRefund.tx_hex, newPkScript, rolled.totalCollateralSats, exitScript);
-        signedRefund = { ...signedRefund, user_sig: hex.encode(schnorrSign(this.userKey, refHash)) };
+        signedRefund = {
+          ...signedRefund,
+          user_sig: preSignedRefundSigHex || hex.encode(schnorrSign(this.userKey, refHash)),
+        };
       }
       rolled.exitSuite = { ...prop.exitSuite, payouts: signedPayouts, refund: signedRefund };
     }
 
     map[positionId] = rolled;
     savePositions(map);
+    this.cachePositionUnroll(rolled).catch(() => {});
 
     // Sync the new Watchtower package in the background so it never keeps the UI blocked.
     const wtPub = getWatchtowerPubkey();
@@ -3491,6 +3599,7 @@ export class BrowserP2pFiatWallet {
         renewId: prop.renewId,
         userForfeitSigs: forfeitTx ? signScriptInputs(forfeitTx, this.userKey) : undefined,
         userManifestSigHex: renewed.disputeManifest.user_manifest_sig_hex,
+        userRefundSigHex: renewed.exitSuite?.refund?.user_sig || undefined,
       });
     };
     // the stream must be open before the LP registers the intent
@@ -3572,7 +3681,29 @@ export class BrowserP2pFiatWallet {
     });
     const suite = papers.exitSuite;
     if (pos.exitSuite?.refund && !suite?.refund?.tx_hex) throw new Error("LP sent no refund transaction — refusing to sign");
-    this._checkExitSuite(suite, { txid, totalSats: Number(pos.totalCollateralSats), lpPubHex, lean: true });
+    const renewOpenedAt = Number(pos.lastRolledAt || pos.openedAt);
+    const renewTermSecs = Number(pos.termSecs || 86_400);
+    const renewEndsAt =
+      Number(pos.disputeManifest?.manifest_version) >= 3 && pos.disputeManifest?.ends_at
+        ? Number(pos.disputeManifest.ends_at)
+        : renewOpenedAt + renewTermSecs;
+    const renewRefundLock = computeRefundLockTime({ endsAt: renewEndsAt });
+    this._checkExitSuite(suite, {
+      txid,
+      totalSats: Number(pos.totalCollateralSats),
+      lpPubHex,
+      lean: true,
+      notional,
+      spotPrice: Number(pos.openSpotUsd ?? pos.openSpotPrice ?? 0),
+      side: pos.side || "short",
+      carriedInterest: Number(pos.carriedInterestUsd || 0),
+      fundingBps: Number(pos.fundingRateBpsPerDay ?? (isLong ? -3 : 3)),
+      termSecs: Math.max(0, renewEndsAt - renewOpenedAt),
+      minLockTime: renewRefundLock - MAX_CLOCK_SKEW_SECS,
+      maxLockTime: renewRefundLock + MAX_CLOCK_SKEW_SECS,
+      contractPkScriptHex: pos.contractPkScriptHex,
+      exitScriptHex: pos.exitScriptHex,
+    });
     let refund = suite?.refund || null;
     if (refund) {
       const hash = exitTxSighash(
@@ -3617,7 +3748,9 @@ export class BrowserP2pFiatWallet {
         await this.registerWithWatchtower(positionId, wtPub);
       } catch {}
     }
-    return loadPositions()[positionId];
+    const updated = loadPositions()[positionId];
+    this.cachePositionUnroll(updated).catch(() => {});
+    return updated;
   }
 
   /**
@@ -3843,8 +3976,8 @@ export class BrowserP2pFiatWallet {
     ]);
     const allowedPct =
       maxDriftPct != null && Number.isFinite(Number(maxDriftPct)) && Number(maxDriftPct) >= 0
-        ? Math.min(SETTLE_MAX_DRIFT_PCT, Number(maxDriftPct))
-        : effectiveSpotDriftPct(loadPriceNegotiation(), SETTLE_MAX_DRIFT_PCT);
+        ? Math.min(MAX_PRICE_TOLERANCE_PCT, Number(maxDriftPct))
+        : effectiveSpotDriftPct(loadPriceNegotiation(), MAX_PRICE_TOLERANCE_PCT);
     try {
       checkSpotDrift("close", prop.closeSpotUsd, liveSpot, allowedPct);
     } catch (err) {
@@ -4568,9 +4701,19 @@ export class BrowserP2pFiatWallet {
   }
 
   /** Fetch `{ chain, psbtsByTxid }` from the live Arkade indexer for offline unroll readiness. */
-  async _fetchChainAndPsbts(txid, vout = 0) {
-    const resp = await this.indexerProvider.getVtxoChain({ txid, vout: Number(vout || 0) });
-    const chain = resp?.txs?.length ? resp.txs : resp?.chain || [];
+  async _fetchChainAndPsbts(txid, vout = 0, { retries = 0, retryDelayMs = 800 } = {}) {
+    let chain = [];
+    for (let i = 0; i <= retries; i++) {
+      const resp = await this.indexerProvider
+        .getVtxoChain({ txid, vout: Number(vout || 0) })
+        .catch(() => null);
+      const list = resp?.txs?.length ? resp.txs : resp?.chain || [];
+      if (list.length > 0) {
+        chain = list;
+        break;
+      }
+      if (i < retries && retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+    }
     const ids = nonCommitmentTxids(chain);
     const psbtsByTxid = {};
     if (ids.length > 0) {
@@ -4591,6 +4734,35 @@ export class BrowserP2pFiatWallet {
       }
     }
     return { chain, psbtsByTxid };
+  }
+
+  /**
+   * Immediately fetch and persist the unroll chain + virtual PSBTs for a newly opened, rolled,
+   * or renewed position so Emergency / L1 exit works even if the user closes the tab right away
+   * or Arkade later disappears.
+   */
+  async cachePositionUnroll(pos) {
+    if (!pos?.vtxoTxid || pos.onchain || !this.unrollStore) return null;
+    if (typeof this.indexerProvider?.getVtxoChain !== "function") return null;
+    const vout = Number(pos.vtxoVout || 0);
+    const op = `${pos.vtxoTxid}:${vout}`;
+    if (this.unrollStore.getPosition(op)?.chain?.length) return this.unrollStore.getPosition(op);
+    const { chain, psbtsByTxid } = await this._fetchChainAndPsbts(pos.vtxoTxid, vout, { retries: 2 });
+    if (!chain.length) return null;
+    const entry = {
+      outpoint: op,
+      txid: pos.vtxoTxid,
+      vout,
+      value: Number(pos.totalCollateralSats || 0),
+      kind: "position",
+      positionId: pos.positionId,
+      chain,
+      psbtsByTxid,
+      cachedAt: Date.now(),
+    };
+    this.unrollStore.upsertPosition(entry);
+    backupExitCacheToNostr(this).catch(() => {});
+    return entry;
   }
 
   /**
@@ -4950,6 +5122,69 @@ export class BrowserP2pFiatWallet {
       outputSats: built.outputSats,
       feeSats: built.feeSats,
     };
+  }
+
+  /**
+   * Finalize and broadcast the pre-signed post-term last-price refund tx directly to Bitcoin L1 once
+   * the position is onchain, Leaf 1 CSV has elapsed, and `tip.mediantime > refund.refund_height`.
+   */
+  async broadcastL1Refund(positionId) {
+    const map = loadPositions();
+    const pos = map[positionId];
+    if (!pos) throw new Error("Unknown position");
+    const ref = pos.exitSuite?.refund;
+    if (!ref?.tx_hex || !ref.user_sig || !ref.lp_sig) {
+      throw new Error("Position has no co-signed refund transaction");
+    }
+    const esploraUrl = this.esploraUrl || getEsploraUrl();
+    const getJson = async (path) => {
+      const r = await fetch(`${esploraUrl}${path}`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    };
+    const vout = Number(pos.vtxoVout || 0);
+    const csv = await this.getCsvStatus(pos.vtxoTxid, Number(pos.exitDelaySecs || this.exitDelaySecs || 512));
+    if (!csv.ready) {
+      throw new Error(
+        csv.stage === "unconfirmed"
+          ? "Position VTXO is not confirmed on L1 yet"
+          : `CSV timelock not elapsed yet (~${Math.ceil((csv.remainingSecs || 0) / 60)} min remaining)`
+      );
+    }
+    const tipHash = (await (await fetch(`${esploraUrl}/blocks/tip/hash`)).text()).trim();
+    const tipBlock = await getJson(`/block/${tipHash}`);
+    const tipMediantime = Number(tipBlock?.mediantime || Math.floor(Date.now() / 1000));
+    if (!(tipMediantime > Number(ref.refund_height || 0))) {
+      throw new Error(`Refund timelock not reached yet (unlocks after ${ref.refund_height})`);
+    }
+    const finalized = finalizeRefundTx({
+      refund: ref,
+      totalCollateralSats: pos.totalCollateralSats,
+      contractPkScriptHex: pos.contractPkScriptHex,
+      contractTapTreeHex: pos.contractTapTreeHex,
+      exitScriptHex: pos.exitScriptHex,
+      exitControlBlockHex: pos.exitSuite?.exit_control_block || "",
+      userPubHex: pos.userPubHex || this.userKey.pubHex,
+      lpPubHex: pos.lpPubHex || pos.lpPubkey,
+    });
+    const res = await fetch(`${esploraUrl}/tx`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: finalized.rawSignedTxHex,
+    });
+    const text = await res.text();
+    const spend = await getJson(`/tx/${pos.vtxoTxid}/outspend/${vout}`).catch(() => null);
+    if (!res.ok && !(spend?.spent && String(spend.txid || "").toLowerCase() === finalized.txid)) {
+      throw new Error(`Refund broadcast failed: ${text || res.status}`);
+    }
+    const txid = text.trim() || finalized.txid;
+    pos.status = "closed";
+    pos.settledOnchain = true;
+    pos.closedAt = Math.floor(Date.now() / 1000);
+    pos.closeTxid = txid;
+    pos.refunded = true;
+    savePositions(map);
+    return { refundTxid: txid, txid, lockTime: finalized.lockTime };
   }
 }
 

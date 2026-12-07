@@ -2340,7 +2340,7 @@ function renderPositions() {
              <div class="wt-footer">
                <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
                  ${wtStatusHtml}
-                 ${legacy ? "" : `<label class="autoroll-toggle" title="Automatically roll when 50% of the contract term has elapsed (while wallet is open, with ±2% spot verification)">
+                 ${legacy ? "" : `<label class="autoroll-toggle" title="Automatically roll when 50% of the contract term has elapsed (while wallet is open, with ±0.5% spot verification)">
                    <input type="checkbox" data-autoroll="${p.positionId}" ${p.autoRoll ? "checked" : ""} />
                    <span>Auto-Roll (50%)</span>
                  </label>`}
@@ -4849,8 +4849,8 @@ async function checkOpenPositionLps() {
   }
 }
 
-// The ±2% guard needs a FRESH spot: `spots` is only filled at load and on user actions,
-// so after hours with the tab open it is stale and every LP roll quote looked like a >2% deviation.
+// The ±0.5% guard needs a FRESH spot: `spots` is only filled at load and on user actions,
+// so after hours with the tab open it is stale and every LP roll quote looked like a >0.5% deviation.
 // The spot must also be INDEPENDENT of the LP being rolled, else that LP is checked against
 // itself: take the median of other order-book LPs' /health and public exchange feeds, and fall
 // back to the position's own LP /health only when none of them answers (shown on the card).

@@ -3,7 +3,7 @@
 // Pure and DOM-free so it can be unit-tested in Node.
 import { accrualEnd } from "./dispute-manifest.js";
 
-export const SETTLE_MAX_DRIFT_PCT = 2.0;
+export const SETTLE_MAX_DRIFT_PCT = 0.5;
 const DUST = 350;
 
 /** Sats worth `fiat` at `spot`, kept within the pool (as the LP computes it). */
@@ -61,7 +61,9 @@ export function checkSpotDrift(what, proposedSpot, independentSpot, maxPct = SET
   if (!(spot > 0)) throw new Error(`LP ${what} proposal has no price — refusing to sign`);
   const drift = (Math.abs(spot - live) / live) * 100;
   if (drift > maxPct) {
-    throw new Error(`LP ${what} spot ${spot} deviates ${drift.toFixed(2)}% from live spot ${live} — refusing to sign`);
+    throw new Error(
+      `LP ${what} spot ${spot} deviates ${drift.toFixed(2)}% from live spot ${live} (limit ${Number(maxPct).toFixed(2)}%) — refusing to sign`
+    );
   }
 }
 

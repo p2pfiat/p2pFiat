@@ -466,6 +466,7 @@ test("a renewal gives both the same new coin, with the terms unchanged", async (
     assert.ok(manifestSigValid(m, m.lp_manifest_sig_hex, lpKey.pubHex));
   }
   assert.ok(r.exitSuite.refund.user_sig && r.exitSuite.refund.tx_hex);
+  assert.equal(rec.exitSuite.refund.user_sig, r.exitSuite.refund.user_sig);
   assert.equal(r.pendingRenew, undefined);
   assert.equal(Object.keys(lp.store.read().pendingFinalizes || {}).length, 0);
   assert.equal(ark.streams.size, 0, "event streams closed");
@@ -869,12 +870,15 @@ test("a roll moves an older contract to two out of three parties, the same on bo
   const hash = tx.preimageWitnessV1(0, [hex.decode(r.contractPkScriptHex)], 0, [BigInt(r.totalCollateralSats)], undefined, leaf, 0xc0);
   assert.ok(schnorr.verify(hex.decode(r.exitSuite.refund.user_sig), hash, user.pubXOnly));
   assert.ok(schnorr.verify(hex.decode(r.exitSuite.refund.lp_sig), hash, lpKey.pubXOnly));
+  assert.equal(rec.exitSuite.refund.user_sig, r.exitSuite.refund.user_sig);
+  assert.equal(rec.exitSuite.refund.lp_sig, r.exitSuite.refund.lp_sig);
   // and rolls, renews and closes on from there
   const again = await roll(mine(pos.positionId));
   assert.equal(again.contractPkScriptHex, r.contractPkScriptHex);
   assert.equal(again.rollCount, 2);
   const renewed = await renew(mine(pos.positionId));
   assert.equal(renewed.disputeManifest.manifest_version, 4);
+  assert.equal(atLp(pos.positionId).exitSuite.refund.user_sig, renewed.exitSuite.refund.user_sig);
 });
 
 test("a roll into the old contract, or another, is refused", async () => {

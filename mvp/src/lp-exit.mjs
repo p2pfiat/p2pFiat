@@ -7,11 +7,13 @@
 // in small steps: every stage is stored, so a restart continues.
 //   requested -> unrolling -> waiting (for the contract's delay) -> signed -> closed
 // An exit that can no longer get onchain is stopped, so it does not hold up the next one.
-import { Unroll, VtxoScript } from "@arkade-os/sdk";
+import { Transaction, Unroll, VtxoScript } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
-import { hex } from "@scure/base";
+import { base64, hex } from "@scure/base";
 import { secsLeft } from "../web/src/vtxo-refresh.js";
 import { manifestSigValid } from "../web/src/contract-check.js";
+import { nonCommitmentTxids } from "../web/src/l1-exit.js";
+import { finalizeRefundTx } from "../web/src/l1-close.js";
 import { userEquitySats } from "../web/src/settle-check.js";
 import {
   accrualEnd,
@@ -31,6 +33,8 @@ import { fetchSlotAttestationProofs } from "./nostracle-client.mjs";
 import { boundTransactions, parseDisputeRecords } from "./dispute-record.mjs";
 
 const HOUR = 3_600;
+/** How long (chain time) the oracles must fail without a break before the LP falls back to the refund. */
+export const ORACLE_GIVE_UP_SECS = 24 * HOUR;
 /** Exit when the coin has less than this left: a long chain takes hours to put onchain. */
 export const EXIT_BEFORE_EXPIRY_SECS = 36 * HOUR;
 /** The user's time to come back after the term, before the LP exits a position for its own sake. */
@@ -45,6 +49,85 @@ export const EXIT_STEP_VBYTES = 350;
 export const EXIT_STALL_SECS = HOUR;
 /** Extra wait on top of the contract's delay, which counts in median block time. */
 const CSV_MARGIN_SECS = 600;
+
+/**
+ * Fetch and parse a coin's Arkade ancestor dependency chain and virtual PSBTs so an L1 unroll can
+ * proceed later even if the Arkade server/indexer disappears.
+ */
+export async function fetchUnrollCacheEntry(
+  indexerProvider,
+  txid,
+  vout = 0,
+  { retries = 3, retryDelayMs = 1_000 } = {}
+) {
+  if (typeof indexerProvider?.getVtxoChain !== "function" || !txid) return null;
+  let chain = [];
+  for (let i = 0; i <= retries; i++) {
+    const r = await indexerProvider.getVtxoChain({ txid, vout: Number(vout || 0) }).catch(() => null);
+    const list = r?.txs?.length ? r.txs : r?.chain || [];
+    if (list.length > 0) {
+      chain = list;
+      break;
+    }
+    if (i < retries && retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+  }
+  if (!chain.length) return null;
+  const ids = nonCommitmentTxids(chain);
+  const psbtsByTxid = {};
+  if (ids.length > 0 && typeof indexerProvider.getVirtualTxs === "function") {
+    const vtxResp = await indexerProvider.getVirtualTxs(ids);
+    const txs = vtxResp?.txs || [];
+    for (let i = 0; i < txs.length; i++) {
+      const psbtB64 = txs[i];
+      if (!psbtB64) continue;
+      try {
+        const parsed = Transaction.fromPSBT(base64.decode(psbtB64), {
+          allowUnknownInputs: true,
+          allowUnknownOutputs: true,
+        });
+        psbtsByTxid[parsed.id] = psbtB64;
+      } catch {
+        if (ids[i]) psbtsByTxid[ids[i]] = psbtB64;
+      }
+    }
+  }
+  return {
+    outpoint: `${txid}:${Number(vout || 0)}`,
+    txid,
+    vout: Number(vout || 0),
+    chain,
+    psbtsByTxid,
+    cachedAt: Math.floor(Date.now() / 1000),
+  };
+}
+
+/** Expose an `@arkade-os/sdk` `VirtualTxRepository` backed by an LP position's local `unrollCache`. */
+export function createCachedUnrollRepo(unrollCache) {
+  return {
+    version: 1,
+    async getVirtualTx(txid) {
+      const psbt = unrollCache?.psbtsByTxid?.[txid] || null;
+      return psbt ? { txid, psbt, expiresAt: null, type: 0, spends: [] } : null;
+    },
+    async upsertVirtualTxs(txs) {
+      if (!unrollCache || !Array.isArray(txs)) return;
+      if (!unrollCache.psbtsByTxid) unrollCache.psbtsByTxid = {};
+      for (const t of txs) {
+        if (t?.txid && t?.psbt) unrollCache.psbtsByTxid[t.txid] = t.psbt;
+      }
+    },
+    async clear() {},
+    async setBranch() {},
+    async getBranch() {
+      return [];
+    },
+    async hasBranch() {
+      return false;
+    },
+    async pruneForSpentVtxo() {},
+    async [Symbol.asyncDispose]() {},
+  };
+}
 
 /**
  * The open position the operator means: its id, or the first 8 or more characters of its contract
@@ -161,7 +244,24 @@ export function createForcedExits({
   signAsLp = null,
   log = console,
   nowSecs = () => Math.floor(Date.now() / 1000),
-  openUnroll = (outpoint) => Unroll.Session.create(outpoint, bumper, onchainProvider, indexerProvider),
+  openUnroll = (outpoint, pos) => {
+    if (
+      pos?.unrollCache?.txid === outpoint.txid &&
+      Array.isArray(pos.unrollCache.chain) &&
+      pos.unrollCache.chain.length > 0 &&
+      pos.unrollCache.psbtsByTxid &&
+      Object.keys(pos.unrollCache.psbtsByTxid).length > 0
+    ) {
+      return new Unroll.Session(
+        { txid: outpoint.txid, vout: Number(outpoint.vout || 0), chain: pos.unrollCache.chain },
+        bumper,
+        onchainProvider,
+        indexerProvider,
+        createCachedUnrollRepo(pos.unrollCache)
+      );
+    }
+    return Unroll.Session.create(outpoint, bumper, onchainProvider, indexerProvider);
+  },
 }) {
   const said = new Map(); // positionId -> last message, so the log is not repeated every few minutes
   const say = (id, text) => {
@@ -176,17 +276,39 @@ export function createForcedExits({
       return p;
     });
   const setExit = (id, fields) => patch(id, (p) => ({ forcedExit: { ...p.forcedExit, ...fields } }));
-  const coinOf = async (pos) =>
-    (await indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] }))?.vtxos?.[0];
+  const coinOf = async (pos) => {
+    const vout = Number(pos.vtxoVout || 0);
+    try {
+      const coin = (await indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout }] }))?.vtxos?.[0];
+      if (coin) return coin;
+    } catch {}
+    if (pos.unrollCache?.txid === pos.vtxoTxid && pos.unrollCache?.chain?.length) {
+      const st = await esplora(`/tx/${pos.vtxoTxid}/status`).catch(() => null);
+      const spend = await esplora(`/tx/${pos.vtxoTxid}/outspend/${vout}`).catch(() => null);
+      return {
+        txid: pos.vtxoTxid,
+        vout,
+        value: Number(pos.totalCollateralSats || 0),
+        isUnrolled: Boolean(st?.confirmed),
+        isSpent: Boolean(spend?.spent),
+        isSwept: false,
+        offlineFallback: true,
+      };
+    }
+    return undefined;
+  };
 
   /** Every transaction that must be onchain before the contract coin is; it never changes. */
   const chains = new Map();
   async function chainTxids(pos) {
+    if (pos.unrollCache?.txid === pos.vtxoTxid && Array.isArray(pos.unrollCache.chain) && pos.unrollCache.chain.length > 0) {
+      return nonCommitmentTxids(pos.unrollCache.chain);
+    }
     const key = `${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`;
     if (!chains.has(key)) {
       const r = await indexerProvider.getVtxoChain({ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) });
       const list = r?.txs?.length ? r.txs : r?.chain || [];
-      const ids = [...new Set(list.filter((t) => !String(t.type).toLowerCase().includes("commitment")).map((t) => t.txid))];
+      const ids = nonCommitmentTxids(list);
       if (ids.length === 0) return ids;
       if (chains.size > 2_000) chains.clear();
       chains.set(key, ids);
@@ -266,6 +388,7 @@ export function createForcedExits({
       closedAt: Number(spend.status.block_time) || nowSecs(),
       closeTxid: spend.txid,
       settledOnchain: true,
+      unrollCache: undefined,
       ...(p.forcedExit?.spot ? { closeSpotUsd: p.forcedExit.spot } : {}),
       ...amounts,
       forcedExit: { ...p.forcedExit, stage: "closed" },
@@ -292,13 +415,15 @@ export function createForcedExits({
       // the operator took the batch it hangs from: its steps can no longer confirm
       return stop(id, "the coin expired on Arkade and was swept before it was onchain");
     }
-    const session = await openUnroll({ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) });
+    const session = await openUnroll({ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }, pos);
     const step = await session.next();
     if (step.type === Unroll.StepType.DONE) {
+      if (typeof step.do === "function") await step.do().catch(() => {});
       setExit(id, { stage: "waiting", onchainAt: nowSecs() });
       return say(id, "is onchain; waiting for the contract's delay");
     }
     if (step.type !== Unroll.StepType.UNROLL) return; // a step in the mempool: wait for its block
+    if (typeof step.do === "function") await step.do().catch(() => {});
     // The bumper broadcasts the step with its fee child, but does not say when that fails: look
     const txid = step.tx?.id;
     const landed = txid ? await esplora(`/tx/${txid}`).then(Boolean, () => false) : false;
@@ -315,13 +440,60 @@ export function createForcedExits({
     say(id, `exit step ${steps + 1} not accepted by the network yet; trying again`);
   }
 
+  /**
+   * Broadcast the co-signed last-price refund, but only once the oracles have failed without a
+   * break for ORACLE_GIVE_UP_SECS (chain time) and the refund lock time has passed. The refund
+   * pays at the open or last-roll price, so one failed attempt (a relay timeout, an oracle that
+   * restarts) must not settle the contract at a stale price.
+   */
+  async function tryRefundFallback(pos, tipMediantime, reason) {
+    const ref = pos.exitSuite?.refund;
+    if (!ref?.tx_hex || !ref.user_sig || !ref.lp_sig) return false;
+    const tipTime = Number(tipMediantime);
+    const since = Number(pos.forcedExit?.oraclesFailingSince || 0);
+    const failingSince = since > 0 ? since : tipTime;
+    if (!(since > 0)) setExit(pos.positionId, { oraclesFailingSince: failingSince });
+    const giveUpAt = failingSince + ORACLE_GIVE_UP_SECS;
+    const refundHeight = Number(ref.refund_height || 0);
+    if (!(tipTime > refundHeight) || tipTime < giveUpAt) {
+      say(
+        pos.positionId,
+        `${reason}; last-price refund only after ${Math.max(refundHeight + 1, giveUpAt)} if the oracles keep failing`
+      );
+      return true;
+    }
+    let finalized;
+    try {
+      finalized = finalizeRefundTx({
+        refund: ref,
+        totalCollateralSats: pos.totalCollateralSats,
+        contractPkScriptHex: pos.contractPkScriptHex,
+        contractTapTreeHex: pos.contractTapTreeHex,
+        exitScriptHex: pos.exitScriptHex,
+        exitControlBlockHex: pos.exitSuite?.exit_control_block || "",
+        userPubHex: pos.userPubHex,
+        lpPubHex: pos.lpPubHex || lpPubHex,
+      });
+    } catch {
+      return false;
+    }
+    setExit(pos.positionId, { stage: "signed", isRefund: true, txHex: finalized.rawSignedTxHex });
+    say(pos.positionId, `${reason}; broadcasting co-signed last-price refund`);
+    await broadcast({
+      ...pos,
+      forcedExit: { ...pos.forcedExit, stage: "signed", isRefund: true, txHex: finalized.rawSignedTxHex },
+    });
+    return true;
+  }
+
   async function sign(pos) {
     const id = pos.positionId;
     if (await closeIfSpent(pos)) return;
     const st = await esplora(`/tx/${pos.vtxoTxid}/status`);
     if (!st?.confirmed) return;
     const tip = await esplora(`/block/${await esplora("/blocks/tip/hash")}`);
-    if (Number(tip.mediantime) < Number(st.block_time) + Number(pos.exitDelaySecs) + CSV_MARGIN_SECS) return;
+    const tipMediantime = Number(tip.mediantime);
+    if (tipMediantime < Number(st.block_time) + Number(pos.exitDelaySecs) + CSV_MARGIN_SECS) return;
 
     // the first attempt's time and price are kept: an oracle that signed is bound to that tx
     const manifest = pos.disputeManifest;
@@ -330,6 +502,7 @@ export function createForcedExits({
     if (Number(manifest?.manifest_version) >= 6) {
       if (!targetSlotEpoch) {
         if (typeof requestExit !== "function" || typeof signAsLp !== "function") {
+          if (await tryRefundFallback(pos, tipMediantime, "blind exit hooks unavailable")) return;
           return say(id, "blind oracle v6 exit requires requestExit and signAsLp hooks");
         }
         const nextSlot = nextBlindSlotEpoch(nowSecs(), manifest.slot_interval_secs || DEFAULT_BLIND_SLOT_SECS);
@@ -343,7 +516,9 @@ export function createForcedExits({
           request: requestExit,
         });
         if (phase1.locks.length < Number(pos.oracleQuorum?.threshold || 2)) {
-          return say(id, `blind exit request locked only ${phase1.locks.length} oracles (${phase1.errors.join("; ")})`);
+          const msg = `blind exit request locked only ${phase1.locks.length} oracles (${phase1.errors.join("; ")})`;
+          if (await tryRefundFallback(pos, tipMediantime, msg)) return;
+          return say(id, msg);
         }
         setExit(id, { targetSlotEpoch: nextSlot });
         return say(id, `blind exit slot ${nextSlot} requested; waiting for slot attestation`);
@@ -351,12 +526,25 @@ export function createForcedExits({
       if (nowSecs() < Number(targetSlotEpoch)) {
         return; // wait for future slot epoch to mature
       }
-      const fetched = await (fetchSlotProofs || fetchSlotAttestationProofs)({
-        oraclePubsHex: manifest.oracle_pubkeys_hex || pos.oracleQuorum.oracles.map((o) => o.pubkey),
-        currency: manifest.currency,
-        slotEpoch: Number(targetSlotEpoch),
-        relays,
-      });
+      const needOracles = Number(pos.oracleQuorum?.threshold || manifest.oracle_quorum_threshold || 2);
+      let fetched;
+      try {
+        fetched = await (fetchSlotProofs || fetchSlotAttestationProofs)({
+          oraclePubsHex: manifest.oracle_pubkeys_hex || pos.oracleQuorum.oracles.map((o) => o.pubkey),
+          currency: manifest.currency,
+          slotEpoch: Number(targetSlotEpoch),
+          relays,
+        });
+      } catch (err) {
+        const msg = `failed fetching slot attestations (${err?.message || err})`;
+        if (await tryRefundFallback(pos, tipMediantime, msg)) return;
+        return say(id, msg);
+      }
+      if ((fetched?.pricesByOracle?.size || 0) < needOracles || (fetched?.proofs?.length || 0) < needOracles) {
+        const msg = `slot ${targetSlotEpoch} has only ${fetched?.pricesByOracle?.size || 0}/${needOracles} oracle attestations`;
+        if (await tryRefundFallback(pos, tipMediantime, msg)) return;
+        return say(id, msg);
+      }
       slotAttestations = fetched.proofs;
       spot = computeBlindSlotPrice([...fetched.pricesByOracle.values()]);
       disputeTimestamp = Number(targetSlotEpoch);
@@ -396,6 +584,10 @@ export function createForcedExits({
     if (!res.signedAny) {
       setExit(id, { disputeTimestamp: null, spot: null });
       if (res.lockedElsewhere && (await finishTheirs(pos, ask))) return;
+      if (!res.lockedElsewhere) {
+        const msg = `no oracle signed (${res.errors.join("; ")})`;
+        if (await tryRefundFallback(pos, tipMediantime, msg)) return;
+      }
       return say(
         id,
         res.lockedElsewhere
@@ -409,7 +601,9 @@ export function createForcedExits({
       if (signed < Number(quorum.threshold)) throw new Error(`only ${signed}/${quorum.threshold} signed`);
       txHex = finalizeDisputeTx(built, res.leaf, res.sigsByOracle);
     } catch (err) {
-      return say(id, `waiting for more oracles: ${err.message} (${res.errors.join("; ")})`);
+      const msg = `waiting for more oracles: ${err.message} (${res.errors.join("; ")})`;
+      if (await tryRefundFallback(pos, tipMediantime, msg)) return;
+      return say(id, msg);
     }
     setExit(id, { stage: "signed", txHex });
     say(id, `payout signed at ${spot}: user ${built.userSats}, LP ${built.lpSats} sats`);

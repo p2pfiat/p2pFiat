@@ -89,9 +89,10 @@ test("the wallet refuses an underpaid close", () => {
 });
 
 test("the wallet refuses a price away from the independent one, or none", () => {
-  checkSpotDrift("close", 60_900, E);
+  checkSpotDrift("close", 60_250, E); // 0.42% <= 0.50%
+  assert.throws(() => checkSpotDrift("close", 60_400, E), /deviates 0\.67% from live spot 60000 \(limit 0\.50%\)/);
   assert.throws(() => checkSpotDrift("close", 61_300, E), /deviates 2\.17% from live spot/);
-  assert.throws(() => checkSpotDrift("close", 58_700, E), /deviates/);
+  assert.throws(() => checkSpotDrift("close", 59_600, E), /deviates/);
   assert.throws(() => checkSpotDrift("close", 0, E), /no price/);
   assert.throws(() => checkSpotDrift("close", undefined, E), /no price/);
   assert.throws(() => checkSpotDrift("close", E, 0), /No independent BTC price/);

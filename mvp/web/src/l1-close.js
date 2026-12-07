@@ -278,3 +278,50 @@ export async function publishL1Close({ rawSignedTxHex, expectedTxid, vtxoTxid, v
   if (st && typeof st === "object") return { txid: want, confirmed: Boolean(st.confirmed) };
   throw new Error(`The L1 close is not on the network${broadcastError ? `: ${broadcastError}` : ""}`);
 }
+
+/**
+ * Cryptographically verify both BIP-340 Schnorr signatures on a pre-signed Leaf 1 refund
+ * transaction and assemble its witness stack `[lpSig, userSig, exitScript, exitControlBlock]`.
+ */
+export function finalizeRefundTx({
+  refund,
+  totalCollateralSats,
+  contractPkScriptHex,
+  contractTapTreeHex = "",
+  exitScriptHex,
+  exitControlBlockHex = "",
+  userPubHex,
+  lpPubHex,
+}) {
+  if (!refund?.tx_hex) throw new Error("Missing refund transaction");
+  if (!refund?.user_sig || !refund?.lp_sig) {
+    throw new Error("Refund transaction requires both user and LP signatures");
+  }
+  const tx = btc.Transaction.fromRaw(hex.decode(low(refund.tx_hex)), {
+    allowUnknownInputs: true,
+    allowUnknownOutputs: true,
+  });
+  const total = BigInt(totalCollateralSats);
+  const exitScript = hex.decode(low(exitScriptHex));
+  const pkScript = hex.decode(low(contractPkScriptHex));
+  const sighash = tx.preimageWitnessV1(0, [pkScript], btc.SigHash.DEFAULT, [total], -1, exitScript, 0xc0);
+  let exitControlBlock = exitControlBlockHex ? hex.decode(low(exitControlBlockHex)) : null;
+  if (!exitControlBlock && contractTapTreeHex) {
+    const contractScript = VtxoScript.decode(hex.decode(low(contractTapTreeHex)));
+    const [ctrlObj] = contractScript.findLeaf(low(exitScriptHex));
+    exitControlBlock = btc.TaprootControlBlock.encode(ctrlObj);
+  }
+  if (!exitControlBlock) throw new Error("Missing Leaf 1 exit control block for refund");
+
+  const finalized = finalizeCooperativeL1CloseTx({
+    rawUnsignedTxHex: refund.tx_hex,
+    lpSig: refund.lp_sig,
+    userSig: refund.user_sig,
+    exitScript,
+    exitControlBlock,
+    userPubXOnly: userPubHex,
+    lpPubXOnly: lpPubHex,
+    sighash,
+  });
+  return { ...finalized, lockTime: Number(tx.lockTime || refund.refund_height || 0) };
+}

@@ -45,7 +45,7 @@ export {
 import { buildDisputeLeaves, DEFAULT_BLIND_SLOT_SECS } from "../web/src/dispute-manifest.js";
 import { bountyForCollateral } from "../web/src/watchtower-bounty.js";
 import { computeDisputeManifestHash as manifestHash } from "../web/src/dispute-manifest.js";
-import { payoutScriptHex } from "../web/src/contract-check.js";
+import { computeRefundSplit, payoutScriptHex } from "../web/src/contract-check.js";
 
 /**
  * Compile a tiered Taproot watchtower bounty output script matching `ark-watchtower/src/bounty.rs`:
@@ -369,6 +369,9 @@ export function buildLpExitSuite({
   announcement = null,
   watchtowerPubHex,
   refundLockTime,
+  carriedInterestUsd = 0,
+  fundingRateBpsPerDay = 0,
+  termSecs = 0,
   includeAdaptorPayouts = true,
   disputeSpec = null,
 }) {
@@ -449,11 +452,20 @@ export function buildLpExitSuite({
     });
   }
 
-  // Timelocked refund tx (returns initial 50/50 split minus bounty if all oracles disappear)
+  // Timelocked refund tx (pays exact split at open/last-roll price + term funding minus bounty)
   let refund = null;
   if (bountyAmt > 0n) {
-    const halfUser = distributable / 2n;
-    const halfLp = distributable - halfUser;
+    const { userSats: refundUserAmt, lpSats: refundLpAmt } = computeRefundSplit({
+      totalSats: total,
+      bountySats: bountyAmt,
+      notional: notionalUsd,
+      spotPrice: openSpotUsd,
+      side,
+      carriedInterest: carriedInterestUsd,
+      fundingBps: fundingRateBpsPerDay,
+      termSecs,
+      dust,
+    });
     const refBuilt = buildOnchainExitTx({
       vtxoTxid,
       vtxoVout,
@@ -463,8 +475,8 @@ export function buildLpExitSuite({
       exitDelaySecs,
       userPubXOnly,
       lpPubXOnly: lpKey.pubXOnly,
-      userAmtSats: halfUser,
-      lpAmtSats: halfLp,
+      userAmtSats: refundUserAmt,
+      lpAmtSats: refundLpAmt,
       bountyPkScript,
       bountyAmtSats: bountyAmt,
       lockTime: refundLockTime,
@@ -473,6 +485,8 @@ export function buildLpExitSuite({
     refund = {
       tx_hex: refBuilt.txHex,
       refund_height: refundLockTime,
+      user_amt_sats: Number(refundUserAmt),
+      lp_amt_sats: Number(refundLpAmt),
       user_sig: "",
       lp_sig: refBuilt.signWith(lpKey),
     };
