@@ -33,6 +33,7 @@ import {
   createCachedUnrollRepo,
   createForcedExits,
   fetchUnrollCacheEntry,
+  ORACLE_GIVE_UP_SECS,
 } from "../src/lp-exit.mjs";
 
 const HOUR = 3_600;
@@ -450,14 +451,24 @@ test("LP forced exit unrolls via local unrollCache when Arkade indexer is offlin
   await forced.tick();
   assert.equal(broadcastRaw, null, "waits before refundLockTime");
 
-  // 3. Advance past refundLockTime: broadcasts co-signed last-price refund!
+  const failingSince = store.read().positions["pos-off"].forcedExit.oraclesFailingSince;
+  assert.equal(failingSince, endsAt + 100, "remembers when the oracles started failing");
+
+  // 3. Past refundLockTime, but the oracles have failed for less than a day: no refund yet,
+  //    because the refund pays at the open price and one bad attempt must not settle at it
   chainMediantime = refundLockTime + 10;
+  await forced.tick();
+  assert.equal(broadcastRaw, null, "waits until the oracles failed for ORACLE_GIVE_UP_SECS");
+  assert.equal(store.read().positions["pos-off"].forcedExit.oraclesFailingSince, failingSince);
+
+  // 4. The oracles kept failing for a full day: broadcasts co-signed last-price refund
+  chainMediantime = failingSince + ORACLE_GIVE_UP_SECS;
   await forced.tick();
   assert.ok(broadcastRaw, "broadcasts co-signed last-price refund after locktime");
   assert.equal(store.read().positions["pos-off"].forcedExit.stage, "signed");
   assert.equal(store.read().positions["pos-off"].forcedExit.isRefund, true);
 
-  // 4. Next tick sees outspend confirmed and closes the position
+  // 5. Next tick sees outspend confirmed and closes the position
   await forced.tick();
   const closed = store.read().positions["pos-off"];
   assert.equal(closed.status, "closed");

@@ -33,6 +33,8 @@ import { fetchSlotAttestationProofs } from "./nostracle-client.mjs";
 import { boundTransactions, parseDisputeRecords } from "./dispute-record.mjs";
 
 const HOUR = 3_600;
+/** How long (chain time) the oracles must fail without a break before the LP falls back to the refund. */
+export const ORACLE_GIVE_UP_SECS = 24 * HOUR;
 /** Exit when the coin has less than this left: a long chain takes hours to put onchain. */
 export const EXIT_BEFORE_EXPIRY_SECS = 36 * HOUR;
 /** The user's time to come back after the term, before the LP exits a position for its own sake. */
@@ -438,13 +440,26 @@ export function createForcedExits({
     say(id, `exit step ${steps + 1} not accepted by the network yet; trying again`);
   }
 
-  /** Broadcast the co-signed last-price refund when oracles cannot settle and refund locktime has passed. */
+  /**
+   * Broadcast the co-signed last-price refund, but only once the oracles have failed without a
+   * break for ORACLE_GIVE_UP_SECS (chain time) and the refund lock time has passed. The refund
+   * pays at the open or last-roll price, so one failed attempt (a relay timeout, an oracle that
+   * restarts) must not settle the contract at a stale price.
+   */
   async function tryRefundFallback(pos, tipMediantime, reason) {
     const ref = pos.exitSuite?.refund;
     if (!ref?.tx_hex || !ref.user_sig || !ref.lp_sig) return false;
+    const tipTime = Number(tipMediantime);
+    const since = Number(pos.forcedExit?.oraclesFailingSince || 0);
+    const failingSince = since > 0 ? since : tipTime;
+    if (!(since > 0)) setExit(pos.positionId, { oraclesFailingSince: failingSince });
+    const giveUpAt = failingSince + ORACLE_GIVE_UP_SECS;
     const refundHeight = Number(ref.refund_height || 0);
-    if (!(Number(tipMediantime) > refundHeight)) {
-      say(pos.positionId, `${reason}; last-price refund locked until ${refundHeight}`);
+    if (!(tipTime > refundHeight) || tipTime < giveUpAt) {
+      say(
+        pos.positionId,
+        `${reason}; last-price refund only after ${Math.max(refundHeight + 1, giveUpAt)} if the oracles keep failing`
+      );
       return true;
     }
     let finalized;
