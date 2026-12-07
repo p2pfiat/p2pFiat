@@ -337,12 +337,26 @@ function readU32BE(buf, off) {
 }
 
 function readBigSize(buf, off) {
+  if (off >= buf.length) throw new Error("kormir data truncated (BigSize)");
   const first = buf[off];
   if (first < 0xfd) return { value: first, next: off + 1 };
   if (first === 0xfd) return { value: readU16BE(buf, off + 1), next: off + 3 };
   if (first === 0xfe) return { value: readU32BE(buf, off + 1), next: off + 5 };
   throw new Error("BigSize u64 not supported in announcement descriptor");
 }
+
+/** A rust-dlc string: BigSize byte length, then UTF-8 bytes. Returns `{ value, next }`. */
+function readDlcString(buf, off) {
+  const len = readBigSize(buf, off);
+  const end = len.next + len.value;
+  if (end > buf.length) throw new Error("kormir string truncated");
+  return { value: dec.decode(buf.subarray(len.next, end)), next: end };
+}
+
+/** rust-dlc TLV type of an `OracleEvent` inside an `OracleAnnouncement`. */
+const DLC_ORACLE_EVENT_TYPE = 55330;
+/** rust-dlc TLV type of a `DigitDecompositionEventDescriptor`. */
+const DLC_DIGIT_DECOMPOSITION_TYPE = 55306;
 
 function verifyNostrEventSig(ev) {
   if (!ev || typeof ev !== "object") throw new Error("Missing Nostr event");
@@ -373,7 +387,16 @@ export function parseKormirAnnouncement(base64Content) {
     throw new Error("Invalid kormir announcement BIP-340 signature");
   }
 
+  // rust-dlc wire format: the oracle event is a TLV (type 55330, BigSize length).
   let off = 96;
+  const evType = readBigSize(bytes, off);
+  if (evType.value !== DLC_ORACLE_EVENT_TYPE) {
+    throw new Error(`Unexpected oracle event TLV type ${evType.value}`);
+  }
+  const evLen = readBigSize(bytes, evType.next);
+  off = evLen.next;
+  if (off + evLen.value !== bytes.length) throw new Error("Oracle event TLV length mismatch");
+
   const numNonces = readU16BE(bytes, off);
   off += 2;
   if (numNonces === 0 || off + numNonces * 32 + 4 > bytes.length) {
@@ -393,29 +416,27 @@ export function parseKormirAnnouncement(base64Content) {
   const descLen = readBigSize(bytes, off);
   off = descLen.next;
   const descEnd = off + descLen.value;
+  if (descEnd > bytes.length) throw new Error("Event descriptor truncated");
 
   let unit = "USD";
   let numDigits = numNonces;
   let base = 2;
   let isSigned = false;
-  if (descType.value === 55306 && descEnd <= bytes.length) {
+  if (descType.value === DLC_DIGIT_DECOMPOSITION_TYPE) {
+    // u16 base, bool is_signed, string unit, i32 precision, u16 nb_digits
     let dOff = off;
     base = readU16BE(bytes, dOff);
     dOff += 2;
     isSigned = bytes[dOff] !== 0;
     dOff += 1;
-    const unitLen = readU16BE(bytes, dOff);
-    dOff += 2;
-    unit = dec.decode(bytes.subarray(dOff, dOff + unitLen));
-    dOff += unitLen;
-    dOff += 4;
+    const u = readDlcString(bytes, dOff);
+    unit = u.value;
+    dOff = u.next + 4;
     numDigits = readU16BE(bytes, dOff);
   }
   off = descEnd;
 
-  const eventIdLen = readU16BE(bytes, off);
-  off += 2;
-  const eventId = dec.decode(bytes.subarray(off, off + eventIdLen));
+  const eventId = readDlcString(bytes, off).value;
 
   return {
     announcementSigHex: hex.encode(sig),
@@ -437,17 +458,19 @@ export function parseKormirAttestation(base64Content) {
   const bytes = base64.decode(String(base64Content || "").trim());
   if (bytes.length < 38) throw new Error("kormir attestation too short");
 
-  let off = 0;
-  const eventIdLen = readU16BE(bytes, off);
-  off += 2;
-  const eventId = dec.decode(bytes.subarray(off, off + eventIdLen));
-  off += eventIdLen;
+  // rust-dlc wire format: string event_id, 32-byte key, u16 + 64-byte signatures,
+  // u16 + strings outcomes (strings carry a BigSize length).
+  const id = readDlcString(bytes, 0);
+  const eventId = id.value;
+  let off = id.next;
 
+  if (off + 34 > bytes.length) throw new Error("kormir attestation truncated");
   const oraclePubkeyHex = hex.encode(bytes.subarray(off, off + 32));
   off += 32;
 
   const numSigs = readU16BE(bytes, off);
   off += 2;
+  if (off + numSigs * 64 + 2 > bytes.length) throw new Error("kormir signatures truncated");
   const signaturesHex = [];
   for (let i = 0; i < numSigs; i++) {
     signaturesHex.push(hex.encode(bytes.subarray(off, off + 64)));
@@ -458,10 +481,9 @@ export function parseKormirAttestation(base64Content) {
   off += 2;
   const outcomes = [];
   for (let i = 0; i < numOutcomes; i++) {
-    const len = readU16BE(bytes, off);
-    off += 2;
-    outcomes.push(dec.decode(bytes.subarray(off, off + len)));
-    off += len;
+    const o = readDlcString(bytes, off);
+    outcomes.push(o.value);
+    off = o.next;
   }
 
   return { eventId, oraclePubkeyHex, signaturesHex, outcomes };

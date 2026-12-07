@@ -39,21 +39,25 @@ function makeMockSlotProof({ oracleKey, eventId, slotEpoch, unit, priceInt }) {
 
   // OracleEvent TLV descriptor: DigitDecomposition (55306)
   const unitBytes = enc.encode(unit.toUpperCase());
-  const descPayload = new Uint8Array(2 + 1 + 2 + unitBytes.length + 4 + 2);
+  // u16 base, bool is_signed, string unit (BigSize length), i32 precision, u16 nb_digits
+  const descPayload = new Uint8Array(2 + 1 + 1 + unitBytes.length + 4 + 2);
   const dvDesc = new DataView(descPayload.buffer);
   dvDesc.setUint16(0, 2, false);
   dvDesc.setUint8(2, 0);
-  dvDesc.setUint16(3, unitBytes.length, false);
-  descPayload.set(unitBytes, 5);
-  dvDesc.setInt32(5 + unitBytes.length, 0, false);
-  dvDesc.setUint16(9 + unitBytes.length, bits.length, false);
+  dvDesc.setUint8(3, unitBytes.length);
+  descPayload.set(unitBytes, 4);
+  dvDesc.setInt32(4 + unitBytes.length, 0, false);
+  dvDesc.setUint16(8 + unitBytes.length, bits.length, false);
 
   const eventIdBytes = enc.encode(eventId);
   // BigSize(55306) = [0xfd, 0xd8, 0x0a], BigSize(descPayload.length) = [descPayload.length]
-  const eventBytesLen = 2 + bits.length * 32 + 4 + 3 + 1 + descPayload.length + 2 + eventIdBytes.length;
+  const innerLen = 2 + bits.length * 32 + 4 + 3 + 1 + descPayload.length + 1 + eventIdBytes.length;
+  // The oracle event is a TLV: BigSize(55330) = [0xfd, 0xd8, 0x22], BigSize(innerLen) = [0xfd, u16]
+  const eventBytesLen = 6 + innerLen;
   const eventBytes = new Uint8Array(eventBytesLen);
   const dvEv = new DataView(eventBytes.buffer);
-  let off = 0;
+  eventBytes.set([0xfd, 0xd8, 0x22, 0xfd, innerLen >> 8, innerLen & 0xff], 0);
+  let off = 6;
   dvEv.setUint16(off, bits.length, false);
   off += 2;
   for (const n of nonces) {
@@ -66,8 +70,8 @@ function makeMockSlotProof({ oracleKey, eventId, slotEpoch, unit, priceInt }) {
   off += 4;
   eventBytes.set(descPayload, off);
   off += descPayload.length;
-  dvEv.setUint16(off, eventIdBytes.length, false);
-  off += 2;
+  dvEv.setUint8(off, eventIdBytes.length);
+  off += 1;
   eventBytes.set(eventIdBytes, off);
 
   const annSig = schnorrSign(oracleKey, taggedHash("DLC/oracle/announcement/v0", eventBytes));
@@ -86,14 +90,15 @@ function makeMockSlotProof({ oracleKey, eventId, slotEpoch, unit, priceInt }) {
 
   const annEvent = signNostr(88, [["n", "BTC"], ["n", unit.toUpperCase()]], base64.encode(annBytes));
 
-  // Attestation bytes: u16 eventIdLen + eventId + 32B pub + u16 numSigs + 64*numSigs + u16 numOutcomes + outcomes
+  // Attestation bytes: BigSize eventIdLen + eventId + 32B pub + u16 numSigs + 64*numSigs + u16 numOutcomes
+  // + outcomes (each a BigSize length + bytes)
   const attParts = [];
   const pushU16 = (v) => {
     const b = new Uint8Array(2);
     new DataView(b.buffer).setUint16(0, v, false);
     attParts.push(b);
   };
-  pushU16(eventIdBytes.length);
+  attParts.push(Uint8Array.from([eventIdBytes.length]));
   attParts.push(eventIdBytes);
   attParts.push(pubBytes);
   pushU16(bits.length);
@@ -106,7 +111,7 @@ function makeMockSlotProof({ oracleKey, eventId, slotEpoch, unit, priceInt }) {
   pushU16(bits.length);
   for (const b of bits) {
     const bb = enc.encode(b);
-    pushU16(bb.length);
+    attParts.push(Uint8Array.from([bb.length]));
     attParts.push(bb);
   }
   const attTotal = attParts.reduce((s, p) => s + p.length, 0);

@@ -4,8 +4,9 @@
 // as soon as the first oracle responds and refine toward the multi-oracle median.
 
 import { schnorr } from "@noble/curves/secp256k1.js";
-import { hex, base64 } from "@scure/base";
+import { hex } from "@scure/base";
 import { computeEventId, withLegacyReadRelays } from "./offerbook.js";
+import { parseKormirAttestation } from "./nostracle-client.js";
 import { parseFeedSpot, GUARD_SOURCE_TIMEOUT_MS } from "./autoroll.js";
 import { aggregateSpotPrices, fetchSpotReadings, medianOf } from "./spot-methodology.js";
 
@@ -19,53 +20,12 @@ export const NOSTRACLE_SPOT_FRESH_SECS = 10 * 60;
 export const PUBLIC_SPOT_MAX_AGE_MS = 5 * 60_000;
 export const LP_SPOT_MAX_AGE_MS = 10 * 60_000;
 
-const dec = new TextDecoder();
-
-function readU16BE(buf, off) {
-  if (off + 2 > buf.length) throw new Error("kormir attestation truncated (u16)");
-  return ((buf[off] << 8) | buf[off + 1]) >>> 0;
-}
-
 /**
  * Decode a kormir `OracleAttestation` from base64 Nostr `kind: 89` content.
  * Throws if truncated or malformed.
  */
 export function parseKormirAttestationBrowser(base64Content) {
-  const bytes = base64.decode(String(base64Content || "").trim());
-  if (bytes.length < 38) throw new Error("kormir attestation too short");
-
-  let off = 0;
-  const eventIdLen = readU16BE(bytes, off);
-  off += 2;
-  if (off + eventIdLen > bytes.length) throw new Error("kormir event_id truncated");
-  const eventId = dec.decode(bytes.subarray(off, off + eventIdLen));
-  off += eventIdLen;
-
-  if (off + 32 > bytes.length) throw new Error("kormir pubkey truncated");
-  const oraclePubkeyHex = hex.encode(bytes.subarray(off, off + 32));
-  off += 32;
-
-  const numSigs = readU16BE(bytes, off);
-  off += 2;
-  const signaturesHex = [];
-  for (let i = 0; i < numSigs; i++) {
-    if (off + 64 > bytes.length) throw new Error("kormir signature truncated");
-    signaturesHex.push(hex.encode(bytes.subarray(off, off + 64)));
-    off += 64;
-  }
-
-  const numOutcomes = readU16BE(bytes, off);
-  off += 2;
-  const outcomes = [];
-  for (let i = 0; i < numOutcomes; i++) {
-    const len = readU16BE(bytes, off);
-    off += 2;
-    if (off + len > bytes.length) throw new Error("kormir outcome truncated");
-    outcomes.push(dec.decode(bytes.subarray(off, off + len)));
-    off += len;
-  }
-
-  return { eventId, oraclePubkeyHex, signaturesHex, outcomes };
+  return parseKormirAttestation(base64Content);
 }
 
 function normCur(cur) {

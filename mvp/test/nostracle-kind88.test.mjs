@@ -47,25 +47,27 @@ function concat(...arrs) {
 function encodeKormirAnnouncement(oracleKey, nonces, maturityEpoch, unit, numDigits, eventId) {
   const unitBytes = enc.encode(unit);
   const eventIdBytes = enc.encode(eventId);
-  // DigitDecompositionEventDescriptor payload: u16 base(2), u8 is_signed(0), u16 unit_len + unit, i32 precision(0), u16 nb_digits
+  // DigitDecompositionEventDescriptor payload: u16 base(2), u8 is_signed(0), BigSize unit_len + unit, i32 precision(0), u16 nb_digits
   const descPayload = concat(
     u16be(2),
     Uint8Array.from([0]),
-    u16be(unitBytes.length),
+    Uint8Array.from([unitBytes.length]),
     unitBytes,
     u32be(0),
     u16be(numDigits)
   );
   // BigSize type 55306 (0xfd d8 0a) + BigSize len + payload
   const descTlv = concat(Uint8Array.from([0xfd, 0xd8, 0x0a]), Uint8Array.from([descPayload.length]), descPayload);
-  const oracleEvent = concat(
+  const inner = concat(
     u16be(nonces.length),
     ...nonces.map((n) => n.pubXOnly),
     u32be(maturityEpoch),
     descTlv,
-    u16be(eventIdBytes.length),
+    Uint8Array.from([eventIdBytes.length]),
     eventIdBytes
   );
+  // The oracle event is a TLV: BigSize(55330) = [0xfd, 0xd8, 0x22], BigSize(len) = [0xfd, u16]
+  const oracleEvent = concat(Uint8Array.from([0xfd, 0xd8, 0x22, 0xfd]), u16be(inner.length), inner);
   const annHash = taggedHash("DLC/oracle/announcement/v0", oracleEvent);
   const annSig = schnorrSign(oracleKey, annHash);
   return base64.encode(concat(annSig, oracleKey.pubXOnly, oracleEvent));
