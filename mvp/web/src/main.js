@@ -211,7 +211,7 @@ import {
   planCombinedContactSend,
   computeCombinedLnDebit,
 } from "./contact-send.js";
-import { blindExitWaitMessage } from "./dispute-exit.js";
+import { blindExitWaitMessage, blindExitCountdown } from "./dispute-exit.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
 import { networkBadgeLabel, summarizeArkSwitchWarning, isMainnetNetwork, MAINNET_WARNING, inferArkNetwork } from "./ark-config.js";
 import {
@@ -2359,6 +2359,7 @@ function renderPositions() {
             <strong>${isLong ? `🚀 2× Long BTC (${fmtFiat(pNotional, pCur)} margin)` : `${fmtFiat(pNotional, pCur)} ${pCur} Peg`} ${lpLinkHtml(p)}${isOpen ? lpStateBadgeHtml(p) : ""}</strong>
             <span class="pill ${isOpen ? (p.onchain ? "l1-pill" : "ok") : "muted-pill"}">${isOpen && p.onchain ? "⛓ L1" : p.status}</span>
           </div>
+          ${isOpen && p.pendingBlindExit ? blindExitBannerHtml(p) : ""}
           <div class="pos-meta">
             ID: <code>${p.positionId}</code>${p.rollCount ? ` · <span class="accent-green">Rolled ${p.rollCount}×</span>` : ""} · ${isLong ? "Funding" : "Yield"}: <span class="${yieldBps >= 0 ? "accent-green" : "accent-red"}">${fmtYield(yieldBps)}</span><br/>
             Entry: ${pSym}${Number(p.openSpotPrice ?? p.openSpotUsd).toLocaleString()}${isLong ? ` · Liq: <strong>${pSym}${liqPrice.toLocaleString()}</strong>` : ""}${marginSats(p) ? ` · Your margin: ${marginSats(p).toLocaleString()} sats` : ""}<br/>
@@ -2695,6 +2696,7 @@ function renderPositions() {
           showToast(waitMsg, 9000);
           btn.disabled = false;
           btn.textContent = origLabel;
+          renderPositions();
           return;
         }
         closeRefusedMap.delete(id);
@@ -2714,6 +2716,18 @@ function renderPositions() {
         pendingDeltas.remove(pendingId);
         renderPendingDeltas();
       }
+    };
+  });
+
+  container.querySelectorAll("[data-blind-settle]").forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.getAttribute("data-blind-settle");
+      const st = blindSettleState.get(id);
+      if (st) {
+        st.attempts = 0;
+        st.nextAt = 0;
+      }
+      settleBlindExit(id);
     };
   });
 
@@ -2753,6 +2767,7 @@ function renderPositions() {
           showToast(waitMsg, 9000);
           btn.disabled = false;
           btn.textContent = origLabel;
+          renderPositions();
           return;
         }
         if (pendingId) {
@@ -4693,6 +4708,92 @@ const autoRollLastAttempt = new Map();
 
 // Last auto-roll attempt per position: { state: "blocked"|"rolling", text, at }
 const autoRollStatus = new Map();
+
+// A v6 (blind oracle) forced exit has two phases. Phase 1 locks the coin to a price slot at most
+// ~11 min ahead; Phase 2 settles at that slot's price. While the app is open it shows a countdown
+// on the position and runs Phase 2 by itself, retrying a few times; "Settle now" tries at once.
+const BLIND_AUTO_ATTEMPTS = 5;
+const blindSettleState = new Map(); // positionId -> { running, attempts, nextAt }
+
+function blindExitBannerHtml(p) {
+  const c = blindExitCountdown(p.pendingBlindExit);
+  if (!c) return "";
+  const at = new Date(c.slot * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const locked = (p.pendingBlindExit.locks || []).length;
+  const mode = p.pendingBlindExit.disputeMode === "ark" ? "on Ark" : "on L1";
+  return `<div class="autoroll-status warn" data-blind-banner="${p.positionId}">
+      ⏳ <strong>Forced exit ${mode} requested: keep this app open.</strong>
+      ${locked} Nostracle${locked === 1 ? "" : "s"} locked the price of ${at}. It settles by itself in
+      <strong data-blind-countdown="${p.positionId}">${c.due ? "0:00" : c.label}</strong>.
+      <button class="link-btn" data-blind-settle="${p.positionId}" ${c.slotPassed ? "" : "disabled"}>Settle now</button>
+    </div>`;
+}
+
+async function settleBlindExit(id) {
+  const st = blindSettleState.get(id) || { running: false, attempts: 0, nextAt: 0 };
+  blindSettleState.set(id, st);
+  const pos = loadPositions()[id];
+  const pending = pos?.pendingBlindExit;
+  if (st.running || !pending || pos.status !== "open" || !appWallet) return;
+  st.running = true;
+  const btn = document.querySelector(`[data-blind-settle="${id}"]`);
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Settling…";
+  }
+  const cur = (pos.currency || activeCurrency || "USD").toUpperCase();
+  const spot = spots[cur] || spots.USD || null;
+  try {
+    const res =
+      pending.disputeMode === "ark"
+        ? await walletTx.run(`Force closing ${id} on Ark`, () => appWallet.forceOffchainDisputeExit(id, spot))
+        : await appWallet.forceDisputeExit(id, spot);
+    if (res?.status === "waiting_slot") return;
+    blindSettleState.delete(id);
+    closeRefusedMap.delete(id);
+    showToast(
+      pending.disputeMode === "ark"
+        ? `⚡ ${res.signedCount}/${res.totalOracles} Nostracles settled ${id} on Ark: +${Number(res.userPayoutSats || 0).toLocaleString()} sats in Spending BTC`
+        : res.broadcastTxid
+          ? `⚡ ${res.signedCount}/${res.totalOracles} Nostracles signed ${id}. Broadcast: ${res.broadcastTxid.slice(0, 14)}…`
+          : `⚡ ${res.signedCount}/${res.totalOracles} Nostracles signed ${id}: unroll to L1 first to broadcast`,
+      8000
+    );
+    await refresh();
+  } catch (e) {
+    st.attempts += 1;
+    st.nextAt = Date.now() + 60_000;
+    showToast(
+      `Settling the forced exit of ${id} failed (${e.message}). ${st.attempts < BLIND_AUTO_ATTEMPTS ? "Trying again in a minute." : "Press Settle now to try again."}`,
+      7500
+    );
+  } finally {
+    st.running = false;
+    const b = document.querySelector(`[data-blind-settle="${id}"]`);
+    if (b) {
+      b.disabled = false;
+      b.textContent = "Settle now";
+    }
+  }
+}
+
+function tickBlindExits() {
+  if (!document.querySelector("[data-blind-banner]")) return;
+  const now = Math.floor(Date.now() / 1000);
+  for (const p of Object.values(loadPositions())) {
+    if (p?.status !== "open" || !p.pendingBlindExit) continue;
+    const c = blindExitCountdown(p.pendingBlindExit, now);
+    if (!c) continue;
+    const st = blindSettleState.get(p.positionId);
+    const el = document.querySelector(`[data-blind-countdown="${p.positionId}"]`);
+    if (el) el.textContent = c.label;
+    const btn = document.querySelector(`[data-blind-settle="${p.positionId}"]`);
+    if (btn && c.slotPassed && btn.disabled && !st?.running) btn.disabled = false;
+    if (c.due && !st?.running && (st?.attempts || 0) < BLIND_AUTO_ATTEMPTS && Date.now() >= (st?.nextAt || 0)) {
+      settleBlindExit(p.positionId);
+    }
+  }
+}
 
 function positionLpTarget(p) {
   let offers = [];
@@ -8839,6 +8940,7 @@ async function boot() {
   setInterval(finishFiatSend, 60_000);
   setInterval(checkRenewals, 60_000);
   setInterval(triggerAutoRecovery, 30_000);
+  setInterval(tickBlindExits, 1_000);
   setInterval(() => {
     if (document.visibilityState === "visible") checkOpenPositionLps().catch(() => {});
   }, 60_000);

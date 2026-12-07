@@ -661,9 +661,30 @@ export async function requestBlindExit({
 export function blindExitWaitMessage(res, nowSecs = Math.floor(Date.now() / 1000)) {
   if (res?.status !== "waiting_slot") return null;
   const slot = Number(res.targetSlotEpoch);
-  const waitSecs = Number.isFinite(slot) ? Math.max(0, slot - nowSecs) : Math.max(0, Number(res.waitSecs) || 0);
+  const waitSecs = Number.isFinite(slot)
+    ? Math.max(0, slot + BLIND_SETTLE_DELAY_SECS - nowSecs)
+    : Math.max(0, Number(res.waitSecs) || 0) + BLIND_SETTLE_DELAY_SECS;
   const mins = Math.max(1, Math.ceil(waitSecs / 60));
   const locked = Number(res.lockedCount) || 0;
   const at = Number.isFinite(slot) ? new Date(slot * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
-  return `⏳ Exit requested: ${locked} Nostracle${locked === 1 ? "" : "s"} locked the price slot${at ? ` of ${at}` : ""}. Press the button again in about ${mins} min to settle at that slot's price.`;
+  return `⏳ Exit requested: ${locked} Nostracle${locked === 1 ? "" : "s"} locked the price slot${at ? ` of ${at}` : ""}. Keep this app open: it settles by itself in about ${mins} min.`;
+}
+
+/**
+ * How long after its slot a v6 exit is settled by itself. For the first 60 s after the slot the
+ * Nostracles want the slot prices of all of them; after that two are enough.
+ */
+export const BLIND_SETTLE_DELAY_SECS = 75;
+
+/**
+ * Countdown for a v6 exit whose price slot is locked (`pos.pendingBlindExit`): seconds until the
+ * app settles it by itself, as `m:ss`, and whether the slot has passed (Settle now may be tried).
+ */
+export function blindExitCountdown(pending, nowSecs = Math.floor(Date.now() / 1000)) {
+  const slot = Number(pending?.targetSlotEpoch);
+  if (!Number.isFinite(slot) || slot <= 0) return null;
+  const settleAt = slot + BLIND_SETTLE_DELAY_SECS;
+  const secsLeft = Math.max(0, Math.ceil(settleAt - nowSecs));
+  const label = `${Math.floor(secsLeft / 60)}:${String(secsLeft % 60).padStart(2, "0")}`;
+  return { slot, settleAt, secsLeft, label, due: secsLeft === 0, slotPassed: nowSecs >= slot };
 }
