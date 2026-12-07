@@ -56,11 +56,11 @@ function encodeKormirAttestation(eventId, oraclePubBytes, priceInt, digits = 20)
   const sigs = Array.from({ length: digits }, (_, i) => Uint8Array.from({ length: 64 }, () => (i + 1) & 0xff));
   const outcomeChunks = [...bits].flatMap((b) => {
     const ch = enc.encode(b);
-    return [u16be(ch.length), ch];
+    return [Uint8Array.from([ch.length]), ch];
   });
   return base64.encode(
     concat(
-      u16be(evIdBytes.length),
+      Uint8Array.from([evIdBytes.length]),
       evIdBytes,
       oraclePubBytes,
       u16be(sigs.length),

@@ -1,0 +1,65 @@
+{
+  "announcement": {
+    "content": "GIOILGoX9vKp5lyTU6k0J0U+1wFNJX4KfdtLCIPAXYJv0VZmvMfjUmy3v0OYEyEMha6xjqbVT5EMxQezWDlyKTK/d4eClsdNTsV0ClcrdIwKdY2HWq9EKczSaMEzm54q/dgi/QKpABQMXtblXOs1T6V9WUDKL8MUdMA3JKmZ7JwQi4XAlIuIJbmCyEDsR6MbP7QP3VqaKweBEagJ5HKiE8F52OcewGMYIK6WBgkIqsjARBXddG4/1lWyhnFcHiZiap5gTF8HXMbvhBShy39DDuliTeddPVHjMCWM5VEyYMcIsHrBF8ECFuBO1dj1ON8StGdX7eAxjfwIJvbvOhXt//duoNg69FbulSzlaD1N9KPD4CiN67H5cPE7CwqoQvpFCP1nIdwmtqZ4UQTQKHd2fHHo5CCdgeAE0rOXzn8A/LlbZV8xnaESi89ZBdOXhgiIXTiQEvtGRbfrld3a0FqR8WB0ow5DxzivdRPTUHXSEwfI3j1qyuAhxc300z9IjV3kgxdGYR4EeqlixgbhY7/8APwbJbN7o2p5H06GxYmWbzrpPSC1ionjeC/944ep5TDM2fb/HG9MxfcnkWteV7Nll6IwLlr5Z9ZA2NO6mEm3LcNeMu7Oib6eYaAdw6wewq/9btp5HsGd/sFePEfLMIReXxHuELcHvMDSSowKzlGcjH5oSL/mplDgm9QM59T7Q0AVfaZ3kiod1kdCYhFUpB8U7thSWs/H1YXXB4McEC9QrRkdmv8ID0Meqw7TZBREI1NorAABT8pSN8p+g2dHi+G5do+T3odkalfnEQ+AJudYZKjggxzXsp3nDJt/2x4gw4DMrJ5Xbmo4N2+YgGS6PVrlNLgNdhsLSG91Y9SWAGkxBjFOmxUf6dWXqoMr6aLin7fogU8TbkqtKjVuvh4oxIvx8nfGo3p40eiqFsCwiXKnWL1KfX/5RxW6m7j//0B63289CkKJsXtiHJEEXQcsnO0ca5eLZrDLPDEMaxbjuP3YCg0AAgADVVNEAAAAAAAUEWJ0Y3VzZC0xNzk2NjYyMjAw",
+    "created_at": 1796660486,
+    "id": "d17ab15222aa4d41495911a1c62b467d9a2e3db528270dfa7c89835a18d9dc02",
+    "kind": 88,
+    "pubkey": "32bf77878296c74d4ec5740a572b748c0a758d875aaf4429ccd268c1339b9e2a",
+    "sig": "b5a41e95754af5f3684bfd0b4fa325ba155fa3110db99a25dbe3c42ff940f84482c231e4bb743b71a2e5e53d0acedf918b1a54aa507f7a8715f05c907abba323",
+    "tags": [
+      [
+        "relays",
+        "wss://relay.primal.net",
+        "wss://relay.satlantis.io",
+        "wss://relay.nostr.net",
+        "wss://relay.snort.social",
+        "wss://relay.ditto.pub",
+        "wss://nostr.bitcoiner.social",
+        "wss://relay.damus.io",
+        "wss://nos.lol"
+      ],
+      [
+        "title",
+        "BTC/USD at 2026-12-07T16:50:00Z"
+      ],
+      [
+        "description",
+        "BTC price in whole USD, median of several sources, attested at maturity 1796662200 (unix). Event id btcusd-1796662200."
+      ],
+      [
+        "fee_sats",
+        "0"
+      ],
+      [
+        "n",
+        "BTC"
+      ],
+      [
+        "n",
+        "USD"
+      ]
+    ]
+  },
+  "attestation": {
+    "content": "EWJ0Y3VzZC0xNzk2NjYyMjAwMr93h4KWx01OxXQKVyt0jAp1jYdar0QpzNJowTObnioAFAxe1uVc6zVPpX1ZQMovwxR0wDckqZnsnBCLhcCUi4glJTh/wUrFVGLgPtwftTXzR++UUmfv7LUNANp7cqN3Phm5gshA7EejGz+0D91amisHgRGoCeRyohPBedjnHsBjGLhE9u075SMNTn7kuPFACpkYUqJxRk0Ja/XBQwr5QnwiIK6WBgkIqsjARBXddG4/1lWyhnFcHiZiap5gTF8HXMY9Q/yTCDFHfNgH1Gk1zcz9Yu93tyO3IlBca/g/fP14nO+EFKHLf0MO6WJN5109UeMwJYzlUTJgxwiwesEXwQIWsyL3zo3PzZMQHb+fKso+pGZ/0BtUSQF2c61ZpNRHSRDgTtXY9TjfErRnV+3gMY38CCb27zoV7f/3bqDYOvRW7hAsEuht+iDeFcdTdjlp8fRx7RzlhGmnLwkekT/OW794lSzlaD1N9KPD4CiN67H5cPE7CwqoQvpFCP1nIdwmtqbjwBwRA5JxGti9e70yOaceOCVLRurPWBIoSSQlPsh47XhRBNAod3Z8cejkIJ2B4ATSs5fOfwD8uVtlXzGdoRKLnWE9YHkSWUfxtne6JXuIPJBsupnUoWiAU+Ry8R6ASJTPWQXTl4YIiF04kBL7RkW365Xd2tBakfFgdKMOQ8c4r+ulJp3jsP4MA159ZpQ3wPK943PjOw2RiWuMiRLl3GLhdRPTUHXSEwfI3j1qyuAhxc300z9IjV3kgxdGYR4Eeqnzb6YO87LnFhFNFVB6yesc75m7K1pHY4nw1wyHe59Kz2LGBuFjv/wA/Bsls3ujankfTobFiZZvOuk9ILWKieN4Ypdfrwu1cW1KKfQS9D56YaUamD4+pO44k7YX0oBXWlov/eOHqeUwzNn2/xxvTMX3J5FrXlezZZeiMC5a+WfWQFOoXllSmCbI5FaTHu+R4wAuONZRD8TfdRAczsjSZV0f2NO6mEm3LcNeMu7Oib6eYaAdw6wewq/9btp5HsGd/sE2yGlScnusz7+Ta1x/WbX+dwmS2L+CIxZ10CufAoSW0l48R8swhF5fEe4Qtwe8wNJKjArOUZyMfmhIv+amUOCbAnFMAwpjROThYzXyKudzUTJCUnD5C6s7+wfowjQJIq/UDOfU+0NAFX2md5IqHdZHQmIRVKQfFO7YUlrPx9WF14/CgQNxTkWKRVxviAmmRR+SXNew4lnLkOCaVZRKJ8kRB4McEC9QrRkdmv8ID0Meqw7TZBREI1NorAABT8pSN8o0fN+/dS1vNEdlmSJurV5X9NRmokJ4fHnURsu+yEJ4en6DZ0eL4bl2j5Peh2RqV+cRD4Am51hkqOCDHNeynecMRJzZfS/b8oWAbxoC7ZhHZfn1ZcYeEziXs7oplWivlImbf9seIMOAzKyeV25qODdvmIBkuj1a5TS4DXYbC0hvdXMM1GcYDV5oxCKgy74ZlNpptmkcfUEtAsIj22tOpUPeY9SWAGkxBjFOmxUf6dWXqoMr6aLin7fogU8TbkqtKjW/L7Qk/AnTgQEBaSNpVcV7j28guY12K2nOzKnDg/F5V26+HijEi/Hyd8ajenjR6KoWwLCJcqdYvUp9f/lHFbqbvDWvLQNdpAkQKDUF3mM+o3dojdXoC5tv395snJ3o8u64//9Aet9vPQpCibF7YhyRBF0HLJztHGuXi2awyzwxDBjuBNnWqAaXq3S+psnsCP0XH8S8+A9AbbENyihvIlAZABQBMAEwATABMAExATABMQExATEBMAEwATEBMAExATABMQEwATABMAEx",
+    "created_at": 1796662221,
+    "id": "652a110ebf714f7a2803eff32c46ff36233f39bfa4edc51e3814c88212ff60d1",
+    "kind": 89,
+    "pubkey": "32bf77878296c74d4ec5740a572b748c0a758d875aaf4429ccd268c1339b9e2a",
+    "sig": "70beefabb67f0996edaef6b1ffa3b03784498522cf203cdf306eb0b0e8b184786de217b3b0d2e8a8b2172a808323489cfe512850b375be4263f5f9fc98cc2227",
+    "tags": [
+      [
+        "e",
+        "d17ab15222aa4d41495911a1c62b467d9a2e3db528270dfa7c89835a18d9dc02"
+      ],
+      [
+        "n",
+        "BTC"
+      ],
+      [
+        "n",
+        "USD"
+      ]
+    ]
+  }
+}

@@ -5,11 +5,19 @@
  */
 
 import { schnorr } from "@noble/curves/secp256k1.js";
-import { hex, base64 } from "@scure/base";
+import { hex } from "@scure/base";
 import { N, taggedHash, bytesToBigInt } from "./crypto.mjs";
 import { DEFAULT_RELAYS } from "./offerbook.mjs";
 
+import {
+  parseKormirAnnouncement,
+  parseKormirAttestation,
+} from "../web/src/nostracle-client.js";
+
+// One parser for the app and the LP: kormir's rust-dlc wire format.
 export {
+  parseKormirAnnouncement,
+  parseKormirAttestation,
   verifySlotAttestationProof,
   fetchSlotAttestationProofs,
 } from "../web/src/nostracle-client.js";
@@ -18,139 +26,6 @@ export const KIND_ORACLE_ANNOUNCEMENT = 88;
 export const KIND_ORACLE_ATTESTATION = 89;
 
 const enc = new TextEncoder();
-const dec = new TextDecoder();
-
-function readU16BE(buf, off) {
-  return ((buf[off] << 8) | buf[off + 1]) >>> 0;
-}
-
-function readU32BE(buf, off) {
-  return (
-    ((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0
-  );
-}
-
-function readBigSize(buf, off) {
-  const first = buf[off];
-  if (first < 0xfd) return { value: first, next: off + 1 };
-  if (first === 0xfd) return { value: readU16BE(buf, off + 1), next: off + 3 };
-  if (first === 0xfe) return { value: readU32BE(buf, off + 1), next: off + 5 };
-  throw new Error("BigSize u64 not supported in announcement descriptor");
-}
-
-/**
- * Parse and cryptographically verify a kormir `OracleAnnouncement` from a Nostr `kind: 88`
- * event's base64 content.
- */
-export function parseKormirAnnouncement(base64Content) {
-  const bytes = base64.decode(String(base64Content || "").trim());
-  if (bytes.length < 104) throw new Error("kormir announcement too short");
-
-  const sig = bytes.subarray(0, 64);
-  const oraclePubXOnly = bytes.subarray(64, 96);
-  const oracleEventBytes = bytes.subarray(96);
-
-  // Verify BIP-340 announcement signature over taggedHash("DLC/oracle/announcement/v0", oracleEventBytes)
-  const annHash = taggedHash("DLC/oracle/announcement/v0", oracleEventBytes);
-  const validSig = schnorr.verify(sig, annHash, oraclePubXOnly);
-  if (!validSig) throw new Error("Invalid kormir announcement BIP-340 signature");
-
-  let off = 96;
-  const numNonces = readU16BE(bytes, off);
-  off += 2;
-  if (numNonces === 0 || off + numNonces * 32 + 4 > bytes.length) {
-    throw new Error(`Invalid nonce count ${numNonces}`);
-  }
-  const noncesHex = [];
-  for (let i = 0; i < numNonces; i++) {
-    noncesHex.push(hex.encode(bytes.subarray(off, off + 32)));
-    off += 32;
-  }
-
-  const maturityEpoch = readU32BE(bytes, off);
-  off += 4;
-
-  // EventDescriptor (Lightning TLV: BigSize type, BigSize len, payload)
-  const descType = readBigSize(bytes, off);
-  off = descType.next;
-  const descLen = readBigSize(bytes, off);
-  off = descLen.next;
-  const descEnd = off + descLen.value;
-
-  let unit = "USD";
-  let numDigits = numNonces;
-  let base = 2;
-  let isSigned = false;
-  if (descType.value === 55306 && descEnd <= bytes.length) {
-    // DigitDecompositionEventDescriptor: u16 base, u8 is_signed, u16 unit_len + unit, i32 precision, u16 nb_digits
-    let dOff = off;
-    base = readU16BE(bytes, dOff);
-    dOff += 2;
-    isSigned = bytes[dOff] !== 0;
-    dOff += 1;
-    const unitLen = readU16BE(bytes, dOff);
-    dOff += 2;
-    unit = dec.decode(bytes.subarray(dOff, dOff + unitLen));
-    dOff += unitLen;
-    dOff += 4; // i32 precision
-    numDigits = readU16BE(bytes, dOff);
-  }
-  off = descEnd;
-
-  const eventIdLen = readU16BE(bytes, off);
-  off += 2;
-  const eventId = dec.decode(bytes.subarray(off, off + eventIdLen));
-
-  return {
-    announcementSigHex: hex.encode(sig),
-    oraclePubkeyHex: hex.encode(oraclePubXOnly),
-    noncesHex,
-    maturityEpoch,
-    base,
-    isSigned,
-    unit,
-    numDigits,
-    eventId,
-  };
-}
-
-/**
- * Parse a kormir `OracleAttestation` from a Nostr `kind: 89` event's base64 content.
- * Returns `{ eventId, oraclePubkeyHex, signaturesHex, outcomes }`.
- */
-export function parseKormirAttestation(base64Content) {
-  const bytes = base64.decode(String(base64Content || "").trim());
-  if (bytes.length < 38) throw new Error("kormir attestation too short");
-
-  let off = 0;
-  const eventIdLen = readU16BE(bytes, off);
-  off += 2;
-  const eventId = dec.decode(bytes.subarray(off, off + eventIdLen));
-  off += eventIdLen;
-
-  const oraclePubkeyHex = hex.encode(bytes.subarray(off, off + 32));
-  off += 32;
-
-  const numSigs = readU16BE(bytes, off);
-  off += 2;
-  const signaturesHex = [];
-  for (let i = 0; i < numSigs; i++) {
-    signaturesHex.push(hex.encode(bytes.subarray(off, off + 64)));
-    off += 64;
-  }
-
-  const numOutcomes = readU16BE(bytes, off);
-  off += 2;
-  const outcomes = [];
-  for (let i = 0; i < numOutcomes; i++) {
-    const len = readU16BE(bytes, off);
-    off += 2;
-    outcomes.push(dec.decode(bytes.subarray(off, off + len)));
-    off += len;
-  }
-
-  return { eventId, oraclePubkeyHex, signaturesHex, outcomes };
-}
 
 /**
  * Compute the exact kormir / DLC-spec adaptor point `T` for a binary outcome prefix
