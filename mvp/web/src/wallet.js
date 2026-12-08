@@ -117,10 +117,12 @@ import {
   RENEW_INTENT_SECS,
   attachSigs,
   buildRenewIntent,
+  estimateRenewIntentFeeSats,
   followRenewBatch,
   newTreeKey,
   renewBlocked,
   signScriptInputs,
+  validateRenewFeePayer,
   withdrawIntent,
 } from "./renew.js";
 import { LS_ACTIVITY, loadActivity, recordPositions, saveActivity } from "./activity.js";
@@ -1260,7 +1262,15 @@ export class BrowserP2pFiatWallet {
         outpoints: part.map((p) => ({ txid: p.vtxoTxid, vout: Number(p.vtxoVout || 0) })),
       });
       for (const v of r?.vtxos || []) {
-        if (v.expiresAt) out[v.txid] = { expiresAt: v.expiresAt, swept: Boolean(v.isSwept), steps: 0, coin: v };
+        if (v.expiresAt) {
+          out[v.txid] = {
+            expiresAt: v.expiresAt,
+            swept: Boolean(v.isSwept),
+            isPreconfirmed: Boolean(v.isPreconfirmed),
+            steps: 0,
+            coin: v,
+          };
+        }
       }
     }
     this._contractSteps ??= new Map();
@@ -3539,7 +3549,7 @@ export class BrowserP2pFiatWallet {
     }
   }
 
-  async _renewPosition(positionId, { relays = [] }, progress) {
+  async _renewPosition(positionId, { relays = [], allowPaid = false }, progress) {
     const pos = loadPositions()[positionId];
     if (!pos || pos.status !== "open") throw new Error("Not an open position");
     if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
@@ -3550,9 +3560,15 @@ export class BrowserP2pFiatWallet {
       throw new Error("The previous renewal of this position is still being checked; try again in a few minutes");
     }
     if (loadPositions()[positionId]?.vtxoTxid !== pos.vtxoTxid) return loadPositions()[positionId]; // it had worked
-    const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
+    const [info, r] = await Promise.all([
+      this.arkProvider.getInfo(),
+      this.indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] }),
+    ]);
     const oldCoin = (r?.vtxos || [])[0];
-    const blocked = renewBlocked(oldCoin, pos.totalCollateralSats);
+    const baseFee = estimateRenewIntentFeeSats(info, oldCoin, [], [
+      { scriptHex: pos.contractPkScriptHex, amount: Number(pos.totalCollateralSats) },
+    ]);
+    const blocked = renewBlocked(oldCoin, pos.totalCollateralSats, undefined, { allowPaid, feeSats: baseFee });
     if (blocked) throw new Error(`Cannot renew: ${blocked}`);
     const recover = Boolean(oldCoin.isSwept);
     const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
@@ -3568,6 +3584,7 @@ export class BrowserP2pFiatWallet {
       positionId,
       vtxoTxid: pos.vtxoTxid,
       userTreeKeyHex: treeKey.pubHex,
+      allowPaid: Boolean(allowPaid),
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
     });
     if (recover && prop.recover !== true) throw new Error("This LP cannot recover swept contracts yet");
@@ -3578,8 +3595,16 @@ export class BrowserP2pFiatWallet {
     if (!(Number(prop.expireAt) > nowSecs && Number(prop.expireAt) <= nowSecs + RENEW_INTENT_SECS + MAX_CLOCK_SKEW_SECS)) {
       throw new Error("LP sent a bad expiry time");
     }
+    const { outputs, extraInputs, feeSats } = validateRenewFeePayer(
+      pos,
+      info,
+      oldCoin,
+      prop.feePayer,
+      this.userKey.pubXOnly,
+      { allowPaid, recover }
+    );
     const cosigners = [treeKey.pubHex, lpTreeKey];
-    const intent = buildRenewIntent(pos, { cosigners, expireAt: prop.expireAt });
+    const intent = buildRenewIntent(pos, { cosigners, expireAt: prop.expireAt, outputs, extraInputs, feeSats });
     const userDeleteSigs = signScriptInputs(intent.deleteProof, this.userKey);
 
     let resolveId;
@@ -3605,7 +3630,7 @@ export class BrowserP2pFiatWallet {
     // the stream must be open before the LP registers the intent
     const done = followRenewBatch({
       arkProvider: this.arkProvider,
-      info: await this.arkProvider.getInfo(),
+      info,
       pos,
       treeKey,
       cosigners,
@@ -3613,6 +3638,8 @@ export class BrowserP2pFiatWallet {
       confirm: true, // a wallet that is gone by now keeps the contract out of the batch
       abort,
       recover,
+      ...(outputs ? { outputs } : {}),
+      extraInputs,
       onCoin: async (outpoint) => {
         const papers = await this.callLp(target, "renew/coin", { renewId: prop.renewId, outpoint });
         renewed = this._renewedCoin(pos, outpoint, papers, { leaves, lpPubHex });

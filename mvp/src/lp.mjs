@@ -83,7 +83,7 @@ import { chooseCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
 import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
-import { chainHops, outlivesTerm, refreshPlan } from "../web/src/vtxo-refresh.js";
+import { FREE_REFRESH_SECS, chainHops, outlivesTerm, refreshPlan, secsLeft } from "../web/src/vtxo-refresh.js";
 import {
   computeRefundLockTime,
   manifestNotional,
@@ -93,9 +93,11 @@ import {
 import { accrualEnd } from "../web/src/dispute-manifest.js";
 import { accruedFiat, userEquitySats } from "../web/src/settle-check.js";
 import {
+  MAX_BATCH_AT_OPEN_FEE_BPS,
   RENEW_INTENT_SECS,
   attachSigs,
   buildRenewIntent,
+  estimateRenewIntentFeeSats,
   followRenewBatch,
   newTreeKey,
   psbtB64,
@@ -459,6 +461,7 @@ export async function createLpServer({
   logStartup = false,
   publishStatusNotes = false,
   maxNotional = Number(process.env.LP_MAX_NOTIONAL || 100),
+  batchAtOpen = process.env.LP_BATCH_AT_OPEN !== "0",
 } = {}) {
   // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
   const relays = [...configuredRelays];
@@ -597,6 +600,11 @@ export async function createLpServer({
   const renewals = new Map();
   const RENEW_PROPOSAL_MS = 60_000;
   const MAX_RENEW_PROPOSALS = 50;
+  const reservedLpOutpoints = () =>
+    new Set([
+      ...[...pendingOpen.values()].map((p) => p.lpOutpoint),
+      ...[...renewals.values()].map((r) => r.lpFeeOutpoint).filter(Boolean),
+    ]);
   const isRenewing = (positionId) =>
     [...renewals.values()].some((r) => r.started && r.pos.positionId === positionId);
   const refuseWhileExiting = (positionId) => {
@@ -1039,6 +1047,7 @@ export async function createLpServer({
         offchainDisputeV5: ENABLE_OFFCHAIN_DISPUTE_V5,
         blindOracleV6: ENABLE_BLIND_ORACLE_V6,
         earlyExitFeeBps: EARLY_EXIT_FEE_BPS,
+        batchAtOpen: Boolean(batchAtOpen),
         lpPubkey: lpKey.pubHex,
         lpArkAddress: arkAddress,
         // 0: spot still warming / no reliable price yet (LP is still online)
@@ -1158,9 +1167,9 @@ export async function createLpServer({
       if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
       const allCoins = await coinsWithSteps();
       if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
-      // a coin promised to another open in progress is taken only when there is no other
+      // a coin promised to another open/renewal in progress is taken only when there is no other
       opensInProgress(); // drop what expired
-      const promised = new Set([...pendingOpen.values()].map((p) => p.lpOutpoint));
+      const promised = reservedLpOutpoints();
       const free = allCoins.filter((c) => !promised.has(`${c.txid}:${c.vout}`));
       const lpVtxo =
         chooseCoin(free, quote.lpCollateralSats, quote.termSecs) || chooseCoin(allCoins, quote.lpCollateralSats, quote.termSecs);
@@ -1432,6 +1441,7 @@ export async function createLpServer({
 
     if (method === "renew/propose" || method === "recover/propose") {
       const payout = method === "recover/propose";
+      const allowPaid = Boolean(body.allowPaid) && !payout;
       const pos = store.read().positions[body.positionId];
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
@@ -1441,15 +1451,31 @@ export async function createLpServer({
       const userTreeKey = String(body.userTreeKeyHex || "").toLowerCase();
       if (!/^0[23][0-9a-f]{64}$/.test(userTreeKey)) throw new RpcError(400, "userTreeKeyHex must be a compressed key");
       if (!payout) renewedPapers(pos, "00".repeat(32)); // refuse here what could not be signed later
-      const r = await indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
+      const [info, r] = await Promise.all([
+        arkProvider.getInfo(),
+        indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] }),
+      ]);
       const oldCoin = (r?.vtxos || [])[0];
-      const blocked = renewBlocked(oldCoin, pos.totalCollateralSats);
+      const contractOut = { scriptHex: pos.contractPkScriptHex, amount: Number(pos.totalCollateralSats) };
+      const baseFee = payout ? 0 : estimateRenewIntentFeeSats(info, oldCoin, [], [contractOut]);
+      const blocked = renewBlocked(oldCoin, pos.totalCollateralSats, undefined, {
+        allowPaid: allowPaid && Boolean(batchAtOpen),
+        feeSats: baseFee,
+      });
       if (blocked) throw new RpcError(400, blocked);
       const recover = Boolean(oldCoin.isSwept);
       if (payout && !recover) throw new RpcError(400, "the contract coin is not swept: close the position instead");
 
+      for (const [id, x] of renewals) if (!x.started && Date.now() - x.at > RENEW_PROPOSAL_MS) renewals.delete(id);
+      if (renewals.size >= MAX_RENEW_PROPOSALS) throw new RpcError(503, "too many renewals in progress; try again later");
+
       let outputs = null;
       let terms = {};
+      let extraInputs = [];
+      let feeSats = 0;
+      let lpFeeOutpoint = null;
+      let feePayer = null;
+
       if (payout) {
         const spot = await requireSpot((pos.currency || "USD").toUpperCase());
         const now = Math.floor(Date.now() / 1000);
@@ -1461,10 +1487,64 @@ export async function createLpServer({
           { scriptHex: hex.encode(lpArkScript.pkScript), amount: lpPayoutSats },
         ];
         terms = { closeSpotUsd: spot.price, userPayoutSats, lpPayoutSats, accruedInterestUsd: accruedFiat(pos, now) };
+      } else if (!recover && baseFee > 0) {
+        if (!allowPaid || !batchAtOpen) throw new RpcError(400, "LP does not sponsor paid batch-at-open");
+        opensInProgress();
+        const promised = reservedLpOutpoints();
+        const lpScriptHex = hex.encode(lpArkScript.pkScript);
+        const candidates = (await coinsWithSteps())
+          .filter((c) => !promised.has(`${c.txid}:${c.vout}`) && !c.isSpent && !c.isUnrolled && !c.isSwept && Number(c.value) > 0)
+          .sort((a, b) => {
+            const aFree = (secsLeft(a) ?? 0) < FREE_REFRESH_SECS ? 0 : 1;
+            const bFree = (secsLeft(b) ?? 0) < FREE_REFRESH_SECS ? 0 : 1;
+            return aFree - bFree || Number(a.value) - Number(b.value);
+          });
+        let picked = null;
+        for (const c of candidates) {
+          const val = BigInt(c.value);
+          const feeWithChange = estimateRenewIntentFeeSats(info, oldCoin, [c], [
+            contractOut,
+            { scriptHex: lpScriptHex, amount: Number(val) },
+          ]);
+          const change = val - BigInt(feeWithChange);
+          if (change >= DUST) {
+            picked = { coin: c, fee: feeWithChange, change: Number(change) };
+            break;
+          }
+          const feeNoChange = estimateRenewIntentFeeSats(info, oldCoin, [c], [contractOut]);
+          if (val >= BigInt(feeNoChange) && Number(val) <= feeNoChange + Number(DUST)) {
+            picked = { coin: c, fee: Number(val), change: 0 };
+            break;
+          }
+        }
+        if (!picked) throw new RpcError(503, "LP lacks a coin to sponsor batch-at-open fee");
+        const maxFee = Math.max(
+          5_000,
+          Math.ceil(((Number(pos.totalCollateralSats) + Number(picked.coin.value)) * MAX_BATCH_AT_OPEN_FEE_BPS) / 10_000) + 1_000
+        );
+        if (picked.fee > maxFee) throw new RpcError(503, "Arkade intent fee exceeds LP safety cap");
+        const feeInput = {
+          txid: picked.coin.txid,
+          vout: Number(picked.coin.vout || 0),
+          value: Number(picked.coin.value),
+          tapTreeHex: hex.encode(lpArkScript.encode()),
+          leafScriptHex: hex.encode(lpDefaultLeafScript),
+        };
+        extraInputs = [feeInput];
+        feeSats = picked.fee;
+        lpFeeOutpoint = `${picked.coin.txid}:${Number(picked.coin.vout || 0)}`;
+        outputs = [
+          contractOut,
+          ...(picked.change > 0 ? [{ scriptHex: lpScriptHex, amount: picked.change }] : []),
+        ];
+        feePayer = {
+          feeSats,
+          feeInput,
+          lpChangeScriptHex: picked.change > 0 ? lpScriptHex : null,
+          lpChangeSats: picked.change,
+        };
       }
 
-      for (const [id, x] of renewals) if (!x.started && Date.now() - x.at > RENEW_PROPOSAL_MS) renewals.delete(id);
-      if (renewals.size >= MAX_RENEW_PROPOSALS) throw new RpcError(503, "too many renewals in progress; try again later");
       const treeKey = await newTreeKey();
       const renewId = crypto.randomBytes(16).toString("hex");
       const expireAt = Math.floor(Date.now() / 1000) + RENEW_INTENT_SECS;
@@ -1476,7 +1556,11 @@ export async function createLpServer({
         watchtowerPubHex: body.watchtowerPubHex,
         at: Date.now(),
         recover,
+        payout: Boolean(payout),
         outputs,
+        extraInputs,
+        feeSats,
+        lpFeeOutpoint,
         terms,
         coin: deferred(),
         forfeit: deferred(),
@@ -1487,6 +1571,7 @@ export async function createLpServer({
         lpTreeKeyHex: treeKey.pubHex,
         expireAt,
         recover,
+        ...(feePayer ? { feePayer } : {}),
         ...(payout ? { ...terms, lpScriptHex: outputs[1].scriptHex } : {}),
       };
     }
@@ -1499,7 +1584,13 @@ export async function createLpServer({
       if (cur?.status !== "open" || cur.vtxoTxid !== pos.vtxoTxid) throw new RpcError(409, "position changed since the proposal");
       refuseWhileRenewing(pos.positionId);
       const userPub = hex.decode(pos.userPubHex);
-      const intent = buildRenewIntent(pos, { cosigners, expireAt: s.expireAt, outputs: s.outputs });
+      const intent = buildRenewIntent(pos, {
+        cosigners,
+        expireAt: s.expireAt,
+        outputs: s.outputs,
+        extraInputs: s.extraInputs || [],
+        feeSats: s.feeSats || 0,
+      });
       try {
         attachSigs(intent.proof, userPub, body.userProofSigs, "user");
         attachSigs(intent.deleteProof, userPub, body.userDeleteSigs, "user");
@@ -1531,8 +1622,9 @@ export async function createLpServer({
           abort,
           recover: s.recover,
           ...(s.outputs ? { outputs: s.outputs } : {}),
+          extraInputs: s.extraInputs || [],
           onCoin: async (outpoint, outpoints) => {
-            if (s.outputs) {
+            if (s.payout) {
               // paid out: the LP's own coin tells later whether the batch happened
               s.outpoint = outpoints[1];
               const txid = outpoints[1].split(":")[0];
@@ -1559,12 +1651,12 @@ export async function createLpServer({
             // nothing is signed away afterwards, so the tree is signed only with both signatures
             if (s.recover) await within(s.signed.promise, 25_000, "the user's signature");
           },
-          onForfeit: (tx) => s.forfeit.resolve(tx),
+          onForfeit: (tx, _outpoint, extraForfeits) => s.forfeit.resolve({ tx, extraForfeits: extraForfeits || [] }),
         }).then(
           ({ commitmentTxid }) => {
             finish();
             applyFinalized(s.outpoint.split(":")[0]);
-            console.log(`  LP renew       : ${pos.positionId} ${s.outputs ? "paid out" : "renewed"} in batch ${commitmentTxid.slice(0, 14)}...`);
+            console.log(`  LP renew       : ${pos.positionId} ${s.payout ? "paid out" : "renewed"} in batch ${commitmentTxid.slice(0, 14)}...`);
           },
           async (err) => {
             finish(err?.message || String(err));
@@ -1585,7 +1677,7 @@ export async function createLpServer({
 
     if (method === "renew/coin") {
       const s = renewals.get(body.renewId);
-      if (!s?.started || s.outputs) throw new RpcError(404, "unknown renewal");
+      if (!s?.started || s.payout) throw new RpcError(404, "unknown renewal");
       const papers = await within(s.coin.promise, 15_000, "the batch");
       if (body.outpoint !== s.outpoint) throw new RpcError(409, "the LP sees another new coin");
       return papers;
@@ -1593,8 +1685,10 @@ export async function createLpServer({
 
     if (method === "renew/forfeit") {
       const s = renewals.get(body.renewId);
-      if (!s?.started || s.forfeited || s.outputs) throw new RpcError(404, "unknown renewal");
-      const tx = s.recover ? null : await within(s.forfeit.promise, 15_000, "the batch");
+      if (!s?.started || s.forfeited || s.payout) throw new RpcError(404, "unknown renewal");
+      const bundle = s.recover ? null : await within(s.forfeit.promise, 15_000, "the batch");
+      const tx = bundle?.tx || null;
+      const extraForfeits = bundle?.extraForfeits || [];
       if (!s.papers) throw new RpcError(409, "the new coin is not known yet");
       // without both manifest signatures the LP could not force an exit of the new coin
       if (!body.userManifestSigHex) throw new RpcError(400, "the manifest signature is missing");
@@ -1614,7 +1708,10 @@ export async function createLpServer({
         }
       }
       s.forfeited = true;
-      if (tx) attachSigs(tx, lpKey.pubXOnly, signScriptInputs(tx, lpKey), "LP");
+      if (tx) {
+        attachSigs(tx, lpKey.pubXOnly, signScriptInputs(tx, lpKey), "LP");
+        for (const etx of extraForfeits) attachSigs(etx, lpKey.pubXOnly, signScriptInputs(etx, lpKey), "LP");
+      }
       const txid = s.outpoint.split(":")[0];
       store.update((d) =>
         queuePendingFinalize(d, txid, {
@@ -1633,7 +1730,7 @@ export async function createLpServer({
           },
         })
       );
-      if (tx) await arkProvider.submitSignedForfeitTxs([psbtB64(tx)]);
+      if (tx) await arkProvider.submitSignedForfeitTxs([psbtB64(tx), ...extraForfeits.map(psbtB64)]);
       else s.signed.resolve();
       return { submitted: true };
     }

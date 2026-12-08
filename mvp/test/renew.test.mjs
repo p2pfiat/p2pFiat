@@ -26,7 +26,16 @@ import { keyFromHex, randomEvenKey, schnorrSign } from "../src/crypto.mjs";
 import { buildDlcContractScript, buildDisputeManifest, buildDefaultArkScript } from "../src/contract.mjs";
 import { createLpServer } from "../src/lp.mjs";
 import { manifestSigValid } from "../web/src/contract-check.js";
-import { mayRetryRenew, renewBlocked, renewDue, RENEW_RETRY_MS } from "../web/src/renew.js";
+import {
+  MAX_BATCH_AT_OPEN_FEE_BPS,
+  RENEW_RETRY_MS,
+  estimateRenewIntentFeeSats,
+  leafHasPubkey,
+  mayRetryRenew,
+  renewBlocked,
+  renewDue,
+  validateRenewFeePayer,
+} from "../web/src/renew.js";
 import { recordPositions } from "../web/src/activity.js";
 import * as W from "../web/src/wallet.js";
 
@@ -104,15 +113,20 @@ const decode = (b64) => sdk.Transaction.fromPSBT(base64.decode(b64));
 
 class FakeArk {
   constructor() {
+    this.info = INFO;
     this.streams = new Set();
-    this.coins = new Map(); // "txid:0" -> coin
+    this.coins = new Map(); // "txid:vout" -> coin
     this.fault = {};
     this.calls = [];
   }
   emit(...events) {
     for (const s of this.streams) for (const e of events) s.push(structuredClone(e));
   }
-  getInfo = async () => INFO;
+  getInfo = async () => this.info;
+  expectedPubsForInput(tx, i) {
+    const leaf = tx.getInput(i).tapLeafScript?.[0]?.[1]?.subarray(0, -1);
+    return this.parties.filter((k) => leafHasPubkey(leaf, hex.decode(k.pubHex))).map((k) => k.pubHex);
+  }
   submitTx = async (tx, cks) => {
     const ark = decode(tx);
     for (let i = 0; i < ark.inputsLength; i++) {
@@ -157,12 +171,29 @@ class FakeArk {
     this.calls.push("register");
     if (this.fault.register) throw new Error("INVALID_INTENT_PROOF");
     const tx = decode(proof);
-    // like arkd: both inputs (the message and the coin) signed by every key of the leaf but its own
-    for (const i of [0, 1]) sdk.verifyTapscriptSignatures(tx, i, this.parties.map((k) => k.pubHex), [], [btc.SigHash.ALL]);
-    const input = tx.getInput(1);
-    this.old = `${low(input.txid)}:${input.index}`;
-    assert.equal(this.coins.get(this.old).isSpent, false);
-    this.intent = { id: `intent-${Math.random()}`, message, outputs: Array.from({ length: tx.outputsLength }, (_, i) => tx.getOutput(i)) };
+    // like arkd: message proof (input 0) and every coin input signed by all keys present in its leaf
+    for (let i = 0; i < tx.inputsLength; i++) {
+      sdk.verifyTapscriptSignatures(tx, i, this.expectedPubsForInput(tx, i), [], [btc.SigHash.ALL]);
+    }
+    this.intentInputs = [];
+    let totalIn = 0n;
+    const coinObjs = [];
+    for (let i = 1; i < tx.inputsLength; i++) {
+      const inp = tx.getInput(i);
+      const outpoint = `${low(inp.txid)}:${inp.index}`;
+      const coin = this.coins.get(outpoint);
+      assert.ok(coin, `unknown intent input ${outpoint}`);
+      assert.equal(coin.isSpent, false);
+      this.intentInputs.push({ outpoint, value: inp.witnessUtxo.amount });
+      coinObjs.push(coin);
+      totalIn += inp.witnessUtxo.amount;
+    }
+    this.old = this.intentInputs[0].outpoint;
+    const outs = Array.from({ length: tx.outputsLength }, (_, i) => tx.getOutput(i));
+    const totalOut = outs.reduce((s, o) => s + o.amount, 0n);
+    const expectedFee = estimateRenewIntentFeeSats(this.info, coinObjs[0], coinObjs.slice(1), outs);
+    assert.ok(totalIn - totalOut >= BigInt(expectedFee), `insufficient intent fee: paid ${totalIn - totalOut}, expected >= ${expectedFee}`);
+    this.intent = { id: `intent-${Math.random()}`, message, outputs: outs };
     if (!this.fault.noBatch) {
       setTimeout(() => {
         const hash = low(sha256(new TextEncoder().encode(this.intent.id)));
@@ -173,7 +204,9 @@ class FakeArk {
   };
   deleteIntent = async ({ proof }) => {
     const tx = decode(proof);
-    for (const i of [0, 1]) sdk.verifyTapscriptSignatures(tx, i, this.parties.map((k) => k.pubHex), [], [btc.SigHash.ALL]);
+    for (let i = 0; i < tx.inputsLength; i++) {
+      sdk.verifyTapscriptSignatures(tx, i, this.expectedPubsForInput(tx, i), [], [btc.SigHash.ALL]);
+    }
     this.calls.push("delete");
   };
   confirmRegistration = async (id) => {
@@ -296,10 +329,37 @@ class FakeArk {
     });
     if (this.fault.badTreeSignature) signed[1].signature = "11".repeat(64);
     if (this.fault.noTreeSignature) signed.pop();
-    const c = new sdk.Transaction({ version: 3 });
-    c.addInput({ txid: this.commitment.id, index: 1 });
-    c.addOutput({ amount: 330n, script: btc.Script.encode(["OP_1", sweeper.pubXOnly]) });
-    c.addOutput(sdk.P2A);
+    const connScript = btc.Script.encode(["OP_1", sweeper.pubXOnly]);
+    const nInputs = this.intentInputs?.length || 1;
+    let connChunks;
+    if (nInputs === 1) {
+      const c = new sdk.Transaction({ version: 3 });
+      c.addInput({ txid: this.commitment.id, index: 1 });
+      c.addOutput({ amount: 330n, script: connScript });
+      c.addOutput(sdk.P2A);
+      this.connector = c;
+      this.connectors = [c];
+      connChunks = [{ txid: c.id, tx: base64.encode(c.toPSBT()), children: {} }];
+    } else {
+      const connRoot = new sdk.Transaction({ version: 3 });
+      connRoot.addInput({ txid: this.commitment.id, index: 1 });
+      for (let i = 0; i < nInputs; i++) connRoot.addOutput({ amount: 330n, script: connScript });
+      connRoot.addOutput(sdk.P2A);
+      const leaves = [];
+      for (let i = 0; i < nInputs; i++) {
+        const leaf = new sdk.Transaction({ version: 3 });
+        leaf.addInput({ txid: connRoot.id, index: i });
+        leaf.addOutput({ amount: 330n, script: connScript });
+        leaf.addOutput(sdk.P2A);
+        leaves.push(leaf);
+      }
+      this.connector = leaves[0];
+      this.connectors = leaves;
+      connChunks = [
+        { txid: connRoot.id, tx: base64.encode(connRoot.toPSBT()), children: Object.fromEntries(leaves.map((l, i) => [i, l.id])) },
+        ...leaves.map((l) => ({ txid: l.id, tx: base64.encode(l.toPSBT()), children: {} })),
+      ];
+    }
     let final = this.commitment;
     if (this.fault.otherCommitment) {
       final = new sdk.Transaction();
@@ -307,7 +367,6 @@ class FakeArk {
       final.addOutput(this.commitment.getOutput(0));
       final.addOutput(this.commitment.getOutput(1));
     }
-    this.connector = c;
     if (this.coins.get(this.old).isSwept) {
       // no forfeit for a swept coin, so no connector either; the batch is final once the tree is signed
       this.emit(...signed, { type: "batch_finalization", id: "batch-1", commitmentTx: base64.encode(final.toPSBT()) });
@@ -316,7 +375,7 @@ class FakeArk {
         const coin = this.coins.get(this.old);
         coin.isSpent = true;
         for (const l of this.leaves) {
-          this.coins.set(`${l.id}:0`, { ...coin, txid: l.id, value: Number(l.getOutput(0).amount), isSpent: false, isSwept: false, expiresAt: new Date(Date.now() + 7 * DAY * 1000) });
+          this.coins.set(`${l.id}:0`, { ...coin, txid: l.id, value: Number(l.getOutput(0).amount), isSpent: false, isSwept: false, isPreconfirmed: false, expiresAt: new Date(Date.now() + 7 * DAY * 1000) });
         }
         if (this.fault.streamLost) {
           for (const s of [...this.streams]) s.push({ type: "batch_failed", id: "batch-1", reason: "connection lost" });
@@ -328,30 +387,56 @@ class FakeArk {
     }
     this.emit(
       ...signed,
-      { type: "tree_tx", id: "batch-1", topic: [], batchIndex: 1, chunk: { txid: c.id, tx: base64.encode(c.toPSBT()), children: {} } },
+      ...connChunks.map((chunk) => ({ type: "tree_tx", id: "batch-1", topic: [], batchIndex: 1, chunk })),
       { type: "batch_finalization", id: "batch-1", commitmentTx: base64.encode(final.toPSBT()) }
     );
   };
-  submitSignedForfeitTxs = async ([b64]) => {
+  submitSignedForfeitTxs = async (forfeits) => {
     this.calls.push("forfeit");
-    const tx = decode(b64);
-    assert.equal(`${low(tx.getInput(0).txid)}:${tx.getInput(0).index}`, this.old);
-    assert.equal(low(tx.getInput(1).txid), this.connector.id);
-    assert.deepEqual(tx.getOutput(0).script, btc.OutScript.encode(btc.Address(btc.TEST_NETWORK).decode(INFO.forfeitAddress)));
-    sdk.verifyTapscriptSignatures(tx, 0, this.parties.map((k) => k.pubHex), [], [btc.SigHash.DEFAULT]);
+    const inputs = this.intentInputs || [{ outpoint: this.old }];
+    assert.equal(forfeits.length, inputs.length, `expected ${inputs.length} forfeit tx(s), got ${forfeits.length}`);
+    forfeits.forEach((b64, idx) => {
+      const tx = decode(b64);
+      assert.equal(`${low(tx.getInput(0).txid)}:${tx.getInput(0).index}`, inputs[idx].outpoint);
+      assert.equal(low(tx.getInput(1).txid), this.connectors[idx].id);
+      assert.deepEqual(tx.getOutput(0).script, btc.OutScript.encode(btc.Address(btc.TEST_NETWORK).decode(INFO.forfeitAddress)));
+      sdk.verifyTapscriptSignatures(tx, 0, this.expectedPubsForInput(tx, 0), [], [btc.SigHash.DEFAULT]);
+    });
     if (this.fault.failAfterForfeit) return this.emit({ type: "batch_failed", id: "batch-1", reason: "round failed" });
-    const coin = this.coins.get(this.old);
-    coin.isSpent = true;
-    this.coins.set(`${this.leaf.id}:0`, { ...coin, txid: this.leaf.id, isSpent: false, expiresAt: new Date(Date.now() + 7 * DAY * 1000) });
+    for (const { outpoint } of inputs) {
+      const c = this.coins.get(outpoint);
+      if (c) c.isSpent = true;
+    }
+    const baseCoin = this.coins.get(this.old);
+    for (const l of this.leaves) {
+      this.coins.set(`${l.id}:0`, {
+        ...baseCoin,
+        txid: l.id,
+        vout: 0,
+        value: Number(l.getOutput(0).amount),
+        script: low(l.getOutput(0).script),
+        isSpent: false,
+        isPreconfirmed: false,
+        expiresAt: new Date(Date.now() + 7 * DAY * 1000),
+      });
+    }
     if (this.fault.streamLost) {
       for (const s of [...this.streams]) s.push({ type: "batch_failed", id: "batch-1", reason: "connection lost" });
       return;
     }
     this.emit({ type: "batch_finalized", id: "batch-1", commitmentTxid: this.commitment.id });
   };
-  getVtxos = async ({ outpoints } = {}) => ({
-    vtxos: (outpoints || []).map((o) => this.coins.get(`${o.txid}:${o.vout}`)).filter(Boolean),
-  });
+  getVtxos = async ({ outpoints, scripts, pendingOnly } = {}) => {
+    if (outpoints) return { vtxos: outpoints.map((o) => this.coins.get(`${o.txid}:${o.vout}`)).filter(Boolean) };
+    if (scripts?.length) {
+      return {
+        vtxos: [...this.coins.values()].filter(
+          (c) => !c.isSpent && c.script && scripts.includes(c.script) && (!pendingOnly || c.isPreconfirmed)
+        ),
+      };
+    }
+    return { vtxos: [] };
+  };
 }
 
 const ark = new FakeArk();
@@ -426,13 +511,13 @@ Object.assign(wallet, {
   },
   registerWithWatchtower: async (id) => void registered.push([id, mine(id).vtxoTxid]),
 });
-async function renew(pos, { fault = {}, change } = {}) {
+async function renew(pos, { fault = {}, change, allowPaid = false } = {}) {
   ark.fault = fault;
   ark.calls = [];
   sent = [];
   tamper = change || ((_m, r) => r);
   try {
-    return await wallet.renewPosition(pos.positionId);
+    return await wallet.renewPosition(pos.positionId, { allowPaid });
   } finally {
     ark.fault = {};
     tamper = (_m, r) => r;
@@ -903,4 +988,190 @@ test("the LP opens and rolls nothing that the oracles alone could spend", async 
       await assert.rejects(lp.handleRpc(m, { positionId: pos.positionId, quoteId: "q", manifestVersion }), /refresh the app/);
     }
   }
+});
+
+test("batch-at-open: preconfirmed renewDue and intent fee estimation", () => {
+  const at = (days) => new Date((NOW + days * DAY) * 1000);
+  // Preconfirmed coins are due immediately even with 6.9 days remaining
+  assert.equal(renewDue(at(6.9), 0, NOW), false);
+  assert.equal(renewDue(at(6.9), 0, NOW, { isPreconfirmed: true }), true);
+  assert.equal(renewDue(at(-0.1), 0, NOW, { isPreconfirmed: true }), false);
+  // Preconfirmed coin with 0 server fee is unblocked even without allowPaid
+  const fresh = { value: 22_222, expiresAt: at(6.9), isPreconfirmed: true };
+  assert.equal(renewBlocked(fresh, 22_222, NOW, { feeSats: 0 }), null);
+  assert.match(renewBlocked(fresh, 22_222, NOW, { feeSats: 45 }), /free only/);
+  assert.equal(renewBlocked(fresh, 22_222, NOW, { allowPaid: true, feeSats: 45 }), null);
+
+  const feeInfo = {
+    fees: {
+      intentFee: {
+        offchainInput: "expiry - now() > 518400.0 ? 0.002 * amount : 0.0",
+        offchainOutput: "",
+      },
+    },
+  };
+  assert.equal(estimateRenewIntentFeeSats(INFO, fresh), 0);
+  assert.equal(estimateRenewIntentFeeSats(feeInfo, { ...fresh, expiresAt: at(5.5) }), 0);
+  assert.equal(estimateRenewIntentFeeSats(feeInfo, fresh), Math.ceil(0.002 * 22_222)); // 45 sats
+});
+
+test("batch-at-open: anchors fresh preconfirmed contract with 0 fee", async () => {
+  const pos = openPosition(
+    { disputeManifest: { manifest_version: 4, ends_at: NOW - DAY } },
+    { isPreconfirmed: true, expiresAt: new Date(Date.now() + 6.9 * DAY * 1000) }
+  );
+  const res = await renew(pos, { allowPaid: true });
+  assert.notEqual(res.vtxoTxid, pos.vtxoTxid);
+  assert.equal(res.totalCollateralSats, pos.totalCollateralSats);
+  assert.equal(ark.coins.get(`${pos.vtxoTxid}:0`).isSpent, true);
+  const newCoin = ark.coins.get(`${res.vtxoTxid}:0`);
+  assert.equal(newCoin.isSpent, false);
+  assert.equal(newCoin.isPreconfirmed, false);
+  assert.equal(newCoin.value, pos.totalCollateralSats);
+});
+
+test("batch-at-open: LP sponsors 0.2% Arkade fresh-coin fee without deducting contract collateral", async () => {
+  const lpArkScript = buildDefaultArkScript(lpKey.pubXOnly, server.pubXOnly, BigInt(INFO.unilateralExitDelay));
+  const lpScriptHex = low(lpArkScript.pkScript);
+  const lpCoinTxid = "bb".repeat(32);
+  ark.coins.set(`${lpCoinTxid}:0`, {
+    txid: lpCoinTxid,
+    vout: 0,
+    value: 10_000,
+    script: lpScriptHex,
+    isSpent: false,
+    isPreconfirmed: false,
+    isSwept: false,
+    isUnrolled: false,
+    virtualStatus: { state: "settled", expiry: Math.floor(Date.now() / 1000) + 2 * DAY },
+    status: { confirmed: true },
+    createdAt: new Date(Date.now() - 5 * DAY * 1000),
+    expiresAt: new Date(Date.now() + 2 * DAY * 1000),
+  });
+  ark.info = {
+    ...INFO,
+    fees: {
+      ...INFO.fees,
+      intentFee: {
+        offchainInput: "expiry - now() > 518400.0 ? 0.002 * amount : 0.0",
+        offchainOutput: "",
+      },
+    },
+  };
+  try {
+    const pos = openPosition(
+      { disputeManifest: { manifest_version: 4, ends_at: NOW - DAY } },
+      { isPreconfirmed: true, expiresAt: new Date(Date.now() + 6.9 * DAY * 1000) }
+    );
+    const res = await renew(pos, { allowPaid: true });
+    assert.notEqual(res.vtxoTxid, pos.vtxoTxid);
+    // User contract collateral stays 100% intact
+    assert.equal(res.totalCollateralSats, pos.totalCollateralSats);
+    const newContract = ark.coins.get(`${res.vtxoTxid}:0`);
+    assert.equal(newContract.value, pos.totalCollateralSats);
+    assert.equal(newContract.isPreconfirmed, false);
+    // Both contract coin and LP fee coin are spent; LP receives change output
+    assert.equal(ark.coins.get(`${pos.vtxoTxid}:0`).isSpent, true);
+    assert.equal(ark.coins.get(`${lpCoinTxid}:0`).isSpent, true);
+    const lpChangeLeaf = ark.leaves[1];
+    assert.ok(lpChangeLeaf, "expected LP change leaf in batch");
+    assert.equal(Number(lpChangeLeaf.getOutput(0).amount), 10_000 - Math.ceil(0.002 * pos.totalCollateralSats));
+    assert.equal(low(lpChangeLeaf.getOutput(0).script), lpScriptHex);
+  } finally {
+    ark.info = INFO;
+  }
+});
+
+test("batch-at-open: validateRenewFeePayer rejects tampered LP fee proposals before signing", () => {
+  const pos = openPosition({}, { isPreconfirmed: true, expiresAt: new Date(Date.now() + 6.9 * DAY * 1000) });
+  const oldCoin = ark.coins.get(`${pos.vtxoTxid}:0`);
+  const lpScript = buildDefaultArkScript(lpKey.pubXOnly, server.pubXOnly, BigInt(INFO.unilateralExitDelay));
+  const userTrapScript = buildDefaultArkScript(user.pubXOnly, server.pubXOnly, BigInt(INFO.unilateralExitDelay));
+  const feeInfo = {
+    ...INFO,
+    fees: {
+      intentFee: {
+        offchainInput: "expiry - now() > 518400.0 ? 0.002 * amount : 0.0",
+        offchainOutput: "",
+      },
+    },
+  };
+  const validFeePayer = {
+    feeSats: 45,
+    feeInput: {
+      txid: "cc".repeat(32),
+      vout: 0,
+      value: 10_000,
+      tapTreeHex: low(lpScript.encode()),
+      leafScriptHex: low(lpScript.forfeit()[1].subarray(0, -1)),
+    },
+    lpChangeScriptHex: low(lpScript.pkScript),
+    lpChangeSats: 9_955,
+  };
+  const verified = validateRenewFeePayer(pos, feeInfo, oldCoin, validFeePayer, user.pubXOnly, { allowPaid: true });
+  assert.equal(verified.feeSats, 45);
+  assert.equal(verified.outputs[0].amount, pos.totalCollateralSats);
+
+  // Missing feePayer when server charges > 0 fee
+  assert.throws(
+    () => validateRenewFeePayer(pos, feeInfo, oldCoin, null, user.pubXOnly, { allowPaid: true }),
+    /did not sponsor/
+  );
+  // Malicious feeInput containing user's pubkey (tries to trick user into signing away their own coin!)
+  assert.throws(
+    () =>
+      validateRenewFeePayer(
+        pos,
+        feeInfo,
+        oldCoin,
+        {
+          ...validFeePayer,
+          feeInput: {
+            ...validFeePayer.feeInput,
+            tapTreeHex: low(userTrapScript.encode()),
+            leafScriptHex: low(userTrapScript.forfeit()[1].subarray(0, -1)),
+          },
+        },
+        user.pubXOnly,
+        { allowPaid: true }
+      ),
+    /references user key/
+  );
+  // Tampered feeSats != feeInput.value - lpChangeSats
+  assert.throws(
+    () => validateRenewFeePayer(pos, feeInfo, oldCoin, { ...validFeePayer, lpChangeSats: 9_900 }, user.pubXOnly, { allowPaid: true }),
+    /do not match feeSats/
+  );
+  // Fee above safety cap (> 0.30%)
+  const excessiveFee = Math.max(5_000, Math.ceil(((pos.totalCollateralSats + 10_000) * MAX_BATCH_AT_OPEN_FEE_BPS) / 10_000) + 1_000) + 1;
+  assert.throws(
+    () =>
+      validateRenewFeePayer(
+        pos,
+        feeInfo,
+        oldCoin,
+        {
+          ...validFeePayer,
+          feeSats: excessiveFee,
+          feeInput: { ...validFeePayer.feeInput, value: 10_000 + excessiveFee },
+          lpChangeSats: 10_000,
+        },
+        user.pubXOnly,
+        { allowPaid: true }
+      ),
+    /outside allowed bounds/
+  );
+  // Re-using contract's own vtxoTxid as feeInput
+  assert.throws(
+    () =>
+      validateRenewFeePayer(
+        pos,
+        feeInfo,
+        oldCoin,
+        { ...validFeePayer, feeInput: { ...validFeePayer.feeInput, txid: pos.vtxoTxid } },
+        user.pubXOnly,
+        { allowPaid: true }
+      ),
+    /invalid fee input txid/
+  );
 });
