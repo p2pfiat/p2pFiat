@@ -212,6 +212,7 @@ import {
   computeCombinedLnDebit,
 } from "./contact-send.js";
 import { blindExitWaitMessage, blindExitCountdown } from "./dispute-exit.js";
+import { describeV7Fees } from "./v7-fees.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
 import { networkBadgeLabel, summarizeArkSwitchWarning, isMainnetNetwork, MAINNET_WARNING, inferArkNetwork } from "./ark-config.js";
 import {
@@ -5530,11 +5531,20 @@ async function fetchQuoteUi() {
               breakEvenDays ? ` (break-even ~${breakEvenDays}d)` : ""
             }</span>`
         : `<span class="accent-red"><strong>${fmtSmallFiat(netTermFiat)}</strong> total cost over ${termLabel}</span>`;
+    const v7Fees = describeV7Fees(q, { notionalFiat, fmtFiat: fmtSmallFiat });
+    const v7FeeHtml = v7Fees.length
+      ? `<div class="v7-fees"><strong>Contract fees</strong>${v7Fees
+          .map(
+            (f) =>
+              `<div>${escapeHtml(f.label)}: <strong>${escapeHtml(f.value)}</strong><br/><span class="muted">${escapeHtml(f.note)}</span></div>`,
+          )
+          .join("")}</div>`
+      : "";
     $("quote-box").innerHTML = `
       LP: <strong>${escapeHtml(q.lpName || selected.lpName)}</strong> · Entry: <strong>${sym}${effEntry.toLocaleString()}</strong> · Term: <strong>${termLabel}</strong>${liqLine}<br/>
       Entry fee: <strong>${fmtSmallFiat(entryFeeFiat)}</strong> (${spreadPct}%) · <span class="${funding >= 0 ? "accent-green" : "accent-red"}"><strong>${fmtYield(funding)}</strong></span><br/>
       ${termLabel} ${side === "long" ? "funding" : "yield"}: <strong class="${termYieldFiat >= 0 ? "accent-green" : "accent-red"}">${termYieldFiat >= 0 ? "+" : ""}${fmtSmallFiat(termYieldFiat)}</strong> · ${netHint}<br/>
-      <span class="muted">Your margin: ${q.userCollateralSats.toLocaleString()} sats · LP matches: ${q.lpCollateralSats.toLocaleString()} sats</span>${mismatchBanner}
+      <span class="muted">Your margin: ${q.userCollateralSats.toLocaleString()} sats · LP matches: ${q.lpCollateralSats.toLocaleString()} sats</span>${v7FeeHtml}${mismatchBanner}
     `;
     $("quote-open-price-settings")?.addEventListener("click", openPriceNegotiationSettings);
   } catch (e) {
