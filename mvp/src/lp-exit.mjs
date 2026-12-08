@@ -25,6 +25,7 @@ import {
 import {
   buildDisputeTx,
   collectDisputeSigs,
+  computeDisputeMinerFeeSats,
   finalizeDisputeTx,
   oraclesSigned,
   requestBlindExit,
@@ -495,9 +496,9 @@ export function createForcedExits({
     const tipMediantime = Number(tip.mediantime);
     if (tipMediantime < Number(st.block_time) + Number(pos.exitDelaySecs) + CSV_MARGIN_SECS) return;
 
-    // the first attempt's time and price are kept: an oracle that signed is bound to that tx
+    // the first attempt's time, price and fee are kept: an oracle that signed is bound to that tx
     const manifest = pos.disputeManifest;
-    let { disputeTimestamp, spot, targetSlotEpoch } = pos.forcedExit;
+    let { disputeTimestamp, spot, targetSlotEpoch, minerFeeSats } = pos.forcedExit;
     let slotAttestations = null;
     if (Number(manifest?.manifest_version) >= 6) {
       if (!targetSlotEpoch) {
@@ -554,12 +555,28 @@ export function createForcedExits({
     } else if (!disputeTimestamp) {
       spot = await getSpot(String(manifest.currency).toUpperCase());
       disputeTimestamp = nowSecs();
-      setExit(id, { disputeTimestamp, spot });
+      minerFeeSats = Number(
+        computeDisputeMinerFeeSats(
+          await onchainProvider.getFeeRate().catch(() => 2),
+          manifest.total_collateral_sats
+        )
+      );
+      setExit(id, { disputeTimestamp, spot, minerFeeSats });
+    }
+    if (minerFeeSats === undefined || minerFeeSats === null) {
+      minerFeeSats = Number(
+        computeDisputeMinerFeeSats(
+          await onchainProvider.getFeeRate().catch(() => 2),
+          manifest.total_collateral_sats
+        )
+      );
+      setExit(id, { minerFeeSats });
     }
     const built = buildDisputeTx(manifest, {
       disputeTimestamp,
       spot,
       csvSequence: Number(pos.disputeCsvSequence),
+      minerFeeSats,
       ...(targetSlotEpoch ? { targetSlotEpoch: Number(targetSlotEpoch), slotAttestations } : {}),
     });
     const quorum = pos.oracleQuorum;
@@ -582,7 +599,7 @@ export function createForcedExits({
     const asLp = { partyPubHex: lpPubHex, signParty: signAsLp };
     const res = await collectDisputeSigs({ ...ask, ...asLp, built, request: requestSig, oneByOne: true });
     if (!res.signedAny) {
-      setExit(id, { disputeTimestamp: null, spot: null });
+      setExit(id, { disputeTimestamp: null, spot: null, minerFeeSats: null });
       if (res.lockedElsewhere && (await finishTheirs(pos, ask))) return;
       if (!res.lockedElsewhere) {
         const msg = `no oracle signed (${res.errors.join("; ")})`;

@@ -2222,6 +2222,7 @@ function renderPositions() {
             closeRefused: closeRefusedMap.has(p.positionId),
             legacy,
             csvReady: Boolean(csvSt?.ready),
+            tipMedianTime: csvSt?.tipMedianTime || null,
           })
         : null;
       const outpoint = `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`;
@@ -2241,6 +2242,23 @@ function renderPositions() {
                  </div>
                  ${policy.blockReason ? `<div class="muted" style="margin-top:4px">${escapeHtml(policy.blockReason)}</div>` : ""}
                </div>
+               ${
+                 policy.hasSignedRefund
+                   ? `<div class="l1-exit-section">
+                        <div class="l1-exit-section-head">
+                          <strong>⏱ Last-Price Refund on L1 (No Oracles)</strong>
+                          <span class="pill ${policy.refundUnlocked ? "ok" : "muted-pill"}">${policy.refundUnlockAt ? fmtTxWhen(policy.refundUnlockAt * 1000) : "Post-term"}</span>
+                        </div>
+                        <div class="muted" style="margin-bottom:4px">
+                          Pre-signed fallback at the open/last-roll price when both LP and oracles are unavailable (unlocks 24h after term end).
+                        </div>
+                        <div class="action-row" style="margin-top:6px">
+                          <button class="btn small secondary" data-refund-l1="${p.positionId}" ${policy.canBroadcastL1Refund ? "" : "disabled"}>⏱ Broadcast L1 Refund</button>
+                        </div>
+                        ${policy.refundBlockReason ? `<div class="muted" style="margin-top:4px">${escapeHtml(policy.refundBlockReason)}</div>` : ""}
+                      </div>`
+                   : ""
+               }
              </div>`
           : "";
       const drawerHtml =
@@ -2663,6 +2681,33 @@ function renderPositions() {
       const csv = await appWallet.getCsvStatus(pos.vtxoTxid, pos.exitDelaySecs).catch(() => null);
       if (csv) l1CsvCache.set(pos.vtxoTxid, csv);
       renderPositions();
+    };
+  });
+
+  container.querySelectorAll("[data-refund-l1]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute("data-refund-l1");
+      if (walletBusyGuard()) return;
+      if (!window.confirm("Broadcast the pre-signed post-term last-price refund directly to Bitcoin L1?\n\nUse this fallback only when both the LP and Nostracles are unavailable.")) {
+        return;
+      }
+      btn.disabled = true;
+      const origLabel = btn.textContent;
+      btn.textContent = "Broadcasting…";
+      try {
+        const res = await walletTx.run(`Broadcasting L1 refund ${id}`, () =>
+          appWallet.broadcastL1Refund(id)
+        );
+        showToast(
+          `⏱ L1 refund broadcast for ${id}: ${String(res.txid || "").slice(0, 14)}…`,
+          8000
+        );
+        await refresh();
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = origLabel;
+        showToast(`L1 refund failed: ${e.message}`, 7000);
+      }
     };
   });
 

@@ -16,13 +16,41 @@ import {
 } from "./dispute-manifest.js";
 
 const DUST = 350n;
-/** L1 fee left by the payout transaction, so it passes the mempool's minimum by itself. */
+/** Default/floor L1 miner fee left by an onchain payout tx so it passes min-relay-fee by itself. */
 export const DISPUTE_MINER_FEE_SATS = 350n;
+/** Approximate virtual size of a 1-in 2-out Tapscript Leaf 2 L1 payout transaction. */
+export const DISPUTE_TX_VBYTES = 250;
+/** Hard cap matching `nostracle/src/dispute.rs::MAX_MINER_FEE_SATS` so fee spikes cannot burn the pool. */
+export const MAX_DISPUTE_MINER_FEE_SATS = 5_000n;
+/** Never spend more than 5% of contract collateral on the L1 payout miner fee (above the floor). */
+export const MAX_DISPUTE_FEE_FRACTION = 0.05;
 /**
  * How long to wait for a Nostracle's signature. They look for requests about every half minute
  * (22 to 82 s measured on 2026-11-30).
  */
 export const DISPUTE_RPC_TIMEOUT_MS = 180_000;
+
+/**
+ * Compute a dynamic, bounded L1 miner fee (in sats) for a Leaf 2 dispute payout transaction
+ * from the live fee rate (`sat/vB`), floored at `DISPUTE_MINER_FEE_SATS` and capped at both
+ * `MAX_DISPUTE_MINER_FEE_SATS` (matching nostracle) and `MAX_DISPUTE_FEE_FRACTION` of collateral.
+ */
+export function computeDisputeMinerFeeSats(feeRateSatVb, totalCollateralSats) {
+  const total = BigInt(totalCollateralSats || 0n);
+  const maxByCollateral = total - DUST * 2n;
+  if (maxByCollateral < DISPUTE_MINER_FEE_SATS) return 0n;
+  const rate = Number(feeRateSatVb);
+  const raw =
+    Number.isFinite(rate) && rate > 0
+      ? BigInt(Math.ceil(DISPUTE_TX_VBYTES * Math.max(1, rate)))
+      : DISPUTE_MINER_FEE_SATS;
+  const pctCap = BigInt(Math.floor(Number(total) * MAX_DISPUTE_FEE_FRACTION));
+  const boundedPct = pctCap > DISPUTE_MINER_FEE_SATS ? pctCap : DISPUTE_MINER_FEE_SATS;
+  const cap = [MAX_DISPUTE_MINER_FEE_SATS, maxByCollateral, boundedPct].reduce((a, b) =>
+    a < b ? a : b
+  );
+  return raw < DISPUTE_MINER_FEE_SATS ? DISPUTE_MINER_FEE_SATS : raw > cap ? cap : raw;
+}
 
 function computeDisputeSplit(manifest, { disputeTimestamp, spot, minerFeeSats }) {
   const price = Number(spot);
@@ -109,10 +137,29 @@ function baseDisputeParams(
 /** The unsigned payout transaction of `manifest` at `spot`, and the `sign_dispute` parameters. */
 export function buildDisputeTx(
   manifest,
-  { disputeTimestamp, spot, csvSequence, targetSlotEpoch = null, slotAttestations = null }
+  {
+    disputeTimestamp,
+    spot,
+    csvSequence,
+    feeRateSatVb = null,
+    minerFeeSats: explicitFeeSats = null,
+    targetSlotEpoch = null,
+    slotAttestations = null,
+  }
 ) {
   const total = BigInt(manifest.total_collateral_sats);
-  const minerFeeSats = total > DUST * 2n + DISPUTE_MINER_FEE_SATS ? DISPUTE_MINER_FEE_SATS : 0n;
+  let minerFeeSats;
+  if (explicitFeeSats !== null && explicitFeeSats !== undefined) {
+    const candidate = BigInt(explicitFeeSats);
+    if (candidate < 0n || candidate > MAX_DISPUTE_MINER_FEE_SATS) {
+      throw new Error(`Dispute miner fee (${candidate} sats) outside [0, ${MAX_DISPUTE_MINER_FEE_SATS}]`);
+    }
+    minerFeeSats = total > DUST * 2n + candidate ? candidate : 0n;
+  } else if (feeRateSatVb !== null && feeRateSatVb !== undefined) {
+    minerFeeSats = computeDisputeMinerFeeSats(feeRateSatVb, total);
+  } else {
+    minerFeeSats = total > DUST * 2n + DISPUTE_MINER_FEE_SATS ? DISPUTE_MINER_FEE_SATS : 0n;
+  }
   const { userSats, lpSats } = computeDisputeSplit(manifest, { disputeTimestamp, spot, minerFeeSats });
 
   const [txid, vout] = String(manifest.vtxo_outpoint).split(":");

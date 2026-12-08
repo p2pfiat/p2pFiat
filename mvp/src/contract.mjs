@@ -45,7 +45,11 @@ export {
 import { buildDisputeLeaves, DEFAULT_BLIND_SLOT_SECS } from "../web/src/dispute-manifest.js";
 import { bountyForCollateral } from "../web/src/watchtower-bounty.js";
 import { computeDisputeManifestHash as manifestHash } from "../web/src/dispute-manifest.js";
-import { computeRefundSplit, payoutScriptHex } from "../web/src/contract-check.js";
+import {
+  computeRefundMinerFeeSats,
+  computeRefundSplit,
+  payoutScriptHex,
+} from "../web/src/contract-check.js";
 
 /**
  * Compile a tiered Taproot watchtower bounty output script matching `ark-watchtower/src/bounty.rs`:
@@ -374,6 +378,7 @@ export function buildLpExitSuite({
   termSecs = 0,
   includeAdaptorPayouts = true,
   disputeSpec = null,
+  refundMinerFeeSats = null,
 }) {
   const total = BigInt(totalCollateralSats);
   const dust = 350n;
@@ -452,12 +457,17 @@ export function buildLpExitSuite({
     });
   }
 
-  // Timelocked refund tx (pays exact split at open/last-roll price + term funding minus bounty)
+  // Timelocked refund tx (pays exact split at open/last-roll price + term funding minus bounty & miner fee)
   let refund = null;
   if (bountyAmt > 0n) {
+    const refundFeeAmt =
+      refundMinerFeeSats !== null && refundMinerFeeSats !== undefined
+        ? BigInt(refundMinerFeeSats)
+        : computeRefundMinerFeeSats({ totalSats: total, bountySats: bountyAmt, dust });
     const { userSats: refundUserAmt, lpSats: refundLpAmt } = computeRefundSplit({
       totalSats: total,
       bountySats: bountyAmt,
+      minerFeeSats: refundFeeAmt,
       notional: notionalUsd,
       spotPrice: openSpotUsd,
       side,
@@ -487,6 +497,7 @@ export function buildLpExitSuite({
       refund_height: refundLockTime,
       user_amt_sats: Number(refundUserAmt),
       lp_amt_sats: Number(refundLpAmt),
+      miner_fee_sats: Number(refundFeeAmt),
       user_sig: "",
       lp_sig: refBuilt.signWith(lpKey),
     };

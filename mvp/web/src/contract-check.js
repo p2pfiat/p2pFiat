@@ -12,6 +12,10 @@ import { computeDisputeManifestHash } from "./dispute-manifest.js";
 export const MAX_CLOCK_SKEW_SECS = 600;
 /** Default delay after `endsAt` before the pre-signed last-price refund unlocks (24 hours). */
 export const REFUND_GRACE_SECS = 24 * 3600;
+/** Default Bitcoin L1 miner fee (250 vB @ 2 sat/vB) reserved in pre-signed Leaf 1 refund txs. */
+export const DEFAULT_REFUND_MINER_FEE_SATS = 500n;
+/** Hard upper bound on refund miner fee so a malicious counterparty cannot fee-burn the pool. */
+export const MAX_REFUND_MINER_FEE_SATS = 5_000n;
 const DUST = 350n;
 
 const low = (v) => String(v ?? "").trim().toLowerCase();
@@ -28,13 +32,36 @@ export function computeRefundLockTime({
 }
 
 /**
+ * Compute bounded Bitcoin L1 miner fee (in sats) for a ~250 vB pre-signed Leaf 1 refund tx so
+ * standard nodes accept it via standalone `POST /tx` without relying on 0-fee CPFP.
+ */
+export function computeRefundMinerFeeSats({
+  totalSats,
+  bountySats = 0n,
+  feeRateSatVb = 2,
+  dust = DUST,
+} = {}) {
+  const total = BigInt(totalSats || 0n);
+  const bounty = BigInt(bountySats || 0n);
+  const dustBig = BigInt(dust);
+  const room = total - bounty - dustBig * 2n;
+  if (room <= 0n) return 0n;
+  const rate = Math.max(1, Number(feeRateSatVb) || 2);
+  const target = BigInt(Math.max(Number(DEFAULT_REFUND_MINER_FEE_SATS), Math.ceil(250 * rate)));
+  const pctCap = BigInt(Math.max(Number(DEFAULT_REFUND_MINER_FEE_SATS), Math.floor(Number(total) * 0.05)));
+  const cap = [MAX_REFUND_MINER_FEE_SATS, pctCap, room].reduce((a, b) => (a < b ? a : b));
+  return target > cap ? cap : target;
+}
+
+/**
  * Compute deterministic last-price refund outputs `(userSats, lpSats)` from open/roll terms.
  * Allocates full fiat/BTC equity at `spotPrice` (with carried + term interest) and splits any
- * watchtower bounty 50/50, clamped so both parties stay above `dust`.
+ * watchtower bounty + L1 miner fee 50/50, clamped so both parties stay above `dust`.
  */
 export function computeRefundSplit({
   totalSats,
   bountySats = 0n,
+  minerFeeSats = 0n,
   notional = 0,
   spotPrice = 0,
   side = "short",
@@ -45,10 +72,11 @@ export function computeRefundSplit({
 }) {
   const total = BigInt(totalSats);
   const bounty = BigInt(bountySats || 0n);
+  const minerFee = BigInt(minerFeeSats || 0n);
   const dustBig = BigInt(dust);
-  const distributable = total - bounty;
+  const distributable = total - bounty - minerFee;
   if (distributable < dustBig * 2n) {
-    throw new Error("Insufficient collateral after watchtower bounty for refund split");
+    throw new Error("Insufficient collateral after watchtower bounty and miner fee for refund split");
   }
   const n = Number(notional);
   const s = Number(spotPrice);
@@ -65,7 +93,7 @@ export function computeRefundSplit({
   const clamp = (val, lo, hi) => (val < lo ? lo : val > hi ? hi : val);
   const clampedFiat = clamp(rawFiatSats, dustBig, total - dustBig);
   const userFull = isLong ? total - clampedFiat : clampedFiat;
-  const userSats = clamp(userFull - bounty / 2n, dustBig, distributable - dustBig);
+  const userSats = clamp(userFull - (bounty + minerFee) / 2n, dustBig, distributable - dustBig);
   return { userSats, lpSats: distributable - userSats };
 }
 
@@ -231,11 +259,22 @@ export function checkRefundTx(txHex, expected) {
   if (hex.encode(user.script) !== payoutScriptHex(expected.userPubHex)) refuse("does not pay the user");
   if (hex.encode(lp.script) !== payoutScriptHex(expected.lpPubHex)) refuse("does not pay the LP");
   if (bounty > BigInt(expected.maxBountySats)) refuse("pays too large a bounty");
-  if (BigInt(user.amount) + BigInt(lp.amount) + bounty !== total) refuse("amounts do not match total collateral");
+  const minerFee = total - BigInt(user.amount) - BigInt(lp.amount) - bounty;
+  const minMinerFee = BigInt(expected.minMinerFeeSats ?? 0n);
+  const maxMinerFee = BigInt(
+    expected.maxMinerFeeSats ??
+      Math.min(
+        Number(MAX_REFUND_MINER_FEE_SATS),
+        Math.max(Number(DEFAULT_REFUND_MINER_FEE_SATS), Math.floor(Number(total) * 0.05))
+      )
+  );
+  if (minerFee < minMinerFee) refuse("pays too small a miner fee");
+  if (minerFee > maxMinerFee) refuse("pays too large a miner fee");
   if (expected.notional && expected.spotPrice) {
     const { userSats, lpSats } = computeRefundSplit({
       totalSats: total,
       bountySats: bounty,
+      minerFeeSats: minerFee,
       notional: expected.notional,
       spotPrice: expected.spotPrice,
       side: expected.side || "short",
@@ -246,7 +285,7 @@ export function checkRefundTx(txHex, expected) {
     if (BigInt(user.amount) < userSats - 2n) refuse("pays the user too little");
     if (BigInt(lp.amount) < lpSats - 2n) refuse("pays the LP too little");
   } else {
-    if (BigInt(user.amount) < (total - bounty) / 2n - 1n) refuse("pays the user too little");
+    if (BigInt(user.amount) < (total - bounty - minerFee) / 2n - 1n) refuse("pays the user too little");
   }
   if (expected.lpSigHex && expected.contractPkScriptHex && expected.exitScriptHex) {
     const ok = refundSigValid({

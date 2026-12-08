@@ -145,6 +145,7 @@ import {
 import {
   buildDisputeTx,
   collectDisputeSigs,
+  computeDisputeMinerFeeSats,
   finalizeDisputeTx,
   buildOffchainDisputeTx,
   collectOffchainDisputeSigs,
@@ -4475,14 +4476,24 @@ export class BrowserP2pFiatWallet {
       : pending
         ? Number(pending.spot)
         : Number(spotPrice || pos.openSpotPrice || pos.openSpotUsd);
+    const minerFeeSats =
+      pending?.minerFeeSats !== undefined && pending?.minerFeeSats !== null
+        ? Number(pending.minerFeeSats)
+        : Number(
+            computeDisputeMinerFeeSats(
+              await this.esploraProvider.getFeeRate().catch(() => 2),
+              manifest.total_collateral_sats
+            )
+          );
     const built = buildDisputeTx(manifest, {
       disputeTimestamp,
       spot: liveSpot,
       csvSequence: Number(pos.disputeCsvSequence) || ((1 << 22) | Math.floor(Number(pos.exitDelaySecs || 512) / 512)),
+      minerFeeSats,
       ...(isV6 ? { targetSlotEpoch: blindRes.targetSlotEpoch, slotAttestations: blindRes.slotAttestations } : {}),
     });
     if (!pending) {
-      pos.pendingDispute = { disputeTimestamp, spot: liveSpot, at: Date.now() };
+      pos.pendingDispute = { disputeTimestamp, spot: liveSpot, minerFeeSats, at: Date.now() };
       map[positionId] = pos;
       savePositions(map);
     }
