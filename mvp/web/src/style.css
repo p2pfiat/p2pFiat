@@ -1539,3 +1539,4 @@ body.wallet-busy [data-recover-tx] {
 .invite-row .btn {
   flex-shrink: 0;
 }
+.v7-fees { margin-top: 0.5rem; padding-top: 0.4rem; border-top: 1px solid var(--border, rgba(127,127,127,0.25)); display: grid; gap: 0.3rem; }
