@@ -185,7 +185,7 @@ async fn paid_oracle_dispute_flow_over_nip17() {
     let wt_client = connect_client(wt_keys.clone(), &[relay_url.clone()]).await.unwrap();
 
     // 3. Before paying zap: watchtower sees 0 public attestations
-    let before = fetch_external_attestations(&wt_client, &wt_svc).await.unwrap();
+    let before = fetch_external_attestations(&wt_client, &wt_svc, &mut Default::default(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()).await.unwrap();
     assert!(before.is_empty(), "paid oracle attestation must not be public yet");
 
     // 4. Watchtower builds a valid NIP-57 ZapRequest for 250 sats targeting the announcement
@@ -219,7 +219,7 @@ async fn paid_oracle_dispute_flow_over_nip17() {
         .send_private_msg(wt_keys.public_key(), serde_json::to_string(&spoof_msg).unwrap(), [])
         .await
         .unwrap();
-    let after_spoof = fetch_external_attestations(&wt_client, &wt_svc).await.unwrap();
+    let after_spoof = fetch_external_attestations(&wt_client, &wt_svc, &mut Default::default(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()).await.unwrap();
     assert!(after_spoof.is_empty(), "spoofed NIP-17 sender must be rejected");
 
     // Now the genuine paid oracle delivers the private NIP-17 attestation
@@ -234,7 +234,7 @@ async fn paid_oracle_dispute_flow_over_nip17() {
         .unwrap();
 
     // 6. Watchtower unwraps NIP-17 GiftWrap, verifies kind:89 against kind:88, and recovers exact price!
-    let after_pay = fetch_external_attestations(&wt_client, &wt_svc).await.unwrap();
+    let after_pay = fetch_external_attestations(&wt_client, &wt_svc, &mut Default::default(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()).await.unwrap();
     let recovered = after_pay
         .get(event_id)
         .expect("watchtower must recover paid NIP-17 attestation");

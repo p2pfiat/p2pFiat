@@ -20,7 +20,7 @@ use kormir::bitcoin::Transaction;
 use kormir::{OracleAnnouncement, OracleAttestation, Readable};
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const KIND_ANNOUNCEMENT: u16 = 88;
@@ -385,48 +385,134 @@ pub async fn process_incoming_packages(
     Ok(registered)
 }
 
+/// Overlap when fetching an oracle's kind-88/89 events incrementally, so an event that reached
+/// a relay late (or with a slightly older `created_at`) is still seen.
+pub const ORACLE_FETCH_OVERLAP_SECS: u64 = 600;
+/// How often the watchtower rescans its own NIP-17 inbox for paid attestations. GiftWrap
+/// timestamps are randomized up to two days back, so this scan cannot be incremental and is the
+/// most expensive fetch: it runs at most this often, not on every tick.
+pub const GIFT_WRAP_RESCAN_SECS: u64 = 15 * 60;
+const MAX_SEEN_WRAPS: usize = 10_000;
+
+/// What the watchtower already knows from the oracles, kept across ticks so a tick does not
+/// download every oracle's whole history again (that was hundreds of KB/s on a home connection).
+#[derive(Default)]
+pub struct OracleFeedCache {
+    /// Verified attestations, by DLC event id. An attestation never changes once signed.
+    found: HashMap<String, OracleAttestation>,
+    /// Verified announcements of wanted events, by (oracle, nostr event id).
+    anns: HashMap<(PublicKey, EventId), OracleAnnouncement>,
+    /// Start time of the last successful fetch per oracle.
+    last_fetch: HashMap<PublicKey, u64>,
+    /// Wanted (oracle, DLC event id) pairs already covered by a full fetch.
+    known_wanted: HashSet<(PublicKey, String)>,
+    last_wrap_scan: Option<u64>,
+    seen_wraps: HashSet<EventId>,
+}
+
+impl OracleFeedCache {
+    /// `since` for the next fetch of `oracle`: `None` (full history) until a fetch succeeded.
+    pub fn since_for(&self, oracle: &PublicKey) -> Option<u64> {
+        self.last_fetch
+            .get(oracle)
+            .map(|t| t.saturating_sub(ORACLE_FETCH_OVERLAP_SECS))
+    }
+
+    /// Note the wanted pairs; an oracle with a pair not seen before gets one full fetch again,
+    /// since its announcement may be older than the last incremental window.
+    pub fn note_wanted(&mut self, wanted: &BTreeSet<(PublicKey, String)>) {
+        for w in wanted {
+            if self.known_wanted.insert(w.clone()) {
+                self.last_fetch.remove(&w.0);
+            }
+        }
+    }
+
+    pub fn record_fetch(&mut self, oracle: PublicKey, started_at: u64) {
+        self.last_fetch.insert(oracle, started_at);
+    }
+
+    pub fn wrap_scan_due(&self, now: u64) -> bool {
+        self.last_wrap_scan
+            .map_or(true, |t| now >= t.saturating_add(GIFT_WRAP_RESCAN_SECS))
+    }
+
+    fn mark_wrap_seen(&mut self, id: EventId) {
+        if self.seen_wraps.len() >= MAX_SEEN_WRAPS {
+            self.seen_wraps.clear();
+        }
+        self.seen_wraps.insert(id);
+    }
+}
+
 /// Fetch and verify kind-88/89 DLC attestations from Nostr relays for all
 /// external `(oracle_pubkey, oracle_event_id)` pairs referenced by active
 /// watched contracts.
+///
+/// Only oracles with a wanted attestation still missing are asked, and only for events since
+/// their last fetch (see [`OracleFeedCache`]).
 ///
 /// Returns a map keyed by `oracle_event_id`.
 pub async fn fetch_external_attestations(
     client: &Client,
     wt: &WatchtowerService,
+    cache: &mut OracleFeedCache,
+    now: u64,
 ) -> Result<HashMap<String, OracleAttestation>> {
-    let mut oracles: BTreeSet<PublicKey> = BTreeSet::new();
     let mut wanted_events: BTreeSet<(PublicKey, String)> = BTreeSet::new();
-
     for c in wt.storage.list() {
         if let (Some(pk_str), Some(ev_id)) = (&c.package.oracle_pubkey, &c.package.oracle_event_id) {
             if let Ok(pk) = PublicKey::parse(pk_str) {
-                oracles.insert(pk);
                 wanted_events.insert((pk, ev_id.clone()));
             }
         }
     }
+    cache.note_wanted(&wanted_events);
 
-    let mut out = HashMap::new();
-    if oracles.is_empty() {
-        return Ok(out);
+    let collect = |cache: &OracleFeedCache| -> HashMap<String, OracleAttestation> {
+        wanted_events
+            .iter()
+            .filter_map(|(_, ev_id)| cache.found.get(ev_id).map(|a| (ev_id.clone(), a.clone())))
+            .collect()
+    };
+    let missing: BTreeSet<PublicKey> = wanted_events
+        .iter()
+        .filter(|(_, ev_id)| !cache.found.contains_key(ev_id))
+        .map(|(pk, _)| *pk)
+        .collect();
+    if missing.is_empty() {
+        return Ok(collect(cache));
     }
+    let wanted_ids_of = |pk: &PublicKey| -> HashSet<String> {
+        wanted_events
+            .iter()
+            .filter(|(p, _)| p == pk)
+            .map(|(_, e)| e.clone())
+            .collect()
+    };
 
-    let mut anns_by_oracle: HashMap<(PublicKey, EventId), OracleAnnouncement> = HashMap::new();
-
-    for oracle_pk in &oracles {
-        let filter = Filter::new()
+    for oracle_pk in &missing {
+        let mut filter = Filter::new()
             .author(*oracle_pk)
             .kinds([Kind::Custom(KIND_ANNOUNCEMENT), Kind::Custom(KIND_ATTESTATION)]);
+        if let Some(since) = cache.since_for(oracle_pk) {
+            filter = filter.since(Timestamp::from(since));
+        }
         let Ok(events) = client.fetch_events(filter, Duration::from_secs(10)).await else {
             continue;
         };
-        let mut anns: HashMap<EventId, OracleAnnouncement> = HashMap::new();
+        cache.record_fetch(*oracle_pk, now);
+        let wanted_ids = wanted_ids_of(oracle_pk);
         let mut atts: Vec<Event> = Vec::new();
         for ev in events.into_iter() {
             if ev.kind == Kind::Custom(KIND_ANNOUNCEMENT) {
+                if cache.anns.contains_key(&(*oracle_pk, ev.id)) {
+                    continue;
+                }
                 if let Ok(ann) = verify_announcement(&ev, oracle_pk) {
-                    anns_by_oracle.insert((*oracle_pk, ev.id), ann.clone());
-                    anns.insert(ev.id, ann);
+                    if wanted_ids.contains(&ann.oracle_event.event_id) {
+                        cache.anns.insert((*oracle_pk, ev.id), ann);
+                    }
                 }
             } else if ev.kind == Kind::Custom(KIND_ATTESTATION) {
                 atts.push(ev);
@@ -434,32 +520,37 @@ pub async fn fetch_external_attestations(
         }
         for att_ev in atts {
             let Some(ann_id) = att_ev.tags.event_ids().next().copied() else { continue };
-            let Some(ann) = anns.get(&ann_id) else { continue };
+            let Some(ann) = cache.anns.get(&(*oracle_pk, ann_id)) else { continue };
             let Ok(att) = verify_attestation(&att_ev, ann) else { continue };
-            if wanted_events.contains(&(*oracle_pk, att.event_id.clone())) {
-                out.insert(att.event_id.clone(), att);
+            if wanted_ids.contains(&att.event_id) {
+                cache.found.insert(att.event_id.clone(), att);
             }
         }
     }
 
     // Pay-on-Dispute path: also scan private NIP-17 GiftWraps addressed to this watchtower
     // for paid `nostracle` attestations (`OracleBuyerMessage::Attestation`).
-    let missing_any = wanted_events.iter().any(|(_, ev_id)| !out.contains_key(ev_id));
-    if missing_any {
+    let missing_any = wanted_events.iter().any(|(_, ev_id)| !cache.found.contains_key(ev_id));
+    if missing_any && cache.wrap_scan_due(now) {
         let own_pk = wt.wallet.nostr_keys().public_key();
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let since = Timestamp::from(now_secs.saturating_sub(3 * 86400));
+        let since = Timestamp::from(now.saturating_sub(3 * 86400));
         let wrap_filter = Filter::new()
             .kind(Kind::GiftWrap)
             .pubkey(own_pk)
             .since(since);
         if let Ok(wraps) = client.fetch_events(wrap_filter, Duration::from_secs(10)).await {
+            cache.last_wrap_scan = Some(now);
+            let oracles: HashSet<PublicKey> = wanted_events.iter().map(|(pk, _)| *pk).collect();
             for wrap in wraps.iter() {
-                let Ok(gift) = client.unwrap_gift_wrap(wrap).await else { continue };
+                if cache.seen_wraps.contains(&wrap.id) {
+                    continue;
+                }
+                let Ok(gift) = client.unwrap_gift_wrap(wrap).await else {
+                    cache.mark_wrap_seen(wrap.id);
+                    continue;
+                };
                 if !oracles.contains(&gift.sender) {
+                    cache.mark_wrap_seen(wrap.id);
                     continue;
                 }
                 let Ok(OracleBuyerMessage::Attestation {
@@ -468,24 +559,27 @@ pub async fn fetch_external_attestations(
                     attestation,
                 }) = serde_json::from_str::<OracleBuyerMessage>(&gift.rumor.content)
                 else {
+                    cache.mark_wrap_seen(wrap.id);
                     continue;
                 };
                 if !wanted_events.contains(&(gift.sender, event_id.clone())) {
                     continue;
                 }
+                // Not marked seen until it verified: its announcement may arrive in a later fetch
                 let Ok(ann_id) = EventId::from_hex(&announcement_id) else { continue };
-                let Some(ann) = anns_by_oracle.get(&(gift.sender, ann_id)) else { continue };
+                let Some(ann) = cache.anns.get(&(gift.sender, ann_id)) else { continue };
                 let Ok(att_ev) = Event::from_json(&attestation) else { continue };
                 if att_ev.pubkey != gift.sender {
                     continue;
                 }
                 if let Ok(att) = verify_attestation(&att_ev, ann) {
-                    out.insert(att.event_id.clone(), att);
+                    cache.found.insert(att.event_id.clone(), att);
+                    cache.mark_wrap_seen(wrap.id);
                 }
             }
         }
     }
-    Ok(out)
+    Ok(collect(cache))
 }
 
 /// Verify a kind-88 DLC oracle announcement against `expected_oracle`.
@@ -951,4 +1045,47 @@ pub async fn resolve_pending_disputes(
     }
 
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod feed_cache_tests {
+    use super::*;
+
+    fn pk(n: u8) -> PublicKey {
+        Keys::parse(&format!("{:064x}", n as u64 + 1)).unwrap().public_key()
+    }
+
+    #[test]
+    fn first_fetch_is_full_then_incremental_with_overlap() {
+        let mut c = OracleFeedCache::default();
+        let o = pk(1);
+        assert_eq!(c.since_for(&o), None);
+        c.record_fetch(o, 10_000);
+        assert_eq!(c.since_for(&o), Some(10_000 - ORACLE_FETCH_OVERLAP_SECS));
+    }
+
+    #[test]
+    fn a_newly_wanted_event_forces_one_full_fetch_of_its_oracle() {
+        let mut c = OracleFeedCache::default();
+        let (o1, o2) = (pk(1), pk(2));
+        let mut wanted = BTreeSet::from([(o1, "ev-a".to_string())]);
+        c.note_wanted(&wanted);
+        c.record_fetch(o1, 10_000);
+        c.record_fetch(o2, 10_000);
+        c.note_wanted(&wanted);
+        assert!(c.since_for(&o1).is_some(), "same wanted set keeps the incremental window");
+        wanted.insert((o1, "ev-b".to_string()));
+        c.note_wanted(&wanted);
+        assert_eq!(c.since_for(&o1), None, "new event of o1: full fetch again");
+        assert!(c.since_for(&o2).is_some(), "other oracles stay incremental");
+    }
+
+    #[test]
+    fn gift_wrap_rescan_is_rate_limited() {
+        let mut c = OracleFeedCache::default();
+        assert!(c.wrap_scan_due(1_000));
+        c.last_wrap_scan = Some(1_000);
+        assert!(!c.wrap_scan_due(1_000 + GIFT_WRAP_RESCAN_SECS - 1));
+        assert!(c.wrap_scan_due(1_000 + GIFT_WRAP_RESCAN_SECS));
+    }
 }

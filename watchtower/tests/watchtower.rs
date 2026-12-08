@@ -1064,7 +1064,7 @@ async fn decoupled_external_oracle_and_nip17_flow_on_local_relay() {
     assert_eq!(replies().await, before + 1);
 
     // Fetch external oracle attestation from relay & run watchtower lifecycle to completion!
-    let atts = nostr_io::fetch_external_attestations(&wt_client, &svc).await.unwrap();
+    let atts = nostr_io::fetch_external_attestations(&wt_client, &svc, &mut Default::default(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()).await.unwrap();
     assert!(atts.contains_key("btcusd-9000"), "external oracle attestation must be fetched & verified");
 
     for _ in 0..3 {
