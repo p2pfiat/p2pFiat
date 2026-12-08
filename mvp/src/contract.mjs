@@ -42,7 +42,7 @@ export {
   disputeLeavesFromTapTree,
   selectFallbackLeaf,
 } from "../web/src/dispute-manifest.js";
-import { buildDisputeLeaves, DEFAULT_BLIND_SLOT_SECS } from "../web/src/dispute-manifest.js";
+import { buildDisputeLeaves, DEFAULT_BLIND_SLOT_SECS, DEFAULT_WIPEOUT_THRESHOLD_BPS } from "../web/src/dispute-manifest.js";
 import { bountyForCollateral } from "../web/src/watchtower-bounty.js";
 import { computeDisputeManifestHash as manifestHash } from "../web/src/dispute-manifest.js";
 import {
@@ -94,7 +94,8 @@ export function buildNostracleDisputeLeaf(
   exitDelaySecs,
   parties = null,
   serverXOnly = null,
-  blindOracleV6 = false
+  blindOracleV6 = false,
+  manifestV7 = false
 ) {
   if (!Array.isArray(oraclePubsHex) || oraclePubsHex.length < 2) {
     throw new Error("Dispute quorum requires at least 2 oracles");
@@ -103,15 +104,35 @@ export function buildNostracleDisputeLeaf(
   if (!Number.isInteger(k) || k < 2 || k > oraclePubsHex.length) {
     throw new Error(`Invalid quorum threshold ${k} for ${oraclePubsHex.length} oracles`);
   }
-  return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties, serverXOnly, blindOracleV6);
+  return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties, serverXOnly, blindOracleV6, manifestV7);
+}
+
+/**
+ * Deterministic default L1 (P2TR key) + Arkade payout scriptPubKeys derived from each oracle's
+ * x-only public key (`pubkey_hex`) when no custom payout scripts are supplied.
+ */
+export function defaultOraclePayoutScripts(oraclePubsHex, serverXOnly, exitDelaySecs) {
+  return [...(oraclePubsHex || [])]
+    .map((p) => String(p).trim().toLowerCase())
+    .filter(Boolean)
+    .sort()
+    .map((pubkey_hex) => {
+      const pubXOnly = hex.decode(pubkey_hex);
+      const arkScript = serverXOnly ? buildDefaultArkScript(pubXOnly, serverXOnly, exitDelaySecs) : null;
+      return {
+        pubkey_hex,
+        l1_script_hex: payoutScriptHex(pubXOnly),
+        ark_script_hex: arkScript ? hex.encode(arkScript.pkScript) : "",
+      };
+    });
 }
 
 /**
  * Build a Design 1 Arkade DLC VtxoScript compatible with live `mutinynet.arkade.sh`
  * (time-based `CSV(unilateralExitDelay)` on the exit leaf, plus the dispute leaves). Unlocking it
  * onchain takes user + LP, user + k oracles or LP + k oracles. `partyLeaves: false` rebuilds
- * contracts from before that, whose dispute leaves hold oracle keys only. When `offchainDisputeV5`
- * or `blindOracleV6` is true, also adds offchain Ark dispute leaves (`party + k oracles + serverXOnly`).
+ * contracts from before that, whose dispute leaves hold oracle keys only. When `offchainDisputeV5`,
+ * `blindOracleV6`, or `manifestV7` is true, also adds offchain Ark dispute leaves (`party + k oracles + serverXOnly`).
  */
 export function buildDlcContractScript(
   userPubXOnly,
@@ -119,7 +140,7 @@ export function buildDlcContractScript(
   serverXOnly,
   exitDelaySecs,
   oracleQuorum = null,
-  { partyLeaves = true, offchainDisputeV5 = false, blindOracleV6 = false } = {}
+  { partyLeaves = true, offchainDisputeV5 = false, blindOracleV6 = false, manifestV7 = false } = {}
 ) {
   const settleClosure = MultisigTapscript.encode({
     pubkeys: [userPubXOnly, lpPubXOnly, serverXOnly],
@@ -136,8 +157,9 @@ export function buildDlcContractScript(
       oracleQuorum.threshold,
       exitDelaySecs,
       partyLeaves ? [userPubXOnly, lpPubXOnly] : null,
-      offchainDisputeV5 || blindOracleV6 ? serverXOnly : null,
-      blindOracleV6
+      offchainDisputeV5 || blindOracleV6 || manifestV7 ? serverXOnly : null,
+      blindOracleV6 || manifestV7,
+      manifestV7
     );
     for (const leaf of disputeClosure.allLeaves) {
       leaves.push(leaf.script);
@@ -172,8 +194,18 @@ export function buildDisputeManifest({
   oracleQuorumThreshold = null,
   oraclePubkeysHex = null,
   earlyExitFeeBps = 0,
+  openingFeeBps = 0,
+  feePayerRole = "user",
+  exitReserveSats = 0,
+  oracleFeeSats = 0,
+  oraclePayoutScripts = null,
+  wipeoutThresholdBps = DEFAULT_WIPEOUT_THRESHOLD_BPS,
 }) {
   const version = endsAt ? disputeClosure.version : 2;
+  const sortedOracles = [...(oraclePubkeysHex || disputeClosure.allOraclePubsHex || [])]
+    .map((p) => String(p).trim().toLowerCase())
+    .sort();
+  const normalizedOracleFee = version >= 7 ? Number(oracleFeeSats || 0) : 0;
   const fields = {
     contract_id: contractId,
     vtxo_outpoint: `${txid}:0`,
@@ -189,7 +221,7 @@ export function buildDisputeManifest({
     // v2: commit to every k-of-n subset leaf so any k online oracles can sign a
     // dispute (p2pfiat/p2pFiat#20). dispute_script_hex stays as the primary leaf.
     // v3 adds the end of the term, v4 adds party keys, v5 adds Ark offchain dispute leaves,
-    // v6 adds Blind Oracle slot parameters and quorum pubkeys.
+    // v6 adds Blind Oracle slot parameters and quorum pubkeys, v7 adds vesting fee, exit reserve, and oracle fees.
     manifest_version: version,
     ...(endsAt ? { ends_at: Number(endsAt) } : {}),
     ...(version >= 5
@@ -203,10 +235,18 @@ export function buildDisputeManifest({
       ? {
           slot_interval_secs: Number(slotIntervalSecs || DEFAULT_BLIND_SLOT_SECS),
           oracle_quorum_threshold: Number(oracleQuorumThreshold || disputeClosure.threshold),
-          oracle_pubkeys_hex: [...(oraclePubkeysHex || disputeClosure.allOraclePubsHex || [])]
-            .map((p) => String(p).trim().toLowerCase())
-            .sort(),
-          early_exit_fee_bps: Number(earlyExitFeeBps || 0),
+          oracle_pubkeys_hex: sortedOracles,
+          early_exit_fee_bps: version >= 7 && Number(openingFeeBps || 0) > 0 ? 0 : Number(earlyExitFeeBps || 0),
+        }
+      : {}),
+    ...(version >= 7
+      ? {
+          opening_fee_bps: Number(openingFeeBps || 0),
+          fee_payer_role: String(feePayerRole || "user").trim().toLowerCase(),
+          exit_reserve_sats: Number(exitReserveSats || 0),
+          oracle_fee_sats: normalizedOracleFee,
+          oracle_payout_scripts: normalizedOracleFee > 0 ? oraclePayoutScripts || [] : [],
+          wipeout_threshold_bps: Number(wipeoutThresholdBps ?? DEFAULT_WIPEOUT_THRESHOLD_BPS),
         }
       : {}),
     dispute_script_hex: disputeClosure.scriptHex,
@@ -379,6 +419,7 @@ export function buildLpExitSuite({
   includeAdaptorPayouts = true,
   disputeSpec = null,
   refundMinerFeeSats = null,
+  exitReserveSats = 0,
 }) {
   const total = BigInt(totalCollateralSats);
   const dust = 350n;
@@ -468,6 +509,7 @@ export function buildLpExitSuite({
       totalSats: total,
       bountySats: bountyAmt,
       minerFeeSats: refundFeeAmt,
+      exitReserveSats: BigInt(exitReserveSats || 0),
       notional: notionalUsd,
       spotPrice: openSpotUsd,
       side,

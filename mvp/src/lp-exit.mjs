@@ -578,6 +578,7 @@ export function createForcedExits({
       spot,
       csvSequence: Number(pos.disputeCsvSequence),
       minerFeeSats,
+      forcingParty: lpPubHex,
       ...(targetSlotEpoch ? { targetSlotEpoch: Number(targetSlotEpoch), slotAttestations } : {}),
     });
     const quorum = pos.oracleQuorum;
@@ -598,7 +599,29 @@ export function createForcedExits({
       oracles: quorum.oracles,
     };
     const asLp = { partyPubHex: lpPubHex, signParty: signAsLp };
-    const res = await collectDisputeSigs({ ...ask, ...asLp, built, request: requestSig, oneByOne: true });
+    const usePerLeaf = Number(manifest?.manifest_version) >= 7 && Number(manifest?.oracle_fee_sats || 0) > 0;
+    const res = await collectDisputeSigs({
+      ...ask,
+      ...asLp,
+      built,
+      ...(usePerLeaf
+        ? {
+            buildForLeaf: (leafObj) =>
+              buildDisputeTx(manifest, {
+                disputeTimestamp,
+                spot,
+                csvSequence: Number(pos.disputeCsvSequence),
+                minerFeeSats,
+                leaf: leafObj,
+                forcingParty: lpPubHex,
+                ...(targetSlotEpoch ? { targetSlotEpoch: Number(targetSlotEpoch), slotAttestations } : {}),
+              }),
+          }
+        : {}),
+      request: requestSig,
+      oneByOne: true,
+    });
+    const chosenBuilt = res.built || built;
     if (!res.signedAny) {
       setExit(id, { disputeTimestamp: null, spot: null, minerFeeSats: null });
       if (res.lockedElsewhere && (await finishTheirs(pos, ask))) return;
@@ -617,14 +640,14 @@ export function createForcedExits({
     try {
       const signed = oraclesSigned(res);
       if (signed < Number(quorum.threshold)) throw new Error(`only ${signed}/${quorum.threshold} signed`);
-      txHex = finalizeDisputeTx(built, res.leaf, res.sigsByOracle);
+      txHex = finalizeDisputeTx(chosenBuilt, res.leaf, res.sigsByOracle);
     } catch (err) {
       const msg = `waiting for more oracles: ${err.message} (${res.errors.join("; ")})`;
       if (await tryRefundFallback(pos, tipMediantime, msg)) return;
       return say(id, msg);
     }
     setExit(id, { stage: "signed", txHex });
-    say(id, `payout signed at ${spot}: user ${built.userSats}, LP ${built.lpSats} sats`);
+    say(id, `payout signed at ${spot}: user ${chosenBuilt.userSats}, LP ${chosenBuilt.lpSats} sats`);
     await broadcast({ ...pos, forcedExit: { ...pos.forcedExit, txHex } });
   }
 

@@ -3069,13 +3069,14 @@ export class BrowserP2pFiatWallet {
     // Rebuild the contract from our own key and the quoted oracles; nothing the LP sends is trusted
     const lpPubHex = String(prop.lpPubHex || prop.disputeManifest?.lp_pubkey_hex || "").toLowerCase();
     const manifestVer = Number(prop.disputeManifest?.manifest_version || 4);
-    const isV5 = manifestVer >= 5;
+    const isV7 = manifestVer >= 7;
     const isV6 = manifestVer >= 6;
+    const isV5 = manifestVer >= 5;
     const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
       this.userKey.pubXOnly,
       hex.decode(lpPubHex),
       q.oracleQuorum,
-      { offchainDisputeV5: isV5, blindOracleV6: isV6 }
+      { offchainDisputeV5: isV5, blindOracleV6: isV6, manifestV7: isV7 }
     );
     const contractPkHex = hex.encode(contractScript.pkScript);
     for (const [what, got, want] of [
@@ -3128,6 +3129,15 @@ export class BrowserP2pFiatWallet {
         nowSecs: Math.floor(Date.now() / 1000),
         termSecs: Number(q.termSecs || 86_400),
         ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, q.oracleQuorum),
+        ...(isV7 && q.manifestV7
+          ? {
+              openingFeeBps: Number(q.openingFeeBps || 0),
+              feePayerRole: q.feePayerRole || "user",
+              exitReserveSats: Number(q.exitReserveSats || 0),
+              oracleFeeSats: Number(q.oracleFeeSats || 0),
+              wipeoutThresholdBps: Number(q.wipeoutThresholdBps ?? prop.disputeManifest?.wipeout_threshold_bps),
+            }
+          : {}),
       });
       preSignedManifest = {
         ...prop.disputeManifest,
@@ -3152,6 +3162,7 @@ export class BrowserP2pFiatWallet {
       termSecs: Number(q.termSecs || 86_400),
       minLockTime: openRefundLock - MAX_CLOCK_SKEW_SECS,
       maxLockTime: openRefundLock + MAX_CLOCK_SKEW_SECS,
+      exitReserveSats: Number(prop.disputeManifest?.exit_reserve_sats ?? q.exitReserveSats ?? 0),
       contractPkScriptHex: prop.contractPkScriptHex,
       exitScriptHex: prop.exitScriptHex,
     });
@@ -3344,10 +3355,24 @@ export class BrowserP2pFiatWallet {
               : { earlyExitFeeBps: 100 }),
           }
         : {}),
+      ...(ver >= 7
+        ? {
+            openingFeeBps: Number(manifest?.opening_fee_bps || 0),
+            feePayerRole: String(manifest?.fee_payer_role || "user").toLowerCase(),
+            exitReserveSats: Number(manifest?.exit_reserve_sats || 0),
+            oracleFeeSats: Number(manifest?.oracle_fee_sats || 0),
+            wipeoutThresholdBps: Number(manifest?.wipeout_threshold_bps ?? 1000),
+          }
+        : {}),
     };
   }
 
-  _buildContract(userPubXOnly, lpPubXOnly, quorum, { offchainDisputeV5 = false, blindOracleV6 = false } = {}) {
+  _buildContract(
+    userPubXOnly,
+    lpPubXOnly,
+    quorum,
+    { offchainDisputeV5 = false, blindOracleV6 = false, manifestV7 = false } = {}
+  ) {
     return buildContractScript({
       userPubXOnly,
       lpPubXOnly,
@@ -3356,6 +3381,7 @@ export class BrowserP2pFiatWallet {
       exitDelaySecs: this.exitDelaySecs,
       offchainDisputeV5,
       blindOracleV6,
+      manifestV7,
     });
   }
 
@@ -3444,6 +3470,7 @@ export class BrowserP2pFiatWallet {
       carriedInterest = 0,
       fundingBps = 0,
       termSecs = 0,
+      exitReserveSats = 0,
       minLockTime,
       maxLockTime,
       contractPkScriptHex = "",
@@ -3462,6 +3489,7 @@ export class BrowserP2pFiatWallet {
       lpPubHex,
       minLockTime: minLockTime ?? defaultMinLock,
       ...(maxLockTime != null ? { maxLockTime } : {}),
+      ...(exitReserveSats ? { exitReserveSats } : {}),
       ...(notional > 0 && spotPrice > 0
         ? { notional, spotPrice, side, carriedInterest, fundingBps, termSecs }
         : {}),
@@ -3515,11 +3543,13 @@ export class BrowserP2pFiatWallet {
     // contract moves to one that the oracles alone cannot spend
     const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
     const rollManifestVer = Number(prop.disputeManifest?.manifest_version || 4);
-    const isV5 = rollManifestVer >= 5;
+    const isV7 = rollManifestVer >= 7;
     const isV6 = rollManifestVer >= 6;
+    const isV5 = rollManifestVer >= 5;
     const next = this._buildContract(this.userKey.pubXOnly, hex.decode(lpPubHex), pos.oracleQuorum, {
       offchainDisputeV5: isV5,
       blindOracleV6: isV6,
+      manifestV7: isV7,
     });
     if (!next.disputeClosure) throw new Error("This contract has no oracles; close it and lock again");
     const newPkScriptHex = hex.encode(next.contractScript.pkScript);
@@ -3542,8 +3572,9 @@ export class BrowserP2pFiatWallet {
     }
     const nowSecs = Math.floor(Date.now() / 1000);
     const newTotalSats = Number(prop.newTotalCollateralSats);
+    const rollExitReserve = Number(prop.disputeManifest?.exit_reserve_sats ?? pos.exitReserveSats ?? 0);
     const split = { newTotalSats, userPaidSats: Number(expectedSurplus), nowSecs };
-    checkRollSplit(pos, { spot: prop.rollSpotUsd, ...split });
+    checkRollSplit(pos, { spot: prop.rollSpotUsd, ...split, newExitReserveSats: rollExitReserve });
     const isLong = pos.side === "long";
     const newRate = isLong ? -Math.abs(Number(prop.fundingRateBpsPerDay)) : Number(prop.fundingRateBpsPerDay);
     const baseRate = rollRateBase(pos, auto);
@@ -3581,6 +3612,7 @@ export class BrowserP2pFiatWallet {
       termSecs,
       minLockTime: rollRefundLock - MAX_CLOCK_SKEW_SECS,
       maxLockTime: rollRefundLock + MAX_CLOCK_SKEW_SECS,
+      exitReserveSats: rollExitReserve,
       contractPkScriptHex: newPkScriptHex,
       exitScriptHex: hex.encode(next.exitClosure.script),
     });
@@ -3989,6 +4021,7 @@ export class BrowserP2pFiatWallet {
       termSecs: Math.max(0, renewEndsAt - renewOpenedAt),
       minLockTime: renewRefundLock - MAX_CLOCK_SKEW_SECS,
       maxLockTime: renewRefundLock + MAX_CLOCK_SKEW_SECS,
+      exitReserveSats: Number(papers.disputeManifest?.exit_reserve_sats ?? pos.exitReserveSats ?? 0),
       contractPkScriptHex: pos.contractPkScriptHex,
       exitScriptHex: pos.exitScriptHex,
     });
@@ -4815,13 +4848,17 @@ export class BrowserP2pFiatWallet {
       feeRateSatVb: pending ? null : await this.esploraProvider.getFeeRate().catch(() => 2),
       totalCollateralSats: manifest.total_collateral_sats,
     });
-    const built = buildDisputeTx(manifest, {
-      disputeTimestamp,
-      spot: liveSpot,
-      csvSequence: Number(pos.disputeCsvSequence) || ((1 << 22) | Math.floor(Number(pos.exitDelaySecs || 512) / 512)),
-      minerFeeSats,
-      ...(isV6 ? { targetSlotEpoch: blindRes.targetSlotEpoch, slotAttestations: blindRes.slotAttestations } : {}),
-    });
+    const buildL1ForLeaf = (leafObj = null) =>
+      buildDisputeTx(manifest, {
+        disputeTimestamp,
+        spot: liveSpot,
+        csvSequence: Number(pos.disputeCsvSequence) || ((1 << 22) | Math.floor(Number(pos.exitDelaySecs || 512) / 512)),
+        minerFeeSats,
+        leaf: leafObj,
+        forcingParty: this.userKey.pubHex,
+        ...(isV6 ? { targetSlotEpoch: blindRes.targetSlotEpoch, slotAttestations: blindRes.slotAttestations } : {}),
+      });
+    const built = buildL1ForLeaf(null);
     if (!pending) {
       pos.pendingDispute = { disputeTimestamp, spot: liveSpot, minerFeeSats, at: Date.now() };
       map[positionId] = pos;
@@ -4832,9 +4869,11 @@ export class BrowserP2pFiatWallet {
     if (Number(manifest.manifest_version) === 3 && isUser) {
       built.params.user_exit_sig_hex = hex.encode(schnorrSign(this.userKey, exitConsentHash(manifest)));
     }
-    const { leaf, sigsByOracle, errors, signedAny, usedFallbackLeaf } = await collectDisputeSigs({
+    const usePerLeaf = Number(manifest.manifest_version) >= 7 && Number(manifest.oracle_fee_sats || 0) > 0;
+    const { leaf, built: chosenBuilt, sigsByOracle, errors, signedAny, usedFallbackLeaf } = await collectDisputeSigs({
       manifest,
       built,
+      ...(usePerLeaf ? { buildForLeaf: buildL1ForLeaf } : {}),
       leaves: this._disputeLeavesOf(pos),
       controlBlockHex: pos.disputeControlBlockHex,
       oracles,
@@ -4842,6 +4881,7 @@ export class BrowserP2pFiatWallet {
       partyPubHex: this.userKey.pubHex,
       signParty: (sighash) => schnorrSign(this.userKey, sighash),
     });
+    const finalBuilt = chosenBuilt || built;
     // Nobody signed anything, so no Nostracle locked this tx: a retry may build a fresh one.
     if (!signedAny) {
       const fresh = loadPositions();
@@ -4857,7 +4897,7 @@ export class BrowserP2pFiatWallet {
     }
     let rawTxHex;
     try {
-      rawTxHex = finalizeDisputeTx(built, leaf, sigsByOracle);
+      rawTxHex = finalizeDisputeTx(finalBuilt, leaf, sigsByOracle);
     } catch (err) {
       throw new Error(`${err.message}${errors.length ? ` (${errors.join("; ")})` : ""}`);
     }
@@ -4887,8 +4927,8 @@ export class BrowserP2pFiatWallet {
       totalOracles: oracles.length,
       usedFallbackLeaf,
       disputeLeafHex: hex.encode(leaf.script),
-      userPayoutSats: Number(built.userSats),
-      lpPayoutSats: Number(built.lpSats),
+      userPayoutSats: Number(finalBuilt.userSats),
+      lpPayoutSats: Number(finalBuilt.lpSats),
       spotPrice: liveSpot,
       rawTxHex,
       broadcastTxid,
@@ -4982,6 +5022,7 @@ export class BrowserP2pFiatWallet {
       request: (pub, params) => peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS),
       partyPubHex: this.userKey.pubHex,
       signParty: (sighash) => schnorrSign(this.userKey, sighash),
+      forcingParty: this.userKey.pubHex,
       ...(isV6 ? { targetSlotEpoch: blindRes.targetSlotEpoch, slotAttestations: blindRes.slotAttestations } : {}),
     });
 

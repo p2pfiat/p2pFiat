@@ -53,6 +53,16 @@ function buildForwardedExitParams(manifest, lockRec) {
     oracle_quorum_threshold: Number(manifest.oracle_quorum_threshold),
     oracle_pubkeys_hex: manifest.oracle_pubkeys_hex,
     early_exit_fee_bps: Number(manifest.early_exit_fee_bps || 0),
+    ...(Number(manifest.manifest_version) >= 7
+      ? {
+          opening_fee_bps: Number(manifest.opening_fee_bps || 0),
+          fee_payer_role: String(manifest.fee_payer_role || "user").trim().toLowerCase(),
+          exit_reserve_sats: Number(manifest.exit_reserve_sats || 0),
+          oracle_fee_sats: Number(manifest.oracle_fee_sats || 0),
+          oracle_payout_scripts: manifest.oracle_payout_scripts || [],
+          wipeout_threshold_bps: Number(manifest.wipeout_threshold_bps ?? 1000),
+        }
+      : {}),
     requester_pubkey_hex: lockRec.requester_pubkey_hex,
     target_slot_epoch: Number(lockRec.target_slot_epoch),
     exit_request_sig_hex: lockRec.exit_request_sig_hex,
@@ -206,6 +216,7 @@ export function createBlindExitWatcher({
         signParty: (h) => schnorrSign(lpKey, h),
         targetSlotEpoch: lock.targetSlotEpoch,
         slotAttestations: fetched.proofs,
+        forcingParty: lpKey.pubHex,
       });
       if (collected.oracleSigsByPub.size < threshold) {
         return { status: "waiting_sigs", lock, errors: collected.errors };

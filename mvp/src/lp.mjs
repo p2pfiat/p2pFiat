@@ -58,6 +58,7 @@ import {
   buildLpExitSuite,
   buildDisputeManifest,
   buildDisputeSpec,
+  defaultOraclePayoutScripts,
 } from "./contract.mjs";
 import * as btc from "@scure/btc-signer";
 import { JsonStore } from "./store.mjs";
@@ -90,7 +91,17 @@ import {
   manifestSigValid,
   refundSigValid,
 } from "../web/src/contract-check.js";
-import { accrualEnd } from "../web/src/dispute-manifest.js";
+import {
+  DEFAULT_WIPEOUT_THRESHOLD_BPS,
+  MAX_EXIT_RESERVE_BPS,
+  MAX_OPENING_FEE_BPS,
+  MAX_ORACLE_FEE_SATS,
+  MAX_WIPEOUT_THRESHOLD_BPS,
+  MIN_ORACLE_FEE_SATS,
+  accrualEnd,
+  computeMinNotionalFiat,
+  computeOpenCollateralSplit,
+} from "../web/src/dispute-manifest.js";
 import { accruedFiat, userEquitySats } from "../web/src/settle-check.js";
 import {
   MAX_BATCH_AT_OPEN_FEE_BPS,
@@ -129,9 +140,25 @@ import {
 
 const ARK_URL = process.env.ARK_URL || "https://mutinynet.arkade.sh";
 const ESPLORA_URL = process.env.ESPLORA_URL || "https://mutinynet.com/api";
-const ENABLE_BLIND_ORACLE_V6 = process.env.BLIND_ORACLE_V6 === "1";
+const ENABLE_MANIFEST_V7 = process.env.MANIFEST_V7 === "1";
+const ENABLE_BLIND_ORACLE_V6 = process.env.BLIND_ORACLE_V6 === "1" || ENABLE_MANIFEST_V7;
 const ENABLE_OFFCHAIN_DISPUTE_V5 = process.env.OFFCHAIN_DISPUTE_V5 === "1" || ENABLE_BLIND_ORACLE_V6;
 const EARLY_EXIT_FEE_BPS = Math.min(100, Math.max(0, Math.round(Number(process.env.LP_EARLY_EXIT_FEE_BPS || 0))));
+const DEFAULT_OPENING_FEE_BPS = Math.min(
+  MAX_OPENING_FEE_BPS,
+  Math.max(0, Math.round(Number(process.env.LP_OPENING_FEE_BPS ?? (ENABLE_MANIFEST_V7 ? 10 : 0))))
+);
+const DEFAULT_EXIT_RESERVE_BPS = Math.min(
+  MAX_EXIT_RESERVE_BPS,
+  Math.max(0, Math.round(Number(process.env.LP_EXIT_RESERVE_BPS ?? (ENABLE_MANIFEST_V7 ? 200 : 0))))
+);
+const RAW_ORACLE_FEE = Math.round(Number(process.env.LP_ORACLE_FEE_SATS || 0));
+const DEFAULT_ORACLE_FEE_SATS =
+  RAW_ORACLE_FEE > 0 ? Math.min(MAX_ORACLE_FEE_SATS, Math.max(MIN_ORACLE_FEE_SATS, RAW_ORACLE_FEE)) : 0;
+const DEFAULT_WIPEOUT_BPS = Math.min(
+  MAX_WIPEOUT_THRESHOLD_BPS,
+  Math.max(0, Math.round(Number(process.env.LP_WIPEOUT_THRESHOLD_BPS ?? DEFAULT_WIPEOUT_THRESHOLD_BPS)))
+);
 const DUST = 350n;
 
 async function esploraFetch(url, body) {
@@ -467,9 +494,49 @@ export async function createLpServer({
   logStartup = false,
   publishStatusNotes = false,
   maxNotional = Number(process.env.LP_MAX_NOTIONAL || 100),
+  minNotional = Number(process.env.LP_MIN_NOTIONAL || 1),
+  dynamicMinNotional = process.env.LP_DYNAMIC_MIN_NOTIONAL === "1",
+  l1FeeRateSatVb = null,
+  manifestV7 = ENABLE_MANIFEST_V7,
+  openingFeeBps,
+  exitReserveBps,
+  oracleFeeSats,
+  wipeoutThresholdBps,
   // opt-in: Arkade charges 0.2% of a fresh coin, which the LP pays for every batch-at-open
   batchAtOpen = process.env.LP_BATCH_AT_OPEN === "1",
 } = {}) {
+  const useV7Server = Boolean(manifestV7);
+  const useV6Server = ENABLE_BLIND_ORACLE_V6 || useV7Server;
+  const useV5Server = ENABLE_OFFCHAIN_DISPUTE_V5 || useV6Server;
+  const activeOpeningFeeBps =
+    openingFeeBps !== undefined
+      ? Math.min(MAX_OPENING_FEE_BPS, Math.max(0, Math.round(Number(openingFeeBps))))
+      : useV7Server && process.env.LP_OPENING_FEE_BPS === undefined
+        ? 10
+        : DEFAULT_OPENING_FEE_BPS;
+  const activeExitReserveBps =
+    exitReserveBps !== undefined
+      ? Math.min(MAX_EXIT_RESERVE_BPS, Math.max(0, Math.round(Number(exitReserveBps))))
+      : useV7Server && process.env.LP_EXIT_RESERVE_BPS === undefined
+        ? 200
+        : DEFAULT_EXIT_RESERVE_BPS;
+  const rawActiveOracleFee =
+    oracleFeeSats !== undefined ? Math.round(Number(oracleFeeSats)) : DEFAULT_ORACLE_FEE_SATS;
+  const activeOracleFeeSats =
+    rawActiveOracleFee > 0 ? Math.min(MAX_ORACLE_FEE_SATS, Math.max(MIN_ORACLE_FEE_SATS, rawActiveOracleFee)) : 0;
+  const activeWipeoutBps =
+    wipeoutThresholdBps !== undefined
+      ? Math.min(MAX_WIPEOUT_THRESHOLD_BPS, Math.max(0, Math.round(Number(wipeoutThresholdBps))))
+      : DEFAULT_WIPEOUT_BPS;
+  const effectiveMinNotional = async (spotPrice) => {
+    const floor = Math.max(1, Number(minNotional || 1));
+    if (!dynamicMinNotional) return floor;
+    const rate =
+      l1FeeRateSatVb !== null && l1FeeRateSatVb !== undefined
+        ? Number(l1FeeRateSatVb)
+        : await onchainProvider.getFeeRate().catch(() => 2);
+    return Math.max(floor, computeMinNotionalFiat({ feeRateSatVb: rate, spotPrice }));
+  };
   // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
   const relays = [...configuredRelays];
   const relayPool = createRelayPool({ configured: configuredRelays });
@@ -822,6 +889,7 @@ export async function createLpServer({
       nip17Peer?.getConnectedRelays?.().length > 0 ? nip17Peer.getConnectedRelays() : relays;
     const offerTtlSecs = Math.max(300, Math.ceil((publishIntervalMs / 1000) * 2.5));
 
+    const minUsdOffer = await effectiveMinNotional(spotsByCur.USD || spotsByCur.EUR || 0);
     for (const pair of pairs) {
       const currency = pair.includes("-") ? pair.split("-")[1].toUpperCase() : "USD";
       const spotPrice = spotsByCur[currency];
@@ -849,8 +917,17 @@ export async function createLpServer({
             askUsd: askPrice,
             spreadBps: tier.spreadBps,
             fundingRateBpsPerDay: tier.fundingRateBpsPerDay,
-            minNotionalUsd: 1,
+            minNotionalUsd: dynamicMinNotional ? await effectiveMinNotional(spotPrice) : minUsdOffer,
             maxNotionalUsd: maxNotional,
+            manifestV7: useV7Server,
+            ...(useV7Server
+              ? {
+                  openingFeeBps: activeOpeningFeeBps,
+                  exitReserveBps: activeExitReserveBps,
+                  oracleFeeSats: activeOracleFeeSats,
+                  wipeoutThresholdBps: activeWipeoutBps,
+                }
+              : {}),
             availableLiquiditySats: Number(bal.available || 0),
             termSecs: tier.termSecs,
             endpointUrl,
@@ -1045,6 +1122,7 @@ export async function createLpServer({
     const userPubXOnly = hex.decode(pos.userPubHex);
     const userScriptForV5 = buildDefaultArkScript(userPubXOnly, serverXOnly, exitDelaySecs);
     const quorum = pos.oracleQuorum || oracleQuorum;
+    const isV7 = Number(pos.disputeManifest?.manifest_version) >= 7;
     const isV6 = Number(pos.disputeManifest?.manifest_version) >= 6;
     const isV5 = Number(pos.disputeManifest?.manifest_version) >= 5;
     const { vtxoScript, exitClosure, disputeClosure } = buildDlcContractScript(
@@ -1057,6 +1135,7 @@ export async function createLpServer({
         partyLeaves: Number(pos.disputeManifest?.manifest_version) >= 4,
         offchainDisputeV5: isV5,
         blindOracleV6: isV6,
+        manifestV7: isV7,
       }
     );
     if (!disputeClosure || hex.encode(vtxoScript.pkScript) !== hex.encode(contractScript.pkScript)) {
@@ -1092,6 +1171,16 @@ export async function createLpServer({
             earlyExitFeeBps: pos.disputeManifest?.early_exit_fee_bps ?? EARLY_EXIT_FEE_BPS,
           }
         : {}),
+      ...(isV7
+        ? {
+            openingFeeBps: Number(pos.disputeManifest?.opening_fee_bps ?? pos.openingFeeBps ?? 0),
+            feePayerRole: pos.disputeManifest?.fee_payer_role || pos.feePayerRole || "user",
+            exitReserveSats: Number(pos.disputeManifest?.exit_reserve_sats ?? pos.exitReserveSats ?? 0),
+            oracleFeeSats: Number(pos.disputeManifest?.oracle_fee_sats ?? pos.oracleFeeSats ?? 0),
+            oraclePayoutScripts: pos.disputeManifest?.oracle_payout_scripts || [],
+            wipeoutThresholdBps: Number(pos.disputeManifest?.wipeout_threshold_bps ?? pos.wipeoutThresholdBps ?? DEFAULT_WIPEOUT_BPS),
+          }
+        : {}),
     });
     const openedAt = Number(pos.lastRolledAt || pos.openedAt);
     const renewTermSecs = Number(pos.termSecs || tiers[0].termSecs);
@@ -1119,6 +1208,7 @@ export async function createLpServer({
       carriedInterestUsd: Number(pos.carriedInterestUsd || 0),
       fundingRateBpsPerDay: Number(pos.fundingRateBpsPerDay ?? defaultSideFunding),
       termSecs: Math.max(0, endsAt - openedAt),
+      exitReserveSats: Number(pos.disputeManifest?.exit_reserve_sats ?? pos.exitReserveSats ?? 0),
       includeAdaptorPayouts: false,
       disputeSpec: buildDisputeSpec(contractScript, disputeClosure, quorum),
     });
@@ -1195,9 +1285,16 @@ export async function createLpServer({
         ],
         network: info.network,
         arkUrl: ARK_URL,
-        offchainDisputeV5: ENABLE_OFFCHAIN_DISPUTE_V5,
-        blindOracleV6: ENABLE_BLIND_ORACLE_V6,
-        earlyExitFeeBps: EARLY_EXIT_FEE_BPS,
+        offchainDisputeV5: useV5Server,
+        blindOracleV6: useV6Server,
+        manifestV7: useV7Server,
+        earlyExitFeeBps: useV7Server && activeOpeningFeeBps > 0 ? 0 : EARLY_EXIT_FEE_BPS,
+        openingFeeBps: useV7Server ? activeOpeningFeeBps : 0,
+        exitReserveBps: useV7Server ? activeExitReserveBps : 0,
+        oracleFeeSats: useV7Server ? activeOracleFeeSats : 0,
+        wipeoutThresholdBps: useV7Server ? activeWipeoutBps : DEFAULT_WIPEOUT_BPS,
+        minNotionalUsd: await effectiveMinNotional(hasPrice(spotUsd) ? spotUsd.price : hasPrice(spotEur) ? spotEur.price : 0),
+        maxNotionalUsd: maxNotional,
         batchAtOpen: Boolean(batchAtOpen),
         lpPubkey: lpKey.pubHex,
         lpArkAddress: arkAddress,
@@ -1247,13 +1344,26 @@ export async function createLpServer({
       if (notional > maxNotional) throw new RpcError(400, `at most ${maxNotional} ${currency} per position`);
       const tier = findTierForTerm(termSecs);
       const spot = await requireSpot(currency);
+      const minUsd = await effectiveMinNotional(spot.price);
+      if (notional < minUsd) throw new RpcError(400, `at least ${minUsd} ${currency} per position`);
       const effectiveSpot =
         side === "long"
           ? Math.round(spot.price * (1 + tier.spreadBps / 10_000))
           : Math.round(spot.price * (1 - tier.spreadBps / 10_000));
       const sideFundingBps = side === "long" ? -tier.fundingRateBpsPerDay : tier.fundingRateBpsPerDay;
-      const userCollateralSats = Math.max(1_000, Math.round((notional / effectiveSpot) * 1e8));
-      const lpCollateralSats = userCollateralSats;
+      const split = useV7Server
+        ? computeOpenCollateralSplit({
+            notional,
+            effectiveSpot,
+            openingFeeBps: activeOpeningFeeBps,
+            feePayerRole: "user",
+            exitReserveBps: activeExitReserveBps,
+          })
+        : null;
+      const userCollateralSats = split
+        ? split.userCollateralSats
+        : Math.max(1_000, Math.round((notional / effectiveSpot) * 1e8));
+      const lpCollateralSats = split ? split.lpCollateralSats : userCollateralSats;
       const quote = {
         quoteId: `q-${crypto.randomBytes(6).toString("hex")}`,
         lpName,
@@ -1273,6 +1383,19 @@ export async function createLpServer({
         userCollateralSats,
         lpCollateralSats,
         totalCollateralSats: userCollateralSats + lpCollateralSats,
+        ...(useV7Server
+          ? {
+              manifestV7: true,
+              openingFeeBps: activeOpeningFeeBps,
+              openingFeeSats: split.openingFeeSats,
+              feePayerRole: "user",
+              exitReserveBps: activeExitReserveBps,
+              exitReserveSats: split.exitReserveSats,
+              oracleFeeSats: activeOracleFeeSats,
+              wipeoutThresholdBps: activeWipeoutBps,
+              minNotionalUsd: minUsd,
+            }
+          : {}),
         lpPubkey: lpKey.pubHex,
         oracleQuorum,
         expiresAt: Math.floor(Date.now() / 1000) + QUOTE_TTL_SECS,
@@ -1297,15 +1420,16 @@ export async function createLpServer({
 
       const userPubXOnly = hex.decode(body.userPubHex);
       const posQuorum = quote.oracleQuorum || oracleQuorum;
-      const useV6 = ENABLE_BLIND_ORACLE_V6;
-      const useV5 = ENABLE_OFFCHAIN_DISPUTE_V5 || useV6;
+      const useV7 = Boolean(quote.manifestV7 ?? useV7Server);
+      const useV6 = useV6Server || useV7;
+      const useV5 = useV5Server || useV6;
       const { vtxoScript: contractScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
         lpKey.pubXOnly,
         serverXOnly,
         exitDelaySecs,
         posQuorum,
-        { offchainDisputeV5: useV5, blindOracleV6: useV6 }
+        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7 }
       );
       const disputeControlBlockHex = disputeClosure
         ? hex.encode(
@@ -1418,7 +1542,24 @@ export async function createLpServer({
                 arkServerPubkeyHex: hex.encode(serverXOnly),
               }
             : {}),
-          ...(useV6 ? { earlyExitFeeBps: EARLY_EXIT_FEE_BPS } : {}),
+          ...(useV6 ? { earlyExitFeeBps: useV7 && Number(quote.openingFeeBps || 0) > 0 ? 0 : EARLY_EXIT_FEE_BPS } : {}),
+          ...(useV7
+            ? {
+                openingFeeBps: Number(quote.openingFeeBps ?? activeOpeningFeeBps),
+                feePayerRole: quote.feePayerRole || "user",
+                exitReserveSats: Number(quote.exitReserveSats || 0),
+                oracleFeeSats: Number(quote.oracleFeeSats ?? activeOracleFeeSats),
+                oraclePayoutScripts:
+                  Number(quote.oracleFeeSats ?? activeOracleFeeSats) > 0
+                    ? defaultOraclePayoutScripts(
+                        (posQuorum?.oracles || []).map((o) => o.pubkey),
+                        serverXOnly,
+                        exitDelaySecs
+                      )
+                    : [],
+                wipeoutThresholdBps: Number(quote.wipeoutThresholdBps ?? activeWipeoutBps),
+              }
+            : {}),
         });
       }
       const liveAnn =
@@ -1451,6 +1592,7 @@ export async function createLpServer({
             carriedInterestUsd: 0,
             fundingRateBpsPerDay: quote.fundingRateBpsPerDay,
             termSecs: openTermSecs,
+            exitReserveSats: Number(quote.exitReserveSats || 0),
             includeAdaptorPayouts: !useLeanDisputeMode,
             disputeSpec: useLeanDisputeMode ? buildDisputeSpec(contractScript, disputeClosure, posQuorum) : null,
           })
@@ -1588,6 +1730,15 @@ export async function createLpServer({
         userCollateralSats: pend.quote.userCollateralSats,
         lpCollateralSats: pend.quote.lpCollateralSats,
         totalCollateralSats: pend.quote.totalCollateralSats,
+        ...(pend.quote.manifestV7
+          ? {
+              openingFeeBps: pend.quote.openingFeeBps,
+              feePayerRole: pend.quote.feePayerRole,
+              exitReserveSats: pend.quote.exitReserveSats,
+              oracleFeeSats: pend.quote.oracleFeeSats,
+              wipeoutThresholdBps: pend.quote.wipeoutThresholdBps,
+            }
+          : {}),
         userPubHex: pend.userPubHex,
         lpPubHex: lpKey.pubHex,
         contractPkScriptHex: pend.contractScriptHex,
@@ -1937,27 +2088,31 @@ export async function createLpServer({
       const periodInterestUsd = notional * (prevFundingBps / 10_000) * (elapsedSecs / 86_400);
       const accruedInterestUsd = prevCarriedInterestUsd + periodInterestUsd;
       const total = BigInt(pos.totalCollateralSats);
+      const rollExitReserve = BigInt(pos.exitReserveSats ?? pos.disputeManifest?.exit_reserve_sats ?? 0);
+      const rollBaseTotal = total - rollExitReserve * 2n;
       let userEquity;
       let lpEquity;
       if (side === "long") {
-        lpEquity = computeFiatPayoutSats(
+        const lpBase = computeFiatPayoutSats(
           Math.max(0.01, notional - accruedInterestUsd),
           rollSpotUsd,
-          total,
+          rollBaseTotal,
           DUST
         );
-        userEquity = total - lpEquity;
+        userEquity = rollBaseTotal - lpBase + rollExitReserve;
+        lpEquity = lpBase + rollExitReserve;
       } else {
-        userEquity = computeFiatPayoutSats(
+        const userBase = computeFiatPayoutSats(
           Math.max(0.01, notional + accruedInterestUsd),
           rollSpotUsd,
-          total,
+          rollBaseTotal,
           DUST
         );
-        lpEquity = total - userEquity;
+        userEquity = userBase + rollExitReserve;
+        lpEquity = rollBaseTotal - userBase + rollExitReserve;
       }
 
-      const targetPerSide = BigInt(Math.max(1_000, Math.round((notional / rollSpotUsd) * 1e8)));
+      const targetPerSide = BigInt(Math.max(1_000, Math.round((notional / rollSpotUsd) * 1e8))) + rollExitReserve;
       let newTotal = total;
       let userSurplus = 0n;
       let lpSurplus = 0n;
@@ -1980,8 +2135,9 @@ export async function createLpServer({
       const userPubXOnly = hex.decode(pos.userPubHex);
       const userArkScript = buildDefaultArkScript(userPubXOnly, serverXOnly, exitDelaySecs);
       const posQuorum = pos.oracleQuorum || oracleQuorum;
-      const useV6 = ENABLE_BLIND_ORACLE_V6;
-      const useV5 = ENABLE_OFFCHAIN_DISPUTE_V5 || useV6;
+      const useV7 = useV7Server || Number(pos.disputeManifest?.manifest_version) >= 7;
+      const useV6 = useV6Server || useV7;
+      const useV5 = useV5Server || useV6;
       // the new term's contract: a roll moves an older one to the rule of two out of three parties
       const { vtxoScript: newScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
@@ -1989,7 +2145,7 @@ export async function createLpServer({
         serverXOnly,
         exitDelaySecs,
         posQuorum,
-        { offchainDisputeV5: useV5, blindOracleV6: useV6 }
+        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7 }
       );
       if (!disputeClosure) throw new RpcError(400, "this contract has no oracles; close it and lock again");
 
@@ -2055,7 +2211,26 @@ export async function createLpServer({
               arkServerPubkeyHex: hex.encode(serverXOnly),
             }
           : {}),
-        ...(useV6 ? { earlyExitFeeBps: EARLY_EXIT_FEE_BPS } : {}),
+        ...(useV6 ? { earlyExitFeeBps: useV7 && Number(pos.openingFeeBps ?? pos.disputeManifest?.opening_fee_bps ?? 0) > 0 ? 0 : EARLY_EXIT_FEE_BPS } : {}),
+        ...(useV7
+          ? {
+              openingFeeBps: 0,
+              feePayerRole: pos.disputeManifest?.fee_payer_role || pos.feePayerRole || "user",
+              exitReserveSats: Number(rollExitReserve),
+              oracleFeeSats: Number(pos.disputeManifest?.oracle_fee_sats ?? pos.oracleFeeSats ?? activeOracleFeeSats),
+              oraclePayoutScripts:
+                Number(pos.disputeManifest?.oracle_fee_sats ?? pos.oracleFeeSats ?? activeOracleFeeSats) > 0
+                  ? pos.disputeManifest?.oracle_payout_scripts?.length
+                    ? pos.disputeManifest.oracle_payout_scripts
+                    : defaultOraclePayoutScripts(
+                        (posQuorum?.oracles || []).map((o) => o.pubkey),
+                        serverXOnly,
+                        exitDelaySecs
+                      )
+                  : [],
+              wipeoutThresholdBps: Number(pos.disputeManifest?.wipeout_threshold_bps ?? pos.wipeoutThresholdBps ?? activeWipeoutBps),
+            }
+          : {}),
       });
       const disputeSpec = buildDisputeSpec(newScript, disputeClosure, posQuorum);
       const primaryOracle = posQuorum?.oracles?.[0];
@@ -2081,6 +2256,7 @@ export async function createLpServer({
             carriedInterestUsd: newCarriedInterestUsd,
             fundingRateBpsPerDay: newFundingRateBpsPerDay,
             termSecs,
+            exitReserveSats: Number(rollExitReserve),
             includeAdaptorPayouts: false,
             disputeSpec,
           })

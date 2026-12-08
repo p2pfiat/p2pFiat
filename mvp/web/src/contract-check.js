@@ -6,7 +6,15 @@
 import * as btc from "@scure/btc-signer";
 import { hex } from "@scure/base";
 import { schnorr } from "@noble/curves/secp256k1.js";
-import { computeDisputeManifestHash } from "./dispute-manifest.js";
+import {
+  DEFAULT_WIPEOUT_THRESHOLD_BPS,
+  MAX_EXIT_RESERVE_BPS,
+  MAX_OPENING_FEE_BPS,
+  MAX_ORACLE_FEE_SATS,
+  MAX_WIPEOUT_THRESHOLD_BPS,
+  MIN_ORACLE_FEE_SATS,
+  computeDisputeManifestHash,
+} from "./dispute-manifest.js";
 
 /** A manifest or refund may be dated at most this far from the wallet's clock. */
 export const MAX_CLOCK_SKEW_SECS = 600;
@@ -62,6 +70,7 @@ export function computeRefundSplit({
   totalSats,
   bountySats = 0n,
   minerFeeSats = 0n,
+  exitReserveSats = 0n,
   notional = 0,
   spotPrice = 0,
   side = "short",
@@ -73,6 +82,7 @@ export function computeRefundSplit({
   const total = BigInt(totalSats);
   const bounty = BigInt(bountySats || 0n);
   const minerFee = BigInt(minerFeeSats || 0n);
+  const reserve = BigInt(exitReserveSats || 0n);
   const dustBig = BigInt(dust);
   const distributable = total - bounty - minerFee;
   if (distributable < dustBig * 2n) {
@@ -91,6 +101,17 @@ export function computeRefundSplit({
   const fiatTarget = Math.max(0.01, isLong ? n - totalInterest : n + totalInterest);
   const rawFiatSats = BigInt(Math.round((fiatTarget / s) * 1e8));
   const clamp = (val, lo, hi) => (val < lo ? lo : val > hi ? hi : val);
+  if (reserve > 0n) {
+    const basePool = total - reserve * 2n;
+    if (basePool < dustBig * 2n) {
+      throw new Error("Insufficient collateral after exit reserves for refund split");
+    }
+    const clampedBase = clamp(rawFiatSats, dustBig, basePool - dustBig);
+    const baseUser = isLong ? basePool - clampedBase : clampedBase;
+    const feeHalf = (bounty + minerFee) / 2n;
+    const userSats = clamp(baseUser + reserve - feeHalf, dustBig, distributable - dustBig);
+    return { userSats, lpSats: distributable - userSats };
+  }
   const clampedFiat = clamp(rawFiatSats, dustBig, total - dustBig);
   const userFull = isLong ? total - clampedFiat : clampedFiat;
   const userSats = clamp(userFull - (bounty + minerFee) / 2n, dustBig, distributable - dustBig);
@@ -219,6 +240,66 @@ export function checkManifest(m, expected) {
       refuse("early exit fee bps", feeBps, expected.earlyExitFeeBps);
     }
   }
+  if (version >= 7) {
+    const openingFeeBps = Number(m.opening_fee_bps || 0);
+    if (!Number.isInteger(openingFeeBps) || openingFeeBps < 0 || openingFeeBps > MAX_OPENING_FEE_BPS) {
+      refuse("opening fee bps", m.opening_fee_bps, `0..=${MAX_OPENING_FEE_BPS}`);
+    }
+    if (openingFeeBps > 0 && Number(m.early_exit_fee_bps || 0) > 0) {
+      refuse("early exit fee bps", m.early_exit_fee_bps, "0 when opening_fee_bps > 0");
+    }
+    if (expected.openingFeeBps !== undefined && openingFeeBps !== Number(expected.openingFeeBps)) {
+      refuse("opening fee bps", openingFeeBps, expected.openingFeeBps);
+    }
+    const role = low(m.fee_payer_role || "user");
+    if (role !== "user" && role !== "lp") {
+      refuse("fee payer role", m.fee_payer_role, "user or lp");
+    }
+    if (expected.feePayerRole !== undefined && role !== low(expected.feePayerRole)) {
+      refuse("fee payer role", role, expected.feePayerRole);
+    }
+    const reserveSats = Number(m.exit_reserve_sats || 0);
+    const maxReserve = Math.floor(Number(m.total_collateral_sats) * (MAX_EXIT_RESERVE_BPS / 10_000)) + 2;
+    if (!Number.isInteger(reserveSats) || reserveSats < 0 || reserveSats > maxReserve) {
+      refuse("exit reserve sats", m.exit_reserve_sats, `0..=${maxReserve}`);
+    }
+    if (expected.exitReserveSats !== undefined && reserveSats !== Number(expected.exitReserveSats)) {
+      refuse("exit reserve sats", reserveSats, expected.exitReserveSats);
+    }
+    const oracleFee = Number(m.oracle_fee_sats || 0);
+    if (
+      !Number.isInteger(oracleFee) ||
+      (oracleFee !== 0 && (oracleFee < MIN_ORACLE_FEE_SATS || oracleFee > MAX_ORACLE_FEE_SATS))
+    ) {
+      refuse("oracle fee sats", m.oracle_fee_sats, `0 or ${MIN_ORACLE_FEE_SATS}..=${MAX_ORACLE_FEE_SATS}`);
+    }
+    if (expected.oracleFeeSats !== undefined && oracleFee !== Number(expected.oracleFeeSats)) {
+      refuse("oracle fee sats", oracleFee, expected.oracleFeeSats);
+    }
+    if (oracleFee > 0) {
+      const oraclesList = [...(m.oracle_pubkeys_hex || [])].map(low).filter(Boolean);
+      const scriptsByPub = new Map(
+        (m.oracle_payout_scripts || []).map((s) => [low(s?.pubkey_hex), s])
+      );
+      for (const pk of oraclesList) {
+        const entry = scriptsByPub.get(pk);
+        if (
+          !entry ||
+          !/^[0-9a-f]{4,}$/.test(low(entry.l1_script_hex)) ||
+          !/^[0-9a-f]{4,}$/.test(low(entry.ark_script_hex))
+        ) {
+          refuse("oracle payout scripts", entry ? "incomplete" : `missing ${pk.slice(0, 8)}`, "valid L1 + Ark scripts");
+        }
+      }
+    }
+    const wipeoutBps = Number(m.wipeout_threshold_bps ?? DEFAULT_WIPEOUT_THRESHOLD_BPS);
+    if (!Number.isInteger(wipeoutBps) || wipeoutBps < 0 || wipeoutBps > MAX_WIPEOUT_THRESHOLD_BPS) {
+      refuse("wipeout threshold bps", m.wipeout_threshold_bps, `0..=${MAX_WIPEOUT_THRESHOLD_BPS}`);
+    }
+    if (expected.wipeoutThresholdBps !== undefined && wipeoutBps !== Number(expected.wipeoutThresholdBps)) {
+      refuse("wipeout threshold bps", wipeoutBps, expected.wipeoutThresholdBps);
+    }
+  }
   if (!manifestSigValid(m, m.lp_manifest_sig_hex, expected.lpPubHex)) {
     throw new Error("LP dispute manifest signature is invalid — refusing to sign");
   }
@@ -275,6 +356,7 @@ export function checkRefundTx(txHex, expected) {
       totalSats: total,
       bountySats: bounty,
       minerFeeSats: minerFee,
+      exitReserveSats: BigInt(expected.exitReserveSats || 0n),
       notional: expected.notional,
       spotPrice: expected.spotPrice,
       side: expected.side || "short",
@@ -319,7 +401,7 @@ export function checkOpenOutputs(tx, expected) {
   throw new Error(`LP proposal does not return your ${change} sats of change — refusing to sign`);
 }
 
-/** Throws unless a quote's collateral matches its notional and price. */
+/** Throws unless a quote's collateral matches its notional, price, and any v7 fee/reserve bounds. */
 export function checkQuote(q, { notional, side, currency, termSecs }) {
   const refuse = (what) => {
     throw new Error(`LP quote has the wrong ${what} — refusing`);
@@ -330,9 +412,45 @@ export function checkQuote(q, { notional, side, currency, termSecs }) {
   if (String(q.side || "short") !== side) refuse("side");
   if (String(q.currency || "USD").toUpperCase() !== currency) refuse("currency");
   if (termSecs && q.termSecs && Number(q.termSecs) !== Number(termSecs)) refuse("term");
-  const fair = Math.max(1_000, (Number(notional) / Number(q.spotPrice ?? q.spotUsd)) * 1e8);
-  if (!(user > 0 && user <= fair * 1.005 + 1 && user >= fair * 0.995 - 1)) refuse("collateral");
-  if (!(lp >= user) || Number(q.totalCollateralSats) !== user + lp) refuse("LP collateral");
+  const spot = Number(q.spotPrice ?? q.spotUsd);
+  const fair = Math.max(1_000, (Number(notional) / spot) * 1e8);
+  const openFeeBps = Number(q.openingFeeBps || 0);
+  const resBps = Number(q.exitReserveBps || 0);
+  const resSats = Number(q.exitReserveSats || 0);
+  const role = low(q.feePayerRole || "user");
+  if (!Number.isInteger(openFeeBps) || openFeeBps < 0 || openFeeBps > MAX_OPENING_FEE_BPS) {
+    refuse("opening fee");
+  }
+  if (!Number.isInteger(resBps) || resBps < 0 || resBps > MAX_EXIT_RESERVE_BPS) {
+    refuse("exit reserve");
+  }
+  if (role !== "user" && role !== "lp") refuse("fee payer role");
+  const oracleFee = Number(q.oracleFeeSats || 0);
+  if (
+    !Number.isInteger(oracleFee) ||
+    (oracleFee !== 0 && (oracleFee < MIN_ORACLE_FEE_SATS || oracleFee > MAX_ORACLE_FEE_SATS))
+  ) {
+    refuse("oracle fee sats");
+  }
+  const wipeoutBps = q.wipeoutThresholdBps !== undefined ? Number(q.wipeoutThresholdBps) : DEFAULT_WIPEOUT_THRESHOLD_BPS;
+  if (!Number.isInteger(wipeoutBps) || wipeoutBps < 0 || wipeoutBps > MAX_WIPEOUT_THRESHOLD_BPS) {
+    refuse("wipeout threshold");
+  }
+  const feeSats = openFeeBps > 0 ? ((Number(notional) * (openFeeBps / 10_000)) / spot) * 1e8 : 0;
+  const maxHardResSats = Math.round((fair * MAX_EXIT_RESERVE_BPS) / 10_000) + 5;
+  if (resBps > 0) {
+    const expectedResSats = Math.round((fair * resBps) / 10_000);
+    const resTol = Math.max(5, Math.ceil(fair * 0.005));
+    if (resSats < 0 || Math.abs(resSats - expectedResSats) > resTol || resSats > maxHardResSats) {
+      refuse("exit reserve sats");
+    }
+  } else if (q.exitReserveBps !== undefined ? resSats !== 0 : resSats < 0 || resSats > maxHardResSats) {
+    refuse("exit reserve sats");
+  }
+  const expectedUser = fair + (role === "user" ? feeSats : -feeSats) + resSats;
+  const expectedLp = fair + (role === "lp" ? feeSats : -feeSats) + resSats;
+  if (!(user > 0 && user <= expectedUser * 1.005 + 2 && user >= expectedUser * 0.995 - 2)) refuse("collateral");
+  if (!(lp >= expectedLp * 0.995 - 2) || Number(q.totalCollateralSats) !== user + lp) refuse("LP collateral");
 }
 
 /**
