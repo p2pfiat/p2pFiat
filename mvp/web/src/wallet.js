@@ -148,11 +148,19 @@ import {
   finalizeDisputeTx,
   buildOffchainDisputeTx,
   collectOffchainDisputeSigs,
+  collectOffchainDisputeCkSigs,
+  attachOffchainDisputeArkSigs,
+  attachOffchainDisputeCkSigs,
   attachOffchainDisputeSigs,
   oraclesSigned,
   requestBlindExit,
   DISPUTE_RPC_TIMEOUT_MS,
 } from "./dispute-exit.js";
+import {
+  verifyFinalArkTx,
+  verifyServerSignedCheckpoint,
+  deprecatedServerXOnlyKeys,
+} from "./ark-tx-verify.js";
 import {
   getOrCreateNostrAccount,
   getActiveIdentity,
@@ -1941,6 +1949,7 @@ export class BrowserP2pFiatWallet {
         makerCkSignedB64: base64.encode(makerCkSigned.toPSBT()),
         at: Date.now(),
         arkTxid: arkTx.id,
+        arkTxB64: base64.encode(arkTx.toPSBT()),
         makerArkSig,
         makerLeafHash: myDefaultLeafHash,
       });
@@ -1981,13 +1990,33 @@ export class BrowserP2pFiatWallet {
         pend.takerCkUnsignedB64,
         pend.makerCkUnsignedB64,
       ]);
-      const finalCk0 = combineTapscriptSigs(
-        takerCkSigned,
-        Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]))
-      );
+      const localArkTx = Transaction.fromPSBT(base64.decode(pend.arkTxB64));
+      const localTakerCk = Transaction.fromPSBT(base64.decode(pend.takerCkUnsignedB64));
+      const localMakerCk = Transaction.fromPSBT(base64.decode(pend.makerCkUnsignedB64));
+      const deprecatedServerPubkeys = deprecatedServerXOnlyKeys(this.info);
+      this._verifyAndStoreFinalArkTx({
+        finalArkTxB64: sub.finalArkTx,
+        reportedArkTxid: sub.arkTxid,
+        localArkTx,
+        localCheckpoints: [localTakerCk, localMakerCk],
+        requiredSignersByInput: [[pend.takerPubHex], [this.userKey.pubHex]],
+      });
+      const { serverCk: serverCk0 } = verifyServerSignedCheckpoint({
+        serverCkB64: sub.signedCheckpointTxs?.[0],
+        localCk: localTakerCk,
+        serverXOnly: this.serverXOnly,
+        deprecatedServerPubkeys,
+      });
+      const { serverCk: serverCk1 } = verifyServerSignedCheckpoint({
+        serverCkB64: sub.signedCheckpointTxs?.[1],
+        localCk: localMakerCk,
+        serverXOnly: this.serverXOnly,
+        deprecatedServerPubkeys,
+      });
+      const finalCk0 = combineTapscriptSigs(takerCkSigned, serverCk0);
       const finalCk1 = combineTapscriptSigs(
         Transaction.fromPSBT(base64.decode(pend.makerCkSignedB64)),
-        Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[1]))
+        serverCk1
       );
       await this.arkProvider.finalizeTx(sub.arkTxid, [
         base64.encode(finalCk0.toPSBT()),
@@ -2166,6 +2195,7 @@ export class BrowserP2pFiatWallet {
     const responderCkSig = schnorrSign(this.userKey, ckHash);
     const ckUnsignedB64 = base64.encode(ck.toPSBT());
 
+    const arkTxB64 = base64.encode(arkTx.toPSBT());
     if (!this._p2pPendingCloses) this._p2pPendingCloses = new Map();
     this._p2pPendingCloses.set(pos.positionId, {
       positionId: pos.positionId,
@@ -2173,6 +2203,7 @@ export class BrowserP2pFiatWallet {
       peerArkPubHex,
       vtxoTxid: pos.vtxoTxid,
       arkTxid: arkTx.id,
+      arkTxB64,
       ckUnsignedB64,
       responderArkSig,
       responderCkSig,
@@ -2190,17 +2221,66 @@ export class BrowserP2pFiatWallet {
       accruedInterestUsd,
       userPayoutSats: Number(requesterPayout),
       lpPayoutSats: Number(responderPayout),
-      arkTxB64: base64.encode(arkTx.toPSBT()),
+      arkTxB64,
       ckB64: ckUnsignedB64,
+      checkpointTwoStep: true,
     };
   }
 
   async _handleP2pCloseFinalize(params = {}, senderPubkey = "") {
-    const signedArkTx = Transaction.fromPSBT(base64.decode(String(params.signedArkTxB64 || "")));
-    const requesterCkSigned = Transaction.fromPSBT(base64.decode(String(params.signedCkB64 || "")));
-    const pend = this._p2pPendingCloses?.get(params.positionId);
     const map = loadPositions();
     const pos = map[params.positionId];
+    const deprecatedServerPubkeys = deprecatedServerXOnlyKeys(this.info);
+    const finishClosed = async (arkTxid, finalCk, meta) => {
+      await this.arkProvider.finalizeTx(arkTxid, [base64.encode(finalCk.toPSBT())]);
+      const closed = {
+        ...pos,
+        status: "closed",
+        closedAt: Math.floor(Date.now() / 1000),
+        closeSpotUsd: meta.closeSpotUsd,
+        accruedInterestUsd: meta.accruedInterestUsd,
+        closeTxid: arkTxid,
+        userPayoutSats: meta.responderPayoutSats,
+        lpPayoutSats: meta.requesterPayoutSats,
+      };
+      map[pos.positionId] = closed;
+      savePositions(map);
+      this.onP2pPositionClosed?.(closed);
+      return { ok: true, txid: arkTxid, finalArkTxB64: meta.finalArkTxB64 };
+    };
+
+    if (params.signedCkB64 && params.arkTxid && !params.signedArkTxB64) {
+      const cp = this._p2pPendingCloseCks?.get(params.positionId);
+      if (!cp) throw new Error("Unknown or expired P2P close checkpoint");
+      if (Date.now() - cp.createdAtMs > 90_000) {
+        this._p2pPendingCloseCks.delete(params.positionId);
+        throw new Error("P2P close checkpoint expired");
+      }
+      if (String(senderPubkey || "").trim().toLowerCase() !== cp.senderPubkey) {
+        throw new Error("Unauthorized P2P close checkpoint sender");
+      }
+      if (String(params.arkTxid).toLowerCase() !== cp.arkTxid) {
+        throw new Error("P2P close checkpoint arkTxid mismatch");
+      }
+      if (!pos || pos.status !== "open" || pos.vtxoTxid !== cp.vtxoTxid) {
+        throw new Error("Position changed since P2P close checkpoint");
+      }
+      const requesterCkSigned = Transaction.fromPSBT(base64.decode(String(params.signedCkB64)));
+      const localCk = Transaction.fromPSBT(base64.decode(cp.ckUnsignedB64));
+      if (requesterCkSigned.id !== localCk.id) {
+        throw new Error("Signed close checkpoint does not match proposed checkpoint");
+      }
+      verifyTapscriptSignatures(requesterCkSigned, 0, [cp.peerArkPubHex]);
+      this._p2pPendingCloseCks.delete(params.positionId);
+      const serverCk = Transaction.fromPSBT(base64.decode(cp.serverCkB64));
+      attachTapscriptSig(requesterCkSigned, 0, this.userKey.pubXOnly, cp.settleLeafHash, cp.responderCkSig);
+      const finalCk = combineTapscriptSigs(requesterCkSigned, serverCk);
+      return finishClosed(cp.arkTxid, finalCk, cp);
+    }
+
+    const signedArkTx = Transaction.fromPSBT(base64.decode(String(params.signedArkTxB64 || "")));
+    const pend = this._p2pPendingCloses?.get(params.positionId);
+    const twoStep = Boolean(params.twoStep && !params.signedCkB64);
 
     verifyP2pCloseFinalize({
       pend,
@@ -2208,35 +2288,66 @@ export class BrowserP2pFiatWallet {
       senderPubkey,
       signedTxid: signedArkTx.id,
     });
-    if (requesterCkSigned.id !== Transaction.fromPSBT(base64.decode(pend.ckUnsignedB64)).id) {
-      throw new Error("Signed close checkpoint does not match proposed checkpoint");
+    const localCk = Transaction.fromPSBT(base64.decode(pend.ckUnsignedB64));
+    let requesterCkSigned = null;
+    if (!twoStep) {
+      requesterCkSigned = Transaction.fromPSBT(base64.decode(String(params.signedCkB64 || "")));
+      if (requesterCkSigned.id !== localCk.id) {
+        throw new Error("Signed close checkpoint does not match proposed checkpoint");
+      }
+      verifyTapscriptSignatures(requesterCkSigned, 0, [pend.peerArkPubHex]);
     }
     verifyTapscriptSignatures(signedArkTx, 0, [pend.peerArkPubHex]);
-    verifyTapscriptSignatures(requesterCkSigned, 0, [pend.peerArkPubHex]);
 
     this._p2pPendingCloses.delete(params.positionId);
     attachTapscriptSig(signedArkTx, 0, this.userKey.pubXOnly, pend.settleLeafHash, pend.responderArkSig);
 
     const sub = await this.arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [pend.ckUnsignedB64]);
-    const serverCk = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
+    const localArkTx = Transaction.fromPSBT(base64.decode(pend.arkTxB64));
+    this._verifyAndStoreFinalArkTx({
+      finalArkTxB64: sub.finalArkTx,
+      reportedArkTxid: sub.arkTxid,
+      localArkTx,
+      localCheckpoints: [localCk],
+      requiredSignersByInput: [[pend.peerArkPubHex, this.userKey.pubHex]],
+    });
+    const { serverCk } = verifyServerSignedCheckpoint({
+      serverCkB64: sub.signedCheckpointTxs?.[0],
+      localCk,
+      serverXOnly: this.serverXOnly,
+      deprecatedServerPubkeys,
+    });
+
+    if (twoStep) {
+      if (!this._p2pPendingCloseCks) this._p2pPendingCloseCks = new Map();
+      this._p2pPendingCloseCks.set(pos.positionId, {
+        positionId: pos.positionId,
+        senderPubkey: pend.senderPubkey,
+        peerArkPubHex: pend.peerArkPubHex,
+        vtxoTxid: pend.vtxoTxid,
+        arkTxid: String(sub.arkTxid).toLowerCase(),
+        finalArkTxB64: sub.finalArkTx,
+        serverCkB64: sub.signedCheckpointTxs[0],
+        ckUnsignedB64: pend.ckUnsignedB64,
+        responderCkSig: pend.responderCkSig,
+        settleLeafHash: pend.settleLeafHash,
+        closeSpotUsd: pend.closeSpotUsd,
+        accruedInterestUsd: pend.accruedInterestUsd,
+        requesterPayoutSats: pend.requesterPayoutSats,
+        responderPayoutSats: pend.responderPayoutSats,
+        createdAtMs: Date.now(),
+      });
+      return {
+        step: "checkpoint",
+        arkTxid: sub.arkTxid,
+        finalArkTxB64: sub.finalArkTx,
+        serverCkB64: sub.signedCheckpointTxs[0],
+      };
+    }
+
     attachTapscriptSig(requesterCkSigned, 0, this.userKey.pubXOnly, pend.settleLeafHash, pend.responderCkSig);
     const finalCk = combineTapscriptSigs(requesterCkSigned, serverCk);
-    await this.arkProvider.finalizeTx(sub.arkTxid, [base64.encode(finalCk.toPSBT())]);
-
-    const closed = {
-      ...pos,
-      status: "closed",
-      closedAt: Math.floor(Date.now() / 1000),
-      closeSpotUsd: pend.closeSpotUsd,
-      accruedInterestUsd: pend.accruedInterestUsd,
-      closeTxid: sub.arkTxid,
-      userPayoutSats: pend.responderPayoutSats,
-      lpPayoutSats: pend.requesterPayoutSats,
-    };
-    map[pos.positionId] = closed;
-    savePositions(map);
-    this.onP2pPositionClosed?.(closed);
-    return { ok: true, txid: sub.arkTxid };
+    return finishClosed(sub.arkTxid, finalCk, { ...pend, finalArkTxB64: sub.finalArkTx });
   }
 
   _normalizeTarget(targetOrUrl) {
@@ -2435,6 +2546,12 @@ export class BrowserP2pFiatWallet {
     if (!hasValidSignatureFrom(arkTx, this.userKey.pubXOnly)) {
       throw new Error("Pending transaction does not carry a valid signature from this wallet");
     }
+    if (
+      this.serverXOnly &&
+      ![this.serverXOnly, ...deprecatedServerXOnlyKeys(this.info)].some((k) => hasValidSignatureFrom(arkTx, k))
+    ) {
+      throw new Error("Pending transaction lacks a valid Arkade server signature");
+    }
     const mine = ownCheckpointIndex(checkpoints, hex.encode(this.userArkScript.pkScript));
     if (mine < 0) throw new Error("The pending transaction has no checkpoint for this wallet's coin");
     const signed = [...pend.signedCheckpointTxs];
@@ -2520,6 +2637,12 @@ export class BrowserP2pFiatWallet {
     if (!hasValidSignatureFrom(arkTx, this.userKey.pubXOnly)) {
       throw new Error("Pending transaction does not carry a valid signature from this wallet");
     }
+    if (
+      this.serverXOnly &&
+      ![this.serverXOnly, ...deprecatedServerXOnlyKeys(this.info)].some((k) => hasValidSignatureFrom(arkTx, k))
+    ) {
+      throw new Error("Pending transaction lacks a valid Arkade server signature");
+    }
     const mine = ownCheckpointIndex(checkpoints, hex.encode(this.userArkScript.pkScript));
     if (mine < 0) throw new Error("The pending transaction has no checkpoint for this wallet's coin");
     const lpPub = checkpoints.map((ck, i) => (i === mine ? null : checkpointOwnerKey(ck))).find(Boolean);
@@ -2598,13 +2721,75 @@ export class BrowserP2pFiatWallet {
     const ckHash = tapscriptSighash(ck, 0, [createTx.getOutput(0).script], [total], settleScript);
     const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
     attachTapscriptSig(arkTx, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, arkHash));
-    attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
-    const res = await this.callLp(target, "refund/finalize", {
-      contractTxid,
-      signedArkTxB64: base64.encode(arkTx.toPSBT()),
-      signedCkB64: base64.encode(ck.toPSBT()),
-    });
+    let res;
+    if (prop.checkpointTwoStep === true && prop.lpPubHex) {
+      const step1 = await this.callLp(target, "refund/finalize", {
+        contractTxid,
+        signedArkTxB64: base64.encode(arkTx.toPSBT()),
+        twoStep: true,
+      });
+      if (step1?.step !== "checkpoint") {
+        throw new Error("LP did not return checkpoint step for 2-step refund");
+      }
+      this._verifyAndStoreFinalArkTx({
+        finalArkTxB64: step1.finalArkTxB64,
+        reportedArkTxid: step1.arkTxid,
+        localArkTx: arkTx,
+        localCheckpoints: [ck],
+        requiredSignersByInput: [[this.userKey.pubHex, prop.lpPubHex]],
+      });
+      verifyServerSignedCheckpoint({
+        serverCkB64: step1.serverCkB64,
+        localCk: ck,
+        serverXOnly: this.serverXOnly,
+        deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
+      });
+      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
+      res = await this.callLp(target, "refund/finalize", {
+        contractTxid,
+        arkTxid: step1.arkTxid || arkTx.id,
+        signedCkB64: base64.encode(ck.toPSBT()),
+      });
+    } else {
+      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
+      res = await this.callLp(target, "refund/finalize", {
+        contractTxid,
+        signedArkTxB64: base64.encode(arkTx.toPSBT()),
+        signedCkB64: base64.encode(ck.toPSBT()),
+      });
+      if (res?.finalArkTxB64 && prop.lpPubHex) {
+        this._verifyAndStoreFinalArkTx({
+          finalArkTxB64: res.finalArkTxB64,
+          localArkTx: arkTx,
+          localCheckpoints: [ck],
+          requiredSignersByInput: [[this.userKey.pubHex, prop.lpPubHex]],
+        });
+      }
+    }
     return { refundTxid: res.refundTxid, userRefundSats: Number(out0.amount) };
+  }
+
+  /** Verify `finalArkTxB64` cryptographically and persist it locally before signing a checkpoint. */
+  _verifyAndStoreFinalArkTx({ finalArkTxB64, reportedArkTxid = null, localArkTx, localCheckpoints, requiredSignersByInput }) {
+    const verified = verifyFinalArkTx({
+      finalArkTxB64,
+      reportedArkTxid,
+      localArkTx,
+      localCheckpoints,
+      requiredSignersByInput,
+      serverXOnly: this.serverXOnly,
+      deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
+    });
+    try {
+      const LS_FINAL_ARK_TXS = "p2pfiat_final_ark_txs_v1";
+      const existing = JSON.parse(localStorage.getItem(LS_FINAL_ARK_TXS) || "[]");
+      const next = [
+        { arkTxid: localArkTx.id, finalArkTxB64: verified.finalArkTxB64, savedAt: Date.now() },
+        ...(Array.isArray(existing) ? existing.filter((x) => x?.arkTxid !== localArkTx.id) : []),
+      ].slice(0, 50);
+      localStorage.setItem(LS_FINAL_ARK_TXS, JSON.stringify(next));
+    } catch {}
+    return verified;
   }
 
   /** True when `txid:vout` exists as a coin on Arkade (finalized), spent or not. */
@@ -3424,7 +3609,6 @@ export class BrowserP2pFiatWallet {
     const ckHash = tapscriptSighash(ck, 0, [contractPkScript], [BigInt(pos.totalCollateralSats)], settleScript);
     const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
     attachTapscriptSig(arkTx, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, arkHash));
-    attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
 
     let preSignedRefundSigHex = null;
     if (prop.exitSuite?.refund?.tx_hex) {
@@ -3437,17 +3621,67 @@ export class BrowserP2pFiatWallet {
       preSignedRefundSigHex = hex.encode(schnorrSign(this.userKey, refHash));
     }
 
-    try {
-      await this.callLp(target, "roll/finalize", {
+    const partyKeys = [
+      String(pos.userPubHex || this.userKey.pubHex).toLowerCase(),
+      String(pos.lpPubHex || prop.disputeManifest?.lp_pubkey_hex || pos.lpPubkey || "").toLowerCase(),
+    ].filter(Boolean);
+
+    if (prop.checkpointTwoStep === true) {
+      const step1 = await this.callLp(target, "roll/finalize", {
         positionId,
         signedArkTxB64: base64.encode(arkTx.toPSBT()),
-        signedCkB64: base64.encode(ck.toPSBT()),
         userManifestSigHex: disputeManifest?.user_manifest_sig_hex,
         userRefundSigHex: preSignedRefundSigHex || undefined,
+        twoStep: true,
       });
-    } catch (err) {
-      // the reply may be lost while the roll went through
-      if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
+      if (step1?.step !== "checkpoint") {
+        throw new Error("LP did not return checkpoint step for 2-step roll");
+      }
+      this._verifyAndStoreFinalArkTx({
+        finalArkTxB64: step1.finalArkTxB64,
+        reportedArkTxid: step1.arkTxid,
+        localArkTx: arkTx,
+        localCheckpoints: [ck],
+        requiredSignersByInput: [partyKeys],
+      });
+      verifyServerSignedCheckpoint({
+        serverCkB64: step1.serverCkB64,
+        localCk: ck,
+        serverXOnly: this.serverXOnly,
+        deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
+      });
+      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
+      try {
+        await this.callLp(target, "roll/finalize", {
+          positionId,
+          arkTxid: step1.arkTxid || arkTx.id,
+          signedCkB64: base64.encode(ck.toPSBT()),
+        });
+      } catch (err) {
+        if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
+      }
+    } else {
+      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
+      try {
+        const fin = await this.callLp(target, "roll/finalize", {
+          positionId,
+          signedArkTxB64: base64.encode(arkTx.toPSBT()),
+          signedCkB64: base64.encode(ck.toPSBT()),
+          userManifestSigHex: disputeManifest?.user_manifest_sig_hex,
+          userRefundSigHex: preSignedRefundSigHex || undefined,
+        });
+        if (fin?.finalArkTxB64) {
+          this._verifyAndStoreFinalArkTx({
+            finalArkTxB64: fin.finalArkTxB64,
+            localArkTx: arkTx,
+            localCheckpoints: [ck],
+            requiredSignersByInput: [partyKeys],
+          });
+        }
+      } catch (err) {
+        // the reply may be lost while the roll went through
+        if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
+      }
     }
     // The record is built from what was checked and signed, not from the LP's reply. Everything
     // about the previous coin's dispute and watchtower package is void.
@@ -4018,17 +4252,64 @@ export class BrowserP2pFiatWallet {
     const ckHash = tapscriptSighash(ck, 0, [contractPkScript], [BigInt(pos.totalCollateralSats)], settleScript);
     const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
     attachTapscriptSig(arkTx, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, arkHash));
-    attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
 
-    try {
-      await this.callLp(target, "close/finalize", {
+    const partyKeys = [
+      String(pos.userPubHex || this.userKey.pubHex).toLowerCase(),
+      String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase(),
+    ].filter(Boolean);
+
+    if (prop.checkpointTwoStep === true) {
+      const step1 = await this.callLp(target, "close/finalize", {
         positionId,
         signedArkTxB64: base64.encode(arkTx.toPSBT()),
-        signedCkB64: base64.encode(ck.toPSBT()),
+        twoStep: true,
       });
-    } catch (err) {
-      // the reply may be lost while the close went through
-      if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
+      if (step1?.step !== "checkpoint") {
+        throw new Error("LP did not return checkpoint step for 2-step close");
+      }
+      this._verifyAndStoreFinalArkTx({
+        finalArkTxB64: step1.finalArkTxB64,
+        reportedArkTxid: step1.arkTxid,
+        localArkTx: arkTx,
+        localCheckpoints: [ck],
+        requiredSignersByInput: [partyKeys],
+      });
+      verifyServerSignedCheckpoint({
+        serverCkB64: step1.serverCkB64,
+        localCk: ck,
+        serverXOnly: this.serverXOnly,
+        deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
+      });
+      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
+      try {
+        await this.callLp(target, "close/finalize", {
+          positionId,
+          arkTxid: step1.arkTxid || arkTx.id,
+          signedCkB64: base64.encode(ck.toPSBT()),
+        });
+      } catch (err) {
+        if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
+      }
+    } else {
+      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
+      try {
+        const fin = await this.callLp(target, "close/finalize", {
+          positionId,
+          signedArkTxB64: base64.encode(arkTx.toPSBT()),
+          signedCkB64: base64.encode(ck.toPSBT()),
+        });
+        if (fin?.finalArkTxB64) {
+          this._verifyAndStoreFinalArkTx({
+            finalArkTxB64: fin.finalArkTxB64,
+            localArkTx: arkTx,
+            localCheckpoints: [ck],
+            requiredSignersByInput: [partyKeys],
+          });
+        }
+      } catch (err) {
+        // the reply may be lost while the close went through
+        if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
+      }
     }
     // The record is built from what was checked and signed, not from the LP's reply
     const closedAt = Math.floor(Date.now() / 1000);
@@ -4626,6 +4907,7 @@ export class BrowserP2pFiatWallet {
       partyArkSig,
       partyCkSig,
       oracleSigsByPub,
+      needsCkPhase,
       errors,
       signedAny,
       usedFallbackLeaf,
@@ -4656,17 +4938,48 @@ export class BrowserP2pFiatWallet {
       );
     }
 
-    const { signedArkTx, signedCk, ckUnsignedB64 } = attachOffchainDisputeSigs({
+    const { signedArkTx, ckUnsignedB64 } = attachOffchainDisputeArkSigs({
       built,
       leaf,
       partyPubHex: this.userKey.pubHex,
       partyArkSig,
-      partyCkSig,
       oracleSigsByPub,
     });
 
     const sub = await this.arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [ckUnsignedB64]);
-    const serverCk = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
+    this._verifyAndStoreFinalArkTx({
+      finalArkTxB64: sub.finalArkTx,
+      reportedArkTxid: sub.arkTxid,
+      localArkTx: built.arkTx,
+      localCheckpoints: [built.ck],
+      requiredSignersByInput: [[this.userKey.pubHex, ...leaf.pubkeysHex]],
+    });
+    const { serverCk } = verifyServerSignedCheckpoint({
+      serverCkB64: sub.signedCheckpointTxs?.[0],
+      localCk: built.ck,
+      serverXOnly: this.serverXOnly,
+      deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
+    });
+    let finalOracleSigs = oracleSigsByPub;
+    if (needsCkPhase) {
+      ({ oracleSigsByPub: finalOracleSigs } = await collectOffchainDisputeCkSigs({
+        built,
+        leaf,
+        finalArkTxB64: sub.finalArkTx,
+        partyArkSig,
+        partyCkSig,
+        oracleSigsByPub,
+        oracles,
+        request: (pub, params) => peer.request(pub, "sign_dispute", params, DISPUTE_RPC_TIMEOUT_MS),
+      }));
+    }
+    const { signedCk } = attachOffchainDisputeCkSigs({
+      built,
+      leaf,
+      partyPubHex: this.userKey.pubHex,
+      partyCkSig,
+      oracleSigsByPub: finalOracleSigs,
+    });
     const finalCk = combineTapscriptSigs(signedCk, serverCk);
     await this.arkProvider.finalizeTx(sub.arkTxid, [base64.encode(finalCk.toPSBT())]);
 

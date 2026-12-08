@@ -22,7 +22,7 @@ import { tapLeafHash } from "@scure/btc-signer/payment.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { hex, base64 } from "@scure/base";
-import { keyFromHex, randomEvenKey, schnorrSign } from "../src/crypto.mjs";
+import { keyFromHex, randomEvenKey, schnorrSign, attachTapscriptSig, tapscriptSighash } from "../src/crypto.mjs";
 import { buildDlcContractScript, buildDisputeManifest, buildDefaultArkScript } from "../src/contract.mjs";
 import { createLpServer } from "../src/lp.mjs";
 import { manifestSigValid } from "../web/src/contract-check.js";
@@ -118,16 +118,27 @@ class FakeArk {
     for (let i = 0; i < ark.inputsLength; i++) {
       sdk.verifyTapscriptSignatures(ark, i, this.parties.map((p) => p.pubHex));
     }
+    const prev = Array.from({ length: ark.inputsLength }, (_, i) => ark.getInput(i).witnessUtxo);
+    const prevScripts = prev.map((w) => w.script);
+    const prevAmounts = prev.map((w) => w.amount);
+    for (let i = 0; i < ark.inputsLength; i++) {
+      const leaf = ark.getInput(i).tapLeafScript[0][1].slice(0, -1);
+      const sh = tapscriptSighash(ark, i, prevScripts, prevAmounts, leaf);
+      attachTapscriptSig(ark, i, server.pubXOnly, tapLeafHash(leaf), schnorrSign(server, sh));
+    }
     const coins = [...this.coins.values()].find((x) => x.txid === low(decode(cks[0]).getInput(0).txid));
     coins.isSpent = true;
     this.coins.set(`${ark.id}:0`, { txid: ark.id, vout: 0, value: Number(ark.getOutput(0).amount), isSpent: false, expiresAt: coins.expiresAt });
     return {
       arkTxid: ark.id,
-      finalArkTx: tx,
+      finalArkTx: base64.encode(ark.toPSBT()),
       signedCheckpointTxs: cks.map((b64) => {
         const ck = decode(b64);
         const [, leaf] = ck.getInput(0).tapLeafScript[0];
-        ck.updateInput(0, { tapScriptSig: [[{ pubKey: server.pubXOnly, leafHash: tapLeafHash(leaf.slice(0, -1)) }, new Uint8Array(64).fill(7)]] });
+        const leafScript = leaf.slice(0, -1);
+        const w = ck.getInput(0).witnessUtxo;
+        const sh = tapscriptSighash(ck, 0, [w.script], [w.amount], leafScript);
+        attachTapscriptSig(ck, 0, server.pubXOnly, tapLeafHash(leafScript), schnorrSign(server, sh));
         return base64.encode(ck.toPSBT());
       }),
     };

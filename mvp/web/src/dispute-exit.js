@@ -424,22 +424,29 @@ export async function collectOffchainDisputeSigs({
       const { built, partyArkSig, partyCkSig } = buildForLeaf(leaf);
       const res = await request(o.pubkey, {
         ...built.params,
+        ark_stage: "ark",
         party_ark_sig_hex: hex.encode(partyArkSig),
         party_ck_sig_hex: hex.encode(partyCkSig),
       });
       const arkHex = String(res?.ark_signature_hex || "").trim().toLowerCase();
       const ckHex = String(res?.ck_signature_hex || "").trim().toLowerCase();
-      if (arkHex.length !== 128 || ckHex.length !== 128) {
-        throw new Error("missing ark_signature_hex or ck_signature_hex");
+      if (arkHex.length !== 128) {
+        throw new Error("missing ark_signature_hex");
       }
       const arkSig = hex.decode(arkHex);
-      const ckSig = hex.decode(ckHex);
       const oraclePub = hex.decode(pub);
       if (!schnorr.verify(arkSig, built.arkSighash, oraclePub)) {
         throw new Error("invalid BIP-340 ark_signature_hex");
       }
-      if (!schnorr.verify(ckSig, built.ckSighash, oraclePub)) {
-        throw new Error("invalid BIP-340 ck_signature_hex");
+      let ckSig = null;
+      if (ckHex.length > 0) {
+        if (ckHex.length !== 128) {
+          throw new Error("invalid ck_signature_hex length");
+        }
+        ckSig = hex.decode(ckHex);
+        if (!schnorr.verify(ckSig, built.ckSighash, oraclePub)) {
+          throw new Error("invalid BIP-340 ck_signature_hex");
+        }
       }
       return { arkSig, ckSig };
     } catch (err) {
@@ -505,12 +512,14 @@ export async function collectOffchainDisputeSigs({
     }
   }
   const { built, partyArkSig, partyCkSig } = buildForLeaf(chosenLeaf);
+  const needsCkPhase = chosenLeaf.pubkeysHex.some((pk) => !oracleSigsByPub.get(pk)?.ckSig);
   return {
     leaf: chosenLeaf,
     built,
     partyArkSig,
     partyCkSig,
     oracleSigsByPub,
+    needsCkPhase,
     errors,
     signedAny,
     lockedElsewhere: locked && !signedAny,
@@ -519,8 +528,108 @@ export async function collectOffchainDisputeSigs({
 }
 
 /**
- * Attach verified party + k oracle `tapScriptSig`s to both `arkTx` and `ck` PSBTs so the user
- * can submit them to `arkProvider.submitTx(...)` and merge Arkade's server checkpoint signature.
+ * Phase 2b of v5/v6 Ark offchain dispute signing: after `submitTx` returns a verified
+ * `finalArkTxB64` (carrying Arkade Server's `arkTx` signature), send it to the chosen leaf's
+ * Nostracles (`ark_stage: "checkpoint"`) so they publish `finalArkTx` in `kind: 8881` and release
+ * their `ck_signature_hex`.
+ */
+export async function collectOffchainDisputeCkSigs({
+  built,
+  leaf,
+  finalArkTxB64,
+  partyArkSig,
+  partyCkSig,
+  oracleSigsByPub,
+  oracles = [],
+  request,
+}) {
+  if (typeof finalArkTxB64 !== "string" || !finalArkTxB64.trim()) {
+    throw new Error("finalArkTxB64 is required for checkpoint signature phase");
+  }
+  const updated = new Map(oracleSigsByPub || []);
+  const errors = [];
+  const missingPubs = leaf.pubkeysHex.filter((pk) => !updated.get(pk)?.ckSig);
+  await Promise.all(
+    missingPubs.map(async (pub) => {
+      const o = oracles.find((x) => String(x.pubkey).toLowerCase() === pub) || { pubkey: pub };
+      try {
+        const prev = updated.get(pub);
+        if (!prev?.arkSig) throw new Error("missing prior ark_signature_hex");
+        const res = await request(o.pubkey, {
+          ...built.params,
+          ark_stage: "checkpoint",
+          final_ark_tx_b64: finalArkTxB64.trim(),
+          party_ark_sig_hex: hex.encode(partyArkSig),
+          party_ck_sig_hex: hex.encode(partyCkSig),
+        });
+        const ckHex = String(res?.ck_signature_hex || "").trim().toLowerCase();
+        if (ckHex.length !== 128) throw new Error("missing ck_signature_hex");
+        const ckSig = hex.decode(ckHex);
+        if (!schnorr.verify(ckSig, built.ckSighash, hex.decode(pub))) {
+          throw new Error("invalid BIP-340 ck_signature_hex");
+        }
+        updated.set(pub, { arkSig: prev.arkSig, ckSig });
+      } catch (err) {
+        errors.push(`${o.name || pub.slice(0, 8)}: ${err.message}`);
+      }
+    })
+  );
+  const stillMissing = leaf.pubkeysHex.filter((pk) => !updated.get(pk)?.ckSig);
+  if (stillMissing.length > 0) {
+    throw new Error(
+      `Missing checkpoint signatures from ${stillMissing.map((p) => p.slice(0, 8)).join(", ")} (${errors.join("; ")})`
+    );
+  }
+  return { oracleSigsByPub: updated, errors };
+}
+
+function attachOffchainInputSigs(psbtB64, { leaf, partyPubHex, partySig, oracleSigsByPub, pickOracleSig }) {
+  const leafHash = hex.decode(disputeLeafHashHex(leaf.script));
+  const party = String(partyPubHex || "").toLowerCase();
+  const partyXOnly = hex.decode(party);
+  const psbtTx = Transaction.fromPSBT(base64.decode(psbtB64));
+  const existing = psbtTx.getInput(0).tapScriptSig ? [...psbtTx.getInput(0).tapScriptSig] : [];
+  const pushSig = (pubXOnly, sig) => {
+    if (!(sig instanceof Uint8Array) || sig.length !== 64) {
+      throw new Error(`Missing 64-byte signature for key ${hex.encode(pubXOnly).slice(0, 8)}`);
+    }
+    existing.push([{ pubKey: pubXOnly, leafHash }, sig]);
+  };
+  pushSig(partyXOnly, partySig);
+  for (const oPubHex of leaf.pubkeysHex) {
+    const oSig = oracleSigsByPub.get(oPubHex);
+    pushSig(hex.decode(oPubHex), oSig ? pickOracleSig(oSig) : null);
+  }
+  psbtTx.updateInput(0, { tapScriptSig: existing });
+  return psbtTx;
+}
+
+/** Attach party + oracle `tapScriptSig`s to `arkTx` ONLY (leaving `ck` unsigned before `submitTx`). */
+export function attachOffchainDisputeArkSigs({ built, leaf, partyPubHex, partyArkSig, oracleSigsByPub }) {
+  const signedArkTx = attachOffchainInputSigs(built.arkTxPsbtB64, {
+    leaf,
+    partyPubHex,
+    partySig: partyArkSig,
+    oracleSigsByPub,
+    pickOracleSig: (o) => o?.arkSig,
+  });
+  return { signedArkTx, ckUnsignedB64: built.ckUnsignedB64 };
+}
+
+/** Attach party + oracle `tapScriptSig`s to `ck` (only after verifying `finalArkTx` from `submitTx`). */
+export function attachOffchainDisputeCkSigs({ built, leaf, partyPubHex, partyCkSig, oracleSigsByPub }) {
+  const signedCk = attachOffchainInputSigs(built.ckUnsignedB64, {
+    leaf,
+    partyPubHex,
+    partySig: partyCkSig,
+    oracleSigsByPub,
+    pickOracleSig: (o) => o?.ckSig,
+  });
+  return { signedCk, ckUnsignedB64: built.ckUnsignedB64 };
+}
+
+/**
+ * Attach verified party + k oracle `tapScriptSig`s to both `arkTx` and `ck` PSBTs.
  */
 export function attachOffchainDisputeSigs({
   built,
@@ -530,40 +639,24 @@ export function attachOffchainDisputeSigs({
   partyCkSig,
   oracleSigsByPub,
 }) {
-  const leafHash = hex.decode(disputeLeafHashHex(leaf.script));
-  const party = String(partyPubHex || "").toLowerCase();
-  const partyXOnly = hex.decode(party);
-
-  const attachAll = (psbtTx, sigFor) => {
-    const existing = psbtTx.getInput(0).tapScriptSig ? [...psbtTx.getInput(0).tapScriptSig] : [];
-    const pushSig = (pubXOnly, sig) => {
-      if (!(sig instanceof Uint8Array) || sig.length !== 64) {
-        throw new Error(`Missing 64-byte signature for key ${hex.encode(pubXOnly).slice(0, 8)}`);
-      }
-      existing.push([{ pubKey: pubXOnly, leafHash }, sig]);
-    };
-    pushSig(partyXOnly, sigFor(party));
-    for (const oPubHex of leaf.pubkeysHex) {
-      const oSig = oracleSigsByPub.get(oPubHex);
-      pushSig(hex.decode(oPubHex), oSig ? sigFor(oPubHex, oSig) : null);
-    }
-    psbtTx.updateInput(0, { tapScriptSig: existing });
-    return psbtTx;
-  };
-
-  const signedArkTx = attachAll(
-    Transaction.fromPSBT(base64.decode(built.arkTxPsbtB64)),
-    (pk, pair) => (pk === party ? partyArkSig : pair?.arkSig)
-  );
-  const signedCk = attachAll(
-    Transaction.fromPSBT(base64.decode(built.ckUnsignedB64)),
-    (pk, pair) => (pk === party ? partyCkSig : pair?.ckSig)
-  );
-
+  const { signedArkTx } = attachOffchainDisputeArkSigs({
+    built,
+    leaf,
+    partyPubHex,
+    partyArkSig,
+    oracleSigsByPub,
+  });
+  const { signedCk, ckUnsignedB64 } = attachOffchainDisputeCkSigs({
+    built,
+    leaf,
+    partyPubHex,
+    partyCkSig,
+    oracleSigsByPub,
+  });
   return {
     signedArkTx,
     signedCk,
-    ckUnsignedB64: built.ckUnsignedB64,
+    ckUnsignedB64,
   };
 }
 

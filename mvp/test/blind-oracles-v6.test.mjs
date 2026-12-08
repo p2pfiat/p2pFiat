@@ -639,7 +639,27 @@ test("anti-abuse hardening: early_exit_fee_bps, kind:8882 parsing, 1-oracle grie
           ],
         });
         const parsedArk = Transaction.fromPSBT(base64.decode(arkB64));
-        return { arkTxid: parsedArk.id, signedCheckpointTxs: [base64.encode(ck.toPSBT())] };
+        const arkWitness = parsedArk.getInput(0).witnessUtxo;
+        const arkSighash = parsedArk.preimageWitnessV1(
+          0,
+          [arkWitness.script],
+          0,
+          [arkWitness.amount],
+          -1,
+          lpLeaf.script,
+          0xc0
+        );
+        parsedArk.updateInput(0, {
+          tapScriptSig: [
+            ...(parsedArk.getInput(0).tapScriptSig || []),
+            [{ pubKey: f.serverKey.pubXOnly, leafHash: hex.decode(lpLeaf.leafHashHex) }, schnorrSign(f.serverKey, arkSighash)],
+          ],
+        });
+        return {
+          arkTxid: parsedArk.id,
+          finalArkTx: base64.encode(parsedArk.toPSBT()),
+          signedCheckpointTxs: [base64.encode(ck.toPSBT())],
+        };
       },
       finalizeTx: async () => {
         finalized = true;

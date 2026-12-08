@@ -8,9 +8,12 @@ import { Transaction, combineTapscriptSigs } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import { schnorrSign } from "./crypto.mjs";
 import {
-  attachOffchainDisputeSigs,
+  attachOffchainDisputeArkSigs,
+  attachOffchainDisputeCkSigs,
+  collectOffchainDisputeCkSigs,
   collectOffchainDisputeSigs,
 } from "../web/src/dispute-exit.js";
+import { verifyFinalArkTx, verifyServerSignedCheckpoint } from "../web/src/ark-tx-verify.js";
 import {
   computeBlindSlotPrice,
   disputeLeavesFromTapTree,
@@ -66,6 +69,7 @@ export function createBlindExitWatcher({
   relays = [],
   lpKey,
   serverXOnly,
+  deprecatedServerPubkeys = [],
   checkpointTapscript,
   fetchExitRequests = fetchBlindExitRequests,
   requestExit = null,
@@ -206,16 +210,49 @@ export function createBlindExitWatcher({
       if (collected.oracleSigsByPub.size < threshold) {
         return { status: "waiting_sigs", lock, errors: collected.errors };
       }
-      const { signedArkTx, signedCk, ckUnsignedB64 } = attachOffchainDisputeSigs({
+      const { signedArkTx, ckUnsignedB64 } = attachOffchainDisputeArkSigs({
         built: collected.built,
         leaf: collected.leaf,
         partyPubHex: lpKey.pubHex,
         partyArkSig: collected.partyArkSig,
-        partyCkSig: collected.partyCkSig,
         oracleSigsByPub: collected.oracleSigsByPub,
       });
       const sub = await arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [ckUnsignedB64]);
-      const serverCk = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
+      verifyFinalArkTx({
+        finalArkTxB64: sub.finalArkTx,
+        reportedArkTxid: sub.arkTxid,
+        localArkTx: collected.built.arkTx,
+        localCheckpoints: [collected.built.ck],
+        requiredSignersByInput: [[lpKey.pubHex, ...collected.leaf.pubkeysHex]],
+        serverXOnly,
+        deprecatedServerPubkeys,
+      });
+      const { serverCk } = verifyServerSignedCheckpoint({
+        serverCkB64: sub.signedCheckpointTxs?.[0],
+        localCk: collected.built.ck,
+        serverXOnly,
+        deprecatedServerPubkeys,
+      });
+      let oracleSigsByPub = collected.oracleSigsByPub;
+      if (collected.needsCkPhase) {
+        ({ oracleSigsByPub } = await collectOffchainDisputeCkSigs({
+          built: collected.built,
+          leaf: collected.leaf,
+          finalArkTxB64: sub.finalArkTx,
+          partyArkSig: collected.partyArkSig,
+          partyCkSig: collected.partyCkSig,
+          oracleSigsByPub,
+          oracles,
+          request: requestDisputeSig,
+        }));
+      }
+      const { signedCk } = attachOffchainDisputeCkSigs({
+        built: collected.built,
+        leaf: collected.leaf,
+        partyPubHex: lpKey.pubHex,
+        partyCkSig: collected.partyCkSig,
+        oracleSigsByPub,
+      });
       const finalCk = combineTapscriptSigs(signedCk, serverCk);
       await arkProvider.finalizeTx(sub.arkTxid, [base64.encode(finalCk.toPSBT())]);
 
@@ -226,6 +263,7 @@ export function createBlindExitWatcher({
         closedAt: now,
         closeSpotUsd: spotPrice,
         closeTxid: sub.arkTxid,
+        finalArkTxB64: sub.finalArkTx,
         userPayoutSats: Number(collected.built.userSats),
         lpPayoutSats: Number(collected.built.lpSats),
       });
