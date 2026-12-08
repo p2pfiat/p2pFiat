@@ -28,12 +28,23 @@ sdk.RestArkProvider.prototype.getInfo = async () => INFO;
 sdk.RestArkProvider.prototype.submitTx = async (tx, cks) => {
   submitted.push(tx);
   const parsed = sdk.Transaction.fromPSBT(base64.decode(tx));
+  const prev = Array.from({ length: parsed.inputsLength }, (_, i) => parsed.getInput(i).witnessUtxo);
+  const prevScripts = prev.map((w) => w.script);
+  const prevAmounts = prev.map((w) => w.amount);
+  for (let i = 0; i < parsed.inputsLength; i++) {
+    const leaf = parsed.getInput(i).tapLeafScript[0][1].slice(0, -1);
+    const sh = tapscriptSighash(parsed, i, prevScripts, prevAmounts, leaf);
+    attachTapscriptSig(parsed, i, server.pubXOnly, tapLeafHash(leaf), schnorrSign(server, sh));
+  }
   const signed = cks.map((b64) => {
     const ck = sdk.Transaction.fromPSBT(base64.decode(b64));
-    attachTapscriptSig(ck, 0, server.pubXOnly, tapLeafHash(ck.getInput(0).tapLeafScript[0][1].slice(0, -1)), new Uint8Array(64).fill(7));
+    const leaf = ck.getInput(0).tapLeafScript[0][1].slice(0, -1);
+    const w = ck.getInput(0).witnessUtxo;
+    const sh = tapscriptSighash(ck, 0, [w.script], [w.amount], leaf);
+    attachTapscriptSig(ck, 0, server.pubXOnly, tapLeafHash(leaf), schnorrSign(server, sh));
     return base64.encode(ck.toPSBT());
   });
-  return { arkTxid: parsed.id, finalArkTx: tx, signedCheckpointTxs: signed };
+  return { arkTxid: parsed.id, finalArkTx: base64.encode(parsed.toPSBT()), signedCheckpointTxs: signed };
 };
 sdk.RestArkProvider.prototype.finalizeTx = async () => {};
 sdk.RestIndexerProvider.prototype.getVtxos = async () => ({ vtxos: [] });

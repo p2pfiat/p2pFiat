@@ -120,6 +120,11 @@ import {
   finalizeCooperativeL1CloseTx,
 } from "../web/src/l1-close.js";
 import { csvMaturityStatus } from "../web/src/l1-exit.js";
+import {
+  verifyFinalArkTx,
+  verifyServerSignedCheckpoint,
+  deprecatedServerXOnlyKeys,
+} from "../web/src/ark-tx-verify.js";
 
 const ARK_URL = process.env.ARK_URL || "https://mutinynet.arkade.sh";
 const ESPLORA_URL = process.env.ESPLORA_URL || "https://mutinynet.com/api";
@@ -499,6 +504,7 @@ export async function createLpServer({
   const onchainProvider = new EsploraProvider(ESPLORA_URL);
   const info = await arkProvider.getInfo();
   const serverXOnly = toXOnly(hex.decode(info.signerPubkey));
+  const deprecatedServerPubkeys = deprecatedServerXOnlyKeys(info);
   const exitDelaySecs = BigInt(info.unilateralExitDelay);
   const checkpointTapscript = CSVMultisigTapscript.decode(hex.decode(info.checkpointTapscript));
 
@@ -597,6 +603,149 @@ export async function createLpServer({
   const pendingClose = createProposals({ what: "close" });
   const pendingCloseL1 = createProposals({ what: "L1 close" });
   const pendingRefund = new Map();
+  // Two-step close/roll/refund: after step 1 the ark tx is already submitted (its inputs are
+  // locked), and only the user's checkpoint signature from step 2 lets it finalize. The LP's
+  // half of that checkpoint is kept in the store, so a slow relay or an LP restart between the
+  // two steps does not leave the contract coin locked in a pending tx.
+  const CHECKPOINT_TTL_MS = 10 * 60_000;
+  const readPendingCheckpoints = () => store.read().pendingCheckpoints || {};
+  function dropExpiredCheckpoints(now = Date.now()) {
+    const expired = Object.entries(readPendingCheckpoints())
+      .filter(([, v]) => now - Number(v?.createdAt || 0) > CHECKPOINT_TTL_MS)
+      .map(([k]) => k);
+    if (!expired.length) return;
+    store.update((d) => {
+      for (const k of expired) delete d.pendingCheckpoints?.[k];
+    });
+  }
+  function takePendingCheckpoint(cpKey, arkTxid, what) {
+    const now = Date.now();
+    const cp = readPendingCheckpoints()[cpKey];
+    if (!cp) {
+      dropExpiredCheckpoints(now);
+      throw new RpcError(404, `unknown or expired ${what} checkpoint`);
+    }
+    if (now - Number(cp.createdAt || 0) > CHECKPOINT_TTL_MS) {
+      dropExpiredCheckpoints(now);
+      throw new RpcError(410, `${what} checkpoint expired; please retry`);
+    }
+    if (String(arkTxid || "").toLowerCase() !== cp.arkTxid) {
+      throw new RpcError(400, `${what} checkpoint arkTxid does not match`);
+    }
+    return cp;
+  }
+  function checkpointReply(finalized, refund, arkTxid, finalArkTxB64) {
+    if (!refund) return finalized;
+    console.log(
+      `  LP refund      : ${refund.contractTxid.slice(0, 14)}... -> user ${refund.userShare}, LP ${refund.lpShare} sats (${arkTxid.slice(0, 14)}...)`
+    );
+    return {
+      refundTxid: arkTxid,
+      userRefundSats: refund.userShare,
+      lpRefundSats: refund.lpShare,
+      finalArkTxB64,
+    };
+  }
+  async function finishTwoStepCheckpoint(cpKey, body, what) {
+    const cp = takePendingCheckpoint(cpKey, body.arkTxid, what);
+    const userCkSigned = Transaction.fromPSBT(base64.decode(String(body.signedCkB64 || "")));
+    const localCk = Transaction.fromPSBT(base64.decode(cp.ckUnsignedB64));
+    if (userCkSigned.id !== localCk.id) {
+      throw new RpcError(400, "signed checkpoint does not match proposed checkpoint");
+    }
+    try {
+      verifyTapscriptSignatures(userCkSigned, 0, [cp.userPubHex]);
+    } catch {
+      throw new RpcError(400, "the user's checkpoint signature is missing or invalid");
+    }
+    const serverCk = Transaction.fromPSBT(base64.decode(cp.serverCkB64));
+    attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, hex.decode(cp.settleLeafHashHex), hex.decode(cp.lpCkSigHex));
+    const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
+    // finalizeOrQueue persists the fully signed checkpoint first, so the LP's half can go now
+    const finalized = await finalizeOrQueue(cp.arkTxid, [base64.encode(finalCk.toPSBT())], cp.finalizeSpec);
+    store.update((d) => {
+      delete d.pendingCheckpoints?.[cpKey];
+    });
+    return checkpointReply(finalized, cp.refund, cp.arkTxid, cp.finalArkTxB64);
+  }
+  async function submitVerifiedSingleCk({
+    cpKey,
+    what,
+    signedArkTx,
+    localArkTxB64,
+    ckUnsignedB64,
+    userPubHex,
+    lpCkSig,
+    settleLeafHash,
+    twoStep,
+    signedCkB64,
+    finalizeSpec,
+    refund = null,
+  }) {
+    const localArkTx = Transaction.fromPSBT(base64.decode(localArkTxB64));
+    const localCk = Transaction.fromPSBT(base64.decode(ckUnsignedB64));
+    let userCkSigned = null;
+    if (!twoStep) {
+      if (!signedCkB64) throw new RpcError(400, `missing signedCkB64 for ${what}`);
+      userCkSigned = Transaction.fromPSBT(base64.decode(String(signedCkB64)));
+      if (userCkSigned.id !== localCk.id) {
+        throw new RpcError(400, "signed checkpoint does not match proposed checkpoint");
+      }
+    }
+    const sub = await arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [ckUnsignedB64]);
+    let serverCk;
+    try {
+      verifyFinalArkTx({
+        finalArkTxB64: sub.finalArkTx,
+        reportedArkTxid: sub.arkTxid,
+        localArkTx,
+        localCheckpoints: [localCk],
+        requiredSignersByInput: [[userPubHex, lpKey.pubHex]],
+        serverXOnly,
+        deprecatedServerPubkeys,
+      });
+      ({ serverCk } = verifyServerSignedCheckpoint({
+        serverCkB64: sub.signedCheckpointTxs?.[0],
+        localCk,
+        serverXOnly,
+        deprecatedServerPubkeys,
+      }));
+    } catch (err) {
+      throw new RpcError(502, `Arkade ${what} verification failed: ${err?.message || err}`);
+    }
+    const specWithFinal = {
+      ...finalizeSpec,
+      patch: { ...(finalizeSpec.patch || {}), finalArkTxB64: sub.finalArkTx },
+    };
+    if (twoStep) {
+      dropExpiredCheckpoints();
+      store.update((d) => {
+        d.pendingCheckpoints = d.pendingCheckpoints || {};
+        d.pendingCheckpoints[cpKey] = {
+          arkTxid: String(sub.arkTxid).toLowerCase(),
+          finalArkTxB64: sub.finalArkTx,
+          serverCkB64: sub.signedCheckpointTxs[0],
+          ckUnsignedB64,
+          lpCkSigHex: hex.encode(lpCkSig),
+          settleLeafHashHex: hex.encode(settleLeafHash),
+          userPubHex,
+          finalizeSpec: specWithFinal,
+          refund,
+          createdAt: Date.now(),
+        };
+      });
+      return {
+        step: "checkpoint",
+        arkTxid: sub.arkTxid,
+        finalArkTxB64: sub.finalArkTx,
+        serverCkB64: sub.signedCheckpointTxs[0],
+      };
+    }
+    attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, settleLeafHash, lpCkSig);
+    const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
+    const finalized = await finalizeOrQueue(sub.arkTxid, [base64.encode(finalCk.toPSBT())], specWithFinal);
+    return checkpointReply(finalized, refund, sub.arkTxid, sub.finalArkTx);
+  }
   // Contract coins being renewed through a batch: renewId -> { pos, treeKey, ... }
   const renewals = new Map();
   const RENEW_PROPOSAL_MS = 60_000;
@@ -1312,6 +1461,7 @@ export async function createLpServer({
       });
       pendingOpen.set(positionId, {
         arkTxid: arkTx.id,
+        arkTxB64: base64.encode(arkTx.toPSBT()),
         lpArkSig,
         lpOutpoint: `${lpVtxo.txid}:${lpVtxo.vout}`,
         at: Date.now(),
@@ -1380,8 +1530,37 @@ export async function createLpServer({
           throw err;
         });
 
-      const serverCk0 = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
-      const serverCk1 = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[1]));
+      const localArkTx = Transaction.fromPSBT(base64.decode(pend.arkTxB64));
+      const localUserCk = Transaction.fromPSBT(base64.decode(pend.userCkUnsignedB64));
+      const localLpCk = Transaction.fromPSBT(base64.decode(pend.lpCkUnsignedB64));
+      let serverCk0;
+      let serverCk1;
+      try {
+        verifyFinalArkTx({
+          finalArkTxB64: sub.finalArkTx,
+          reportedArkTxid: sub.arkTxid,
+          localArkTx,
+          localCheckpoints: [localUserCk, localLpCk],
+          requiredSignersByInput: [[pend.userPubHex], [lpKey.pubHex]],
+          serverXOnly,
+          deprecatedServerPubkeys,
+        });
+        ({ serverCk: serverCk0 } = verifyServerSignedCheckpoint({
+          serverCkB64: sub.signedCheckpointTxs?.[0],
+          localCk: localUserCk,
+          serverXOnly,
+          deprecatedServerPubkeys,
+        }));
+        ({ serverCk: serverCk1 } = verifyServerSignedCheckpoint({
+          serverCkB64: sub.signedCheckpointTxs?.[1],
+          localCk: localLpCk,
+          serverXOnly,
+          deprecatedServerPubkeys,
+        }));
+      } catch (err) {
+        pend.submitting = false;
+        throw new RpcError(502, `Arkade open verification failed: ${err?.message || err}`);
+      }
 
       const finalCk0 = combineTapscriptSigs(userCkSigned, serverCk0);
       const finalCk1 = combineTapscriptSigs(pend.lpCkSigned, serverCk1);
@@ -1420,6 +1599,7 @@ export async function createLpServer({
         disputeManifest,
         exitSuite,
         exitDelaySecs: Number(exitDelaySecs),
+        finalArkTxB64: sub.finalArkTx,
       };
       // Persist right after submitTx (as "submitted", with the signed checkpoints), so the
       // position is never lost and never reported as open before Arkade has finalized it.
@@ -1905,6 +2085,7 @@ export async function createLpServer({
           })
         : null;
 
+      const arkTxB64 = base64.encode(arkTx.toPSBT());
       pendingRoll.set(pos.positionId, {
         pos,
         rollSpotUsd,
@@ -1929,6 +2110,7 @@ export async function createLpServer({
           exitDelaySecs: Number(exitDelaySecs),
         },
         arkTxid: arkTx.id,
+        arkTxB64,
         ckUnsignedB64,
         lpArkSig,
         lpCkSig,
@@ -1946,8 +2128,9 @@ export async function createLpServer({
         lpSurplusSats: Number(lpSurplus),
         termSecs,
         fundingRateBpsPerDay: rollTier.fundingRateBpsPerDay,
-        arkTxB64: base64.encode(arkTx.toPSBT()),
+        arkTxB64,
         ckB64: ckUnsignedB64,
+        checkpointTwoStep: true,
         exitSuite,
         disputeManifest,
       };
@@ -1956,11 +2139,20 @@ export async function createLpServer({
     if (method === "roll/finalize") {
       refuseWhileRenewing(body.positionId);
       refuseWhileExiting(body.positionId);
+      const cpKey = `roll:${body.positionId}`;
+      if (body.signedCkB64 && body.arkTxid && !body.signedArkTxB64) {
+        return finishTwoStepCheckpoint(cpKey, body, "roll");
+      }
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
       const pend = pendingRoll.take(body.positionId, {
         position: store.read().positions[body.positionId],
         txid: signedArkTx.id,
       });
+      try {
+        verifyTapscriptSignatures(signedArkTx, 0, [pend.pos.userPubHex]);
+      } catch {
+        throw new RpcError(400, "the user's roll signature is missing or invalid");
+      }
       const disputeManifest = withUserSig(pend.disputeManifest, body.userManifestSigHex);
       const exitSuite = withUserRefundSig(pend.exitSuite, body.userRefundSigHex, {
         contractPkScriptHex: pend.contract.contractPkScriptHex,
@@ -1970,34 +2162,40 @@ export async function createLpServer({
       });
       attachTapscriptSig(signedArkTx, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpArkSig);
 
-      const sub = await arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [pend.ckUnsignedB64]);
-      const serverCk = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
-      const userCkSigned = Transaction.fromPSBT(base64.decode(body.signedCkB64));
-      attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpCkSig);
-      const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
-
       const cur = store.read().positions[body.positionId];
-      return finalizeOrQueue(sub.arkTxid, [base64.encode(finalCk.toPSBT())], {
-        kind: "roll",
-        positionId: body.positionId,
-        patch: {
-          ...pend.contract,
-          prevVtxoTxid: cur.vtxoTxid,
-          vtxoTxid: sub.arkTxid,
-          vtxoVout: 0,
-          openSpotUsd: pend.rollSpotUsd,
-          openSpotPrice: pend.rollSpotUsd,
-          totalCollateralSats: pend.newTotalCollateralSats,
-          termSecs: pend.termSecs,
-          fundingRateBpsPerDay: pend.newFundingRateBpsPerDay,
-          lastRolledAt: pend.rolledAt,
-          disputeManifest,
-          exitSuite,
-          rollCount: Number(cur.rollCount || 0) + 1,
-          lastRollInterestUsd: pend.accruedInterestUsd,
-          carriedInterestUsd: pend.newCarriedInterestUsd,
-          lastRollUserSurplusSats: pend.userSurplusSats,
-          totalPaidInterestSats: Number(cur.totalPaidInterestSats || 0) + Number(pend.userSurplusSats || 0),
+      return submitVerifiedSingleCk({
+        cpKey,
+        what: "roll",
+        signedArkTx,
+        localArkTxB64: pend.arkTxB64,
+        ckUnsignedB64: pend.ckUnsignedB64,
+        userPubHex: pend.pos.userPubHex,
+        lpCkSig: pend.lpCkSig,
+        settleLeafHash: pend.settleLeafHash,
+        twoStep: Boolean(body.twoStep && !body.signedCkB64),
+        signedCkB64: body.signedCkB64,
+        finalizeSpec: {
+          kind: "roll",
+          positionId: body.positionId,
+          patch: {
+            ...pend.contract,
+            prevVtxoTxid: cur.vtxoTxid,
+            vtxoTxid: pend.arkTxid,
+            vtxoVout: 0,
+            openSpotUsd: pend.rollSpotUsd,
+            openSpotPrice: pend.rollSpotUsd,
+            totalCollateralSats: pend.newTotalCollateralSats,
+            termSecs: pend.termSecs,
+            fundingRateBpsPerDay: pend.newFundingRateBpsPerDay,
+            lastRolledAt: pend.rolledAt,
+            disputeManifest,
+            exitSuite,
+            rollCount: Number(cur.rollCount || 0) + 1,
+            lastRollInterestUsd: pend.accruedInterestUsd,
+            carriedInterestUsd: pend.newCarriedInterestUsd,
+            lastRollUserSurplusSats: pend.userSurplusSats,
+            totalPaidInterestSats: Number(cur.totalPaidInterestSats || 0) + Number(pend.userSurplusSats || 0),
+          },
         },
       });
     }
@@ -2073,6 +2271,7 @@ export async function createLpServer({
       const ckUnsignedB64 = base64.encode(ck.toPSBT());
       const lpCkSig = schnorrSign(lpKey, ckHash);
 
+      const arkTxB64 = base64.encode(arkTx.toPSBT());
       pendingClose.set(pos.positionId, {
         pos,
         closeSpotUsd,
@@ -2080,6 +2279,7 @@ export async function createLpServer({
         userPayoutSats: Number(userPayout),
         lpPayoutSats: Number(lpPayout),
         arkTxid: arkTx.id,
+        arkTxB64,
         ckUnsignedB64,
         lpArkSig,
         lpCkSig,
@@ -2092,38 +2292,54 @@ export async function createLpServer({
         accruedInterestUsd,
         userPayoutSats: Number(userPayout),
         lpPayoutSats: Number(lpPayout),
-        arkTxB64: base64.encode(arkTx.toPSBT()),
+        arkTxB64,
         ckB64: ckUnsignedB64,
+        checkpointTwoStep: true,
       };
     }
 
     if (method === "close/finalize") {
       refuseWhileRenewing(body.positionId);
+      const cpKey = `close:${body.positionId}`;
+      if (body.signedCkB64 && body.arkTxid && !body.signedArkTxB64) {
+        return finishTwoStepCheckpoint(cpKey, body, "close");
+      }
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
       const pend = pendingClose.take(body.positionId, {
         position: store.read().positions[body.positionId],
         txid: signedArkTx.id,
       });
+      try {
+        verifyTapscriptSignatures(signedArkTx, 0, [pend.pos.userPubHex]);
+      } catch {
+        throw new RpcError(400, "the user's close signature is missing or invalid");
+      }
       attachTapscriptSig(signedArkTx, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpArkSig);
 
-      const sub = await arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [pend.ckUnsignedB64]);
-      const serverCk = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
-      const userCkSigned = Transaction.fromPSBT(base64.decode(body.signedCkB64));
-      attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpCkSig);
-      const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
-
-      return finalizeOrQueue(sub.arkTxid, [base64.encode(finalCk.toPSBT())], {
-        kind: "close",
-        positionId: body.positionId,
-        patch: {
-          status: "closed",
-          closedAt: Math.floor(Date.now() / 1000),
-          closeSpotUsd: pend.closeSpotUsd,
-          accruedInterestUsd: pend.accruedInterestUsd,
-          closeTxid: sub.arkTxid,
-          unrollCache: undefined,
-          userPayoutSats: pend.userPayoutSats,
-          lpPayoutSats: pend.lpPayoutSats,
+      return submitVerifiedSingleCk({
+        cpKey,
+        what: "close",
+        signedArkTx,
+        localArkTxB64: pend.arkTxB64,
+        ckUnsignedB64: pend.ckUnsignedB64,
+        userPubHex: pend.pos.userPubHex,
+        lpCkSig: pend.lpCkSig,
+        settleLeafHash: pend.settleLeafHash,
+        twoStep: Boolean(body.twoStep && !body.signedCkB64),
+        signedCkB64: body.signedCkB64,
+        finalizeSpec: {
+          kind: "close",
+          positionId: body.positionId,
+          patch: {
+            status: "closed",
+            closedAt: Math.floor(Date.now() / 1000),
+            closeSpotUsd: pend.closeSpotUsd,
+            accruedInterestUsd: pend.accruedInterestUsd,
+            closeTxid: pend.arkTxid,
+            unrollCache: undefined,
+            userPayoutSats: pend.userPayoutSats,
+            lpPayoutSats: pend.lpPayoutSats,
+          },
         },
       });
     }
@@ -2307,6 +2523,10 @@ export async function createLpServer({
       if (!known && !hasValidSignatureFrom(pendingArkTx, lpKey.pubXOnly)) {
         throw new RpcError(404, "no LP position for this transaction and no LP signature on it");
       }
+      const serverKeys = [serverXOnly, ...deprecatedServerPubkeys];
+      if (!serverKeys.some((k) => hasValidSignatureFrom(pendingArkTx, k))) {
+        throw new RpcError(400, "pending ark transaction lacks valid Arkade server signature");
+      }
       const mine = ownCheckpointIndex(checkpoints, hex.encode(lpArkScript.pkScript));
       if (mine < 0) throw new RpcError(400, "the pending transaction has no LP checkpoint");
       const signed = [...body.checkpointsB64];
@@ -2390,43 +2610,78 @@ export async function createLpServer({
       const settleLeafHash = tapLeafHash(settleScript);
       const ckHash = tapscriptSighash(ck, 0, [contractScript.pkScript], [total], settleScript);
       const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
-      attachTapscriptSig(arkTx, 0, lpKey.pubXOnly, settleLeafHash, schnorrSign(lpKey, arkHash));
+      const lpArkSig = schnorrSign(lpKey, arkHash);
+      attachTapscriptSig(arkTx, 0, lpKey.pubXOnly, settleLeafHash, lpArkSig);
       const ckUnsignedB64 = base64.encode(ck.toPSBT());
+      const arkTxB64 = base64.encode(arkTx.toPSBT());
+      const userPubHex = hex.encode(userPub);
       pendingRefund.set(contractTxid, {
+        arkTxid: arkTx.id,
+        arkTxB64,
         ckUnsignedB64,
+        lpArkSig,
         lpCkSig: schnorrSign(lpKey, ckHash),
         settleLeafHash,
+        userPubHex,
         userShare: Number(userShare),
         lpShare: Number(lpShare),
       });
       return {
         contractTxid,
+        lpPubHex: lpKey.pubHex,
         userRefundSats: Number(userShare),
         lpRefundSats: Number(lpShare),
         settleScriptHex,
-        arkTxB64: base64.encode(arkTx.toPSBT()),
+        arkTxB64,
         ckB64: ckUnsignedB64,
+        checkpointTwoStep: true,
       };
     }
 
     if (method === "refund/finalize") {
       const contractTxid = String(body.contractTxid || "").toLowerCase();
+      refuseOpenContract(contractTxid); // it may have been set open since the proposal
+      const cpKey = `refund:${contractTxid}`;
+      if (body.signedCkB64 && body.arkTxid && !body.signedArkTxB64) {
+        return finishTwoStepCheckpoint(cpKey, body, "refund");
+      }
       const pend = pendingRefund.get(contractTxid);
       if (!pend) throw new RpcError(404, "unknown pending refund");
-      refuseOpenContract(contractTxid); // it may have been set open since the proposal
-      const sub = await arkProvider.submitTx(body.signedArkTxB64, [pend.ckUnsignedB64]);
-      const serverCk = Transaction.fromPSBT(base64.decode(sub.signedCheckpointTxs[0]));
-      const userCkSigned = Transaction.fromPSBT(base64.decode(body.signedCkB64));
-      attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpCkSig);
-      const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
-      pendingRefund.delete(contractTxid);
-      await finalizeOrQueue(sub.arkTxid, [base64.encode(finalCk.toPSBT())], {
-        kind: "refund",
-        positionId: null,
-        patch: {},
+      const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
+      if (signedArkTx.id !== pend.arkTxid) {
+        throw new RpcError(400, "signed transaction is not the proposed refund");
+      }
+      try {
+        verifyTapscriptSignatures(signedArkTx, 0, [pend.userPubHex]);
+      } catch {
+        throw new RpcError(400, "the user's refund signature is missing or invalid");
+      }
+      const hasLpSig = (signedArkTx.getInput(0).tapScriptSig || []).some(
+        ([k]) => hex.encode(k.pubKey) === lpKey.pubHex
+      );
+      if (!hasLpSig) {
+        attachTapscriptSig(signedArkTx, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpArkSig);
+      }
+      const res = await submitVerifiedSingleCk({
+        cpKey,
+        what: "refund",
+        signedArkTx,
+        localArkTxB64: pend.arkTxB64,
+        ckUnsignedB64: pend.ckUnsignedB64,
+        userPubHex: pend.userPubHex,
+        lpCkSig: pend.lpCkSig,
+        settleLeafHash: pend.settleLeafHash,
+        twoStep: Boolean(body.twoStep && !body.signedCkB64),
+        signedCkB64: body.signedCkB64,
+        finalizeSpec: {
+          kind: "refund",
+          positionId: null,
+          patch: {},
+        },
+        refund: { contractTxid, userShare: pend.userShare, lpShare: pend.lpShare },
       });
-      console.log(`  LP refund      : ${contractTxid.slice(0, 14)}... -> user ${pend.userShare}, LP ${pend.lpShare} sats (${sub.arkTxid.slice(0, 14)}...)`);
-      return { refundTxid: sub.arkTxid, userRefundSats: pend.userShare, lpRefundSats: pend.lpShare };
+      pendingRefund.delete(contractTxid);
+      return res;
     }
 
     throw new RpcError(404, `unknown method: ${method}`);
@@ -2634,6 +2889,7 @@ export async function createLpServer({
     relays: [...relays],
     lpKey,
     serverXOnly,
+    deprecatedServerPubkeys,
     checkpointTapscript,
     requestExit: (pub, params) => {
       if (!nip17Peer) throw new Error("no Nostr relays");

@@ -2,11 +2,13 @@
 // else asked them first and does not broadcast the payout, the LP finishes that same transaction
 // with the published signatures: no oracle signs another one for the coin.
 import * as btc from "@scure/btc-signer";
-import { hex } from "@scure/base";
+import { Transaction, toXOnly } from "@arkade-os/sdk";
+import { base64, hex } from "@scure/base";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { computeEventId } from "./offerbook.mjs";
 import { buildDisputeTx } from "../web/src/dispute-exit.js";
 import { computeDisputeManifestHash, computeExitRequestHash } from "../web/src/dispute-manifest.js";
+import { hasValidSignatureFrom, tapLeafHashOf } from "../web/src/pending-recovery.js";
 
 export const DISPUTE_RECORD_KIND = 8881;
 export const EXIT_REQUEST_RECORD_KIND = 8882;
@@ -186,4 +188,87 @@ export async function fetchDisputeRecords(outpoint, relays, authors, timeoutMs =
 /** Read Phase-1 `kind: 8882` Blind Exit lock events of a coin from the relays. */
 export async function fetchBlindExitRequests(outpoint, relays, authors, timeoutMs = 4_000) {
   return fetchRecordsByKind(EXIT_REQUEST_RECORD_KIND, outpoint, relays, authors, timeoutMs);
+}
+
+/**
+ * Parse and verify `kind: 8881` offchain Ark dispute records containing a server-signed
+ * `final_ark_tx_b64` so the counterparty or watchtower can broadcast `finalArkTx` on L1 if the
+ * initiator broadcasts `ck` and withholds `arkTx`.
+ */
+export function parseOffchainDisputeArkTxs(
+  events,
+  outpoint,
+  oracles,
+  manifest,
+  { serverXOnly = null, deprecatedServerPubkeys = [] } = {}
+) {
+  const keys = new Set((oracles || []).map((o) => String(o.pubkey).toLowerCase()));
+  const targetOutpoint = String(outpoint || "").trim().toLowerCase();
+  const userArkHex = String(manifest?.user_ark_script_hex || "").trim().toLowerCase();
+  const lpArkHex = String(manifest?.lp_ark_script_hex || "").trim().toLowerCase();
+  const committedLeaves = Array.isArray(manifest?.dispute_leaf_hashes_hex)
+    ? new Set(manifest.dispute_leaf_hashes_hex.map((h) => String(h).trim().toLowerCase()))
+    : null;
+  const rawServerKeys = [
+    serverXOnly || manifest?.ark_server_pubkey_hex,
+    ...(deprecatedServerPubkeys || []),
+  ].filter(Boolean);
+  const serverKeys = rawServerKeys.map((k) =>
+    toXOnly(typeof k === "string" ? hex.decode(k.trim()) : k, "server key")
+  );
+  if (!userArkHex || !lpArkHex || serverKeys.length === 0) return [];
+
+  const out = [];
+  for (const ev of events || []) {
+    try {
+      const evPub = String(ev.pubkey || "").toLowerCase();
+      if (ev.kind !== DISPUTE_RECORD_KIND || !keys.has(evPub) || computeEventId(ev) !== ev.id) continue;
+      if (!schnorr.verify(hex.decode(ev.sig), hex.decode(ev.id), hex.decode(evPub))) continue;
+      const r = JSON.parse(ev.content);
+      if (
+        r.type !== "p2pfiat-dispute-signature" ||
+        String(r.oracle_pubkey_hex || "").trim().toLowerCase() !== evPub ||
+        String(r.vtxo_outpoint || "").trim().toLowerCase() !== targetOutpoint ||
+        String(r.dispute_mode || "").trim().toLowerCase() !== "ark" ||
+        typeof r.final_ark_tx_b64 !== "string" ||
+        !r.final_ark_tx_b64.trim()
+      ) {
+        continue;
+      }
+      const finalArkTx = Transaction.fromPSBT(base64.decode(r.final_ark_tx_b64.trim()), {
+        allowUnknown: true,
+        allowUnknownInputs: true,
+        allowUnknownOutputs: true,
+      });
+      if (finalArkTx.inputsLength !== 1 || finalArkTx.outputsLength < 2) continue;
+      if (
+        hex.encode(finalArkTx.getOutput(0).script) !== userArkHex ||
+        hex.encode(finalArkTx.getOutput(1).script) !== lpArkHex
+      ) {
+        continue;
+      }
+      const inp0 = finalArkTx.getInput(0);
+      if (BigInt(inp0?.witnessUtxo?.amount ?? -1n) !== BigInt(manifest.total_collateral_sats)) continue;
+      const leafWithVer = inp0?.tapLeafScript?.[0]?.[1];
+      if (!leafWithVer || leafWithVer.length < 2) continue;
+      const leafScript = leafWithVer.subarray(0, -1);
+      const leafHashHex = hex.encode(tapLeafHashOf(leafScript));
+      if (committedLeaves && !committedLeaves.has(leafHashHex)) continue;
+      if (!hasValidSignatureFrom(finalArkTx, hex.decode(evPub))) continue;
+      if (!serverKeys.some((k) => hasValidSignatureFrom(finalArkTx, k))) continue;
+
+      out.push({
+        arkTxid: finalArkTx.id,
+        finalArkTxB64: r.final_ark_tx_b64.trim(),
+        oraclePubkeyHex: evPub,
+        disputeScriptHex: r.dispute_script_hex || hex.encode(leafScript),
+        disputeTimestamp: Number(r.dispute_timestamp || 0),
+        userSats: finalArkTx.getOutput(0).amount,
+        lpSats: finalArkTx.getOutput(1).amount,
+      });
+    } catch {
+      // ignore malformed or unverified record
+    }
+  }
+  return out;
 }
