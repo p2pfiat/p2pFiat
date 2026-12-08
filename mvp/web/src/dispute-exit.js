@@ -52,6 +52,19 @@ export function computeDisputeMinerFeeSats(feeRateSatVb, totalCollateralSats) {
   return raw < DISPUTE_MINER_FEE_SATS ? DISPUTE_MINER_FEE_SATS : raw > cap ? cap : raw;
 }
 
+/**
+ * The miner fee of an L1 dispute payout, kept across attempts: an oracle that signed is locked to
+ * that exact tx. `prev` is the stored attempt ({ disputeTimestamp, minerFeeSats }) or null.
+ *  - a stored fee is reused;
+ *  - an attempt stored without a fee (from before fees were kept) used DISPUTE_MINER_FEE_SATS;
+ *  - a first attempt gets the live, bounded fee (`feeRateSatVb`).
+ */
+export function keptDisputeMinerFeeSats(prev, { feeRateSatVb, totalCollateralSats }) {
+  if (prev?.minerFeeSats !== undefined && prev?.minerFeeSats !== null) return Number(prev.minerFeeSats);
+  if (prev?.disputeTimestamp) return Number(DISPUTE_MINER_FEE_SATS);
+  return Number(computeDisputeMinerFeeSats(feeRateSatVb, totalCollateralSats));
+}
+
 function computeDisputeSplit(manifest, { disputeTimestamp, spot, minerFeeSats }) {
   const price = Number(spot);
   if (!Number.isFinite(price) || price <= 0) {

@@ -115,7 +115,7 @@ import { createAutoRecoverer } from "./auto-recover.js";
 import { marginSats, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
-import { isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
+import { isTransientRenewRelayError, mayRetryRenew, renewDue, batchAtOpenDue } from "./renew.js";
 import { cameraErrorText, startQrScan } from "./qr-scan.js";
 import {
   canFundSend,
@@ -4454,8 +4454,19 @@ async function renewPositionNow(id, { auto = false, allowPaid = false, reason = 
 }
 
 let renewInFlight = false;
+/** True when the LP of `p` said in its last health answer that it pays the batch-at-open fee. */
+function lpSponsorsBatchAtOpen(p) {
+  const t = positionLpTarget(p);
+  const want = [t.pubkey, t.url].filter(Boolean).map((k) => String(k).toLowerCase());
+  for (const [key, entry] of lastLpHealthOk) {
+    if (want.includes(String(key).toLowerCase())) return entry?.health?.batchAtOpen === true;
+  }
+  return false;
+}
+
 function scheduleBatchAtOpen(pos) {
   if (!pos?.positionId || !appWallet || hasLegacyDisputeLeaf(pos)) return;
+  if (!lpSponsorsBatchAtOpen(pos)) return;
   const id = pos.positionId;
   setTimeout(() => {
     if (!appWallet || renewInFlight || walletTx.busy()) return;
@@ -4484,7 +4495,7 @@ async function checkRenewals() {
         !contractCoins[p.vtxoTxid]?.swept &&
         mayRetryRenew(tries, p.positionId) &&
         renewDue(contractCoins[p.vtxoTxid]?.expiresAt, contractCoins[p.vtxoTxid]?.steps, undefined, {
-          isPreconfirmed: Boolean(contractCoins[p.vtxoTxid]?.isPreconfirmed),
+          isPreconfirmed: batchAtOpenDue(p, contractCoins[p.vtxoTxid], { lpSponsors: lpSponsorsBatchAtOpen(p) }),
         })
     )
     // one that keeps failing must not hold up the others: the longest untried first, then by expiry
@@ -4504,7 +4515,7 @@ async function checkRenewals() {
         return;
       }
     }
-    const isPreconf = Boolean(contractCoins[due.vtxoTxid]?.isPreconfirmed);
+    const isPreconf = batchAtOpenDue(due, contractCoins[due.vtxoTxid], { lpSponsors: lpSponsorsBatchAtOpen(due) });
     await renewPositionNow(due.positionId, {
       auto: true,
       allowPaid: isPreconf,

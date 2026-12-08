@@ -26,6 +26,7 @@ import {
   buildDisputeTx,
   collectDisputeSigs,
   computeDisputeMinerFeeSats,
+  keptDisputeMinerFeeSats,
   finalizeDisputeTx,
   oraclesSigned,
   requestBlindExit,
@@ -498,6 +499,7 @@ export function createForcedExits({
 
     // the first attempt's time, price and fee are kept: an oracle that signed is bound to that tx
     const manifest = pos.disputeManifest;
+    const prevExit = pos.forcedExit;
     let { disputeTimestamp, spot, targetSlotEpoch, minerFeeSats } = pos.forcedExit;
     let slotAttestations = null;
     if (Number(manifest?.manifest_version) >= 6) {
@@ -564,12 +566,11 @@ export function createForcedExits({
       setExit(id, { disputeTimestamp, spot, minerFeeSats });
     }
     if (minerFeeSats === undefined || minerFeeSats === null) {
-      minerFeeSats = Number(
-        computeDisputeMinerFeeSats(
-          await onchainProvider.getFeeRate().catch(() => 2),
-          manifest.total_collateral_sats
-        )
-      );
+      // kept across attempts: oracles that signed an earlier attempt are locked to that exact tx
+      minerFeeSats = keptDisputeMinerFeeSats(prevExit, {
+        feeRateSatVb: prevExit?.disputeTimestamp ? null : await onchainProvider.getFeeRate().catch(() => 2),
+        totalCollateralSats: manifest.total_collateral_sats,
+      });
       setExit(id, { minerFeeSats });
     }
     const built = buildDisputeTx(manifest, {

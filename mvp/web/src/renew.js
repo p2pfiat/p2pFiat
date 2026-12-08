@@ -112,6 +112,19 @@ export function renewDue(expiresAt, steps = 0, nowSecs = Date.now() / 1000, { is
   return left < REFRESH_SECS || Number(steps) > RENEW_STEPS;
 }
 
+/**
+ * True when a still-preconfirmed contract coin should be anchored in a batch now ("batch at open"):
+ * only the coin of a fresh open, never one that a roll or a renewal made, and only when its LP
+ * offers to pay the Arkade fee for it (`lpSponsors`, the LP's health `batchAtOpen`). Arkade charges
+ * 0.2% of a fresh coin, so batching after every roll would cost the LP far more than it earns.
+ */
+export function batchAtOpenDue(pos, coin, { lpSponsors = false } = {}) {
+  if (!lpSponsors || !coin?.isPreconfirmed) return false;
+  if (pos?.lastRolledAt || Number(pos?.rollCount || 0) > 0) return false;
+  if (pos?.renewedAt || Number(pos?.renewCount || 0) > 0) return false;
+  return true;
+}
+
 /** Why this contract coin (as the indexer reports it) cannot be renewed, or null. */
 export function renewBlocked(coin, totalSats, nowSecs = Date.now() / 1000, { allowPaid = false, feeSats = 0 } = {}) {
   if (!coin) return "the contract coin is not on Arkade";

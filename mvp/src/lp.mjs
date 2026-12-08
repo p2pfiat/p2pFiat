@@ -461,7 +461,8 @@ export async function createLpServer({
   logStartup = false,
   publishStatusNotes = false,
   maxNotional = Number(process.env.LP_MAX_NOTIONAL || 100),
-  batchAtOpen = process.env.LP_BATCH_AT_OPEN !== "0",
+  // opt-in: Arkade charges 0.2% of a fresh coin, which the LP pays for every batch-at-open
+  batchAtOpen = process.env.LP_BATCH_AT_OPEN === "1",
 } = {}) {
   // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
   const relays = [...configuredRelays];

@@ -147,7 +147,7 @@ import {
 import {
   buildDisputeTx,
   collectDisputeSigs,
-  computeDisputeMinerFeeSats,
+  keptDisputeMinerFeeSats,
   finalizeDisputeTx,
   buildOffchainDisputeTx,
   collectOffchainDisputeSigs,
@@ -4503,15 +4503,11 @@ export class BrowserP2pFiatWallet {
       : pending
         ? Number(pending.spot)
         : Number(spotPrice || pos.openSpotPrice || pos.openSpotUsd);
-    const minerFeeSats =
-      pending?.minerFeeSats !== undefined && pending?.minerFeeSats !== null
-        ? Number(pending.minerFeeSats)
-        : Number(
-            computeDisputeMinerFeeSats(
-              await this.esploraProvider.getFeeRate().catch(() => 2),
-              manifest.total_collateral_sats
-            )
-          );
+    // kept across attempts: oracles that signed are locked to that exact tx
+    const minerFeeSats = keptDisputeMinerFeeSats(pending, {
+      feeRateSatVb: pending ? null : await this.esploraProvider.getFeeRate().catch(() => 2),
+      totalCollateralSats: manifest.total_collateral_sats,
+    });
     const built = buildDisputeTx(manifest, {
       disputeTimestamp,
       spot: liveSpot,

@@ -459,6 +459,7 @@ test("start the LP", async () => {
     lpName: "test",
     lpKeyHex: lpKey.privHex,
     relays: [],
+    batchAtOpen: true, // opt-in (LP_BATCH_AT_OPEN=1): the batch-at-open tests need it
   });
 });
 test.after(async () => {
