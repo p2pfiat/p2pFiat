@@ -691,3 +691,62 @@ test("anti-abuse hardening: early_exit_fee_bps, kind:8882 parsing, 1-oracle grie
   assert.equal(memPos.status, "closed");
   assert.equal(memPos.settledBlindExit, true);
 });
+
+test("requestBlindExit retries only transiently-failed oracles (e.g. Arkade /v1/info timeout) and never retries permanent refusals", async () => {
+  const f = setupV6Fixture({ side: "short", currency: "USD" });
+  const targetSlot = f.openedAt + 600;
+  const callsByPub = new Map();
+
+  const phase1 = await requestBlindExit({
+    manifest: f.manifest,
+    requesterPubHex: f.userKey.pubHex,
+    signExitRequest: (h) => schnorrSign(f.userKey, h),
+    targetSlotEpoch: targetSlot,
+    disputeMode: "ark",
+    oracles: f.oracleQuorum.oracles,
+    retryDelayMs: 10,
+    nowSecsFn: () => targetSlot - 120,
+    request: async (pub, params) => {
+      const n = (callsByPub.get(pub) || 0) + 1;
+      callsByPub.set(pub, n);
+      assert.equal(params.target_slot_epoch, targetSlot);
+      if (pub === f.oracles[0].pubHex) {
+        return { target_slot_epoch: targetSlot, locked: true };
+      }
+      if (n === 1) {
+        throw new Error(
+          "cannot check the coin on Arkade: error sending request for url (https://mutinynet.arkade.sh/v1/info): operation timed out"
+        );
+      }
+      return { target_slot_epoch: targetSlot, locked: true };
+    },
+  });
+
+  assert.equal(phase1.locks.length, 3);
+  assert.deepEqual(phase1.errors, []);
+  assert.equal(callsByPub.get(f.oracles[0].pubHex), 1, "already-locked oracle must not be retried");
+  assert.equal(callsByPub.get(f.oracles[1].pubHex), 2);
+  assert.equal(callsByPub.get(f.oracles[2].pubHex), 2);
+
+  // Permanent error (e.g. coin already spent) is not retried
+  const permCalls = new Map();
+  const phase1Perm = await requestBlindExit({
+    manifest: f.manifest,
+    requesterPubHex: f.userKey.pubHex,
+    signExitRequest: (h) => schnorrSign(f.userKey, h),
+    targetSlotEpoch: targetSlot,
+    disputeMode: "ark",
+    oracles: f.oracleQuorum.oracles,
+    retryDelayMs: 10,
+    nowSecsFn: () => targetSlot - 120,
+    request: async (pub) => {
+      permCalls.set(pub, (permCalls.get(pub) || 0) + 1);
+      if (pub === f.oracles[0].pubHex) return { target_slot_epoch: targetSlot, locked: true };
+      throw new Error("the coin is already spent on Arkade");
+    },
+  });
+  assert.equal(phase1Perm.locks.length, 1);
+  assert.equal(phase1Perm.errors.length, 2);
+  assert.equal(permCalls.get(f.oracles[1].pubHex), 1);
+  assert.equal(permCalls.get(f.oracles[2].pubHex), 1);
+});
