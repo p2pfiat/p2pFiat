@@ -3,7 +3,7 @@
 // it with VITE_BUG_REPORT_NPUB.
 import { bech32, hex } from "@scure/base";
 
-export const BUG_REPORT_NPUB = "";
+export const BUG_REPORT_NPUB = "npub17ut8rydzqgyswhracwre5gx9sc90gcs22hncl6hztuzj67vflt5qw2f2vl";
 
 /** x-only pubkey hex for an npub, or "" when it is missing or invalid. */
 export function npubToHex(npub) {

@@ -150,7 +150,8 @@ export function createBugInbox({ key, relays, file, now = () => Math.floor(Date.
   } catch {}
   const save = () => {
     try {
-      fs.writeFileSync(file, JSON.stringify(state));
+      fs.writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
+      fs.chmodSync(file, 0o600);
     } catch {}
   };
   let polling = null;
