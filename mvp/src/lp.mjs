@@ -120,6 +120,7 @@ import {
   finalizeCooperativeL1CloseTx,
 } from "../web/src/l1-close.js";
 import { csvMaturityStatus } from "../web/src/l1-exit.js";
+import { createNetMonitor, DEFAULT_SAMPLE_MS } from "./net-monitor.mjs";
 import {
   verifyFinalArkTx,
   verifyServerSignedCheckpoint,
@@ -2904,6 +2905,11 @@ export async function createLpServer({
     blindWatcher.tick().catch((err) => console.warn(`  Blind watch    : ${err?.message || err}`));
   }, 30_000);
   blindWatchTimer.unref?.();
+  // Network counters for the console (see net-monitor.mjs): cheap, local, no extra requests
+  const netMonitor = createNetMonitor();
+  netMonitor.sample();
+  const netTimer = setInterval(() => netMonitor.sample(), DEFAULT_SAMPLE_MS);
+  netTimer.unref?.();
   const startedAt = Math.floor(Date.now() / 1000);
   const adminChannel = serveAdmin(path.join(dataDir, "admin"), {
     ...forcedExits.commands,
@@ -2922,6 +2928,7 @@ export async function createLpServer({
         relays: { connected: nip17Peer?.getConnectedRelays?.() || [], all: relays },
         tiers,
         pending: { finalizes: Object.keys(data.pendingFinalizes || {}).length, renewals: renewals.size, opens: opensInProgress(), renewingCoins: settling },
+        netTraffic: netMonitor.snapshot(),
       });
     },
     /** Stop or resume taking new positions. Existing ones go on as before. */
@@ -2987,6 +2994,7 @@ export async function createLpServer({
       clearInterval(onboardTimer);
       clearTimeout(bootOnboardTimer);
       clearInterval(settleTimer);
+      clearInterval(netTimer);
       clearInterval(finalizeRetryTimer);
       clearInterval(exitTimer);
       clearInterval(blindWatchTimer);

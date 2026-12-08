@@ -425,7 +425,7 @@ async fn main() -> Result<()> {
 
     let mut atts = Default::default();
     for _ in 0..6 {
-        atts = nostr_io::fetch_external_attestations(&wt_client, &svc).await?;
+        atts = nostr_io::fetch_external_attestations(&wt_client, &svc, &mut Default::default(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()).await?;
         if atts.contains_key(&event_id) {
             break;
         }

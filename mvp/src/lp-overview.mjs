@@ -4,7 +4,7 @@ import { isLiveCoin, secsLeft } from "../web/src/vtxo-refresh.js";
 const DAY = 86_400;
 
 /** `list` is the exit list (plans of all open positions), `store` the LP's records. */
-export function buildOverview({ lp, balance, coins, list, positions, relays, tiers, pending, paused = false, renewFeeSats = null, result = null, nowSecs = Math.floor(Date.now() / 1000) }) {
+export function buildOverview({ lp, balance, coins, list, positions, relays, tiers, pending, netTraffic = null, paused = false, renewFeeSats = null, result = null, nowSecs = Math.floor(Date.now() / 1000) }) {
   const open = (list.positions || []).map((plan) => {
     const p = positions[plan.positionId] || {};
     return {
@@ -44,6 +44,7 @@ export function buildOverview({ lp, balance, coins, list, positions, relays, tie
     tiers,
     relays,
     pending,
+    netTraffic,
     feeAddress: list.feeAddress,
     feeSats: list.feeSats,
     positions: open,
