@@ -23,6 +23,7 @@ import {
   Batch,
   CSVMultisigTapscript,
   CosignerPublicKey,
+  Estimator,
   Intent,
   Transaction,
   TreeSignerSession,
@@ -60,20 +61,72 @@ const low = (v) => String(v ?? "").toLowerCase();
 
 /** Renew a contract as soon as it is free when its exit takes more steps than this. */
 export const RENEW_STEPS = 4;
+/** Safety cap on LP-sponsored batch-at-open Arkade intent fees (0.30%, above 0.20% default). */
+export const MAX_BATCH_AT_OPEN_FEE_BPS = 30;
+const DUST_SATS = 330;
+
+function toDate(v) {
+  if (!v) return undefined;
+  if (v instanceof Date) return v;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return new Date(n < 1e12 ? n * 1000 : n);
+}
 
 /**
- * True when the coin should be renewed now; never when it is too late or not free yet. Free is from
- * about a day old. Then a coin with a long exit (`steps`) is renewed at once: after that its exit is
- * one step, and it no longer hangs from a chain that someone else's exit can put onchain.
+ * Estimate the Arkade intent fee (in sats) for renewing `coin` alongside optional `extraInputs`
+ * and `outputs` under the server's `info.fees.intentFee` CEL rules.
  */
-export function renewDue(expiresAt, steps = 0, nowSecs = Date.now() / 1000) {
+export function estimateRenewIntentFeeSats(info, coin, extraInputs = [], outputs = []) {
+  const cfg = info?.fees?.intentFee;
+  if (!cfg || (!cfg.offchainInput && !cfg.offchainOutput)) return 0;
+  const toIn = (c) => ({
+    amount: BigInt(c.value ?? c.amount ?? 0),
+    type: c.isSwept ? "recoverable" : "vtxo",
+    weight: Number(c.weight || 0),
+    birth: toDate(c.createdAt ?? c.birth),
+    expiry: toDate(c.expiresAt ?? c.virtualStatus?.batchExpiry ?? c.expiry),
+  });
+  const toOut = (o) => ({
+    amount: BigInt(o.amount ?? 0),
+    script:
+      typeof o.scriptHex === "string"
+        ? low(o.scriptHex)
+        : typeof o.script === "string"
+          ? low(o.script)
+          : hex.encode(o.script || new Uint8Array()),
+  });
+  const ins = [coin, ...extraInputs].filter(Boolean).map(toIn);
+  const outs = (outputs || []).filter(Boolean).map(toOut);
+  return new Estimator(cfg).evaluate(ins, [], outs, []).satoshis;
+}
+
+/**
+ * True when the coin should be renewed now; never when it is too late or not free yet (unless
+ * `isPreconfirmed` is true, in which case we anchor it in an Arkade batch right after opening).
+ */
+export function renewDue(expiresAt, steps = 0, nowSecs = Date.now() / 1000, { isPreconfirmed = false } = {}) {
   const left = secsLeft({ expiresAt }, nowSecs);
+  if (isPreconfirmed) return left === null || left > 0;
   if (left === null || left <= 0 || left >= FREE_REFRESH_SECS) return false;
   return left < REFRESH_SECS || Number(steps) > RENEW_STEPS;
 }
 
+/**
+ * True when a still-preconfirmed contract coin should be anchored in a batch now ("batch at open"):
+ * only the coin of a fresh open, never one that a roll or a renewal made, and only when its LP
+ * offers to pay the Arkade fee for it (`lpSponsors`, the LP's health `batchAtOpen`). Arkade charges
+ * 0.2% of a fresh coin, so batching after every roll would cost the LP far more than it earns.
+ */
+export function batchAtOpenDue(pos, coin, { lpSponsors = false } = {}) {
+  if (!lpSponsors || !coin?.isPreconfirmed) return false;
+  if (pos?.lastRolledAt || Number(pos?.rollCount || 0) > 0) return false;
+  if (pos?.renewedAt || Number(pos?.renewCount || 0) > 0) return false;
+  return true;
+}
+
 /** Why this contract coin (as the indexer reports it) cannot be renewed, or null. */
-export function renewBlocked(coin, totalSats, nowSecs = Date.now() / 1000) {
+export function renewBlocked(coin, totalSats, nowSecs = Date.now() / 1000, { allowPaid = false, feeSats = 0 } = {}) {
   if (!coin) return "the contract coin is not on Arkade";
   if (coin.isSpent) return "the contract coin is already spent";
   if (coin.isUnrolled) return "the contract coin is already onchain";
@@ -81,7 +134,9 @@ export function renewBlocked(coin, totalSats, nowSecs = Date.now() / 1000) {
   const left = secsLeft(coin, nowSecs);
   if (coin.isSwept) return null; // recovered: free, and without signing the old coin away
   if (left !== null && left <= 0) return "the contract coin has expired; it can be recovered once the operator swept it";
-  if (left !== null && left >= FREE_REFRESH_SECS) return "renewing is free only with less than 6 days left";
+  if (left !== null && left >= FREE_REFRESH_SECS && !(allowPaid || (coin.isPreconfirmed && Number(feeSats) === 0))) {
+    return "renewing is free only with less than 6 days left";
+  }
   return null;
 }
 
@@ -122,12 +177,102 @@ function coinInput(pos) {
   };
 }
 
+/** Check whether a decoded tapscript leaf pushes `pubXOnly` (32-byte x-only key). */
+export function leafHasPubkey(leaf, pubXOnly) {
+  if (!leaf || !pubXOnly || pubXOnly.length !== 32) return false;
+  const targetHex = hex.encode(pubXOnly);
+  try {
+    return btc.Script.decode(leaf).some((op) => op instanceof Uint8Array && op.length === 32 && hex.encode(op) === targetHex);
+  } catch {
+    return false;
+  }
+}
+
+/** Encode an LP fee input as an Arkade intent input. */
+export function extraCoinInput(inp) {
+  const tapTree = hex.decode(inp.tapTreeHex);
+  const script = VtxoScript.decode(tapTree);
+  return {
+    txid: hex.decode(inp.txid),
+    index: Number(inp.vout || 0),
+    witnessUtxo: { amount: BigInt(inp.value), script: script.pkScript },
+    tapLeafScript: [script.findLeaf(inp.leafScriptHex)],
+    unknown: [VtxoTaprootTree.encode(tapTree)],
+  };
+}
+
+/**
+ * Verify LP-proposed `feePayer` when anchoring a fresh contract coin in a batch:
+ * preserves full `totalCollateralSats`, rejects user-key references in `feeInput`, and caps fees.
+ */
+export function validateRenewFeePayer(pos, info, oldCoin, feePayer, userPubXOnly, { allowPaid = false, recover = false } = {}) {
+  const baseOut = { scriptHex: low(pos.contractPkScriptHex), amount: Number(pos.totalCollateralSats) };
+  const baseFee = recover ? 0 : estimateRenewIntentFeeSats(info, oldCoin, [], [baseOut]);
+  if (!feePayer) {
+    if (!recover && baseFee > 0) {
+      throw new Error("LP did not sponsor the batch intent fee for this fresh contract");
+    }
+    return { outputs: null, extraInputs: [], feeSats: 0 };
+  }
+  if (recover || !allowPaid) {
+    throw new Error("unexpected fee payer in renewal proposal");
+  }
+  const feeSats = Number(feePayer.feeSats);
+  if (!Number.isInteger(feeSats) || feeSats <= 0) {
+    throw new Error("LP sent an invalid fee amount in renewal proposal");
+  }
+  const fi = feePayer.feeInput;
+  if (!fi || !/^[0-9a-f]{64}$/i.test(String(fi.txid || "")) || low(fi.txid) === low(pos.vtxoTxid)) {
+    throw new Error("LP sent an invalid fee input txid");
+  }
+  if (!Number.isInteger(Number(fi.vout)) || Number(fi.vout) < 0 || !Number.isInteger(Number(fi.value)) || Number(fi.value) <= 0) {
+    throw new Error("LP sent an invalid fee input value or vout");
+  }
+  let encoded;
+  try {
+    encoded = extraCoinInput(fi);
+  } catch {
+    throw new Error("LP fee input tapscript failed verification");
+  }
+  const leaf = encoded.tapLeafScript?.[0]?.[1]?.subarray(0, -1);
+  if (leafHasPubkey(leaf, userPubXOnly)) {
+    throw new Error("LP fee input references user key — refusing to sign");
+  }
+  const lpChangeSats = Number(feePayer.lpChangeSats || 0);
+  if (!Number.isInteger(lpChangeSats) || lpChangeSats < 0) {
+    throw new Error("LP sent an invalid fee change amount");
+  }
+  if (BigInt(fi.value) - BigInt(lpChangeSats) !== BigInt(feeSats)) {
+    throw new Error("LP fee input and change amounts do not match feeSats");
+  }
+  if (lpChangeSats > 0) {
+    if (lpChangeSats < DUST_SATS) throw new Error("LP fee change output is below dust");
+    const changeHex = low(feePayer.lpChangeScriptHex);
+    if (!changeHex || !/^[0-9a-f]+$/.test(changeHex) || changeHex.length % 2 !== 0) {
+      throw new Error("LP sent an invalid fee change script");
+    }
+  }
+  const outputs = [
+    baseOut,
+    ...(lpChangeSats > 0 ? [{ scriptHex: low(feePayer.lpChangeScriptHex), amount: lpChangeSats }] : []),
+  ];
+  const maxFee = Math.max(
+    5_000,
+    Math.ceil(((Number(pos.totalCollateralSats) + Number(fi.value)) * MAX_BATCH_AT_OPEN_FEE_BPS) / 10_000) + 1_000
+  );
+  if (feeSats < baseFee || feeSats > maxFee) {
+    throw new Error(`LP fee (${feeSats} sats) is outside allowed bounds [${baseFee}, ${maxFee}]`);
+  }
+  return { outputs, extraInputs: [fi], feeSats };
+}
+
 /**
  * The unsigned intent (and the one to withdraw it) both sides build from their own record.
  * `cosigners` are the two tree keys, the user's first. `outputs` ([{ scriptHex, amount }]) is what
- * comes out: the same contract unless given.
+ * comes out: the same contract unless given. Optional `extraInputs` (LP fee coin) and `feeSats`
+ * fund Arkade intent fees when renewing/anchoring before the free window.
  */
-export function buildRenewIntent(pos, { cosigners, expireAt, outputs = null }) {
+export function buildRenewIntent(pos, { cosigners, expireAt, outputs = null, extraInputs = [], feeSats = 0 }) {
   const message = {
     type: "register",
     onchain_output_indexes: [],
@@ -136,14 +281,17 @@ export function buildRenewIntent(pos, { cosigners, expireAt, outputs = null }) {
     cosigners_public_keys: cosigners.map(low),
   };
   const deleteMessage = { type: "delete", expire_at: 0 };
-  const input = coinInput(pos);
+  const inputs = [coinInput(pos), ...(extraInputs || []).map(extraCoinInput)];
   const out = (outputs || sameContract(pos)).map((o) => ({ script: hex.decode(o.scriptHex), amount: BigInt(o.amount) }));
-  if (out.reduce((sum, o) => sum + o.amount, 0n) !== input.witnessUtxo.amount) throw new Error("the outputs do not add up");
+  const totalIn = inputs.reduce((sum, inp) => sum + inp.witnessUtxo.amount, 0n);
+  const totalOut = out.reduce((sum, o) => sum + o.amount, 0n);
+  const fee = BigInt(feeSats || 0);
+  if (fee < 0n || totalIn - totalOut !== fee) throw new Error("the outputs do not add up");
   return {
     message,
-    proof: Intent.create(message, [input], out),
+    proof: Intent.create(message, inputs, out),
     deleteMessage,
-    deleteProof: Intent.create(deleteMessage, [input], []),
+    deleteProof: Intent.create(deleteMessage, inputs, []),
   };
 }
 
@@ -163,24 +311,29 @@ function inputSighash(tx, i, sighashType) {
   );
 }
 
-/** `key`'s signatures on every script-path input: [[input index, signature hex]]. */
+/** `key`'s signatures on every script-path input whose leaf references `key`: [[input index, signature hex]]. */
 export function signScriptInputs(tx, key) {
   const sigs = [];
+  const priv = hex.decode(key.privHex);
+  const pubXOnly = key.pubXOnly || schnorr.getPublicKey(priv);
   for (let i = 0; i < tx.inputsLength; i++) {
-    if (!leafOf(tx, i)) continue; // the connector: the operator's
+    const leaf = leafOf(tx, i);
+    if (!leaf || !leafHasPubkey(leaf, pubXOnly)) continue; // connector or another party's fee coin
     const type = Number(tx.getInput(i).sighashType || 0);
-    const sig = schnorr.sign(inputSighash(tx, i, type), hex.decode(key.privHex));
+    const sig = schnorr.sign(inputSighash(tx, i, type), priv);
     sigs.push([i, hex.encode(type ? btc.utils.concatBytes(sig, new Uint8Array([type])) : sig)]);
   }
   return sigs;
 }
 
-/** Attach one party's signatures; throws unless all are there and valid. */
+/** Attach one party's signatures; throws unless all inputs referencing `pubXOnly` are signed and valid. */
 export function attachSigs(tx, pubXOnly, sigs, who) {
   const byInput = new Map((Array.isArray(sigs) ? sigs : []).map(([i, s]) => [Number(i), low(s)]));
+  let matched = 0;
   for (let i = 0; i < tx.inputsLength; i++) {
     const leaf = leafOf(tx, i);
-    if (!leaf) continue;
+    if (!leaf || !leafHasPubkey(leaf, pubXOnly)) continue;
+    matched++;
     const type = Number(tx.getInput(i).sighashType || 0);
     let ok = false;
     let sig;
@@ -193,6 +346,7 @@ export function attachSigs(tx, pubXOnly, sigs, who) {
     const entry = [{ pubKey: pubXOnly, leafHash: tapLeafHash(leaf) }, sig];
     tx.updateInput(i, { tapScriptSig: [...(tx.getInput(i).tapScriptSig || []), entry] });
   }
+  if (matched === 0) throw new Error(`no script input expects a signature from the ${who}`);
   return tx;
 }
 
@@ -267,6 +421,19 @@ function buildForfeit(pos, connectorLeaf, forfeitScript) {
   );
 }
 
+/** The transaction that gives an extra (LP fee) coin to the operator, valid only with this batch. */
+function buildExtraForfeit(inp, connectorLeaf, forfeitScript) {
+  const { unknown, tapLeafScript, ...input } = extraCoinInput(inp);
+  const c = connectorLeaf.getOutput(0);
+  return buildForfeitTx(
+    [
+      { ...input, txid: low(inp.txid), tapLeafScript, sighashType: btc.SigHash.DEFAULT },
+      { txid: connectorLeaf.id, index: 0, witnessUtxo: { amount: c.amount, script: c.script } },
+    ],
+    forfeitScript
+  );
+}
+
 /** A key for the batch tree. Use a new one for every attempt. */
 export async function newTreeKey() {
   const session = TreeSignerSession.random();
@@ -277,8 +444,9 @@ export async function newTreeKey() {
  * Follow the batch. Open it before the intent is registered, then give `intentId` as a promise.
  *  - `confirm`: this side tells Arkade the intent is ready (one side does);
  *  - `onCoin(outpoint)`: the new coin is known; may be async, the tree is signed meanwhile;
- *  - `onForfeit(tx, outpoint)`: everything is checked; sign and hand over the forfeit;
+ *  - `onForfeit(tx, outpoint, extraForfeits)`: everything is checked; sign and hand over the forfeit(s);
  *  - `outputs`: as for `buildRenewIntent`; with more than one, `onCoin` gets all outpoints;
+ *  - `extraInputs`: optional LP fee coins included in the same intent;
  *  - `recover`: the old coin was swept. There is no forfeit, and `onCoin` must be done, manifest
  *    signatures included, before this side signs the tree.
  * Resolves with { commitmentTxid, outpoint } when the batch is final.
@@ -293,6 +461,7 @@ export async function followRenewBatch({
   confirm = false,
   recover = false,
   outputs = sameContract(pos),
+  extraInputs = [],
   onCoin,
   onForfeit,
   abort = new AbortController(),
@@ -358,11 +527,21 @@ export async function followRenewBatch({
       if (recover) return;
       if (!connectors) throw new Error("the batch has no connector for the old coin");
       validateConnectorsTxGraph(event.commitmentTx, connectors);
-      await onForfeit(buildForfeit(pos, connectors.leaves()[0], forfeitScript), outpoints[0]);
+      const connLeaves = connectors.leaves();
+      const needed = 1 + (extraInputs?.length || 0);
+      if (connLeaves.length < needed) throw new Error("the batch has too few connectors for the inputs");
+      const extraForfeits = (extraInputs || []).map((inp, idx) =>
+        buildExtraForfeit(inp, connLeaves[idx + 1], forfeitScript)
+      );
+      await onForfeit(buildForfeit(pos, connLeaves[0], forfeitScript), outpoints[0], extraForfeits);
     },
   };
 
-  const topics = [treeKey.pubHex, `${low(pos.vtxoTxid)}:${Number(pos.vtxoVout || 0)}`];
+  const topics = [
+    treeKey.pubHex,
+    `${low(pos.vtxoTxid)}:${Number(pos.vtxoVout || 0)}`,
+    ...(extraInputs || []).map((e) => `${low(e.txid)}:${Number(e.vout || 0)}`),
+  ];
   const stream = arkProvider.getEventStream(abort.signal, topics);
   let timer;
   const timeout = new Promise((_, reject) => {
