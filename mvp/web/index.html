@@ -725,6 +725,18 @@
           </label>
         </div>
 
+        <div class="field bug-report-box" style="margin:12px 0">
+          <label class="autoroll-toggle" title="Errors the app shows are sent to the p2pFiat maintainers, NIP-17 encrypted and signed by a throwaway key. Keys, seed words and full addresses are removed first. Off by default on mainnet.">
+            <input type="checkbox" id="bug-reports-toggle" />
+            <span>Send error reports to the developers (encrypted, no keys or seed)</span>
+          </label>
+          <textarea id="bug-report-note" rows="2" maxlength="1000" placeholder="What went wrong? What did you do just before?" style="width:100%;margin-top:6px"></textarea>
+          <div class="action-row" style="gap:6px;align-items:center">
+            <button id="bug-report-btn" class="btn small secondary" type="button">🐞 Report a bug</button>
+            <span id="bug-report-status" class="muted"></span>
+          </div>
+        </div>
+
         <details id="advanced-settings" class="advanced-details">
           <summary>Advanced (Nostr, Oracles &amp; Network)</summary>
           <div class="advanced-body">

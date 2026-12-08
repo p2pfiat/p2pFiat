@@ -98,6 +98,7 @@ import {
   isStatusNoteSuperseded,
   setActiveNostraclePool,
   isQuorumPresetAvailable,
+  publishOfferEvent,
 } from "./offerbook.js";
 import {
   mergeLastSeen,
@@ -213,6 +214,9 @@ import {
 } from "./contact-send.js";
 import { blindExitWaitMessage, blindExitCountdown } from "./dispute-exit.js";
 import { describeV7Fees } from "./v7-fees.js";
+import { createBugReporter, sendBugReportNostr } from "./bug-report.js";
+import { bugReportRecipientHex } from "./bug-report-config.js";
+import { wrapGift as wrapGiftForBug, randomEvenKey as randomBugSenderKey } from "./nip17.js";
 import { BLOSSOM_SERVERS, prepareProfileImageFile, uploadToBlossomServers } from "./blossom-upload.js";
 import { networkBadgeLabel, summarizeArkSwitchWarning, isMainnetNetwork, MAINNET_WARNING, inferArkNetwork } from "./ark-config.js";
 import {
@@ -224,6 +228,58 @@ import {
 } from "./l1-exit.js";
 
 const $ = (id) => document.getElementById(id);
+
+// --- Bug reports: errors the app shows are sent scrubbed and NIP-17 encrypted to the maintainer. ---
+const LS_BUG_REPORTS = "p2pfiat_bug_reports";
+/* global __BUILD_ID__ */
+const BUILD_ID = typeof __BUILD_ID__ !== "undefined" ? __BUILD_ID__ : "dev";
+function currentNetworkName() {
+  try {
+    return String(appWallet?.info?.network || getArkServerConfig().network || "mutinynet").toLowerCase();
+  } catch {
+    return "unknown";
+  }
+}
+/** On unless the user turned it off; off by default on mainnet. */
+function bugReportsEnabled() {
+  const saved = localStorage.getItem(LS_BUG_REPORTS);
+  if (saved === "1") return true;
+  if (saved === "0") return false;
+  return !isMainnetNetwork(currentNetworkName());
+}
+const bugReporter = createBugReporter({
+  isEnabled: () => bugReportsEnabled() && Boolean(bugReportRecipientHex()),
+  context: () => ({
+    build: BUILD_ID,
+    network: currentNetworkName(),
+    ua: navigator.userAgent.slice(0, 160),
+  }),
+  send: (report) =>
+    sendBugReportNostr(report, bugReportRecipientHex(), getNostrRelays(), {
+      wrapGift: wrapGiftForBug,
+      randomEvenKey: randomBugSenderKey,
+      publish: publishOfferEvent,
+    }),
+});
+/** Record an error the app caught and showed; sent at most once per session per kind of bug. */
+function reportCaught(err, where) {
+  bugReporter.capture("caught", err, where).catch(() => {});
+}
+for (const level of ["log", "warn", "error"]) {
+  const orig = console[level].bind(console);
+  console[level] = (...args) => {
+    try {
+      bugReporter.log(level, ...args);
+    } catch {}
+    orig(...args);
+  };
+}
+window.addEventListener("error", (ev) => {
+  bugReporter.capture("uncaught", ev.error || ev.message, ev.filename ? ev.filename.split("/").pop() : "").catch(() => {});
+});
+window.addEventListener("unhandledrejection", (ev) => {
+  bugReporter.capture("unhandled-rejection", ev.reason, "").catch(() => {});
+});
 
 let appWallet = null;
 let arkOnlineState = true;
@@ -539,6 +595,7 @@ function renderStuckTxs() {
         renderStuckTxs();
         await refresh();
       } catch (e) {
+        reportCaught(e, "renderStuckTxs");
         showToast(`Recover failed: ${e.message}`, 9000);
         btn.disabled = false;
         btn.textContent = "Recover & refund";
@@ -799,6 +856,7 @@ function renderFoundContracts() {
         renderPositions();
         tickInterest();
       } catch (e) {
+        reportCaught(e, "renderFoundContracts");
         showToast(`${lpName} did not answer: ${e.message}`, 5000);
       } finally {
         btn.disabled = false;
@@ -921,6 +979,7 @@ async function ensureUnrollPlan(outpoint, kind, positionId = null, force = false
     unrollPlanCache.set(outpoint, plan);
     return plan;
   } catch (e) {
+    reportCaught(e, "ensureUnrollPlan");
     const errObj = { error: e?.message || "Failed to load L1 unroll plan" };
     unrollPlanCache.set(outpoint, errObj);
     return errObj;
@@ -1012,6 +1071,7 @@ async function renderSpendingL1Panel() {
         updateArkStatusUi(arkOnlineState);
         await renderSpendingL1Panel();
       } catch (e) {
+        reportCaught(e, "renderSpendingL1Panel");
         showToast(`Unroll failed: ${e.message}`, 6000);
         await renderSpendingL1Panel();
       }
@@ -1059,6 +1119,7 @@ async function renderSpendingL1Panel() {
         await refresh();
         await renderSpendingL1Panel();
       } catch (e) {
+        reportCaught(e, "renderSpendingL1Panel");
         pendingDeltas.remove(pendingId);
         renderPendingDeltas();
         showToast(`Claim failed: ${e.message}`, 6000);
@@ -1663,6 +1724,7 @@ function renderMyP2pOrderBanner() {
       renderMyP2pOrderBanner();
       showToast("P2P order cancelled");
     } catch (e) {
+      reportCaught(e, "#cancel-p2p-btn");
       showToast(`Cancel failed: ${e.message}`, 4000);
     }
   };
@@ -2529,6 +2591,7 @@ function renderPositions() {
         showToast(`Rolled #${rolled.rollCount} at ${rSym}${rolled.openSpotUsd} — ${detail}`, 5500);
         await refresh();
       } catch (e) {
+        reportCaught(e, "group");
         if (e?.code === "already-preparing") return;
         showToast(`Roll failed: ${e.message}`, 5000);
         btn.disabled = false;
@@ -2619,6 +2682,7 @@ function renderPositions() {
           showToast(`⛓ Broadcast unroll step ${res.stepsDone} (${(res.txid || "").slice(0, 12)}…)`, 5500);
         }
       } catch (e) {
+        reportCaught(e, "group");
         showToast(`L1 unroll failed: ${e.message}`, 6000);
       }
       renderPositions();
@@ -2659,6 +2723,7 @@ function renderPositions() {
         );
         await refresh();
       } catch (e) {
+        reportCaught(e, "group");
         pendingDeltas.remove(pendingId);
         renderPendingDeltas();
         closeRefusedMap.set(id, { at: Date.now(), reason: e?.message || "L1 close failed" });
@@ -2705,6 +2770,7 @@ function renderPositions() {
         );
         await refresh();
       } catch (e) {
+        reportCaught(e, "group");
         btn.disabled = false;
         btn.textContent = origLabel;
         showToast(`L1 refund failed: ${e.message}`, 7000);
@@ -2752,6 +2818,7 @@ function renderPositions() {
         );
         await refresh();
       } catch (e) {
+        reportCaught(e, "group");
         const latestPos = loadPositions()[id];
         const unlockedV6 = Number(latestPos?.disputeManifest?.manifest_version || 1) >= 6 && !latestPos?.pendingBlindExit;
         showToast(
@@ -2837,6 +2904,7 @@ function renderPositions() {
         await appWallet.checkOnchainContracts().catch(() => {});
         renderPositions();
       } catch (e) {
+        reportCaught(e, "main");
         if (pendingId) {
           pendingDeltas.remove(pendingId);
           renderPendingDeltas();
@@ -2863,6 +2931,7 @@ function renderPositions() {
         );
         await refresh();
       } catch (e) {
+        reportCaught(e, "main");
         showToast(`Recover failed: ${e.message}`, 8000);
         btn.disabled = false;
         btn.textContent = "Recover lock";
@@ -2903,6 +2972,7 @@ function renderPositions() {
         showToast(`Closed ${id}: received ${closed.userPayoutSats} sats at $${closed.closeSpotUsd}`);
         await refresh();
       } catch (e) {
+        reportCaught(e, "main");
         if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
           try {
             const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));
@@ -2955,6 +3025,7 @@ function renderPositions() {
         a.click();
         showToast(`Exported ${pkg.unroll_txs.length}-hop watchtower JSON (${pkg.payouts?.length || 0} adaptor payouts)`);
       } catch (e) {
+        reportCaught(e, "main");
         showToast(`Export failed: ${e.message}`, 5000);
       } finally {
         btn.disabled = false;
@@ -2980,6 +3051,7 @@ function renderPositions() {
         showToast(`Sent ${res.unrollHops}-hop package to the Watchtower; it confirms within a few minutes`);
         await refresh();
       } catch (e) {
+        reportCaught(e, "main");
         showToast(`Watchtower sync failed: ${e.message}`, 5000);
         btn.disabled = false;
         btn.textContent = "🛡 Sync to Watchtower";
@@ -3363,6 +3435,7 @@ async function refreshContacts({ silent = false } = {}) {
     for (const [pk, prof] of profMap.entries()) contactProfiles.set(pk, prof);
     contactsLoaded = true;
   } catch (err) {
+    reportCaught(err, "refreshContacts");
     if (!silent) showToast(`Could not load Nostr contacts: ${err?.message || err}`, 4000);
   } finally {
     contactsLoading = false;
@@ -3426,6 +3499,7 @@ async function followContactPubkey(targetPubHex, { name = "", relayHint = "" } =
     renderAllContactLists();
     return true;
   } catch (err) {
+    reportCaught(err, "followContactPubkey");
     showToast(`Follow failed: ${err?.message || err}`, 5000);
     return false;
   }
@@ -3494,6 +3568,7 @@ async function requestPaymentFromContact(contact) {
       5000
     );
   } catch (err) {
+    reportCaught(err, "requestPaymentFromContact");
     showToast(`Failed to send request: ${err?.message || err}`, 5000);
   }
 }
@@ -4393,6 +4468,7 @@ async function recoverPayoutNow(id) {
     noteRenewTry(id, null);
     showToast(`⚡ ${id} recovered: ${Number(closed.userPayoutSats).toLocaleString()} sats paid to Spending`, 7000);
   } catch (err) {
+    reportCaught(err, "recoverPayoutNow");
     noteRenewTry(id, err?.message || err, Boolean(err?.beforeBatch));
     const unsure = Boolean(loadPositions()[id]?.pendingPayout);
     showToast(`⚠ ${id} not recovered: ${err?.message || err}. ${unsure ? "Checking what Arkade did with it…" : "Nothing changed."}`, 8000);
@@ -4426,6 +4502,7 @@ async function renewPositionNow(id, { auto = false, allowPaid = false, reason = 
       6000
     );
   } catch (err) {
+    reportCaught(err, "renewPositionNow");
     if (isTransientRenewRelayError(err)) {
       if (auto) {
         console.warn(`[renew] ${id} deferred (no Nostr relay):`, err?.message || err);
@@ -4619,6 +4696,7 @@ function fiatSendPreview(debit, { margin = 0 } = {}) {
         : "")
     );
   } catch (err) {
+    reportCaught(err, "fiatSendPreview");
     return `<span class="accent-red">${escapeHtml(err.message)}</span>`;
   }
 }
@@ -4734,6 +4812,7 @@ async function answerFiatSend(answer) {
       }
     });
   } catch (err) {
+    reportCaught(err, "answerFiatSend");
     return showToast(err.message, 4000);
   }
   renderFiatSendPending("");
@@ -4765,6 +4844,7 @@ async function finishFiatSend() {
       })
     );
   } catch (err) {
+    reportCaught(err, "todo");
     failure = err?.message || String(err);
   } finally {
     fiatSendInFlight = false;
@@ -4868,6 +4948,7 @@ async function settleBlindExit(id) {
     );
     await refresh();
   } catch (e) {
+    reportCaught(e, "settleBlindExit");
     st.attempts += 1;
     st.nextAt = Date.now() + 60_000;
     showToast(
@@ -5088,6 +5169,7 @@ async function checkAutoRolls() {
         );
         await refresh();
       } catch (err) {
+        reportCaught(err, "checkAutoRolls");
         if (err?.code === "already-preparing") continue;
         const reason = describeAutoRollError(err);
         console.warn(`[auto-roll] ${p.positionId} blocked (${reason.kind}):`, err?.message || err);
@@ -5164,6 +5246,7 @@ async function triggerAutoOnboard(confirmedSats) {
       }
     }
   } catch (e) {
+    reportCaught(e, "triggerAutoOnboard");
     autoOnboardFailed = true;
     autoOnboardInFlight = false;
     if (lastBoardingTotalSats > 0) syncBoardingPendingDelta(lastBoardingTotalSats);
@@ -5453,6 +5536,7 @@ async function refresh() {
     }
     renderEmergencyL1Summary();
   } catch (e) {
+    reportCaught(e, "refresh");
     showToast(`Sync error: ${e.message}`, 4500);
   }
 }
@@ -5548,6 +5632,7 @@ async function fetchQuoteUi() {
     `;
     $("quote-open-price-settings")?.addEventListener("click", openPriceNegotiationSettings);
   } catch (e) {
+    reportCaught(e, "fmtSmallFiat");
     if (reqSeq !== quoteReqSeq) return;
     $("quote-box").textContent = `Quote error (${selected.lpName}): ${e.message}`;
   }
@@ -5682,6 +5767,7 @@ async function boot() {
         releaseAutoStabilizeHold();
       }
     } catch (e) {
+      reportCaught(e, "checkStableAutoReceiveNow");
       autoStabilizeInFlightSats = 0;
       pendingDeltas.remove("incoming-receive");
       renderPendingDeltas();
@@ -5989,6 +6075,7 @@ async function boot() {
       $("vault-panel").classList.add("hidden");
       await refresh();
     } catch (e) {
+      reportCaught(e, "#vault-submit-btn");
       pendingDeltas.remove(pendingId);
       renderPendingDeltas();
       showToast(`Transfer failed: ${e.message}`, 5000);
@@ -6098,6 +6185,7 @@ async function boot() {
         });
       }
     } catch (e) {
+      reportCaught(e, "#ln-create-btn");
       showToast(`Lightning invoice failed: ${e.message}`, 5000);
     } finally {
       btn.disabled = false;
@@ -6453,6 +6541,7 @@ async function boot() {
         4500
       );
     } catch (err) {
+      reportCaught(err, "#send-nearby-code-btn");
       pendingAddrWaiter = null;
       showToast(`Address request failed: ${err?.message || err}`, 4500);
     }
@@ -6484,6 +6573,7 @@ async function boot() {
       );
       showToast(`⏳ Requested address from ${c.name || nearbyFingerprint(c.npub)} via NIP-17`, 4500);
     } catch (err) {
+      reportCaught(err, "requestContactAddrForInline");
       if (pendingAddrWaiter?.pubHex === c.pubHex) pendingAddrWaiter = null;
       if (inlineContactSend?.pubHex === c.pubHex) {
         inlineContactSend.askingAddr = false;
@@ -6812,6 +6902,7 @@ async function boot() {
         await refresh();
       });
     } catch (e) {
+      reportCaught(e, "pay");
       pendingDeltas.remove(sendPendingId);
       renderPendingDeltas();
       showToast(`Send failed: ${e.message}`, 5000);
@@ -7213,6 +7304,7 @@ async function boot() {
         $("connect-broadcast-status").textContent = `🔊 Broadcast live for 3 min — or share code ${code}.`;
       }
     } catch (err) {
+      reportCaught(err, "renderConnectFoundPeers");
       if ($("connect-broadcast-status")) {
         $("connect-broadcast-status").textContent = `⚠ Connect broadcast failed: ${err?.message || err}`;
       }
@@ -7605,6 +7697,7 @@ async function boot() {
       await refresh();
       });
     } catch (e) {
+      reportCaught(e, "pay");
       pendingDeltas.remove(sendPendingId);
       renderPendingDeltas();
       showToast(`Send failed: ${e.message}`, 5000);
@@ -7719,6 +7812,7 @@ async function boot() {
           6500
         );
       } catch (e) {
+        reportCaught(e, "#import-unroll-cache-file");
         showToast(`Import failed: ${e.message}`, 5000);
       }
     };
@@ -7754,6 +7848,7 @@ async function boot() {
           (res.errors.length ? ` Some lookups failed: ${res.errors[0]}` : "");
         renderFoundContracts();
       } catch (e) {
+        reportCaught(e, "#scan-lost-positions-btn");
         showToast(`Scan failed: ${e.message}`, 5000);
       } finally {
         btn.disabled = false;
@@ -7783,6 +7878,7 @@ async function boot() {
           5500
         );
       } catch (e) {
+        reportCaught(e, "#nostr-backup-exit-cache-btn");
         showToast(`Nostr backup failed: ${e.message}`, 5000);
       } finally {
         btn.disabled = false;
@@ -7814,6 +7910,7 @@ async function boot() {
           6500
         );
       } catch (e) {
+        reportCaught(e, "#nostr-restore-exit-cache-btn");
         showToast(`Nostr restore failed: ${e.message}`, 5000);
       } finally {
         btn.disabled = false;
@@ -7830,6 +7927,33 @@ async function boot() {
   };
   $("advanced-settings").ontoggle = () => {
     if ($("advanced-settings").open) refreshNostracleReputation();
+  };
+  $("bug-reports-toggle").checked = bugReportsEnabled();
+  $("bug-reports-toggle").onchange = () => {
+    localStorage.setItem(LS_BUG_REPORTS, $("bug-reports-toggle").checked ? "1" : "0");
+  };
+  $("bug-report-btn").onclick = async () => {
+    const status = $("bug-report-status");
+    if (!bugReportRecipientHex()) {
+      status.textContent = "Bug reports are not set up in this build yet.";
+      return;
+    }
+    const note = $("bug-report-note").value.trim();
+    if (!note) {
+      status.textContent = "Describe what went wrong first.";
+      return;
+    }
+    $("bug-report-btn").disabled = true;
+    status.textContent = "Sending…";
+    try {
+      await bugReporter.reportManual(note);
+      $("bug-report-note").value = "";
+      status.textContent = "Sent — thank you.";
+    } catch (e) {
+      status.textContent = `Could not send: ${e.message}`;
+    } finally {
+      $("bug-report-btn").disabled = false;
+    }
   };
   $("show-rolls").onchange = () => {
     localStorage.setItem(LS_SHOW_ROLLS, $("show-rolls").checked ? "1" : "0");
@@ -7894,6 +8018,7 @@ async function boot() {
     try {
       await navigator.share({ title: "p2pFiat", text: INVITE_SHARE_TEXT, url: INVITE_APP_URL });
     } catch (err) {
+      reportCaught(err, "openInviteModal");
       if (err?.name !== "AbortError") showToast(`Share failed: ${err?.message || err}`, 3500);
     }
   });
@@ -8251,6 +8376,7 @@ async function boot() {
       renderMyP2pOrderBanner();
       showToast(`P2P Order live on ${res.accepted}/${res.total} relays — keep tab open to match!`, 5000);
     } catch (e) {
+      reportCaught(e, "#p2p-publish-btn");
       showToast(`Post order failed: ${e.message}`, 5000);
     } finally {
       btn.disabled = false;
@@ -8303,6 +8429,7 @@ async function boot() {
       scheduleBatchAtOpen(pos);
       await refresh();
     } catch (e) {
+      reportCaught(e, "#open-btn");
       if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
         try {
           const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));
@@ -8417,6 +8544,7 @@ async function boot() {
         showToast(`Switched Arkade server to ${saved.arkUrl} — reloading…`, 3500);
         setTimeout(() => location.reload(), 450);
       } catch (e) {
+        reportCaught(e, "#save-ark-btn");
         if (statusEl) statusEl.textContent = e.message;
         showToast(e.message, 4500);
       } finally {
@@ -8434,6 +8562,7 @@ async function boot() {
       startNostracleSpotSubscription();
       showToast(`Subscribed to ${saved.length} Nostr relays`);
     } catch (e) {
+      reportCaught(e, "#save-relays-btn");
       showToast(e.message, 4000);
     }
   };
@@ -8457,6 +8586,7 @@ async function boot() {
       $("wt-pubkey-input").value = saved;
       showToast(saved ? "Watchtower pubkey saved" : "Watchtower pubkey cleared");
     } catch (e) {
+      reportCaught(e, "#save-wt-btn");
       showToast(e.message, 4000);
     }
   };
@@ -8497,6 +8627,7 @@ async function boot() {
       startNostracleSpotSubscription();
       showToast(`Added custom Nostracle: ${added.name}`);
     } catch (e) {
+      reportCaught(e, "#add-nostracle-btn");
       showToast(e.message, 4500);
     }
   };
@@ -8537,6 +8668,7 @@ async function boot() {
       );
       setTimeout(() => location.reload(), 700);
     } catch (e) {
+      reportCaught(e, "#onboard-nip07-btn");
       showToast(`Extension login failed: ${e.message}`, 5500);
       btn.disabled = false;
       btn.textContent = "⚡ Login with Nostr Extension (Alby / nos2x)";
@@ -8562,6 +8694,7 @@ async function boot() {
       );
       setTimeout(() => location.reload(), 600);
     } catch (e) {
+      reportCaught(e, "#onboard-nsec-btn");
       showToast(`Invalid Backup Key: ${e.message}`, 4500);
       btn.disabled = false;
       btn.textContent = "Login";
@@ -8643,6 +8776,7 @@ async function boot() {
       renderNostrAccount();
       showToast(`Profile saved to ${res.accepted}/${res.total} relays`);
     } catch (e) {
+      reportCaught(e, "#publish-profile-btn");
       showToast(`Save failed: ${e.message}`, 4500);
     } finally {
       btn.disabled = false;
@@ -8693,6 +8827,7 @@ async function boot() {
         showToast(`Uploaded to ${okHosts}, click Save to retry profile publish (${pubErr.message})`, 6000);
       }
     } catch (e) {
+      reportCaught(e, "#nostr-pic-file");
       if (statusEl) statusEl.textContent = `Upload failed: ${e.message}`;
       showToast(`Photo upload failed: ${e.message}`, 5000);
     } finally {
@@ -8769,6 +8904,7 @@ async function boot() {
     // the server's own word on its network beats the saved setting
     if (appWallet?.info?.network) orderBook.setNetwork(appWallet.info.network);
   } catch (err) {
+    reportCaught(err, "#copy-key-btn");
     updateArkStatusUi(false);
     showToast(`Could not reach Arkade (${err?.message || "offline"}) — check Settings → Server Settings`, 7000);
     return;
@@ -9010,6 +9146,7 @@ async function boot() {
         try {
           await runMutinynetOnboarding(banner, faucetFlag);
         } catch (err) {
+          reportCaught(err, "runMutinynetOnboarding");
           localStorage.removeItem(faucetFlag);
           if (banner) {
             banner.innerHTML = `⚠ Free $10 USD delayed (${escapeHtml(err?.message || "timeout")}) — <button id="faucet-retry-btn" class="btn small secondary" style="margin-left:6px">Retry $10 USD</button>`;
@@ -9041,6 +9178,7 @@ async function boot() {
         await refresh();
       }
     } catch (e) {
+      reportCaught(e, "autoRefreshCoins");
       console.warn("[coins] not renewed:", e?.message || e);
     }
   };
