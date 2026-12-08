@@ -115,7 +115,7 @@ import { createAutoRecoverer } from "./auto-recover.js";
 import { marginSats, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
-import { isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
+import { isTransientRenewRelayError, mayRetryRenew, renewDue, batchAtOpenDue } from "./renew.js";
 import { cameraErrorText, startQrScan } from "./qr-scan.js";
 import {
   canFundSend,
@@ -2222,6 +2222,7 @@ function renderPositions() {
             closeRefused: closeRefusedMap.has(p.positionId),
             legacy,
             csvReady: Boolean(csvSt?.ready),
+            tipMedianTime: csvSt?.tipMedianTime || null,
           })
         : null;
       const outpoint = `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`;
@@ -2241,6 +2242,23 @@ function renderPositions() {
                  </div>
                  ${policy.blockReason ? `<div class="muted" style="margin-top:4px">${escapeHtml(policy.blockReason)}</div>` : ""}
                </div>
+               ${
+                 policy.hasSignedRefund
+                   ? `<div class="l1-exit-section">
+                        <div class="l1-exit-section-head">
+                          <strong>⏱ Last-Price Refund on L1 (No Oracles)</strong>
+                          <span class="pill ${policy.refundUnlocked ? "ok" : "muted-pill"}">${policy.refundUnlockAt ? fmtTxWhen(policy.refundUnlockAt * 1000) : "Post-term"}</span>
+                        </div>
+                        <div class="muted" style="margin-bottom:4px">
+                          Pre-signed fallback at the open/last-roll price when both LP and oracles are unavailable (unlocks 24h after term end).
+                        </div>
+                        <div class="action-row" style="margin-top:6px">
+                          <button class="btn small secondary" data-refund-l1="${p.positionId}" ${policy.canBroadcastL1Refund ? "" : "disabled"}>⏱ Broadcast L1 Refund</button>
+                        </div>
+                        ${policy.refundBlockReason ? `<div class="muted" style="margin-top:4px">${escapeHtml(policy.refundBlockReason)}</div>` : ""}
+                      </div>`
+                   : ""
+               }
              </div>`
           : "";
       const drawerHtml =
@@ -2663,6 +2681,33 @@ function renderPositions() {
       const csv = await appWallet.getCsvStatus(pos.vtxoTxid, pos.exitDelaySecs).catch(() => null);
       if (csv) l1CsvCache.set(pos.vtxoTxid, csv);
       renderPositions();
+    };
+  });
+
+  container.querySelectorAll("[data-refund-l1]").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute("data-refund-l1");
+      if (walletBusyGuard()) return;
+      if (!window.confirm("Broadcast the pre-signed post-term last-price refund directly to Bitcoin L1?\n\nUse this fallback only when both the LP and Nostracles are unavailable.")) {
+        return;
+      }
+      btn.disabled = true;
+      const origLabel = btn.textContent;
+      btn.textContent = "Broadcasting…";
+      try {
+        const res = await walletTx.run(`Broadcasting L1 refund ${id}`, () =>
+          appWallet.broadcastL1Refund(id)
+        );
+        showToast(
+          `⏱ L1 refund broadcast for ${id}: ${String(res.txid || "").slice(0, 14)}…`,
+          8000
+        );
+        await refresh();
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = origLabel;
+        showToast(`L1 refund failed: ${e.message}`, 7000);
+      }
     };
   });
 
@@ -4358,16 +4403,27 @@ async function recoverPayoutNow(id) {
   renderPendingDeltas();
 }
 
-async function renewPositionNow(id, { auto = false } = {}) {
+async function renewPositionNow(id, { auto = false, allowPaid = false, reason = "renew" } = {}) {
   if (contractCoins[loadPositions()[id]?.vtxoTxid]?.swept && appWallet.needsPayout(loadPositions()[id])) return recoverPayoutNow(id);
-  showToast(`Renewing ${id}: keep this tab open, it takes up to a minute…`, 6000);
+  const isBatchAtOpen = reason === "batch-at-open";
+  showToast(
+    isBatchAtOpen
+      ? `Anchoring ${id} in an Arkade batch (0 fee for you)…`
+      : `Renewing ${id}: keep this tab open, it takes up to a minute…`,
+    6000
+  );
   try {
     const p = loadPositions()[id];
-    await walletTx.run(`Renewing ${id}`, () =>
-      appWallet.renewPosition(id, { relays: positionLpTarget(p).relays })
+    await walletTx.run(isBatchAtOpen ? `Anchoring ${id} in batch` : `Renewing ${id}`, () =>
+      appWallet.renewPosition(id, { relays: positionLpTarget(p).relays, allowPaid })
     );
     noteRenewTry(id, null);
-    showToast(`⚡ ${id} renewed for 7 days`, 6000);
+    showToast(
+      isBatchAtOpen
+        ? `⚡ ${id} anchored in Arkade batch (7-day unilateral exit)`
+        : `⚡ ${id} renewed for 7 days`,
+      6000
+    );
   } catch (err) {
     if (isTransientRenewRelayError(err)) {
       if (auto) {
@@ -4381,10 +4437,15 @@ async function renewPositionNow(id, { auto = false } = {}) {
     } else {
       noteRenewTry(id, err?.message || err, Boolean(err?.beforeBatch));
       const unsure = Boolean(loadPositions()[id]?.pendingRenew);
-      showToast(
-        `⚠ ${id} not renewed: ${err?.message || err}. ${unsure ? "Checking what Arkade did with it…" : "The position is unchanged."}`,
-        8000
-      );
+      if (isBatchAtOpen && !unsure) {
+        console.warn(`[batch-at-open] ${id} deferred:`, err?.message || err);
+        showToast(`⚠ ${id} stays preconfirmed for now (will retry batching): ${err?.message || err}`, 6000);
+      } else {
+        showToast(
+          `⚠ ${id} not renewed: ${err?.message || err}. ${unsure ? "Checking what Arkade did with it…" : "The position is unchanged."}`,
+          8000
+        );
+      }
     }
   }
   contractExpiryAt = 0;
@@ -4393,6 +4454,33 @@ async function renewPositionNow(id, { auto = false } = {}) {
 }
 
 let renewInFlight = false;
+/** True when the LP of `p` said in its last health answer that it pays the batch-at-open fee. */
+function lpSponsorsBatchAtOpen(p) {
+  const t = positionLpTarget(p);
+  const want = [t.pubkey, t.url].filter(Boolean).map((k) => String(k).toLowerCase());
+  for (const [key, entry] of lastLpHealthOk) {
+    if (want.includes(String(key).toLowerCase())) return entry?.health?.batchAtOpen === true;
+  }
+  return false;
+}
+
+function scheduleBatchAtOpen(pos) {
+  if (!pos?.positionId || !appWallet || hasLegacyDisputeLeaf(pos)) return;
+  if (!lpSponsorsBatchAtOpen(pos)) return;
+  const id = pos.positionId;
+  setTimeout(() => {
+    if (!appWallet || renewInFlight || walletTx.busy()) return;
+    const cur = loadPositions()[id];
+    if (!cur || cur.status !== "open" || cur.pendingDispute || cur.onchain) return;
+    renewInFlight = true;
+    renewPositionNow(id, { auto: true, allowPaid: true, reason: "batch-at-open" })
+      .catch(() => {})
+      .finally(() => {
+        renewInFlight = false;
+      });
+  }, 1500);
+}
+
 async function checkRenewals() {
   if (!appWallet || renewInFlight || walletTx.busy()) return;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
@@ -4406,7 +4494,9 @@ async function checkRenewals() {
         !p.onchain &&
         !contractCoins[p.vtxoTxid]?.swept &&
         mayRetryRenew(tries, p.positionId) &&
-        renewDue(contractCoins[p.vtxoTxid]?.expiresAt, contractCoins[p.vtxoTxid]?.steps)
+        renewDue(contractCoins[p.vtxoTxid]?.expiresAt, contractCoins[p.vtxoTxid]?.steps, undefined, {
+          isPreconfirmed: batchAtOpenDue(p, contractCoins[p.vtxoTxid], { lpSponsors: lpSponsorsBatchAtOpen(p) }),
+        })
     )
     // one that keeps failing must not hold up the others: the longest untried first, then by expiry
     .sort(
@@ -4425,7 +4515,12 @@ async function checkRenewals() {
         return;
       }
     }
-    await renewPositionNow(due.positionId, { auto: true }); // one at a time: others may want the wallet too
+    const isPreconf = batchAtOpenDue(due, contractCoins[due.vtxoTxid], { lpSponsors: lpSponsorsBatchAtOpen(due) });
+    await renewPositionNow(due.positionId, {
+      auto: true,
+      allowPaid: isPreconf,
+      reason: isPreconf ? "batch-at-open" : "renew",
+    }); // one at a time: others may want the wallet too
   } finally {
     renewInFlight = false;
   }
@@ -4590,11 +4685,13 @@ function fiatSendWallet(btn, needSats = 0) {
     open: async ({ notional, minNotional, currency, from, tag }) => {
       if (btn) btn.textContent = `Locking the other ${fmtFiat(notional, currency)}…`;
       const target = fiatReopenTarget(from, notional);
-      return appWallet.openPosition(notional, target, target.lpName, currency, "short", {
+      const pos = await appWallet.openPosition(notional, target, target.lpName, currency, "short", {
         autoRoll: from.autoRoll,
         fiatSendTag: tag,
         minNotional,
       });
+      scheduleBatchAtOpen(pos);
+      return pos;
     },
   };
 }
@@ -5559,6 +5656,7 @@ async function boot() {
           const pos = await walletTx.run(`Auto-Stabilize ${fmtFiat(deltaFiat, cur)}`, () =>
             appWallet.openPosition(deltaFiat, selected, selected.lpName, cur, "short")
           );
+          scheduleBatchAtOpen(pos);
           stableRecvBaselineSats = Number((await appWallet.getBalance()).available || 0);
           lastSeenAvailSats = stableRecvBaselineSats;
           autoStabilizeInFlightSats = 0;
@@ -8192,6 +8290,7 @@ async function boot() {
           ? `Opened 2× Long BTC (${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} margin) via ${pos.lpName}`
           : `Locked ${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} ${cur} via ${pos.lpName}`
       );
+      scheduleBatchAtOpen(pos);
       await refresh();
     } catch (e) {
       if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
@@ -8205,6 +8304,7 @@ async function boot() {
               ? `Opened 2× Long BTC (${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} margin) via ${pos.lpName}`
               : `Locked ${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} ${cur} via ${pos.lpName}`
           );
+          scheduleBatchAtOpen(pos);
           await refresh();
           return;
         } catch (retryErr) {
@@ -8852,12 +8952,13 @@ async function boot() {
         preferNip17: true,
         lpName: "LP-Home",
       };
-      await walletTx.run(`Locking $${targetUsd.toFixed(2)} welcome USD`, () =>
+      const welcomePos = await walletTx.run(`Locking $${targetUsd.toFixed(2)} welcome USD`, () =>
         appWallet.openPosition(targetUsd, lpTarget, "LP-Home", "USD", "short")
       );
       autoStabilizeInFlightSats = 0;
       banner?.classList.add("hidden");
       showToast(`🎉 Welcome! Your $${targetUsd.toFixed(2)} self-custody USD backed by BTC is live and earning yield!`, 6500);
+      scheduleBatchAtOpen(welcomePos);
       await refresh();
     } catch (lockErr) {
       autoStabilizeInFlightSats = 0;

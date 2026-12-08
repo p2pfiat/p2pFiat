@@ -13,15 +13,25 @@ import {
 } from "../src/contract.mjs";
 import { computeDisputeManifestHash } from "../web/src/dispute-manifest.js";
 import {
+  DEFAULT_REFUND_MINER_FEE_SATS,
   MAX_CLOCK_SKEW_SECS,
+  MAX_REFUND_MINER_FEE_SATS,
   REFUND_GRACE_SECS,
   checkQuote,
   checkRefundTx,
   computeRefundLockTime,
+  computeRefundMinerFeeSats,
   computeRefundSplit,
   payoutScriptHex,
   refundSigValid,
 } from "../web/src/contract-check.js";
+import {
+  DISPUTE_MINER_FEE_SATS,
+  MAX_DISPUTE_MINER_FEE_SATS,
+  buildDisputeTx,
+  computeDisputeMinerFeeSats,
+} from "../web/src/dispute-exit.js";
+import { csvMaturityStatus, evaluatePositionExitPolicy } from "../web/src/l1-exit.js";
 import { finalizeRefundTx } from "../web/src/l1-close.js";
 import { SETTLE_MAX_DRIFT_PCT, checkSpotDrift } from "../web/src/settle-check.js";
 import {
@@ -133,9 +143,11 @@ test("last-price post-term refund replaces 50/50 and enforces endsAt + 24h lockt
     disputeSpec: buildDisputeSpec(vtxoScript, disputeClosure, quorum),
   });
 
+  assert.equal(suite.refund.miner_fee_sats, Number(DEFAULT_REFUND_MINER_FEE_SATS));
   const { userSats, lpSats } = computeRefundSplit({
     totalSats,
     bountySats: BigInt(suite.bounty.amount_sats),
+    minerFeeSats: BigInt(suite.refund.miner_fee_sats),
     notional: 100,
     spotPrice: 80_000,
     side: "short",
@@ -146,7 +158,10 @@ test("last-price post-term refund replaces 50/50 and enforces endsAt + 24h lockt
   assert.equal(suite.refund.user_amt_sats, Number(userSats));
   assert.equal(suite.refund.lp_amt_sats, Number(lpSats));
   assert.ok(userSats < 130_000n && lpSats > 195_000n, "does NOT revert to 50/50");
-  assert.equal(userSats + lpSats + BigInt(suite.bounty.amount_sats), BigInt(totalSats));
+  assert.equal(
+    userSats + lpSats + BigInt(suite.bounty.amount_sats) + BigInt(suite.refund.miner_fee_sats),
+    BigInt(totalSats)
+  );
 
   // Long side with negative funding rate (-3 bps/day pays LP +3 bps/day)
   const longSplit = computeRefundSplit({
@@ -475,4 +490,163 @@ test("LP forced exit unrolls via local unrollCache when Arkade indexer is offlin
   assert.equal(closed.userPayoutSats, suite.refund.user_amt_sats);
   assert.equal(closed.lpPayoutSats, suite.refund.lp_amt_sats);
   assert.equal(closed.unrollCache, undefined);
+});
+
+test("refund miner fee caps, legacy 0-sat acceptance, T8 dynamic dispute fees & L1 refund UI policy", () => {
+  const totalSats = 333_334;
+  assert.equal(computeRefundMinerFeeSats({ totalSats, bountySats: 3_333n, feeRateSatVb: 2 }), DEFAULT_REFUND_MINER_FEE_SATS);
+  assert.equal(computeRefundMinerFeeSats({ totalSats, bountySats: 3_333n, feeRateSatVb: 30 }), MAX_REFUND_MINER_FEE_SATS);
+  // Small collateral caps fee at 5% (never below default floor when room allows)
+  assert.equal(computeRefundMinerFeeSats({ totalSats: 15_000, bountySats: 1_000n, feeRateSatVb: 10 }), 750n);
+
+  // Legacy 0-sat refund still passes checkRefundTx when minMinerFeeSats defaults to 0, while excessive fee burn is rejected
+  const endsAt = NOW + DAY;
+  const refundLockTime = computeRefundLockTime({ endsAt });
+  const legacySuite = buildLpExitSuite({
+    vtxoTxid: TXID,
+    vtxoVout: 0,
+    totalCollateralSats: totalSats,
+    notionalUsd: 100,
+    openSpotUsd: 60_000,
+    side: "short",
+    contractScript: vtxoScript,
+    exitClosure,
+    exitDelaySecs: EXIT_DELAY,
+    userPubXOnly: user.pubXOnly,
+    lpKey,
+    oraclePubHex: quorum.oracles[0].pubkey,
+    oracleEventId: `btcusd-${endsAt}`,
+    watchtowerPubHex: wtKey.pubHex,
+    refundLockTime,
+    fundingRateBpsPerDay: 3,
+    termSecs: DAY,
+    includeAdaptorPayouts: false,
+    refundMinerFeeSats: 0n,
+  });
+  checkRefundTx(legacySuite.refund.tx_hex, {
+    outpoint: `${TXID}:0`,
+    totalSats,
+    maxBountySats: legacySuite.bounty.amount_sats,
+    userPubHex: user.pubHex,
+    lpPubHex: lpKey.pubHex,
+    minLockTime: refundLockTime - MAX_CLOCK_SKEW_SECS,
+    notional: 100,
+    spotPrice: 60_000,
+    side: "short",
+    fundingBps: 3,
+    termSecs: DAY,
+  });
+
+  const burnedSuite = buildLpExitSuite({
+    vtxoTxid: TXID,
+    vtxoVout: 0,
+    totalCollateralSats: totalSats,
+    notionalUsd: 100,
+    openSpotUsd: 60_000,
+    side: "short",
+    contractScript: vtxoScript,
+    exitClosure,
+    exitDelaySecs: EXIT_DELAY,
+    userPubXOnly: user.pubXOnly,
+    lpKey,
+    oraclePubHex: quorum.oracles[0].pubkey,
+    oracleEventId: `btcusd-${endsAt}`,
+    watchtowerPubHex: wtKey.pubHex,
+    refundLockTime,
+    fundingRateBpsPerDay: 3,
+    termSecs: DAY,
+    includeAdaptorPayouts: false,
+    refundMinerFeeSats: 10_000n,
+  });
+  assert.throws(
+    () =>
+      checkRefundTx(burnedSuite.refund.tx_hex, {
+        outpoint: `${TXID}:0`,
+        totalSats,
+        maxBountySats: burnedSuite.bounty.amount_sats,
+        userPubHex: user.pubHex,
+        lpPubHex: lpKey.pubHex,
+        minLockTime: refundLockTime - MAX_CLOCK_SKEW_SECS,
+      }),
+    /too large a miner fee/
+  );
+
+  // T8 dynamic L1 dispute payout miner fee: scales with fee rate, capped at nostracle MAX_MINER_FEE_SATS (5,000)
+  assert.equal(computeDisputeMinerFeeSats(1, totalSats), DISPUTE_MINER_FEE_SATS);
+  assert.equal(computeDisputeMinerFeeSats(10, totalSats), 2_500n);
+  assert.equal(computeDisputeMinerFeeSats(50, totalSats), MAX_DISPUTE_MINER_FEE_SATS);
+  assert.equal(computeDisputeMinerFeeSats(50, 20_000), 1_000n); // 5% cap on small pool
+
+  const manifest = buildDisputeManifest({
+    contractId: "pos-t8",
+    txid: TXID,
+    currency: "USD",
+    side: "short",
+    totalSats,
+    notional: 100,
+    openedAt: NOW,
+    fundingBps: 3,
+    userPubHex: user.pubHex,
+    lpKey,
+    contractScript: vtxoScript,
+    disputeClosure,
+    endsAt,
+    userArkScriptHex: payoutScriptHex(user.pubXOnly),
+    lpArkScriptHex: payoutScriptHex(lpKey.pubXOnly),
+    arkServerPubkeyHex: server.pubHex,
+  });
+  const built = buildDisputeTx(manifest, {
+    disputeTimestamp: NOW + 100,
+    spot: 60_000,
+    csvSequence: disputeClosure.csvSequence,
+    feeRateSatVb: 12,
+  });
+  assert.equal(built.minerFeeSats, 3_000n);
+  assert.equal(built.userSats + built.lpSats + built.minerFeeSats, BigInt(totalSats));
+
+  // L1 refund UI policy checks CSV + refund_height against chain tip median time
+  const pos = {
+    onchain: true,
+    disputeScriptHex: disputeClosure.scriptHex,
+    exitScriptHex: hex.encode(exitClosure.script),
+    contractPkScriptHex: hex.encode(vtxoScript.pkScript),
+    exitSuite: {
+      refund: {
+        tx_hex: legacySuite.refund.tx_hex,
+        refund_height: refundLockTime,
+        user_sig: "aa".repeat(64),
+        lp_sig: legacySuite.refund.lp_sig,
+      },
+    },
+  };
+  const csvWaiting = csvMaturityStatus({
+    confirmed: true,
+    blockTime: NOW,
+    tipMedianTime: NOW + 100,
+    exitDelaySecs: Number(EXIT_DELAY),
+  });
+  assert.equal(
+    evaluatePositionExitPolicy({ pos, csvReady: csvWaiting.ready, tipMedianTime: csvWaiting.tipMedianTime }).canBroadcastL1Refund,
+    false
+  );
+  const csvDoneBeforeRefund = csvMaturityStatus({
+    confirmed: true,
+    blockTime: NOW,
+    tipMedianTime: refundLockTime - 10,
+    exitDelaySecs: Number(EXIT_DELAY),
+  });
+  assert.equal(
+    evaluatePositionExitPolicy({ pos, csvReady: csvDoneBeforeRefund.ready, tipMedianTime: csvDoneBeforeRefund.tipMedianTime }).canBroadcastL1Refund,
+    false
+  );
+  const csvDoneAfterRefund = csvMaturityStatus({
+    confirmed: true,
+    blockTime: NOW,
+    tipMedianTime: refundLockTime + 1,
+    exitDelaySecs: Number(EXIT_DELAY),
+  });
+  assert.equal(
+    evaluatePositionExitPolicy({ pos, csvReady: csvDoneAfterRefund.ready, tipMedianTime: csvDoneAfterRefund.tipMedianTime }).canBroadcastL1Refund,
+    true
+  );
 });

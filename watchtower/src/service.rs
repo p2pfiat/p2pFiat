@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CPFP_CHILD_VBYTES: f64 = 165.0;
+const REFUND_PARENT_VBYTES: f64 = 250.0;
 const SWEEP_TX_VBYTES: f64 = 140.0;
 /// An nLockTime below this is a block height, from here on a unix time.
 const LOCKTIME_THRESHOLD: u32 = 500_000_000;
@@ -651,7 +652,75 @@ impl WatchtowerService {
                     return Ok(());
                 };
                 let exit_hex = serialize_hex(&exit_tx);
-                let exit_txid = self.chain.broadcast_tx(&exit_hex).await?;
+                let exit_txid = match self.chain.broadcast_tx(&exit_hex).await {
+                    Ok(txid) => txid,
+                    Err(first_err) => {
+                        // Legacy 0-sat refund txs (or low-fee exits during fee spikes) fail standalone
+                        // `POST /tx` (`min relay fee not met`). When we hold the Primary (0-block)
+                        // bounty key, submit parent + bounty sweep child together as a 1p1c CPFP package.
+                        let compiled = BountyScript::compile(pkg.bounty.clone())?;
+                        let role = compiled.role_of(&self.wallet.xonly_pubkey);
+                        let valid_bounty_out = exit_tx
+                            .output
+                            .get(pkg.bounty.vout as usize)
+                            .is_some_and(|o| {
+                                o.value.to_sat() == pkg.bounty.amount_sats
+                                    && o.script_pubkey == compiled.script_pubkey
+                            });
+                        if matches!(role, Some(WatchtowerRole::Primary)) && valid_bounty_out {
+                            let rate = self
+                                .chain
+                                .fee_rate_sat_vb(2)
+                                .await
+                                .ok()
+                                .flatten()
+                                .filter(|r| r.is_finite() && *r > 0.0)
+                                .unwrap_or(1.0);
+                            let (_, min_sweep_fee) = self.current_fees().await;
+                            let pkg_fee = (((REFUND_PARENT_VBYTES + SWEEP_TX_VBYTES) * rate).ceil()
+                                as u64)
+                                .max(min_sweep_fee);
+                            if pkg.bounty.amount_sats > pkg_fee + 546 {
+                                let exit_outpoint = OutPoint {
+                                    txid: exit_tx.compute_txid(),
+                                    vout: pkg.bounty.vout,
+                                };
+                                let sweep_tx = compiled.build_sweep_tx_for_role(
+                                    exit_outpoint,
+                                    self.wallet.keypair(),
+                                    WatchtowerRole::Primary,
+                                    self.wallet.script_pubkey.clone(),
+                                    pkg_fee,
+                                )?;
+                                let sweep_hex = serialize_hex(&sweep_tx);
+                                let sweep_txid = sweep_tx.compute_txid().to_string();
+                                let exit_txid_str = exit_tx.compute_txid().to_string();
+                                if self.chain.broadcast_package(&exit_hex, &sweep_hex).await.is_ok() {
+                                    let updated = self.storage.update(&pkg.id, |c| {
+                                        c.sweep_fee_spent += pkg_fee;
+                                        c.bounty_earned += pkg.bounty.amount_sats;
+                                        let net = c.net_profit_sats();
+                                        c.state = WatchState::BountySwept {
+                                            exit_txid: exit_txid_str.clone(),
+                                            sweep_txid: sweep_txid.clone(),
+                                            net_profit_sats: net,
+                                        };
+                                        c.updated_at = now;
+                                        c.last_error = None;
+                                    })?;
+                                    log::info!(
+                                        "{}: broadcast {} exit + 1p1c bounty sweep ({exit_txid_str} + {sweep_txid}, fee {pkg_fee} sats, net {:+} sats)",
+                                        pkg.id,
+                                        if is_refund { "refund" } else { "DLC payout" },
+                                        updated.net_profit_sats()
+                                    );
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        return Err(first_err);
+                    }
+                };
                 log::info!(
                     "{}: broadcast {} exit tx {exit_txid}",
                     pkg.id,
@@ -860,5 +929,248 @@ mod tests {
         assert!(!svc.has_active_contracts());
         svc.tick(&HashMap::new(), 1_700_000_000).await.unwrap();
         assert_eq!(chain.calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct RefundPackageChain {
+        packages_sent: Mutex<Vec<(String, String)>>,
+    }
+
+    impl RefundPackageChain {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { packages_sent: Mutex::new(Vec::new()) })
+        }
+    }
+
+    impl ChainClient for RefundPackageChain {
+        fn tip_height(&self) -> BoxFuture<'_, u32> {
+            Box::pin(async { Ok(200) })
+        }
+        fn tip_mediantime(&self) -> BoxFuture<'_, u64> {
+            Box::pin(async { Ok(1_800_000_000) })
+        }
+        fn get_utxos(&self, _: &str) -> BoxFuture<'_, Vec<crate::wallet::WalletUtxo>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn tx_status(&self, _: &str) -> BoxFuture<'_, Option<TxStatus>> {
+            Box::pin(async {
+                Ok(Some(TxStatus {
+                    confirmed: true,
+                    block_height: Some(100),
+                    block_time: Some(1_700_000_000),
+                }))
+            })
+        }
+        fn outspend(&self, _: &str, _: u32) -> BoxFuture<'_, OutspendStatus> {
+            Box::pin(async { Ok(OutspendStatus { spent: false, txid: None }) })
+        }
+        fn fee_rate_sat_vb(&self, _: u16) -> BoxFuture<'_, Option<f64>> {
+            Box::pin(async { Ok(Some(2.0)) })
+        }
+        fn broadcast_tx(&self, _: &str) -> BoxFuture<'_, String> {
+            Box::pin(async { Err(anyhow!("broadcast_tx failed (400): min relay fee not met")) })
+        }
+        fn broadcast_package(&self, parent_hex: &str, child_hex: &str) -> BoxFuture<'_, String> {
+            self.packages_sent
+                .lock()
+                .unwrap()
+                .push((parent_hex.to_string(), child_hex.to_string()));
+            Box::pin(async { Ok("pkg-ok".to_string()) })
+        }
+    }
+
+    fn dummy_contract_and_refund(
+        primary_pubkey: String,
+        backup_pubkeys: Vec<String>,
+    ) -> (WatchtowerPackage, u64) {
+        use kormir::bitcoin::absolute::LockTime;
+        use kormir::bitcoin::key::Secp256k1;
+        use kormir::bitcoin::opcodes::all::{OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_CSV, OP_DROP};
+        use kormir::bitcoin::script::Builder;
+        use kormir::bitcoin::taproot::TaprootBuilder;
+        use kormir::bitcoin::transaction::Version;
+        use kormir::bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+
+        let secp = Secp256k1::new();
+        let u_sk = SecretKey::from_slice(&[2u8; 32]).unwrap();
+        let l_sk = SecretKey::from_slice(&[3u8; 32]).unwrap();
+        let u_kp = kormir::bitcoin::secp256k1::Keypair::from_secret_key(&secp, &u_sk);
+        let l_kp = kormir::bitcoin::secp256k1::Keypair::from_secret_key(&secp, &l_sk);
+        let (u_pk, _) = u_kp.x_only_public_key();
+        let (l_pk, _) = l_kp.x_only_public_key();
+
+        let exit_script = Builder::new()
+            .push_int(512)
+            .push_opcode(OP_CSV)
+            .push_opcode(OP_DROP)
+            .push_x_only_key(&u_pk)
+            .push_opcode(OP_CHECKSIGVERIFY)
+            .push_x_only_key(&l_pk)
+            .push_opcode(OP_CHECKSIG)
+            .into_script();
+        let spend_info = TaprootBuilder::with_huffman_tree([(1u32, exit_script.clone())])
+            .unwrap()
+            .finalize(&secp, crate::bounty::nums_internal_key())
+            .unwrap();
+        let vtxo_pk_script = ScriptBuf::new_p2tr_tweaked(spend_info.output_key());
+        let exit_ctrl = spend_info
+            .control_block(&(exit_script.clone(), kormir::bitcoin::taproot::LeafVersion::TapScript))
+            .unwrap();
+
+        let bounty_spec = crate::bounty::BountySpec {
+            amount_sats: 3_333,
+            vout: 2,
+            primary_pubkey,
+            backup_pubkeys,
+            backup_csv: 4,
+        };
+        let compiled_bounty = BountyScript::compile(bounty_spec.clone()).unwrap();
+
+        let vtxo_txid = "11".repeat(32);
+        let vtxo_amount = 333_334u64;
+        let refund_height = 1_750_000_000u32;
+        let unsigned = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::from_consensus(refund_height),
+            input: vec![TxIn {
+                previous_output: OutPoint { txid: vtxo_txid.parse().unwrap(), vout: 0 },
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::from_seconds_ceil(512).unwrap(),
+                witness: Witness::new(),
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(165_000),
+                    script_pubkey: ScriptBuf::new_p2tr(&secp, u_pk, None),
+                },
+                TxOut {
+                    value: Amount::from_sat(165_001),
+                    script_pubkey: ScriptBuf::new_p2tr(&secp, l_pk, None),
+                },
+                TxOut {
+                    value: Amount::from_sat(3_333),
+                    script_pubkey: compiled_bounty.script_pubkey,
+                },
+            ],
+        };
+        let prevout = TxOut {
+            value: Amount::from_sat(vtxo_amount),
+            script_pubkey: vtxo_pk_script.clone(),
+        };
+        let leaf_hash = kormir::bitcoin::taproot::TapLeafHash::from_script(
+            &exit_script,
+            kormir::bitcoin::taproot::LeafVersion::TapScript,
+        );
+        let sighash = kormir::bitcoin::sighash::SighashCache::new(&unsigned)
+            .taproot_script_spend_signature_hash(
+                0,
+                &kormir::bitcoin::sighash::Prevouts::All(&[prevout]),
+                leaf_hash,
+                kormir::bitcoin::sighash::TapSighashType::Default,
+            )
+            .unwrap();
+        let msg = kormir::bitcoin::secp256k1::Message::from_digest_slice(sighash.as_ref()).unwrap();
+        let u_sig = secp.sign_schnorr_no_aux_rand(&msg, &u_kp);
+        let l_sig = secp.sign_schnorr_no_aux_rand(&msg, &l_kp);
+
+        let unroll_tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut { value: Amount::from_sat(vtxo_amount), script_pubkey: vtxo_pk_script.clone() }],
+        };
+        let pkg = WatchtowerPackage {
+            id: "pos-refund-pkg".into(),
+            vtxo_outpoint: format!("{vtxo_txid}:0"),
+            vtxo_amount_sats: vtxo_amount,
+            vtxo_pk_script: hex::encode(vtxo_pk_script.as_bytes()),
+            ark_indexer_url: None,
+            unroll_txs: vec![serialize_hex(&unroll_tx)],
+            exit_script: hex::encode(exit_script.as_bytes()),
+            exit_control_block: hex::encode(exit_ctrl.serialize()),
+            user_pubkey: u_pk.to_string(),
+            lp_pubkey: l_pk.to_string(),
+            exit_csv: 0,
+            exit_csv_seconds: Some(512),
+            bounty: bounty_spec,
+            oracle_pubkey: None,
+            oracle_event_id: None,
+            payouts: vec![],
+            refund: Some(crate::storage::ExitRefund {
+                tx_hex: serialize_hex(&unsigned),
+                refund_height,
+                user_sig: hex::encode(u_sig.as_ref()),
+                lp_sig: hex::encode(l_sig.as_ref()),
+            }),
+            dispute: None,
+            trigger_height: 0,
+        };
+        (pkg, vtxo_amount)
+    }
+
+    #[tokio::test]
+    async fn zero_fee_refund_falls_back_to_1p1c_bounty_package_for_primary_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_wallet = WatchtowerWallet::from_secret(
+            SecretKey::from_slice(&[7u8; 32]).unwrap(),
+            Network::Regtest,
+        );
+        let other_wallet = WatchtowerWallet::from_secret(
+            SecretKey::from_slice(&[9u8; 32]).unwrap(),
+            Network::Regtest,
+        );
+        let cfg = Config {
+            wallet_key_file: dir.path().join("wt.key"),
+            db_file: dir.path().join("wt.json"),
+            network: "regtest".into(),
+            esplora_url: "http://localhost:3000".into(),
+            ark_indexer_url: None,
+            relays: vec![],
+            cpfp_fee_sats: 600,
+            sweep_fee_sats: 400,
+            min_bounty_sats: 1_000,
+            min_profit_sats: 100,
+            operator_outage_secs: 0,
+            tick_secs: 30,
+            accept_nostr_packages: true,
+        };
+
+        // Primary watchtower: 0-sat refund fails broadcast_tx -> submits 1p1c package [refund, sweep]
+        let (pkg, _) = dummy_contract_and_refund(primary_wallet.xonly_pubkey.to_string(), vec![]);
+        let vtxo_txid = pkg.vtxo_outpoint.split(':').next().unwrap().to_string();
+        let storage = WatchtowerStorage::open(&cfg.db_file).unwrap();
+        storage.insert(pkg, 1_700_000_000).unwrap();
+        storage
+            .update("pos-refund-pkg", |c| {
+                c.state = WatchState::VtxoConfirmed { vtxo_txid: vtxo_txid.clone() };
+            })
+            .unwrap();
+        let chain = RefundPackageChain::new();
+        let svc = WatchtowerService::new(cfg.clone(), primary_wallet, storage, chain.clone(), Arc::new(DummyIndexer));
+        svc.tick(&HashMap::new(), 1_800_000_100).await.unwrap();
+        let sent = chain.packages_sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let c = svc.storage.get("pos-refund-pkg").unwrap();
+        assert!(matches!(c.state, WatchState::BountySwept { .. }));
+
+        // Backup watchtower (CSV delay on bounty leaf): must NOT try unconfirmed 1p1c CPFP
+        let dir2 = tempfile::tempdir().unwrap();
+        let cfg2 = Config { db_file: dir2.path().join("wt2.json"), ..cfg };
+        let (pkg2, _) = dummy_contract_and_refund(
+            other_wallet.xonly_pubkey.to_string(),
+            vec![WatchtowerWallet::from_secret(SecretKey::from_slice(&[8u8; 32]).unwrap(), Network::Regtest).xonly_pubkey.to_string()],
+        );
+        let backup_wallet = WatchtowerWallet::from_secret(SecretKey::from_slice(&[8u8; 32]).unwrap(), Network::Regtest);
+        let storage2 = WatchtowerStorage::open(&cfg2.db_file).unwrap();
+        storage2.insert(pkg2, 1_700_000_000).unwrap();
+        storage2
+            .update("pos-refund-pkg", |c| {
+                c.state = WatchState::VtxoConfirmed { vtxo_txid };
+            })
+            .unwrap();
+        let chain2 = RefundPackageChain::new();
+        let svc2 = WatchtowerService::new(cfg2, backup_wallet, storage2, chain2.clone(), Arc::new(DummyIndexer));
+        svc2.tick(&HashMap::new(), 1_800_000_100).await.unwrap();
+        assert_eq!(chain2.packages_sent.lock().unwrap().len(), 0);
+        assert!(svc2.storage.get("pos-refund-pkg").unwrap().last_error.is_some());
     }
 }

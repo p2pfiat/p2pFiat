@@ -47,17 +47,18 @@ export function csvMaturityStatus({
   exitDelaySecs,
   marginSecs = CSV_MARGIN_SECS,
 }) {
+  const now = Number(tipMedianTime || 0);
   if (!confirmed) {
-    return { ready: false, stage: "unconfirmed", remainingSecs: null, unlockAt: null };
+    return { ready: false, stage: "unconfirmed", remainingSecs: null, unlockAt: null, tipMedianTime: now };
   }
   const unlockAt = Number(blockTime || 0) + Number(exitDelaySecs || 0) + Number(marginSecs || 0);
-  const now = Number(tipMedianTime || 0);
   const remainingSecs = Math.max(0, unlockAt - now);
   return {
     ready: remainingSecs === 0,
     stage: remainingSecs === 0 ? "ready" : "waiting_csv",
     remainingSecs,
     unlockAt,
+    tipMedianTime: now,
   };
 }
 
@@ -107,6 +108,7 @@ export function evaluatePositionExitPolicy({
   closeRefused = false,
   legacy = false,
   csvReady = false,
+  tipMedianTime = null,
 }) {
   const isL1Position = Boolean(pos?.onchain);
   const hasDispute = Boolean(pos?.disputeScriptHex);
@@ -117,10 +119,16 @@ export function evaluatePositionExitPolicy({
   const canRollOrRenew = !isL1Position && !legacy;
 
   const lpAllowsForce = Boolean(legacy) || lpState === "offline" || Boolean(closeRefused);
+  const ref = pos?.exitSuite?.refund;
+  const hasSignedRefund = Boolean(ref?.tx_hex && ref?.user_sig && ref?.lp_sig);
+  const refundUnlockAt = Number(ref?.refund_height || 0);
+  const chainNow = Number(tipMedianTime || Math.floor(Date.now() / 1000));
+  const refundUnlocked = hasSignedRefund && chainNow > refundUnlockAt;
 
   if (isL1Position) {
     const requiresCsvWait = !csvReady;
     const canCoopCloseOnL1 = !legacy && Boolean(pos?.exitScriptHex) && Boolean(pos?.contractPkScriptHex);
+    const canBroadcastL1Refund = hasSignedRefund && !requiresCsvWait && refundUnlocked;
     return {
       isL1Position,
       canExitArk,
@@ -130,6 +138,17 @@ export function evaluatePositionExitPolicy({
       canRollOrRenew,
       canForceExitDlc: hasDispute && lpAllowsForce,
       canForceExitDlcOnArk: false,
+      hasSignedRefund,
+      refundUnlockAt,
+      refundUnlocked,
+      canBroadcastL1Refund,
+      refundBlockReason: !hasSignedRefund
+        ? "No co-signed refund transaction stored for this position."
+        : requiresCsvWait
+          ? "Waiting for L1 exit delay (CSV) before the refund can broadcast."
+          : !refundUnlocked
+            ? "Refund timelock not reached yet (unlocks 24h after term end)."
+            : null,
       requiresArkExitFirst: false,
       requiresCsvWait,
       phase2Note: false,
@@ -153,6 +172,11 @@ export function evaluatePositionExitPolicy({
     canRollOrRenew,
     canForceExitDlc: hasDispute && lpAllowsForce,
     canForceExitDlcOnArk,
+    hasSignedRefund,
+    refundUnlockAt,
+    refundUnlocked,
+    canBroadcastL1Refund: false,
+    refundBlockReason: null,
     requiresArkExitFirst: !hasOffchainDispute || arkOnline === false,
     requiresCsvWait: false,
     phase2Note: false,
