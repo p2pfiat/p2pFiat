@@ -603,22 +603,48 @@ export async function createLpServer({
   const pendingClose = createProposals({ what: "close" });
   const pendingCloseL1 = createProposals({ what: "L1 close" });
   const pendingRefund = new Map();
-  const CHECKPOINT_TTL_MS = 30_000;
-  const pendingCheckpoints = new Map();
+  // Two-step close/roll/refund: after step 1 the ark tx is already submitted (its inputs are
+  // locked), and only the user's checkpoint signature from step 2 lets it finalize. The LP's
+  // half of that checkpoint is kept in the store, so a slow relay or an LP restart between the
+  // two steps does not leave the contract coin locked in a pending tx.
+  const CHECKPOINT_TTL_MS = 10 * 60_000;
+  const readPendingCheckpoints = () => store.read().pendingCheckpoints || {};
+  function dropExpiredCheckpoints(now = Date.now()) {
+    const expired = Object.entries(readPendingCheckpoints())
+      .filter(([, v]) => now - Number(v?.createdAt || 0) > CHECKPOINT_TTL_MS)
+      .map(([k]) => k);
+    if (!expired.length) return;
+    store.update((d) => {
+      for (const k of expired) delete d.pendingCheckpoints?.[k];
+    });
+  }
   function takePendingCheckpoint(cpKey, arkTxid, what) {
     const now = Date.now();
-    const cp = pendingCheckpoints.get(cpKey);
-    for (const [k, v] of pendingCheckpoints) {
-      if (now - v.createdAt > CHECKPOINT_TTL_MS) pendingCheckpoints.delete(k);
+    const cp = readPendingCheckpoints()[cpKey];
+    if (!cp) {
+      dropExpiredCheckpoints(now);
+      throw new RpcError(404, `unknown or expired ${what} checkpoint`);
     }
-    if (!cp) throw new RpcError(404, `unknown or expired ${what} checkpoint`);
-    if (now - cp.createdAt > CHECKPOINT_TTL_MS) {
+    if (now - Number(cp.createdAt || 0) > CHECKPOINT_TTL_MS) {
+      dropExpiredCheckpoints(now);
       throw new RpcError(410, `${what} checkpoint expired; please retry`);
     }
     if (String(arkTxid || "").toLowerCase() !== cp.arkTxid) {
       throw new RpcError(400, `${what} checkpoint arkTxid does not match`);
     }
     return cp;
+  }
+  function checkpointReply(finalized, refund, arkTxid, finalArkTxB64) {
+    if (!refund) return finalized;
+    console.log(
+      `  LP refund      : ${refund.contractTxid.slice(0, 14)}... -> user ${refund.userShare}, LP ${refund.lpShare} sats (${arkTxid.slice(0, 14)}...)`
+    );
+    return {
+      refundTxid: arkTxid,
+      userRefundSats: refund.userShare,
+      lpRefundSats: refund.lpShare,
+      finalArkTxB64,
+    };
   }
   async function finishTwoStepCheckpoint(cpKey, body, what) {
     const cp = takePendingCheckpoint(cpKey, body.arkTxid, what);
@@ -632,12 +658,15 @@ export async function createLpServer({
     } catch {
       throw new RpcError(400, "the user's checkpoint signature is missing or invalid");
     }
-    pendingCheckpoints.delete(cpKey);
     const serverCk = Transaction.fromPSBT(base64.decode(cp.serverCkB64));
-    attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, cp.settleLeafHash, cp.lpCkSig);
+    attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, hex.decode(cp.settleLeafHashHex), hex.decode(cp.lpCkSigHex));
     const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
+    // finalizeOrQueue persists the fully signed checkpoint first, so the LP's half can go now
     const finalized = await finalizeOrQueue(cp.arkTxid, [base64.encode(finalCk.toPSBT())], cp.finalizeSpec);
-    return cp.onDone ? cp.onDone(finalized, cp) : finalized;
+    store.update((d) => {
+      delete d.pendingCheckpoints?.[cpKey];
+    });
+    return checkpointReply(finalized, cp.refund, cp.arkTxid, cp.finalArkTxB64);
   }
   async function submitVerifiedSingleCk({
     cpKey,
@@ -651,7 +680,7 @@ export async function createLpServer({
     twoStep,
     signedCkB64,
     finalizeSpec,
-    onDone,
+    refund = null,
   }) {
     const localArkTx = Transaction.fromPSBT(base64.decode(localArkTxB64));
     const localCk = Transaction.fromPSBT(base64.decode(ckUnsignedB64));
@@ -689,17 +718,21 @@ export async function createLpServer({
       patch: { ...(finalizeSpec.patch || {}), finalArkTxB64: sub.finalArkTx },
     };
     if (twoStep) {
-      pendingCheckpoints.set(cpKey, {
-        arkTxid: String(sub.arkTxid).toLowerCase(),
-        finalArkTxB64: sub.finalArkTx,
-        serverCkB64: sub.signedCheckpointTxs[0],
-        ckUnsignedB64,
-        lpCkSig,
-        settleLeafHash,
-        userPubHex,
-        finalizeSpec: specWithFinal,
-        createdAt: Date.now(),
-        onDone,
+      dropExpiredCheckpoints();
+      store.update((d) => {
+        d.pendingCheckpoints = d.pendingCheckpoints || {};
+        d.pendingCheckpoints[cpKey] = {
+          arkTxid: String(sub.arkTxid).toLowerCase(),
+          finalArkTxB64: sub.finalArkTx,
+          serverCkB64: sub.signedCheckpointTxs[0],
+          ckUnsignedB64,
+          lpCkSigHex: hex.encode(lpCkSig),
+          settleLeafHashHex: hex.encode(settleLeafHash),
+          userPubHex,
+          finalizeSpec: specWithFinal,
+          refund,
+          createdAt: Date.now(),
+        };
       });
       return {
         step: "checkpoint",
@@ -711,7 +744,7 @@ export async function createLpServer({
     attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, settleLeafHash, lpCkSig);
     const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
     const finalized = await finalizeOrQueue(sub.arkTxid, [base64.encode(finalCk.toPSBT())], specWithFinal);
-    return onDone ? onDone(finalized, { arkTxid: sub.arkTxid, finalArkTxB64: sub.finalArkTx }) : finalized;
+    return checkpointReply(finalized, refund, sub.arkTxid, sub.finalArkTx);
   }
   // Contract coins being renewed through a batch: renewId -> { pos, treeKey, ... }
   const renewals = new Map();
@@ -2645,17 +2678,7 @@ export async function createLpServer({
           positionId: null,
           patch: {},
         },
-        onDone: (_finalized, infoDone) => {
-          console.log(
-            `  LP refund      : ${contractTxid.slice(0, 14)}... -> user ${pend.userShare}, LP ${pend.lpShare} sats (${infoDone.arkTxid.slice(0, 14)}...)`
-          );
-          return {
-            refundTxid: infoDone.arkTxid,
-            userRefundSats: pend.userShare,
-            lpRefundSats: pend.lpShare,
-            finalArkTxB64: infoDone.finalArkTxB64,
-          };
-        },
+        refund: { contractTxid, userShare: pend.userShare, lpShare: pend.lpShare },
       });
       pendingRefund.delete(contractTxid);
       return res;

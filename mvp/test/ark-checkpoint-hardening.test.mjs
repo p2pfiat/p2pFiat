@@ -455,16 +455,22 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
   };
 
   let lp;
+  const realDateNow = Date.now;
   try {
-    lp = await createLpServer({
-      enableHttp: false,
-      dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "lp-ck-hardening-")),
-      lpName: "hardening-lp",
-      lpKeyHex: lpKey.privHex,
-      relays: [],
-    });
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "lp-ck-hardening-"));
     const lpCoin = (c) => ({ txid: c.repeat(64), vout: 0, value: 400_000, expiresAt: new Date(Date.now() + 6 * DAY * 1000) });
-    lp.wallet.getVtxos = async () => [lpCoin("a"), lpCoin("b"), lpCoin("c")];
+    const startLp = async () => {
+      const l = await createLpServer({
+        enableHttp: false,
+        dataDir,
+        lpName: "hardening-lp",
+        lpKeyHex: lpKey.privHex,
+        relays: [],
+      });
+      l.wallet.getVtxos = async () => [lpCoin("a"), lpCoin("b"), lpCoin("c")];
+      return l;
+    };
+    lp = await startLp();
 
     const userArk = buildDefaultArkScript(user.pubXOnly, server.pubXOnly, 2048n);
     const userLeaf = userArk.forfeit()[1].slice(0, -1);
@@ -537,11 +543,21 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
 
     // User signs checkpoint only AFTER verifying finalArkTx
     signPsbtWithKey(closeCk, user, 0, [contractPk1], [BigInt(pos1.totalCollateralSats)], settleScript1);
-    const closed1 = await lp.handleRpc("close/finalize", {
-      positionId: pos1.positionId,
-      arkTxid: step1.arkTxid,
-      signedCkB64: base64.encode(closeCk.toPSBT()),
-    });
+    // Step 2 comes late (slow relays) and the LP restarted in between: the LP's half of the
+    // checkpoint is in its store, so the submitted close still finalizes.
+    await lp.close?.();
+    lp = await startLp();
+    Date.now = () => realDateNow() + 5 * 60_000;
+    let closed1;
+    try {
+      closed1 = await lp.handleRpc("close/finalize", {
+        positionId: pos1.positionId,
+        arkTxid: step1.arkTxid,
+        signedCkB64: base64.encode(closeCk.toPSBT()),
+      });
+    } finally {
+      Date.now = realDateNow;
+    }
     assert.equal(closed1.status, "closed");
     assert.equal(mode.finalizeCalls, finBefore + 1);
 
@@ -678,6 +694,7 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
       /lacks valid Arkade server signature/i
     );
   } finally {
+    Date.now = realDateNow;
     await lp?.close?.().catch?.(() => {});
     sdk.RestArkProvider.prototype.getInfo = origGetInfo;
     sdk.RestArkProvider.prototype.submitTx = origSubmitTx;

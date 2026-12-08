@@ -958,6 +958,9 @@ async function postJson(url, body) {
   return j;
 }
 
+// Waits before each retry of a two-step checkpoint call (see _sendCheckpointStep).
+export const CHECKPOINT_STEP_RETRY_MS = [2_000, 5_000, 10_000];
+
 export class BrowserP2pFiatWallet {
   static async create() {
     const serverCfg = getArkServerConfig();
@@ -2756,11 +2759,12 @@ export class BrowserP2pFiatWallet {
         deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
       });
       attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
-      res = await this.callLp(target, "refund/finalize", {
+      res = await this._sendCheckpointStep(target, "refund/finalize", {
         contractTxid,
         arkTxid: step1.arkTxid || arkTx.id,
         signedCkB64: base64.encode(ck.toPSBT()),
       });
+      if (!res) res = { refundTxid: arkTx.id };
     } else {
       attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
       res = await this.callLp(target, "refund/finalize", {
@@ -2778,6 +2782,28 @@ export class BrowserP2pFiatWallet {
       }
     }
     return { refundTxid: res.refundTxid, userRefundSats: Number(out0.amount) };
+  }
+
+  /**
+   * Step 2 of a two-step close/roll/refund: the ark tx is already submitted, so a lost step 2
+   * would leave the contract coin locked in a pending tx. Retry a few times; stop early once the
+   * tx is final (an earlier attempt went through and only its reply was lost), then return null.
+   */
+  async _sendCheckpointStep(target, method, params, { delaysMs = CHECKPOINT_STEP_RETRY_MS } = {}) {
+    let lastErr = null;
+    for (const waitMs of [0, ...delaysMs]) {
+      if (waitMs) {
+        await new Promise((r) => setTimeout(r, waitMs));
+        if (await this._outpointExists(params.arkTxid, 0).catch(() => false)) return null;
+      }
+      try {
+        return await this.callLp(target, method, params);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (await this._outpointExists(params.arkTxid, 0).catch(() => false)) return null;
+    throw lastErr;
   }
 
   /** Verify `finalArkTxB64` cryptographically and persist it locally before signing a checkpoint. */
@@ -3663,7 +3689,7 @@ export class BrowserP2pFiatWallet {
       });
       attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
       try {
-        await this.callLp(target, "roll/finalize", {
+        await this._sendCheckpointStep(target, "roll/finalize", {
           positionId,
           arkTxid: step1.arkTxid || arkTx.id,
           signedCkB64: base64.encode(ck.toPSBT()),
@@ -4310,7 +4336,7 @@ export class BrowserP2pFiatWallet {
       });
       attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
       try {
-        await this.callLp(target, "close/finalize", {
+        await this._sendCheckpointStep(target, "close/finalize", {
           positionId,
           arkTxid: step1.arkTxid || arkTx.id,
           signedCkB64: base64.encode(ck.toPSBT()),
