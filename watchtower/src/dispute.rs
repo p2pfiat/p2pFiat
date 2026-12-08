@@ -46,14 +46,44 @@ const MANIFEST_TAG_V3: &[u8] = b"p2pfiat/dispute-manifest/v3";
 const MANIFEST_TAG_V4: &[u8] = b"p2pfiat/dispute-manifest/v4";
 const MANIFEST_TAG_V5: &[u8] = b"p2pfiat/dispute-manifest/v5";
 const MANIFEST_TAG_V6: &[u8] = b"p2pfiat/dispute-manifest/v6";
+const MANIFEST_TAG_V7: &[u8] = b"p2pfiat/dispute-manifest/v7";
+const MAX_OPENING_FEE_BPS: u16 = 200;
+const MIN_ORACLE_FEE_SATS: u64 = 350;
+const MAX_ORACLE_FEE_SATS: u64 = 2_000;
+const MAX_WIPEOUT_THRESHOLD_BPS: u16 = 2_500;
+
+fn canonical_oracle_payout_scripts(m: &DisputeManifest) -> String {
+    if m.oracle_fee_sats == 0 {
+        return String::new();
+    }
+    let mut entries: Vec<(String, String, String)> = m
+        .oracle_payout_scripts
+        .iter()
+        .map(|e| {
+            (
+                e.pubkey_hex.trim().to_lowercase(),
+                e.l1_script_hex.trim().to_lowercase(),
+                e.ark_script_hex.trim().to_lowercase(),
+            )
+        })
+        .filter(|(pk, _, _)| !pk.is_empty())
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+        .into_iter()
+        .map(|(pk, l1, ark)| format!("{pk}:{l1}:{ark}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 /// Deterministic BIP-340 tagged hash of a Contract Manifest, matching
 /// `nostracle::dispute::compute_manifest_hash` and `mvp/web/src/dispute-manifest.js`:
-/// v1 over `dispute_script_hex`, v2..v6 over the sorted, comma-joined committed leaf hashes, v3..v6
-/// also over `ends_at`, v5..v6 over `user_ark_script_hex`, `lp_ark_script_hex`, and
-/// `ark_server_pubkey_hex`, and v6 over Blind Oracle slot interval, threshold, and oracle keys.
+/// v1 over `dispute_script_hex`, v2..v7 over the sorted, comma-joined committed leaf hashes, v3..v7
+/// also over `ends_at`, v5..v7 over `user_ark_script_hex`, `lp_ark_script_hex`, and
+/// `ark_server_pubkey_hex`, v6..v7 over Blind Oracle params, and v7 over vesting opening fee,
+/// exit reserve, oracle fee & payout scripts, and wipe-out threshold.
 pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
-    let (tag, dispute_field) = if matches!(m.manifest_version, 2..=6) {
+    let (tag, dispute_field) = if matches!(m.manifest_version, 2..=7) {
         let mut hashes: Vec<String> = m
             .dispute_leaf_hashes_hex
             .iter()
@@ -61,6 +91,7 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
             .collect();
         hashes.sort();
         let tag = match m.manifest_version {
+            7 => MANIFEST_TAG_V7,
             6 => MANIFEST_TAG_V6,
             5 => MANIFEST_TAG_V5,
             4 => MANIFEST_TAG_V4,
@@ -116,6 +147,22 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
             m.early_exit_fee_bps,
         ));
     }
+    if m.manifest_version >= 7 {
+        let role = if m.fee_payer_role.trim().is_empty() {
+            "user".to_string()
+        } else {
+            m.fee_payer_role.trim().to_lowercase()
+        };
+        canonical.push_str(&format!(
+            "|{}|{}|{}|{}|{}|{}",
+            m.opening_fee_bps,
+            role,
+            m.exit_reserve_sats,
+            m.oracle_fee_sats,
+            canonical_oracle_payout_scripts(m),
+            m.wipeout_threshold_bps,
+        ));
+    }
     let tag_hash = sha256::Hash::hash(tag);
     let mut preimage = Vec::with_capacity(64 + canonical.len());
     preimage.extend_from_slice(tag_hash.as_byte_array());
@@ -127,7 +174,7 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
 /// Cryptographically verify BOTH User and LP BIP-340 signatures on a `DisputeManifest`.
 pub fn verify_dispute_manifest(m: &DisputeManifest) -> Result<()> {
     ensure!(
-        matches!(m.manifest_version, 1..=6),
+        matches!(m.manifest_version, 1..=7),
         "unsupported manifest_version {}",
         m.manifest_version
     );
@@ -146,6 +193,64 @@ pub fn verify_dispute_manifest(m: &DisputeManifest) -> Result<()> {
                 && m.oracle_pubkeys_hex.len() >= usize::from(m.oracle_quorum_threshold)
                 && m.early_exit_fee_bps <= 100,
             "v6 manifest requires slot_interval_secs > 0, oracle_quorum_threshold >= 2, full oracle_pubkeys_hex, and early_exit_fee_bps <= 100"
+        );
+    }
+    if m.manifest_version >= 7 {
+        let role = if m.fee_payer_role.trim().is_empty() {
+            "user".to_string()
+        } else {
+            m.fee_payer_role.trim().to_lowercase()
+        };
+        ensure!(
+            m.opening_fee_bps <= MAX_OPENING_FEE_BPS,
+            "v7 opening_fee_bps {} exceeds cap {}",
+            m.opening_fee_bps,
+            MAX_OPENING_FEE_BPS
+        );
+        ensure!(
+            !(m.opening_fee_bps > 0 && m.early_exit_fee_bps > 0),
+            "v7 manifest cannot combine opening_fee_bps with legacy early_exit_fee_bps"
+        );
+        ensure!(
+            role == "user" || role == "lp",
+            "v7 fee_payer_role must be 'user' or 'lp'"
+        );
+        let max_reserve = (m.total_collateral_sats / 20).saturating_add(2);
+        ensure!(
+            m.exit_reserve_sats <= max_reserve,
+            "v7 exit_reserve_sats {} exceeds per-side cap {}",
+            m.exit_reserve_sats,
+            max_reserve
+        );
+        ensure!(
+            m.oracle_fee_sats == 0
+                || (m.oracle_fee_sats >= MIN_ORACLE_FEE_SATS && m.oracle_fee_sats <= MAX_ORACLE_FEE_SATS),
+            "v7 oracle_fee_sats {} must be 0 or {}..={}",
+            m.oracle_fee_sats,
+            MIN_ORACLE_FEE_SATS,
+            MAX_ORACLE_FEE_SATS
+        );
+        if m.oracle_fee_sats > 0 {
+            for pk in &m.oracle_pubkeys_hex {
+                let target = pk.trim().to_lowercase();
+                let entry = m
+                    .oracle_payout_scripts
+                    .iter()
+                    .find(|e| e.pubkey_hex.trim().to_lowercase() == target);
+                ensure!(
+                    entry.is_some_and(|e| {
+                        !e.l1_script_hex.trim().is_empty() && !e.ark_script_hex.trim().is_empty()
+                    }),
+                    "v7 manifest with oracle_fee_sats > 0 requires payout scripts for oracle {}",
+                    target
+                );
+            }
+        }
+        ensure!(
+            m.wipeout_threshold_bps <= MAX_WIPEOUT_THRESHOLD_BPS,
+            "v7 wipeout_threshold_bps {} exceeds cap {}",
+            m.wipeout_threshold_bps,
+            MAX_WIPEOUT_THRESHOLD_BPS
         );
     }
     let secp = Secp256k1::verification_only();
@@ -712,6 +817,12 @@ mod tests {
             oracle_quorum_threshold: 0,
             oracle_pubkeys_hex: Vec::new(),
             early_exit_fee_bps: 0,
+            opening_fee_bps: 0,
+            fee_payer_role: "user".into(),
+            exit_reserve_sats: 0,
+            oracle_fee_sats: 0,
+            oracle_payout_scripts: Vec::new(),
+            wipeout_threshold_bps: 1_000,
         };
         let digest = compute_manifest_hash(&manifest);
         let msg = Message::from_digest(digest);
@@ -910,6 +1021,12 @@ mod tests {
             oracle_quorum_threshold: 0,
             oracle_pubkeys_hex: Vec::new(),
             early_exit_fee_bps: 0,
+            opening_fee_bps: 0,
+            fee_payer_role: "user".into(),
+            exit_reserve_sats: 0,
+            oracle_fee_sats: 0,
+            oracle_payout_scripts: Vec::new(),
+            wipeout_threshold_bps: 1_000,
         };
         let msg = Message::from_digest(compute_manifest_hash(&manifest));
         manifest.user_manifest_sig_hex = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &user_kp).serialize());
@@ -1183,6 +1300,12 @@ mod tests {
             oracle_quorum_threshold: 0,
             oracle_pubkeys_hex: Vec::new(),
             early_exit_fee_bps: 0,
+            opening_fee_bps: 0,
+            fee_payer_role: "user".into(),
+            exit_reserve_sats: 0,
+            oracle_fee_sats: 0,
+            oracle_payout_scripts: Vec::new(),
+            wipeout_threshold_bps: 1_000,
         };
         let v3 = DisputeManifest { manifest_version: 3, ends_at: 1_795_086_400, ..m.clone() };
         let v4 = DisputeManifest { manifest_version: 4, ..v3.clone() };
@@ -1199,6 +1322,33 @@ mod tests {
             oracle_quorum_threshold: 2,
             oracle_pubkeys_hex: vec!["cc".repeat(32), "aa".repeat(32), "BB".repeat(32)],
             ..v5.clone()
+        };
+        let v7 = DisputeManifest {
+            manifest_version: 7,
+            early_exit_fee_bps: 0,
+            opening_fee_bps: 10,
+            fee_payer_role: "user".into(),
+            exit_reserve_sats: 6_667,
+            oracle_fee_sats: 500,
+            oracle_payout_scripts: vec![
+                crate::storage::OraclePayoutScript {
+                    pubkey_hex: "cc".repeat(32),
+                    l1_script_hex: format!("5120{}", "c1".repeat(32)),
+                    ark_script_hex: format!("5120{}", "c2".repeat(32)),
+                },
+                crate::storage::OraclePayoutScript {
+                    pubkey_hex: "aa".repeat(32),
+                    l1_script_hex: format!("5120{}", "a1".repeat(32)),
+                    ark_script_hex: format!("5120{}", "a2".repeat(32)),
+                },
+                crate::storage::OraclePayoutScript {
+                    pubkey_hex: "BB".repeat(32),
+                    l1_script_hex: format!("5120{}", "b1".repeat(32)),
+                    ark_script_hex: format!("5120{}", "b2".repeat(32)),
+                },
+            ],
+            wipeout_threshold_bps: 1_000,
+            ..v6.clone()
         };
         assert_eq!(
             hex::encode(compute_manifest_hash(&m)),
@@ -1222,6 +1372,48 @@ mod tests {
             hex::encode(compute_manifest_hash(&v6)),
             "0b7fbd001c22d348872c741cd5084a5f5d2438fd7a5cc377e7a30500a81a4e59"
         );
+        // v7 Measures #2/#3/#8, shared with `mvp/test/manifest-v7.test.mjs`
+        assert_eq!(
+            hex::encode(compute_manifest_hash(&v7)),
+            "f3eb88ee9c0a297acc22ae74c8783006b9fe693fecf6009a0b13b3a69aec2c41"
+        );
+    }
+
+    #[test]
+    fn v7_manifest_rejects_excess_fees_reserves_or_missing_oracle_scripts() {
+        let (mut pkg, _, _) = make_fixture();
+        let m = pkg.manifest.as_mut().unwrap();
+        m.manifest_version = 7;
+        m.ends_at = 1_795_086_400;
+        m.user_ark_script_hex = format!("5120{}", "66".repeat(32));
+        m.lp_ark_script_hex = format!("5120{}", "77".repeat(32));
+        m.ark_server_pubkey_hex = "88".repeat(32);
+        m.slot_interval_secs = 600;
+        m.oracle_quorum_threshold = 2;
+        m.oracle_pubkeys_hex = vec!["aa".repeat(32), "bb".repeat(32)];
+        m.opening_fee_bps = 10;
+        m.exit_reserve_sats = 4_000;
+        m.oracle_fee_sats = 500;
+        // missing oracle_payout_scripts must fail
+        assert!(verify_dispute_manifest(m).is_err());
+
+        // excessive oracle fee or below dust must fail
+        m.oracle_payout_scripts = m
+            .oracle_pubkeys_hex
+            .iter()
+            .map(|pk| crate::storage::OraclePayoutScript {
+                pubkey_hex: pk.clone(),
+                l1_script_hex: format!("5120{}", "12".repeat(32)),
+                ark_script_hex: format!("5120{}", "34".repeat(32)),
+            })
+            .collect();
+        m.oracle_fee_sats = 200;
+        assert!(verify_dispute_manifest(m).is_err());
+        m.oracle_fee_sats = 500;
+
+        // double-charge with early_exit_fee_bps must fail
+        m.early_exit_fee_bps = 10;
+        assert!(verify_dispute_manifest(m).is_err());
     }
 
     #[test]

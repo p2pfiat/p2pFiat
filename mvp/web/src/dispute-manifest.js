@@ -14,6 +14,9 @@
 // no CSV) and binds `user_ark_script_hex`, `lp_ark_script_hex`, and `ark_server_pubkey_hex`.
 // v6 (`p2pfiat/dispute-manifest/v6`) enables Blind Oracles: two-phase future-slot commitment + NIP-88/89
 // attestations, zero ±1% price drift band, short-side any-time exit with yield, and long-side post-term exit.
+// v7 (`p2pfiat/dispute-manifest/v7`) adds: Measure #2 oracle fee outputs inside the settlement payout,
+// Measure #3 maker-set vesting opening fee + symmetrical long/short early exit + dynamic minimum size,
+// and Measure #8 symmetric exit reserve returned on cooperation and charged to the refuser otherwise.
 import { CSVMultisigTapscript, MultisigTapscript, VtxoScript } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
 import { hex } from "@scure/base";
@@ -26,10 +29,19 @@ export const MANIFEST_TAG_V3 = "p2pfiat/dispute-manifest/v3";
 export const MANIFEST_TAG_V4 = "p2pfiat/dispute-manifest/v4";
 export const MANIFEST_TAG_V5 = "p2pfiat/dispute-manifest/v5";
 export const MANIFEST_TAG_V6 = "p2pfiat/dispute-manifest/v6";
+export const MANIFEST_TAG_V7 = "p2pfiat/dispute-manifest/v7";
 export const EXIT_CONSENT_TAG = "p2pfiat/exit-consent/v1";
 export const EXIT_REQUEST_TAG_V6 = "p2pfiat/exit-request/v6";
 export const DEFAULT_BLIND_SLOT_SECS = 600;
 export const MAX_EARLY_EXIT_FEE_BPS = 100;
+export const MAX_OPENING_FEE_BPS = 200;
+export const MAX_EXIT_RESERVE_BPS = 500;
+export const MIN_ORACLE_FEE_SATS = 350;
+export const MAX_ORACLE_FEE_SATS = 2_000;
+export const DEFAULT_WIPEOUT_THRESHOLD_BPS = 1_000;
+export const MAX_WIPEOUT_THRESHOLD_BPS = 2_500;
+export const DEFAULT_EXIT_STEP_VBYTES = 353;
+export const DEFAULT_EXIT_PAYOUT_VBYTES = 350;
 
 const enc = new TextEncoder();
 
@@ -64,19 +76,103 @@ export function disputeLeafHashesHex(scripts) {
   return scripts.map((s) => disputeLeafHashHex(s)).sort();
 }
 
+/** Canonical comma-joined `pubkey_hex:l1_script_hex:ark_script_hex` list sorted by pubkey. */
+export function canonicalOraclePayoutScripts(entries) {
+  const low = (v) => String(v ?? "").trim().toLowerCase();
+  return [...(entries || [])]
+    .map((e) => ({
+      pubkey_hex: low(e?.pubkey_hex),
+      l1_script_hex: low(e?.l1_script_hex),
+      ark_script_hex: low(e?.ark_script_hex),
+    }))
+    .filter((e) => e.pubkey_hex.length > 0)
+    .sort((a, b) => (a.pubkey_hex < b.pubkey_hex ? -1 : a.pubkey_hex > b.pubkey_hex ? 1 : 0))
+    .map((e) => `${e.pubkey_hex}:${e.l1_script_hex}:${e.ark_script_hex}`)
+    .join(",");
+}
+
 /**
- * Deterministic BIP-340 tagged hash of a Contract Manifest. `manifest_version: 2` to `4` commit
- * to `dispute_leaf_hashes_hex` (sorted, comma-joined) in place of `dispute_script_hex`, `3` and `4`
- * also to `ends_at`; anything else is v1. Matches nostracle `compute_manifest_hash` and the watchtower's.
+ * Measure #3: Dynamic minimum position size (fiat), set to `multiplier` (10x) the L1 unroll +
+ * payout cost so an unilateral exit stays <= 10% of position size at live fee rates.
+ */
+export function computeMinNotionalFiat({
+  feeRateSatVb,
+  spotPrice,
+  steps = 3,
+  stepVbytes = DEFAULT_EXIT_STEP_VBYTES,
+  payoutVbytes = DEFAULT_EXIT_PAYOUT_VBYTES,
+  multiplier = 10,
+  minFloorFiat = 1,
+  maxCapFiat = 500,
+} = {}) {
+  const floor = Math.max(1, Number(minFloorFiat || 1));
+  const rate = Number(feeRateSatVb);
+  const spot = Number(spotPrice);
+  if (!(rate > 0) || !(spot > 0)) return floor;
+  const exitCostSats = Math.ceil((Math.max(1, Number(steps || 3)) * stepVbytes + payoutVbytes) * Math.max(1, rate));
+  const exitCostFiat = (exitCostSats / 1e8) * spot;
+  return Math.max(floor, Math.min(Number(maxCapFiat || 500), Math.ceil(Number(multiplier || 10) * exitCostFiat)));
+}
+
+/**
+ * Measures #3 & #8: Collateral split at opening including optional maker-set opening fee (which vests
+ * over the term) and symmetric per-side exit reserve (returned on cooperation, pays fees on dispute).
+ */
+export function computeOpenCollateralSplit({
+  notional,
+  effectiveSpot,
+  openingFeeBps = 0,
+  feePayerRole = "user",
+  exitReserveBps = 0,
+}) {
+  const n = Number(notional);
+  const spot = Number(effectiveSpot);
+  if (!(n > 0) || !(spot > 0)) throw new Error("Invalid notional or effectiveSpot");
+  const feeBps = Number(openingFeeBps || 0);
+  const resBps = Number(exitReserveBps || 0);
+  const payer = String(feePayerRole || "user").trim().toLowerCase();
+  if (!Number.isInteger(feeBps) || feeBps < 0 || feeBps > MAX_OPENING_FEE_BPS) {
+    throw new Error(`openingFeeBps ${feeBps} out of bounds 0..=${MAX_OPENING_FEE_BPS}`);
+  }
+  if (!Number.isInteger(resBps) || resBps < 0 || resBps > MAX_EXIT_RESERVE_BPS) {
+    throw new Error(`exitReserveBps ${resBps} out of bounds 0..=${MAX_EXIT_RESERVE_BPS}`);
+  }
+  if (payer !== "user" && payer !== "lp") {
+    throw new Error(`feePayerRole must be 'user' or 'lp', got ${feePayerRole}`);
+  }
+  const baseSideSats = Math.max(1_000, Math.round((n / spot) * 1e8));
+  const openingFeeSats = feeBps > 0 ? Math.round(((n * (feeBps / 10_000)) / spot) * 1e8) : 0;
+  if (openingFeeSats >= baseSideSats - 350) {
+    throw new Error("Opening fee leaves counterparty below dust");
+  }
+  const exitReserveSats = resBps > 0 ? Math.round((baseSideSats * resBps) / 10_000) : 0;
+  const userCollateralSats = baseSideSats + (payer === "user" ? openingFeeSats : -openingFeeSats) + exitReserveSats;
+  const lpCollateralSats = baseSideSats + (payer === "lp" ? openingFeeSats : -openingFeeSats) + exitReserveSats;
+  return {
+    baseSideSats,
+    openingFeeSats,
+    exitReserveSats,
+    userCollateralSats,
+    lpCollateralSats,
+    totalCollateralSats: userCollateralSats + lpCollateralSats,
+  };
+}
+
+/**
+ * Deterministic BIP-340 tagged hash of a Contract Manifest. `manifest_version: 2` to `7` commit
+ * to `dispute_leaf_hashes_hex` (sorted, comma-joined) in place of `dispute_script_hex`, `>= 3`
+ * also to `ends_at`, `>= 5` to Ark scripts/server key, `>= 6` to Blind Oracle parameters, and
+ * `>= 7` to vesting opening fee, exit reserve, oracle fee & payout scripts, and wipe-out threshold.
  */
 export function computeDisputeManifestHash(m) {
   const version = Number(m.manifest_version);
-  const multi = version >= 2 && version <= 6;
+  const multi = version >= 2 && version <= 7;
   const disputeField = multi
     ? [...(m.dispute_leaf_hashes_hex || [])].map((h) => String(h).trim().toLowerCase()).sort().join(",")
     : String(m.dispute_script_hex).trim().toLowerCase();
   const low = (v) => String(v ?? "").trim().toLowerCase();
   const sortedOracles = [...(m.oracle_pubkeys_hex || [])].map((p) => low(p)).filter(Boolean).sort().join(",");
+  const oracleFeeSats = Number(m.oracle_fee_sats || 0);
   const canonical = [
     String(m.contract_id).trim(),
     low(m.vtxo_outpoint),
@@ -102,6 +198,16 @@ export function computeDisputeManifestHash(m) {
           String(Number(m.early_exit_fee_bps || 0)),
         ]
       : []),
+    ...(version >= 7
+      ? [
+          String(Number(m.opening_fee_bps || 0)),
+          low(m.fee_payer_role || "user"),
+          String(Number(m.exit_reserve_sats || 0)),
+          String(oracleFeeSats),
+          oracleFeeSats > 0 ? canonicalOraclePayoutScripts(m.oracle_payout_scripts) : "",
+          String(Number(m.wipeout_threshold_bps ?? DEFAULT_WIPEOUT_THRESHOLD_BPS)),
+        ]
+      : []),
   ].join("|");
   const tag =
     {
@@ -110,6 +216,7 @@ export function computeDisputeManifestHash(m) {
       4: MANIFEST_TAG_V4,
       5: MANIFEST_TAG_V5,
       6: MANIFEST_TAG_V6,
+      7: MANIFEST_TAG_V7,
     }[version] || MANIFEST_TAG_V1;
   return taggedHash(tag, enc.encode(canonical));
 }
@@ -188,7 +295,8 @@ export function buildDisputeLeaves(
   exitDelaySecs,
   parties = null,
   serverXOnly = null,
-  blindOracleV6 = false
+  blindOracleV6 = false,
+  manifestV7 = false
 ) {
   const normalized = oraclePubsHex.map((p) => p.trim().toLowerCase());
   const partyKeys = parties ? parties.map((p) => hex.encode(p)) : [null];
@@ -232,7 +340,7 @@ export function buildDisputeLeaves(
     leafHashesHex: disputeLeafHashesHex(allLeaves.map((l) => l.script)),
     threshold,
     csvSequence: (1 << 22) | Number(BigInt(exitDelaySecs) / 512n),
-    version: parties ? (serverPubHex ? (blindOracleV6 ? 6 : 5) : 4) : 3,
+    version: parties ? (serverPubHex ? (manifestV7 ? 7 : blindOracleV6 ? 6 : 5) : 4) : 3,
   };
 }
 

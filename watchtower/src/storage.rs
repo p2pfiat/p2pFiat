@@ -104,10 +104,43 @@ pub struct DisputeManifest {
     /// v6 Blind Oracles: optional early forced-exit fee (0..=100 bps of notional) before `ends_at`.
     #[serde(default)]
     pub early_exit_fee_bps: u16,
+    /// v7 Measure #3: maker-set opening fee (0..=200 bps of notional), vests over the term.
+    #[serde(default)]
+    pub opening_fee_bps: u16,
+    /// v7 Measure #3: which role paid the opening fee (`"user"` or `"lp"`).
+    #[serde(default = "default_fee_payer_role")]
+    pub fee_payer_role: String,
+    /// v7 Measure #8: symmetric per-party exit reserve locked inside `total_collateral_sats`.
+    #[serde(default)]
+    pub exit_reserve_sats: u64,
+    /// v7 Measure #2: fixed fee per signing oracle included inside the settlement payout tx.
+    #[serde(default)]
+    pub oracle_fee_sats: u64,
+    /// v7 Measure #2: committed L1 & Ark payout scripts per oracle pubkey.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oracle_payout_scripts: Vec<OraclePayoutScript>,
+    /// v7 Measure #3/#8: equity threshold (bps of base pool) below which counterparty exit is exempt (E7).
+    #[serde(default = "default_wipeout_threshold_bps")]
+    pub wipeout_threshold_bps: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OraclePayoutScript {
+    pub pubkey_hex: String,
+    pub l1_script_hex: String,
+    pub ark_script_hex: String,
 }
 
 fn default_manifest_version() -> u8 {
     1
+}
+
+fn default_fee_payer_role() -> String {
+    "user".to_string()
+}
+
+fn default_wipeout_threshold_bps() -> u16 {
+    1_000
 }
 
 /// One k-of-n subset dispute leaf and its control block in the contract taptree.

@@ -7,6 +7,7 @@ import { hex, base64 } from "@scure/base";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { buildDisputeWitnessSigs, parseDisputeLeaf } from "./dispute-witness.js";
 import {
+  DEFAULT_WIPEOUT_THRESHOLD_BPS,
   computeDisputeManifestHash,
   computeExitRequestHash,
   disputeLeafHashHex,
@@ -65,40 +66,217 @@ export function keptDisputeMinerFeeSats(prev, { feeRateSatVb, totalCollateralSat
   return Number(computeDisputeMinerFeeSats(feeRateSatVb, totalCollateralSats));
 }
 
-function computeDisputeSplit(manifest, { disputeTimestamp, spot, minerFeeSats }) {
+const low = (v) => String(v ?? "").trim().toLowerCase();
+
+/**
+ * Resolve sorted per-oracle fee outputs (`pubkeyHex`, `scriptHex`, `amount`) for v7 manifests
+ * when `oracle_fee_sats > 0`. Returns `[]` for v1-v6 or when oracle fees are 0.
+ */
+export function resolveOracleFeeOutputs(manifest, oraclePubsHex, mode = "l1") {
+  const version = Number(manifest?.manifest_version || 1);
+  const feeSats = BigInt(manifest?.oracle_fee_sats || 0);
+  if (version < 7 || feeSats <= 0n) return [];
+  const byPub = new Map(
+    (manifest.oracle_payout_scripts || []).map((e) => [
+      low(e?.pubkey_hex),
+      { l1: low(e?.l1_script_hex), ark: low(e?.ark_script_hex) },
+    ])
+  );
+  const isArk = mode === "ark";
+  return [...(oraclePubsHex || [])]
+    .map((p) => low(p))
+    .filter(Boolean)
+    .sort()
+    .map((pubkeyHex) => {
+      const entry = byPub.get(pubkeyHex);
+      const scriptHex = isArk ? entry?.ark : entry?.l1;
+      if (!scriptHex) {
+        throw new Error(`v7 manifest lacks ${isArk ? "ark" : "l1"} payout script for oracle ${pubkeyHex.slice(0, 8)}`);
+      }
+      return { pubkeyHex, scriptHex, amount: feeSats };
+    });
+}
+
+function deductFeeWaterfall(feeSats, bearerRole, userRes, lpRes, userBase, lpBase) {
+  let rem = BigInt(feeSats || 0n);
+  let uRes = BigInt(userRes);
+  let lRes = BigInt(lpRes);
+  let uBase = BigInt(userBase);
+  let lBase = BigInt(lpBase);
+
+  const takeRes = (isUser) => {
+    if (rem <= 0n) return;
+    if (isUser) {
+      const t = rem < uRes ? rem : uRes;
+      uRes -= t;
+      rem -= t;
+    } else {
+      const t = rem < lRes ? rem : lRes;
+      lRes -= t;
+      rem -= t;
+    }
+  };
+  const takeBase = (isUser) => {
+    if (rem <= 0n) return;
+    if (isUser) {
+      const room = uBase > DUST ? uBase - DUST : 0n;
+      const t = rem < room ? rem : room;
+      uBase -= t;
+      rem -= t;
+    } else {
+      const room = lBase > DUST ? lBase - DUST : 0n;
+      const t = rem < room ? rem : room;
+      lBase -= t;
+      rem -= t;
+    }
+  };
+
+  const bearerIsUser = bearerRole === "user";
+  takeRes(bearerIsUser);
+  takeBase(bearerIsUser);
+  takeRes(!bearerIsUser);
+  takeBase(!bearerIsUser);
+  if (rem > 0n) {
+    throw new Error(`Insufficient collateral to cover ${feeSats} sats exit fees above dust`);
+  }
+  return { userRes: uRes, lpRes: lRes, userBase: uBase, lpBase: lBase };
+}
+
+export function computeDisputeSplit(
+  manifest,
+  {
+    disputeTimestamp,
+    spot,
+    minerFeeSats = 0n,
+    forcingParty = null,
+    oracleCount = 0,
+    nearArkExpiry = false,
+  }
+) {
   const price = Number(spot);
   if (!Number.isFinite(price) || price <= 0) {
     throw new Error("Live BTC spot price unavailable for dispute calculation");
   }
+  const version = Number(manifest.manifest_version || 1);
   const total = BigInt(manifest.total_collateral_sats);
   const notional = Number(manifest.notional_fiat);
   const accrued = manifestAccrued(manifest, disputeTimestamp);
-  const distributable = total - minerFeeSats;
-  const clampSats = (fiat) => {
+  const isLong = low(manifest.side || "short") === "long";
+
+  if (version < 7) {
+    const distributable = total - BigInt(minerFeeSats || 0n);
+    const clampSats = (fiat) => {
+      const raw = BigInt(Math.round((Math.max(0.01, fiat) / price) * 1e8));
+      const maxOut = distributable - DUST;
+      return raw < DUST ? DUST : raw > maxOut ? maxOut : raw;
+    };
+    const earlyFeeBps = Number(manifest.early_exit_fee_bps || 0);
+    const earlyFeeFiat =
+      version >= 6 && earlyFeeBps > 0 && Number(disputeTimestamp) < Number(manifest.ends_at)
+        ? notional * (earlyFeeBps / 10_000)
+        : 0;
+    const userSats = isLong
+      ? distributable - clampSats(Math.max(0.01, notional - accrued - earlyFeeFiat))
+      : clampSats(Math.max(0.01, notional + accrued - earlyFeeFiat));
+    const lpSats = distributable - userSats;
+    return {
+      total,
+      userSats,
+      lpSats,
+      totalOracleFees: 0n,
+      vestingRefundSats: 0n,
+      feeBearer: null,
+      exempt: false,
+    };
+  }
+
+  const exitReserve = BigInt(manifest.exit_reserve_sats || 0);
+  const basePool = total - exitReserve * 2n;
+  if (basePool < DUST * 2n) {
+    throw new Error("v7 contract pool too small after exit reserves");
+  }
+  const oracleFeeEach = BigInt(manifest.oracle_fee_sats || 0);
+  const k = oracleFeeEach > 0n ? BigInt(oracleCount || manifest.oracle_quorum_threshold || 2) : 0n;
+  const totalOracleFees = oracleFeeEach * k;
+  const totalExitFees = BigInt(minerFeeSats || 0n) + totalOracleFees;
+  if (total < DUST * 2n + totalExitFees) {
+    throw new Error("Insufficient collateral for exit miner + oracle fees above 2*dust");
+  }
+
+  const clampBase = (fiat) => {
     const raw = BigInt(Math.round((Math.max(0.01, fiat) / price) * 1e8));
-    const maxOut = distributable - DUST;
+    const maxOut = basePool - DUST;
     return raw < DUST ? DUST : raw > maxOut ? maxOut : raw;
   };
-  const isLong = String(manifest.side || "short").toLowerCase() === "long";
-  const earlyFeeBps = Number(manifest.early_exit_fee_bps || 0);
-  const earlyFeeFiat =
-    Number(manifest.manifest_version || 1) >= 6 &&
-    earlyFeeBps > 0 &&
-    Number(disputeTimestamp) < Number(manifest.ends_at)
-      ? notional * (earlyFeeBps / 10_000)
-      : 0;
-  const userSats = isLong
-    ? distributable - clampSats(Math.max(0.01, notional - accrued - earlyFeeFiat))
-    : clampSats(Math.max(0.01, notional + accrued - earlyFeeFiat));
-  const lpSats = distributable - userSats;
-  return { total, userSats, lpSats };
+  const rawUserBase = isLong
+    ? basePool - clampBase(Math.max(0.01, notional - accrued))
+    : clampBase(Math.max(0.01, notional + accrued));
+  const rawLpBase = basePool - rawUserBase;
+
+  const fp = low(forcingParty);
+  const forcingRole =
+    fp && fp === low(manifest.lp_pubkey_hex)
+      ? "lp"
+      : fp && fp === low(manifest.user_pubkey_hex)
+        ? "user"
+        : fp === "lp" || fp === "user"
+          ? fp
+          : "user";
+  const counterpartyRole = forcingRole === "user" ? "lp" : "user";
+
+  const postTerm = Number(disputeTimestamp) >= Number(manifest.ends_at);
+  const counterpartyBase = forcingRole === "user" ? rawLpBase : rawUserBase;
+  const wipeoutBps = Number(manifest.wipeout_threshold_bps ?? DEFAULT_WIPEOUT_THRESHOLD_BPS);
+  const counterpartyNearWipeout =
+    wipeoutBps > 0 && counterpartyBase * 10_000n < basePool * BigInt(wipeoutBps);
+  const exempt = postTerm || Boolean(nearArkExpiry) || counterpartyNearWipeout;
+
+  // Measure #3: Maker-set vesting opening fee refunds unearned portion if the maker exits early
+  let userBase = rawUserBase;
+  let lpBase = rawLpBase;
+  let vestingRefundSats = 0n;
+  const openingFeeBps = Number(manifest.opening_fee_bps || 0);
+  const feePayer = low(manifest.fee_payer_role || "user");
+  const makerRole = feePayer === "user" ? "lp" : "user";
+  const termSecs = Math.max(1, Number(manifest.ends_at) - Number(manifest.opened_at));
+  const elapsed = Math.min(termSecs, Math.max(0, Number(disputeTimestamp) - Number(manifest.opened_at)));
+  if (!exempt && openingFeeBps > 0 && forcingRole === makerRole && elapsed < termSecs) {
+    const refundFiat = notional * (openingFeeBps / 10_000) * ((termSecs - elapsed) / termSecs);
+    const rawRefund = BigInt(Math.round((Math.max(0, refundFiat) / price) * 1e8));
+    if (makerRole === "lp") {
+      const room = lpBase > DUST ? lpBase - DUST : 0n;
+      vestingRefundSats = rawRefund < room ? rawRefund : room;
+      userBase += vestingRefundSats;
+      lpBase -= vestingRefundSats;
+    } else {
+      const room = userBase > DUST ? userBase - DUST : 0n;
+      vestingRefundSats = rawRefund < room ? rawRefund : room;
+      lpBase += vestingRefundSats;
+      userBase -= vestingRefundSats;
+    }
+  }
+
+  // Measure #8 + #2: Refuser pays exit fees on exempt exit; forcing party pays on voluntary early exit
+  const feeBearer = exempt ? counterpartyRole : forcingRole;
+  const after = deductFeeWaterfall(totalExitFees, feeBearer, exitReserve, exitReserve, userBase, lpBase);
+  return {
+    total,
+    userSats: after.userBase + after.userRes,
+    lpSats: after.lpBase + after.lpRes,
+    totalOracleFees,
+    vestingRefundSats,
+    feeBearer,
+    exempt,
+    userReserveReturned: after.userRes,
+    lpReserveReturned: after.lpRes,
+  };
 }
 
 function baseDisputeParams(
   manifest,
   disputeTimestamp,
   minerFeeSats,
-  { targetSlotEpoch = null, slotAttestations = null } = {}
+  { targetSlotEpoch = null, slotAttestations = null, nearArkExpiry = false } = {}
 ) {
   const version = Number(manifest.manifest_version || 1);
   return {
@@ -144,6 +322,17 @@ function baseDisputeParams(
           ...(Array.isArray(slotAttestations) ? { slot_attestations: slotAttestations } : {}),
         }
       : {}),
+    ...(version >= 7
+      ? {
+          opening_fee_bps: Number(manifest.opening_fee_bps || 0),
+          fee_payer_role: low(manifest.fee_payer_role || "user"),
+          exit_reserve_sats: Number(manifest.exit_reserve_sats || 0),
+          oracle_fee_sats: Number(manifest.oracle_fee_sats || 0),
+          oracle_payout_scripts: manifest.oracle_payout_scripts || [],
+          wipeout_threshold_bps: Number(manifest.wipeout_threshold_bps ?? DEFAULT_WIPEOUT_THRESHOLD_BPS),
+          ...(nearArkExpiry ? { near_ark_expiry: true } : {}),
+        }
+      : {}),
   };
 }
 
@@ -158,37 +347,71 @@ export function buildDisputeTx(
     minerFeeSats: explicitFeeSats = null,
     targetSlotEpoch = null,
     slotAttestations = null,
+    leaf = null,
+    oraclePubsHex = null,
+    forcingParty = null,
+    nearArkExpiry = false,
   }
 ) {
   const total = BigInt(manifest.total_collateral_sats);
+  const oraclePubs = oraclePubsHex || leaf?.pubkeysHex || null;
+  const oracleOutputs = oraclePubs ? resolveOracleFeeOutputs(manifest, oraclePubs, "l1") : [];
+  const totalOracleFees = oracleOutputs.reduce((s, o) => s + o.amount, 0n);
+
   let minerFeeSats;
   if (explicitFeeSats !== null && explicitFeeSats !== undefined) {
     const candidate = BigInt(explicitFeeSats);
     if (candidate < 0n || candidate > MAX_DISPUTE_MINER_FEE_SATS) {
       throw new Error(`Dispute miner fee (${candidate} sats) outside [0, ${MAX_DISPUTE_MINER_FEE_SATS}]`);
     }
-    minerFeeSats = total > DUST * 2n + candidate ? candidate : 0n;
+    minerFeeSats = total > DUST * 2n + totalOracleFees + candidate ? candidate : 0n;
   } else if (feeRateSatVb !== null && feeRateSatVb !== undefined) {
-    minerFeeSats = computeDisputeMinerFeeSats(feeRateSatVb, total);
+    minerFeeSats = computeDisputeMinerFeeSats(feeRateSatVb, total - totalOracleFees);
   } else {
-    minerFeeSats = total > DUST * 2n + DISPUTE_MINER_FEE_SATS ? DISPUTE_MINER_FEE_SATS : 0n;
+    minerFeeSats = total > DUST * 2n + totalOracleFees + DISPUTE_MINER_FEE_SATS ? DISPUTE_MINER_FEE_SATS : 0n;
   }
-  const { userSats, lpSats } = computeDisputeSplit(manifest, { disputeTimestamp, spot, minerFeeSats });
+  const split = computeDisputeSplit(manifest, {
+    disputeTimestamp,
+    spot,
+    minerFeeSats,
+    forcingParty: forcingParty || leaf?.partyPubHex || null,
+    oracleCount: oracleOutputs.length,
+    nearArkExpiry,
+  });
+  const { userSats, lpSats } = split;
 
   const [txid, vout] = String(manifest.vtxo_outpoint).split(":");
   const tx = new btc.Transaction({ version: 2, lockTime: 0 });
   tx.addInput({ txid, index: Number(vout || 0), sequence: csvSequence });
   tx.addOutput({ script: hex.decode(manifest.user_payout_script_hex), amount: userSats });
   tx.addOutput({ script: hex.decode(manifest.lp_payout_script_hex), amount: lpSats });
+  for (const out of oracleOutputs) {
+    tx.addOutput({ script: hex.decode(out.scriptHex), amount: out.amount });
+  }
 
   const params = {
-    ...baseDisputeParams(manifest, disputeTimestamp, minerFeeSats, { targetSlotEpoch, slotAttestations }),
+    ...baseDisputeParams(manifest, disputeTimestamp, minerFeeSats, {
+      targetSlotEpoch,
+      slotAttestations,
+      nearArkExpiry,
+    }),
     raw_tx_hex: hex.encode(tx.toBytes(true, false)),
   };
   const pkScript = hex.decode(manifest.vtxo_pk_script_hex);
   const leafSighash = (leafScript) =>
     tx.preimageWitnessV1(0, [pkScript], btc.SigHash.DEFAULT, [total], undefined, leafScript, 0xc0);
-  return { tx, params, leafSighash, userSats, lpSats, minerFeeSats };
+  return {
+    tx,
+    params,
+    leafSighash,
+    userSats,
+    lpSats,
+    minerFeeSats,
+    oracleOutputs,
+    totalOracleFees,
+    vestingRefundSats: split.vestingRefundSats,
+    feeBearer: split.feeBearer,
+  };
 }
 
 /**
@@ -202,24 +425,44 @@ export function buildDisputeTx(
  *    otherwise each get some oracles and neither enough.
  * Returns { leaf, sigsByOracle, errors, signedAny, usedFallbackLeaf }.
  */
-export async function collectDisputeSigs({ manifest, built, leaves = [], controlBlockHex, oracles, request, partyPubHex = "", signParty = null, oneByOne = false }) {
+export async function collectDisputeSigs({
+  manifest,
+  built = null,
+  buildForLeaf = null,
+  leaves = [],
+  controlBlockHex,
+  oracles,
+  request,
+  partyPubHex = "",
+  signParty = null,
+  oneByOne = false,
+}) {
   const errors = [];
   const v4 = Number(manifest.manifest_version || 1) >= 4;
   const party = String(partyPubHex).toLowerCase();
+  const builtCache = new Map();
+  const getBuilt = (leafObj) => {
+    if (buildForLeaf) {
+      const key = leafObj?.leafHashHex || hex.encode(leafObj.script);
+      if (!builtCache.has(key)) builtCache.set(key, buildForLeaf(leafObj));
+      return builtCache.get(key);
+    }
+    return built;
+  };
   const partySig = (leafScript, sighash) => {
     if (!v4) return null;
     const sig = signParty?.(sighash, leafScript);
     return sig && schnorr.verify(sig, sighash, hex.decode(party)) ? sig : null;
   };
   let locked = false;
-  const ask = async (leafScript, pub, sighash) => {
+  const ask = async (leafObj, pub, sighash, leafBuilt) => {
     const o = oracles.find((x) => x.pubkey.toLowerCase() === pub) || { pubkey: pub };
     try {
-      const own = partySig(leafScript, sighash);
+      const own = partySig(leafObj.script, sighash);
       if (v4 && !own) throw new Error("no signature of the party in the leaf");
       const res = await request(o.pubkey, {
-        ...built.params,
-        dispute_script_hex: hex.encode(leafScript),
+        ...leafBuilt.params,
+        dispute_script_hex: hex.encode(leafObj.script),
         sighash_hex: hex.encode(sighash),
         ...(own ? { party_sig_hex: hex.encode(own) } : {}),
       });
@@ -233,20 +476,21 @@ export async function collectDisputeSigs({ manifest, built, leaves = [], control
       return null;
     }
   };
-  // Every request is for the same fixed transaction, which a Nostracle signs for any leaf
-  const signLeaf = async (leafScript, pubs) => {
-    const sighash = built.leafSighash(leafScript);
+  // Every request is for the same fixed transaction (or same leaf-specific oracle fee tx in v7)
+  const signLeaf = async (leafObj, pubs) => {
+    const leafBuilt = getBuilt(leafObj);
+    const sighash = leafBuilt.leafSighash(leafObj.script);
     const sigs = new Map();
     if (oneByOne) {
       for (const pub of [...pubs].sort()) {
         if (locked) break;
-        const sig = await ask(leafScript, pub, sighash);
+        const sig = await ask(leafObj, pub, sighash, leafBuilt);
         if (sig) sigs.set(pub, sig);
       }
     } else {
       await Promise.all(
         pubs.map(async (pub) => {
-          const sig = await ask(leafScript, pub, sighash);
+          const sig = await ask(leafObj, pub, sighash, leafBuilt);
           if (sig) sigs.set(pub, sig);
         })
       );
@@ -283,7 +527,7 @@ export async function collectDisputeSigs({ manifest, built, leaves = [], control
     const order = round1.flatMap((r) => r.pubkeysHex.map((pub) => ({ pub, leaf: r.leaf }))).sort((a, b) => (a.pub < b.pub ? -1 : 1));
     for (const { pub, leaf } of order) {
       if (locked) break;
-      const got = await signLeaf(leaf.script, [pub]);
+      const got = await signLeaf(leaf, [pub]);
       const have = sigsByLeaf.get(leaf.leafHashHex) || new Map();
       for (const [k, v] of got) have.set(k, v);
       sigsByLeaf.set(leaf.leafHashHex, have);
@@ -291,7 +535,7 @@ export async function collectDisputeSigs({ manifest, built, leaves = [], control
   } else {
     await Promise.all(
       round1.map(async ({ leaf, pubkeysHex }) => {
-        sigsByLeaf.set(leaf.leafHashHex, await signLeaf(leaf.script, pubkeysHex));
+        sigsByLeaf.set(leaf.leafHashHex, await signLeaf(leaf, pubkeysHex));
       })
     );
   }
@@ -308,17 +552,19 @@ export async function collectDisputeSigs({ manifest, built, leaves = [], control
       sigsByOracle = plan.have;
       if (plan.missing.length > 0) {
         locked = false; // these oracles already signed this transaction for another leaf
-        for (const [pub, sig] of await signLeaf(leaf.script, plan.missing)) sigsByOracle.set(pub, sig);
+        for (const [pub, sig] of await signLeaf(leaf, plan.missing)) sigsByOracle.set(pub, sig);
       }
     }
   }
+  const chosenBuilt = getBuilt(leaf);
   if (v4) {
     sigsByOracle = new Map(sigsByOracle);
-    const own = partySig(leaf.script, built.leafSighash(leaf.script));
+    const own = partySig(leaf.script, chosenBuilt.leafSighash(leaf.script));
     if (own) sigsByOracle.set(party, own);
   }
   return {
     leaf,
+    built: chosenBuilt,
     sigsByOracle,
     errors,
     signedAny,
@@ -343,22 +589,38 @@ export function finalizeDisputeTx(built, leaf, sigsByOracle) {
  */
 export function buildOffchainDisputeTx(
   manifest,
-  { disputeTimestamp, spot, leaf, tapTreeHex, checkpointTapscript, targetSlotEpoch = null, slotAttestations = null }
+  {
+    disputeTimestamp,
+    spot,
+    leaf,
+    tapTreeHex,
+    checkpointTapscript,
+    targetSlotEpoch = null,
+    slotAttestations = null,
+    forcingParty = null,
+    nearArkExpiry = false,
+  }
 ) {
   if (Number(manifest?.manifest_version) < 5) {
-    throw new Error("Offchain Ark dispute requires a v5 manifest (or v6)");
+    throw new Error("Offchain Ark dispute requires a v5 manifest (or v6/v7)");
   }
   if (!manifest.user_ark_script_hex || !manifest.lp_ark_script_hex || !manifest.ark_server_pubkey_hex) {
-    throw new Error("v5 manifest lacks Ark payout scripts or server key");
+    throw new Error("v5+ manifest lacks Ark payout scripts or server key");
   }
   if (!checkpointTapscript) throw new Error("Missing Ark checkpoint tapscript");
 
   const minerFeeSats = 0n;
-  const { total, userSats, lpSats } = computeDisputeSplit(manifest, {
+  const oracleOutputs = resolveOracleFeeOutputs(manifest, leaf?.pubkeysHex || [], "ark");
+  const split = computeDisputeSplit(manifest, {
     disputeTimestamp,
     spot,
     minerFeeSats,
+    forcingParty: forcingParty || leaf?.partyPubHex || null,
+    oracleCount: oracleOutputs.length,
+    nearArkExpiry,
   });
+  const { total, userSats, lpSats } = split;
+  const totalOracleFees = split.totalOracleFees;
   const [txid, vout] = String(manifest.vtxo_outpoint).split(":");
   const vtxoScript = VtxoScript.decode(hex.decode(tapTreeHex));
   const tapLeafScript = vtxoScript.findLeaf(leaf.scriptHex);
@@ -376,6 +638,7 @@ export function buildOffchainDisputeTx(
     [
       { script: hex.decode(manifest.user_ark_script_hex), amount: userSats },
       { script: hex.decode(manifest.lp_ark_script_hex), amount: lpSats },
+      ...oracleOutputs.map((o) => ({ script: hex.decode(o.scriptHex), amount: o.amount })),
     ],
     checkpointTapscript
   );
@@ -395,7 +658,11 @@ export function buildOffchainDisputeTx(
   const arkTxPsbtB64 = base64.encode(arkTx.toPSBT());
 
   const params = {
-    ...baseDisputeParams(manifest, disputeTimestamp, minerFeeSats, { targetSlotEpoch, slotAttestations }),
+    ...baseDisputeParams(manifest, disputeTimestamp, minerFeeSats, {
+      targetSlotEpoch,
+      slotAttestations,
+      nearArkExpiry,
+    }),
     dispute_mode: "ark",
     dispute_script_hex: leaf.scriptHex,
     raw_tx_hex: hex.encode(arkTx.toBytes(true, false)),
@@ -417,12 +684,16 @@ export function buildOffchainDisputeTx(
     ckSighash,
     userSats,
     lpSats,
+    oracleOutputs,
+    totalOracleFees,
+    vestingRefundSats: split.vestingRefundSats,
+    feeBearer: split.feeBearer,
     params,
   };
 }
 
 /**
- * Collect Nostracle BIP-340 Schnorr signatures on both `arkTx` and `ck` for a v5 offchain dispute.
+ * Collect Nostracle BIP-340 Schnorr signatures on both `arkTx` and `ck` for a v5+ offchain dispute.
  * Automatically handles Round-2 subset fallback if an oracle in the primary Ark leaf is offline.
  */
 export async function collectOffchainDisputeSigs({
@@ -439,6 +710,8 @@ export async function collectOffchainDisputeSigs({
   oneByOne = false,
   targetSlotEpoch = null,
   slotAttestations = null,
+  forcingParty = null,
+  nearArkExpiry = false,
 }) {
   const errors = [];
   const party = String(partyPubHex || "").toLowerCase();
@@ -446,7 +719,7 @@ export async function collectOffchainDisputeSigs({
   const usable = leaves.filter(
     (l) => l.mode === "ark" && committed.has(l.leafHashHex) && l.partyPubHex === party
   );
-  if (usable.length === 0) throw new Error("Contract has no v5/v6 Ark offchain dispute path for this party");
+  if (usable.length === 0) throw new Error("Contract has no v5+ Ark offchain dispute path for this party");
   const primary = usable[0];
 
   const builtByLeaf = new Map();
@@ -460,6 +733,8 @@ export async function collectOffchainDisputeSigs({
         checkpointTapscript,
         targetSlotEpoch,
         slotAttestations,
+        forcingParty: forcingParty || party,
+        nearArkExpiry,
       });
       const partyArkSig = signParty(built.arkSighash, leaf.script);
       const partyCkSig = signParty(built.ckSighash, leaf.script);
@@ -786,6 +1061,16 @@ export async function requestBlindExit({
     oracle_quorum_threshold: Number(manifest.oracle_quorum_threshold),
     oracle_pubkeys_hex: manifest.oracle_pubkeys_hex,
     early_exit_fee_bps: Number(manifest.early_exit_fee_bps || 0),
+    ...(Number(manifest.manifest_version) >= 7
+      ? {
+          opening_fee_bps: Number(manifest.opening_fee_bps || 0),
+          fee_payer_role: low(manifest.fee_payer_role || "user"),
+          exit_reserve_sats: Number(manifest.exit_reserve_sats || 0),
+          oracle_fee_sats: Number(manifest.oracle_fee_sats || 0),
+          oracle_payout_scripts: manifest.oracle_payout_scripts || [],
+          wipeout_threshold_bps: Number(manifest.wipeout_threshold_bps ?? DEFAULT_WIPEOUT_THRESHOLD_BPS),
+        }
+      : {}),
     requester_pubkey_hex: requester,
     target_slot_epoch: slot,
     exit_request_sig_hex: hex.encode(sig),

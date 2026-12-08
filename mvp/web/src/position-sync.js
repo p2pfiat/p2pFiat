@@ -62,6 +62,8 @@ export function buildPendingPosition({
   const lpUrl = target.url || "";
   const lpPubkey = target.pubkey || quote?.lpPubkey || prop?.lpPubHex || null;
   const lpTransport = !lpUrl || target.preferNip17 ? "nostr-nip17" : "http";
+  const manifest = preSignedManifest || prop.disputeManifest || null;
+  const isV7 = Boolean(quote?.manifestV7 || Number(manifest?.manifest_version) >= 7);
   return {
     positionId: prop.positionId,
     status: "pending",
@@ -85,6 +87,15 @@ export function buildPendingPosition({
     userCollateralSats: quote.userCollateralSats,
     lpCollateralSats: quote.lpCollateralSats,
     totalCollateralSats: quote.totalCollateralSats,
+    ...(isV7
+      ? {
+          openingFeeBps: Number(quote.openingFeeBps ?? manifest?.opening_fee_bps ?? 0),
+          feePayerRole: quote.feePayerRole || manifest?.fee_payer_role || "user",
+          exitReserveSats: Number(quote.exitReserveSats ?? manifest?.exit_reserve_sats ?? 0),
+          oracleFeeSats: Number(quote.oracleFeeSats ?? manifest?.oracle_fee_sats ?? 0),
+          wipeoutThresholdBps: Number(quote.wipeoutThresholdBps ?? manifest?.wipeout_threshold_bps ?? 1000),
+        }
+      : {}),
     userPubHex,
     lpPubHex: prop.lpPubHex || lpPubkey,
     contractPkScriptHex: prop.contractPkScriptHex,
@@ -94,7 +105,7 @@ export function buildPendingPosition({
     disputeScriptHex: prop.disputeScriptHex || null,
     disputeControlBlockHex: prop.disputeControlBlockHex || null,
     disputeCsvSequence: prop.disputeCsvSequence || null,
-    disputeManifest: preSignedManifest || prop.disputeManifest || null,
+    disputeManifest: manifest,
     exitDelaySecs: prop.exitDelaySecs ? Number(prop.exitDelaySecs) : undefined,
     lpUrl,
     lpPubkey,

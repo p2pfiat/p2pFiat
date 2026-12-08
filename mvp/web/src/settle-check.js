@@ -30,9 +30,20 @@ function userShare(pos, spot, interest, totalSats) {
     : fiatSats(notional + interest, spot, totalSats);
 }
 
-/** What the position pays the user at `spot` now. */
+/** Exit reserve per party locked in the contract pool (v7+); 0 for v1-v6. */
+export function exitReserveOf(pos) {
+  return Math.max(0, Number(pos?.exitReserveSats ?? pos?.disputeManifest?.exit_reserve_sats ?? 0));
+}
+
+/** What the position pays the user at `spot` now (including returned exit reserve on cooperation). */
 export function userEquitySats(pos, spot, nowSecs) {
-  return userShare(pos, spot, accruedFiat(pos, nowSecs), Number(pos.totalCollateralSats));
+  const total = Number(pos.totalCollateralSats);
+  const res = exitReserveOf(pos);
+  const base = total - 2 * res;
+  if (res > 0 && base > 2 * DUST) {
+    return userShare(pos, spot, accruedFiat(pos, nowSecs), base) + res;
+  }
+  return userShare(pos, spot, accruedFiat(pos, nowSecs), total);
 }
 
 /**
@@ -45,9 +56,11 @@ export function marginSats(pos) {
   if (!(Number(pos?.rollCount) > 0)) return opened;
   const spot = Number(pos.openSpotPrice ?? pos.openSpotUsd);
   const total = Number(pos.totalCollateralSats);
+  const res = exitReserveOf(pos);
+  const base = total - 2 * res;
   const notional = Number(pos.notional ?? pos.notionalUsd);
-  if (!(spot > 0) || !(total > 2 * DUST) || !(notional > 0)) return opened;
-  return userShare(pos, spot, Number(pos.carriedInterestUsd || 0), total);
+  if (!(spot > 0) || !(base > 2 * DUST) || !(notional > 0)) return opened;
+  return userShare(pos, spot, Number(pos.carriedInterestUsd || 0), base) + res;
 }
 
 // Clocks differ a little between wallet and LP, and both round.
@@ -86,18 +99,20 @@ export function carriedAfterRoll(pos, { newTotalSats, userPaidSats, nowSecs }) {
  * Throws unless a roll leaves the user with the same value at `spot`: sats paid out now plus the
  * share of the new contract. Interest not paid out yet stays in the contract.
  */
-export function checkRollSplit(pos, { spot, newTotalSats, userPaidSats, nowSecs }) {
+export function checkRollSplit(pos, { spot, newTotalSats, userPaidSats, nowSecs, newExitReserveSats = null }) {
   const total = Number(pos.totalCollateralSats);
   const newTotal = Number(newTotalSats);
   const paid = Number(userPaidSats || 0);
   const lpPaid = total - newTotal - paid;
-  if (!(newTotal > 2 * DUST) || paid < 0 || lpPaid < 0) {
+  const oldRes = exitReserveOf(pos);
+  const newRes = newExitReserveSats !== null && newExitReserveSats !== undefined ? Number(newExitReserveSats) : oldRes;
+  if (!(newTotal - 2 * newRes > 2 * DUST) || paid < 0 || lpPaid < 0) {
     throw new Error("LP roll amounts do not add up — refusing to sign");
   }
   const accrued = accruedFiat(pos, nowSecs);
-  const due = userShare(pos, Number(spot), accrued, total);
+  const due = userShare(pos, Number(spot), accrued, total - 2 * oldRes) + oldRes;
   const carried = carriedAfterRoll(pos, { newTotalSats, userPaidSats, nowSecs });
-  const kept = userShare(pos, Number(spot), carried, newTotal);
+  const kept = userShare(pos, Number(spot), carried, newTotal - 2 * newRes) + newRes;
   if (paid + kept < due - tolerance(pos)) {
     throw new Error(`LP roll leaves ${paid + kept} sats of value, the position is worth ${due} — refusing to sign`);
   }

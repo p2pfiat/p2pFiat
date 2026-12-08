@@ -101,6 +101,13 @@ export function createSignedOfferEvent(
     fundingRateBpsPerDay: Number(offerPayload.fundingRateBpsPerDay ?? 10),
     minNotionalUsd: Number(offerPayload.minNotionalUsd ?? 1),
     maxNotionalUsd: Number(offerPayload.maxNotionalUsd ?? 100),
+    ...(offerPayload.manifestV7 !== undefined ? { manifestV7: Boolean(offerPayload.manifestV7) } : {}),
+    ...(offerPayload.openingFeeBps !== undefined ? { openingFeeBps: Number(offerPayload.openingFeeBps) } : {}),
+    ...(offerPayload.exitReserveBps !== undefined ? { exitReserveBps: Number(offerPayload.exitReserveBps) } : {}),
+    ...(offerPayload.oracleFeeSats !== undefined ? { oracleFeeSats: Number(offerPayload.oracleFeeSats) } : {}),
+    ...(offerPayload.wipeoutThresholdBps !== undefined
+      ? { wipeoutThresholdBps: Number(offerPayload.wipeoutThresholdBps) }
+      : {}),
     availableLiquiditySats: Number(offerPayload.availableLiquiditySats ?? 0),
     termSecs: Number(offerPayload.termSecs ?? 86_400),
     endpointUrl: String(offerPayload.endpointUrl || ""),
