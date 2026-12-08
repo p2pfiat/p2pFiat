@@ -40,6 +40,7 @@ test("poll unwraps, groups by bug, skips duplicates and foreign messages, and pe
   const file = path.join(dir, "bug-reports.json");
   const inbox = createBugInbox({ key, relays: ["wss://x"], file, now: () => now, fetch });
   assert.deepEqual(await inbox.poll(), { added: 4 });
+  if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600, "reports are owner-only");
   const snap = inbox.snapshot();
   assert.ok(snap.npub.startsWith("npub1"));
   assert.equal(snap.groups.length, 2);
