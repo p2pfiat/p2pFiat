@@ -69,7 +69,7 @@ function taggedHash(tag, ...parts) {
   return sha256(concatBytes(th, th, ...parts));
 }
 
-function randomEvenKey() {
+export function randomEvenKey() {
   while (true) {
     const priv = randomBytes(32);
     let d = bytesToBigInt(priv);

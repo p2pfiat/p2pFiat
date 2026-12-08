@@ -132,6 +132,7 @@ import {
 } from "../web/src/l1-close.js";
 import { csvMaturityStatus } from "../web/src/l1-exit.js";
 import { createNetMonitor, DEFAULT_SAMPLE_MS } from "./net-monitor.mjs";
+import { BUG_POLL_MS, createBugInbox, loadOrCreateBugKey } from "./bug-inbox.mjs";
 import {
   verifyFinalArkTx,
   verifyServerSignedCheckpoint,
@@ -3086,6 +3087,27 @@ export async function createLpServer({
   netMonitor.sample();
   const netTimer = setInterval(() => netMonitor.sample(), DEFAULT_SAMPLE_MS);
   netTimer.unref?.();
+  // Bug reports from the app go to a separate inbox key; fetched every 10 minutes, no open socket.
+  let bugInbox = null;
+  let bugPollTimer = null;
+  let bugFirstPoll = null;
+  if (process.env.LP_BUG_INBOX !== "0" && relays.length > 0) {
+    try {
+      bugInbox = createBugInbox({
+        key: loadOrCreateBugKey(path.join(dataDir, "bug-report-key.json")),
+        relays,
+        file: path.join(dataDir, "bug-reports.json"),
+      });
+      console.log(`  Bug inbox      : ${bugInbox.snapshot().npub}`);
+      const pollBugs = () => bugInbox.poll().catch((err) => console.warn(`  Bug inbox      : ${err?.message || err}`));
+      bugFirstPoll = setTimeout(pollBugs, 60_000);
+      bugFirstPoll.unref?.();
+      bugPollTimer = setInterval(pollBugs, BUG_POLL_MS);
+      bugPollTimer.unref?.();
+    } catch (err) {
+      console.warn(`  Bug inbox      : off (${err?.message || err})`);
+    }
+  }
   const startedAt = Math.floor(Date.now() / 1000);
   const adminChannel = serveAdmin(path.join(dataDir, "admin"), {
     ...forcedExits.commands,
@@ -3105,7 +3127,18 @@ export async function createLpServer({
         tiers,
         pending: { finalizes: Object.keys(data.pendingFinalizes || {}).length, renewals: renewals.size, opens: opensInProgress(), renewingCoins: settling },
         netTraffic: netMonitor.snapshot(),
+        bugReports: bugInbox?.snapshot() || null,
       });
+    },
+    /** Fetch new bug reports now instead of waiting for the next 10-minute round. */
+    pollBugReports: async () => {
+      if (!bugInbox) throw new Error("the bug inbox is off");
+      return bugInbox.poll();
+    },
+    /** Forget a bug report, e.g. once it is fixed. */
+    dismissBugReport: async (params) => {
+      if (!bugInbox) throw new Error("the bug inbox is off");
+      return bugInbox.dismiss(params);
     },
     /** Stop or resume taking new positions. Existing ones go on as before. */
     setPaused: async ({ paused }) => {
@@ -3171,6 +3204,8 @@ export async function createLpServer({
       clearTimeout(bootOnboardTimer);
       clearInterval(settleTimer);
       clearInterval(netTimer);
+      clearInterval(bugPollTimer);
+      clearTimeout(bugFirstPoll);
       clearInterval(finalizeRetryTimer);
       clearInterval(exitTimer);
       clearInterval(blindWatchTimer);
