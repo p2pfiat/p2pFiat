@@ -567,6 +567,13 @@ export function attachOffchainDisputeSigs({
   };
 }
 
+export function isTransientBlindExitError(err) {
+  const msg = String(err?.message || err || "");
+  return /(timed out|timeout|cannot check the coin|502|503|504|temporarily unavailable|network|fetch failed|econn|socket|closed)/i.test(
+    msg
+  );
+}
+
 /**
  * Blind Oracles v6 Phase 1 (`request_exit`): commit the contract's `vtxo_outpoint` to a future
  * `targetSlotEpoch` across the oracle quorum before the slot matures.
@@ -579,6 +586,10 @@ export async function requestBlindExit({
   disputeMode = "ark",
   oracles,
   request,
+  threshold = null,
+  maxRetries = 2,
+  retryDelayMs = 1_500,
+  nowSecsFn = () => Math.floor(Date.now() / 1000),
 }) {
   if (Number(manifest?.manifest_version) < 6) {
     throw new Error("Blind exit request requires a v6 manifest");
@@ -628,28 +639,46 @@ export async function requestBlindExit({
     dispute_mode: disputeMode,
   };
 
-  const locks = [];
-  const errors = [];
-  await Promise.all(
-    oracles.map(async (o) => {
-      const pub = String(o.pubkey || "").trim().toLowerCase();
-      try {
-        const res = await request(pub, params);
-        if (!res || Number(res.target_slot_epoch) !== slot) {
-          throw new Error(`Oracle returned mismatched lock slot ${res?.target_slot_epoch}`);
-        }
-        locks.push({ pubkey: pub, lock: res });
-      } catch (err) {
-        errors.push(`${o.name || pub.slice(0, 8)}: ${err.message}`);
+  const needed = Math.max(1, Number(threshold || manifest.oracle_quorum_threshold || 2));
+  const locksByPub = new Map();
+  const errorsByPub = new Map();
+  const transientByPub = new Set();
+
+  const askOracle = async (o) => {
+    const pub = String(o.pubkey || "").trim().toLowerCase();
+    try {
+      const res = await request(pub, params);
+      if (!res || Number(res.target_slot_epoch) !== slot) {
+        throw new Error(`Oracle returned mismatched lock slot ${res?.target_slot_epoch}`);
       }
-    })
-  );
+      locksByPub.set(pub, { pubkey: pub, lock: res });
+      errorsByPub.delete(pub);
+      transientByPub.delete(pub);
+    } catch (err) {
+      errorsByPub.set(pub, `${o.name || pub.slice(0, 8)}: ${err.message}`);
+      if (isTransientBlindExitError(err)) transientByPub.add(pub);
+      else transientByPub.delete(pub);
+    }
+  };
+
+  await Promise.all(oracles.map(askOracle));
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    if (locksByPub.size >= needed) break;
+    const retryOracles = oracles.filter((o) => {
+      const pub = String(o.pubkey || "").trim().toLowerCase();
+      return transientByPub.has(pub) && !locksByPub.has(pub);
+    });
+    if (retryOracles.length === 0 || slot - nowSecsFn() <= 35) break;
+    if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+    await Promise.all(retryOracles.map(askOracle));
+  }
 
   return {
     targetSlotEpoch: slot,
     manifestHashHex,
-    locks,
-    errors,
+    locks: [...locksByPub.values()],
+    errors: [...errorsByPub.values()],
     exitRequestSigHex: hex.encode(sig),
   };
 }

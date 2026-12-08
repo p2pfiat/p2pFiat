@@ -2706,8 +2706,12 @@ function renderPositions() {
         );
         await refresh();
       } catch (e) {
+        const latestPos = loadPositions()[id];
+        const unlockedV6 = Number(latestPos?.disputeManifest?.manifest_version || 1) >= 6 && !latestPos?.pendingBlindExit;
         showToast(
-          `Offchain Nostracle exit failed (${e.message}) — you can still Exit from Ark to L1 in Step 1 using the same locked price.`,
+          unlockedV6
+            ? `Offchain Nostracle exit failed (${e.message}) — retry in a moment, or Exit from Ark to L1 in Step 1.`
+            : `Offchain Nostracle exit failed (${e.message}) — you can still Exit from Ark to L1 in Step 1 using the same locked price.`,
           7500
         );
         btn.disabled = false;
