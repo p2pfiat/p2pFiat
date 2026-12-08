@@ -5355,7 +5355,10 @@ async function refresh() {
   }
 }
 
+let quoteReqSeq = 0;
+
 async function fetchQuoteUi() {
+  const reqSeq = ++quoteReqSeq;
   const amt = getActiveTradeNotionalFiat();
   if (amt <= 0) return;
   const selected = getSelectedLp();
@@ -5371,6 +5374,7 @@ async function fetchQuoteUi() {
   $("quote-box").textContent = `Fetching live ${side === "long" ? "2× Long BTC" : cur} quote from ${selected.lpName}…`;
   try {
     const q = await appWallet.requestQuote(amt, selected, cur, side);
+    if (reqSeq !== quoteReqSeq) return;
     if (selected?.pubkey) {
       lpOnlineMap.set(String(selected.pubkey).toLowerCase(), { online: true, checkedAt: Date.now() });
       applyLpStatusPillUi({ selected, health: lastLpHealthOk.get(selected.pubkey || selected.url)?.health || null });
@@ -5433,6 +5437,7 @@ async function fetchQuoteUi() {
     `;
     $("quote-open-price-settings")?.addEventListener("click", openPriceNegotiationSettings);
   } catch (e) {
+    if (reqSeq !== quoteReqSeq) return;
     $("quote-box").textContent = `Quote error (${selected.lpName}): ${e.message}`;
   }
 }

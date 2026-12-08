@@ -265,12 +265,68 @@ export class Nip17Peer {
     this.sockets = new Map();
     this._connecting = new Map();
     this.lastActivity = new Map();
+    this._msgSeq = new Map();
+    this._relayBackoffUntil = new Map();
+    this._probeTimers = new Map();
+    this._recentReqs = new Map();
     this.seenWrapIds = new Set();
     this.pendingReqs = new Map();
     this.pendingPublishes = new Map();
     this.subId = `nip17-${hex.encode(randomBytes(4))}`;
     this.closed = false;
     this._healthTimer = null;
+  }
+
+  _subFilter() {
+    // NIP-59 randomizes outer kind:1059 `created_at` up to 48 hours in the past (used by nostr-sdk).
+    const since = Math.floor(Date.now() / 1000) - 172_800 - 600;
+    // `limit` bounds only what is stored: relays kept thousands of old requests for a busy LP and
+    // replayed them all at every (re)connect. Live messages are not limited.
+    return { kinds: [KIND_GIFT_WRAP], "#p": [this.myKey.pubHex], since, limit: STORED_WRAPS_LIMIT };
+  }
+
+  _isBackedOff(relayUrl) {
+    return (this._relayBackoffUntil.get(relayUrl) || 0) > Date.now();
+  }
+
+  _clearProbe(relayUrl) {
+    const timer = this._probeTimers.get(relayUrl);
+    if (timer) {
+      clearTimeout(timer);
+      this._probeTimers.delete(relayUrl);
+    }
+  }
+
+  _probeSocket(relayUrl, ws, probeTimeoutMs = 8_000) {
+    if (this.closed || this._isBackedOff(relayUrl)) return;
+    if (this._probeTimers.has(relayUrl) || !ws || ws.readyState !== 1) return;
+    const sentAt = Date.now();
+    const sentSeq = this._msgSeq.get(relayUrl) || 0;
+    try {
+      const hbId = `hb-${(sentAt % 100000).toString(36)}`;
+      ws.send(JSON.stringify(["REQ", hbId, { kinds: [KIND_GIFT_WRAP], "#p": [this.myKey.pubHex], limit: 1 }]));
+    } catch {
+      if (this.sockets.get(relayUrl) === ws) {
+        this.sockets.delete(relayUrl);
+        this.lastActivity.delete(relayUrl);
+      }
+      try { ws.close(); } catch {}
+      this._connectSingle(relayUrl, 5000);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (this._probeTimers.get(relayUrl) === timer) this._probeTimers.delete(relayUrl);
+      if (this.closed || this.sockets.get(relayUrl) !== ws) return;
+      if ((this._msgSeq.get(relayUrl) || 0) !== sentSeq) return;
+      this.sockets.delete(relayUrl);
+      this.lastActivity.delete(relayUrl);
+      try { ws.close(); } catch {}
+      if (!this._isBackedOff(relayUrl)) {
+        this._connectSingle(relayUrl, 5000);
+      }
+    }, probeTimeoutMs);
+    timer.unref?.();
+    this._probeTimers.set(relayUrl, timer);
   }
 
   _waitWithTimeout(promise, timeoutMs) {
@@ -301,35 +357,30 @@ export class Nip17Peer {
       if (this.closed) return;
       const now = Date.now();
       for (const relayUrl of this.relays) {
+        if (this._isBackedOff(relayUrl)) continue;
         const ws = this.sockets.get(relayUrl);
         const last = this.lastActivity.get(relayUrl) || 0;
-        const isZombie = ws && ws.readyState === 1 && last > 0 && now - last > 180_000;
+        const isZombie = ws && ws.readyState === 1 && last > 0 && now - last > 120_000;
         const isStaleConnecting = ws && ws.readyState === 0 && !this._connecting.has(relayUrl);
         if (!ws || ws.readyState === 2 || ws.readyState === 3 || isZombie || isStaleConnecting) {
           if (isZombie || isStaleConnecting) {
             try { ws.close(); } catch {}
           }
+          this._clearProbe(relayUrl);
           this.sockets.delete(relayUrl);
           this.lastActivity.delete(relayUrl);
           this._connectSingle(relayUrl, 5000);
-        } else if (ws.readyState === 1 && now - last > 60_000) {
-          // Lightweight Nostr keepalive: a 1-event REQ elicits an immediate EOSE from live relays,
-          // refreshing lastActivity and detecting half-open TCP sockets cleanly.
-          try {
-            const hbId = `hb-${(now % 100000).toString(36)}`;
-            ws.send(JSON.stringify(["REQ", hbId, { kinds: [KIND_GIFT_WRAP], "#p": [this.myKey.pubHex], limit: 1 }]));
-          } catch {
-            try { ws.close(); } catch {}
-            this.sockets.delete(relayUrl);
-            this._connectSingle(relayUrl, 5000);
-          }
+        } else if (ws.readyState === 1 && now - last > 45_000) {
+          this._probeSocket(relayUrl, ws, 8_000);
         }
       }
     }, 30_000);
+    this._healthTimer.unref?.();
   }
 
   _connectSingle(relayUrl, timeoutMs = 5000) {
     if (this.closed) return Promise.resolve(false);
+    if (this._isBackedOff(relayUrl)) return Promise.resolve(false);
     const existing = this.sockets.get(relayUrl);
     if (existing && existing.readyState === 1) {
       return Promise.resolve(true);
@@ -343,11 +394,7 @@ export class Nip17Peer {
       }
       try { existing.close(); } catch {}
     }
-    // NIP-59 randomizes outer kind:1059 `created_at` up to 48 hours in the past (used by nostr-sdk).
-    const since = Math.floor(Date.now() / 1000) - 172_800 - 600;
-    // `limit` bounds only what is stored: relays kept thousands of old requests for a busy LP and
-    // replayed them all at every (re)connect. Live messages are not limited.
-    const filter = { kinds: [KIND_GIFT_WRAP], "#p": [this.myKey.pubHex], since, limit: STORED_WRAPS_LIMIT };
+    const filter = this._subFilter();
     let ws = null;
     let settled = false;
     // Assigned once the executor returns: `new WebSocket()` can throw synchronously (a bad URL, or
@@ -388,6 +435,8 @@ export class Nip17Peer {
         };
         ws.onmessage = (msg) => {
           this.lastActivity.set(relayUrl, Date.now());
+          this._msgSeq.set(relayUrl, (this._msgSeq.get(relayUrl) || 0) + 1);
+          this._clearProbe(relayUrl);
           try {
             const parsed = JSON.parse(String(msg.data));
             if (Array.isArray(parsed) && parsed[0] === "OK" && typeof parsed[1] === "string") {
@@ -402,6 +451,35 @@ export class Nip17Peer {
                   ok: Boolean(parsed[2]),
                   reason: String(parsed[3] || ""),
                 });
+              }
+              return;
+            }
+            if (Array.isArray(parsed) && parsed[0] === "CLOSED" && parsed[1] === this.subId) {
+              const reason = String(parsed[2] || "");
+              if (/(auth-required|restricted|payment-required|blocked|pow)/i.test(reason)) {
+                this._relayBackoffUntil.set(relayUrl, Date.now() + 5 * 60_000);
+                if (this.sockets.get(relayUrl) === ws) {
+                  this.sockets.delete(relayUrl);
+                  this.lastActivity.delete(relayUrl);
+                }
+                this._clearProbe(relayUrl);
+                try { ws.close(); } catch {}
+                finish(false);
+              } else if (ws.readyState === 1) {
+                const now = Date.now();
+                if (!ws._lastResubAt || now - ws._lastResubAt > 10_000) {
+                  ws._lastResubAt = now;
+                  try {
+                    ws.send(JSON.stringify(["REQ", this.subId, this._subFilter()]));
+                  } catch {}
+                } else {
+                  if (this.sockets.get(relayUrl) === ws) {
+                    this.sockets.delete(relayUrl);
+                    this.lastActivity.delete(relayUrl);
+                  }
+                  this._clearProbe(relayUrl);
+                  try { ws.close(); } catch {}
+                }
               }
               return;
             }
@@ -420,6 +498,7 @@ export class Nip17Peer {
           finish(false);
         };
         ws.onclose = () => {
+          this._clearProbe(relayUrl);
           for (const [key, pend] of this.pendingPublishes.entries()) {
             if (key.startsWith(`${relayUrl}\0`)) {
               this.pendingPublishes.delete(key);
@@ -432,9 +511,9 @@ export class Nip17Peer {
             this.lastActivity.delete(relayUrl);
           }
           finish(false);
-          if (!this.closed) {
+          if (!this.closed && !this._isBackedOff(relayUrl)) {
             setTimeout(() => {
-              if (!this.closed && !this.sockets.has(relayUrl)) {
+              if (!this.closed && !this._isBackedOff(relayUrl) && !this.sockets.has(relayUrl)) {
                 this._connectSingle(relayUrl, 5000);
               }
             }, 5000);
@@ -594,21 +673,42 @@ export class Nip17Peer {
     if (msg?.type === "p2pfiat-rpc-req" && msg.reqId && msg.method && this.onRequest) {
       const age = Date.now() / 1000 - Number(unwrapped.rumor?.created_at || 0);
       if (!(age <= MAX_REQUEST_AGE_SECS)) return;
-      let reply;
-      try {
-        const result = await this.onRequest(msg.method, msg.params || {}, unwrapped.senderPubkey);
-        reply = { type: "p2pfiat-rpc-res", reqId: msg.reqId, ok: true, result };
-      } catch (err) {
-        reply = {
-          type: "p2pfiat-rpc-res",
-          reqId: msg.reqId,
-          ok: false,
-          error: err?.message || String(err),
-        };
+      const nowMs = Date.now();
+      for (const [k, v] of this._recentReqs.entries()) {
+        if (nowMs - v.at > 120_000) this._recentReqs.delete(k);
+      }
+      const dedupKey = `${unwrapped.senderPubkey}\0${msg.reqId}\0${msg.method}`;
+      let entry = this._recentReqs.get(dedupKey);
+      if (!entry) {
+        while (this._recentReqs.size >= 256) {
+          const oldest = this._recentReqs.keys().next().value;
+          if (!oldest) break;
+          this._recentReqs.delete(oldest);
+        }
+        const promise = (async () => {
+          try {
+            const result = await this.onRequest(msg.method, msg.params || {}, unwrapped.senderPubkey);
+            return { type: "p2pfiat-rpc-res", reqId: msg.reqId, ok: true, result };
+          } catch (err) {
+            return {
+              type: "p2pfiat-rpc-res",
+              reqId: msg.reqId,
+              ok: false,
+              error: err?.message || String(err),
+            };
+          }
+        })();
+        entry = { promise, at: nowMs };
+        this._recentReqs.set(dedupKey, entry);
+      }
+      const reply = await entry.promise;
+      if (this._openCount() === 0 && this.relays.length > 0) {
+        await this.connect(4000).catch(() => {});
       }
       try {
         await this.sendWrapped(unwrapped.senderPubkey, JSON.stringify(reply));
       } catch (err) {
+        if (err?.code === NIP17_NO_RELAY) return;
         // e.g. a result above NIP-44's 65,535-byte limit: tell the caller instead of leaving it
         // waiting (and instead of an unhandled rejection in the daemon).
         const size = JSON.stringify(reply).length;
@@ -682,6 +782,10 @@ export class Nip17Peer {
       clearInterval(this._healthTimer);
       this._healthTimer = null;
     }
+    for (const t of this._probeTimers.values()) clearTimeout(t);
+    this._probeTimers.clear();
+    this._relayBackoffUntil.clear();
+    this._recentReqs.clear();
     for (const pend of this.pendingPublishes.values()) {
       clearTimeout(pend.timer);
       pend.resolve({ ok: false, reason: "closed" });
