@@ -133,6 +133,7 @@ import {
 import { csvMaturityStatus } from "../web/src/l1-exit.js";
 import { createNetMonitor, DEFAULT_SAMPLE_MS } from "./net-monitor.mjs";
 import { BUG_POLL_MS, createBugInbox, loadOrCreateBugKey } from "./bug-inbox.mjs";
+import { splitClosePayout } from "./close-split.mjs";
 import {
   verifyFinalArkTx,
   verifyServerSignedCheckpoint,
@@ -2390,17 +2391,14 @@ export async function createLpServer({
       const prevCarriedInterestUsd = Number(pos.carriedInterestUsd || 0);
       const accruedInterestUsd =
         prevCarriedInterestUsd + notional * (fundingBps / 10_000) * (elapsedSecs / 86_400);
-      let userPayout;
-      let lpPayout;
-      if (side === "long") {
-        const lpEffectiveNotional = Math.max(0.01, notional - accruedInterestUsd);
-        lpPayout = computeFiatPayoutSats(lpEffectiveNotional, closeSpotUsd, distributableSats, DUST);
-        userPayout = distributableSats - lpPayout;
-      } else {
-        const effectiveNotionalUsd = Math.max(0.01, notional + accruedInterestUsd);
-        userPayout = computeFiatPayoutSats(effectiveNotionalUsd, closeSpotUsd, distributableSats, DUST);
-        lpPayout = distributableSats - userPayout;
-      }
+      const { userPayout, lpPayout } = splitClosePayout({
+        side,
+        notional,
+        accruedInterestUsd,
+        closeSpot: closeSpotUsd,
+        distributableSats,
+        exitReserveSats: BigInt(pos.exitReserveSats ?? pos.disputeManifest?.exit_reserve_sats ?? 0),
+      });
       return { closeSpotUsd, accruedInterestUsd, userPayout, lpPayout };
     }
 
