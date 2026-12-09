@@ -73,6 +73,7 @@ import {
   publishEventsToRelays,
 } from "./offerbook.mjs";
 import { Nip17Peer } from "./nip17.mjs";
+import { startIrohServer } from "./iroh-lp.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { checkOpenProposal, checkUserOpenSigs, createProposals, OPEN_TTL_MS, QUOTE_TTL_SECS } from "./proposals.mjs";
 import { createForcedExits, fetchUnrollCacheEntry } from "./lp-exit.mjs";
@@ -494,6 +495,9 @@ export async function createLpServer({
   publicUrl,
   publishIntervalMs = 120_000,
   logStartup = false,
+  // iroh fast lane for users, relay only (see iroh-lp.mjs); the daemon turns it on unless LP_IROH=0
+  enableIroh = false,
+  irohRelayUrls = String(process.env.LP_IROH_RELAYS || "").split(",").map((u) => u.trim()).filter(Boolean),
   publishStatusNotes = false,
   maxNotional = Number(process.env.LP_MAX_NOTIONAL || 100),
   minNotional = Number(process.env.LP_MIN_NOTIONAL || 1),
@@ -883,6 +887,8 @@ export async function createLpServer({
     const transports = [];
     if (enableHttp) transports.push("http");
     if (relays.length > 0) transports.push("nostr-nip17");
+    const irohRoute = irohServer?.route() || null;
+    if (irohRoute) transports.push("iroh");
 
     const events = [];
     const okRelaySet = new Set();
@@ -935,6 +941,7 @@ export async function createLpServer({
             endpointUrl,
             transports,
             nip17Relays: liveNip17Relays,
+            ...(irohRoute ? { iroh: irohRoute } : {}),
             oracleQuorum,
           },
           { ttlSecs: offerTtlSecs }
@@ -2912,6 +2919,7 @@ export async function createLpServer({
 
   // Start NIP-17 encrypted P2P listener on Nostr relays whenever relays are configured
   let nip17Peer = null;
+  let irohServer = null;
   let nip17Connected = 0;
   let publishTimer = null;
   let initialPublish = null;
@@ -2919,7 +2927,17 @@ export async function createLpServer({
     nip17Peer = new Nip17Peer(lpKey, relays, {
       onRequest: (method, params, senderPubkey) => handleRpc(method, params, senderPubkey),
     });
+    const peer = nip17Peer;
+    const irohStart = enableIroh
+      ? startIrohServer({ handleWrap: (wrap) => peer.handleDirectWrap(wrap), relayUrls: irohRelayUrls })
+          .then((srv) => {
+            irohServer = srv;
+            if (logStartup) console.log(`  iroh           : ${srv.route()?.relayUrl || "?"} (relay only, endpoint ${srv.endpointId.slice(0, 12)}…)`);
+          })
+          .catch((err) => console.warn(`  iroh           : off (${err?.message || err})`))
+      : Promise.resolve();
     nip17Connected = await nip17Peer.connect();
+    await irohStart;
     initialPublish = await buildAndPublishOffer().catch((err) => ({
       error: err?.message || String(err),
       relayResult: { okRelays: [], failedRelays: [] },
@@ -3211,6 +3229,7 @@ export async function createLpServer({
       clearTimeout(bootFinalizeTimer);
       clearTimeout(bootSettleTimer);
       nip17Peer?.close();
+      await irohServer?.close().catch(() => {});
       await wallet.dispose?.();
       if (server) await new Promise((resolve) => server.close(resolve));
     },
@@ -3263,6 +3282,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
     relays,
     relayTopUp: relays.length > 0 && process.env.LP_RELAY_TOPUP !== "0",
     logStartup: true,
+    enableIroh: process.env.LP_IROH !== "0",
     publishStatusNotes,
   });
   const tierSummary = offerTiers

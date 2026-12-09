@@ -49,6 +49,7 @@ import {
   nip44Encrypt,
   nip44Decrypt,
 } from "./nip17.js";
+import { irohDirectFor } from "./iroh-transport.js";
 import { BACKUP_RELAYS } from "./relay-pool.js";
 import { computeKormirOutcomePoint, fetchSlotAttestationProofs } from "./nostracle-client.js";
 import {
@@ -1531,6 +1532,8 @@ export class BrowserP2pFiatWallet {
       this._nip17SavedRelays = saved;
       this.nip17Peer = new Nip17Peer(this.nostrKey, getNostrRelays(), {
         fallbackRelays: () => (isRelayTopUpEnabled() ? BACKUP_RELAYS : []),
+        // iroh only to LPs whose signed offer named an iroh endpoint (never to oracles)
+        directTransport: (pubHex) => irohDirectFor(pubHex),
         onRequest: (method, params, senderPubkey) =>
           this._handleP2pMakerRpc(method, params, senderPubkey),
         onMessage: (msg, sender) => {

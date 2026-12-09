@@ -100,6 +100,7 @@ import {
   isQuorumPresetAvailable,
   publishOfferEvent,
 } from "./offerbook.js";
+import { irohEnabled, setIrohEnabled } from "./iroh-transport.js";
 import {
   mergeLastSeen,
   oracleSeenState,
@@ -8566,6 +8567,9 @@ async function boot() {
       showToast(e.message, 4000);
     }
   };
+
+  $("iroh-toggle").checked = irohEnabled();
+  $("iroh-toggle").onchange = () => setIrohEnabled($("iroh-toggle").checked);
 
   $("relay-topup").onchange = () => {
     setRelayTopUpEnabled($("relay-topup").checked);
