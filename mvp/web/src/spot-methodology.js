@@ -44,6 +44,28 @@ export function filterSpotOutliers(values, maxDev = SPOT_OUTLIER_MAX_DEV) {
   return kept.length >= 2 ? kept : xs;
 }
 
+/**
+ * The Nostracles' price rule (nostracle `price::aggregate` with the live config): at least
+ * `minSources` quotes, drop those more than `maxDeviation` from their median, at least
+ * `minAgreeing` left, and the median of those.
+ */
+export const NOSTRACLE_PRICE_RULE = { minSources: 3, minAgreeing: 3, maxDeviation: 0.01 };
+
+/** The Nostracles' exchanges a browser can reach. Bitfinex sends no CORS headers; Bitvavo is no Nostracle source. */
+export const NOSTRACLE_EXCHANGES = ["Kraken", "Bitstamp", "Coinbase", "DIA"];
+
+/** `{ price, kept }` by the Nostracles' rule, or null when it cannot be computed. */
+export function nostracleMedian(values, rule = NOSTRACLE_PRICE_RULE) {
+  const xs = (Array.isArray(values) ? values : [])
+    .filter((v) => Number.isFinite(v) && v > 0)
+    .sort((a, b) => a - b);
+  if (xs.length < rule.minSources) return null;
+  const m = medianOf(xs);
+  const kept = xs.filter((x) => Math.abs(x - m) / m <= rule.maxDeviation);
+  if (kept.length < rule.minAgreeing) return null;
+  return { price: medianOf(kept), kept };
+}
+
 /** Aggregate positive spot readings using outlier rejection + median. */
 export function aggregateSpotPrices(
   values,
@@ -100,7 +122,7 @@ export const DIRECT_SPOT_FEEDS = [
     },
   },
   {
-    // Bitstamp allows browser CORS on btcusd (`Access-Control-Allow-Origin: *`), not btceur.
+    // Bitstamp allows browser CORS on btcusd (`Access-Control-Allow-Origin: *`); btceur only now and then.
     name: "Bitstamp",
     url: (cur) => `https://www.bitstamp.net/api/v2/ticker/btc${normCur(cur).toLowerCase()}/`,
     browserCors: { USD: true, EUR: false },

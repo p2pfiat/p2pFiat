@@ -160,7 +160,7 @@ test("parseKormirAttestationBrowser & parseNostraclePriceEvent verify kind:89 & 
   assert.equal(parseNostraclePriceEvent(oldEv, [oracle1.pubHex], { nowSecs, maxAgeSecs: 7_200 }), null);
 });
 
-test("createLiveSpotTracker transitions progressively from cache -> public feeds -> 1st..kth Nostracle", () => {
+test("createLiveSpotTracker: own median by the Nostracles' rule first, Nostracles only when it cannot be computed", () => {
   const tracker = createLiveSpotTracker({
     nostracleMaxAgeSecs: 3600,
     publicMaxAgeMs: 60_000,
@@ -178,59 +178,52 @@ test("createLiveSpotTracker transitions progressively from cache -> public feeds
     { price: 90_000, source: "cache" }
   );
 
-  // 2. First fast public exchange arrives -> immediately replaces cache in GUI
+  // 2. One exchange: too few for the Nostracles' rule, shown as a public price
   const p1 = tracker.recordPublic({ name: "Coinbase", currency: "USD", price: 94_000 }, t0);
-  assert.equal(p1.source, "public");
-  assert.equal(p1.price, 94_000);
-  assert.equal(p1.count, 1);
+  assert.deepEqual([p1.source, p1.price, p1.count], ["public", 94_000, 1]);
 
-  // 3. Second & third public exchange arrive -> adjusts to median (94,000, 94,400, 94,100 -> 94,100)
+  // 3. Three exchanges within 1%: the own median (94,000, 94,400, 94,100 -> 94,100)
   tracker.recordPublic({ name: "Kraken", currency: "USD", price: 94_400 }, t0 + 100);
   const p3 = tracker.recordPublic({ name: "DIA", currency: "USD", price: 94_100 }, t0 + 200);
-  assert.equal(p3.source, "public");
-  assert.equal(p3.price, 94_100);
-  assert.equal(p3.count, 3);
+  assert.deepEqual([p3.source, p3.price, p3.count], ["own", 94_100, 3]);
+  assert.match(p3.tooltip, /Own median of .*Coinbase.*\(the Nostracles' method/);
 
-  // 4. LP fallback report must NOT override active public GUI consensus
-  const lpRes = tracker.recordLp({ currency: "USD", price: 91_500 }, t0 + 300);
-  assert.equal(lpRes.source, "public");
-  assert.equal(lpRes.price, 94_100);
+  // 4. The LP's quote does not override it
+  assert.equal(tracker.recordLp({ currency: "USD", price: 91_500 }, t0 + 300).source, "own");
 
-  // 5. First Nostracle arrives -> takes over immediately from public feeds!
-  const n1 = tracker.recordNostracle(
-    { pubkey: "o1", currency: "USD", price: 94_250, createdAt: nowSecs - 30, kind: 89 },
-    t0 + 400
-  );
-  assert.equal(n1.source, "nostracle");
-  assert.equal(n1.price, 94_250);
-  assert.equal(n1.count, 1);
+  // 5. A fresh Nostracle does not override it either: Nostracles come second
+  const n1 = tracker.recordNostracle({ pubkey: "o1", currency: "USD", price: 94_250, createdAt: nowSecs - 30, kind: 89 }, t0 + 400);
+  assert.deepEqual([n1.source, n1.price], ["own", 94_100]);
 
-  // 6. Second & third Nostracle arrive -> progressively refines to 3-oracle median (94250, 94350, 94300 -> 94300)
-  tracker.recordNostracle(
-    { pubkey: "o2", currency: "USD", price: 94_350, createdAt: nowSecs - 20, kind: 89 },
-    t0 + 500
-  );
-  const n3 = tracker.recordNostracle(
-    { pubkey: "o3", currency: "USD", price: 94_300, createdAt: nowSecs - 10, kind: 89 },
-    t0 + 600
-  );
-  assert.equal(n3.source, "nostracle");
-  assert.equal(n3.price, 94_300);
-  assert.equal(n3.count, 3);
+  // 6. A fourth exchange more than 1% off is dropped, as the Nostracles do
+  const p4 = tracker.recordPublic({ name: "Bitstamp", currency: "USD", price: 99_000 }, t0 + 450);
+  assert.deepEqual([p4.source, p4.price, p4.count], ["own", 94_100, 3]);
 
-  // 7. Older reading for existing Nostracle pubkey must not overwrite newer reading
-  const nOld = tracker.recordNostracle(
-    { pubkey: "o3", currency: "USD", price: 70_000, createdAt: nowSecs - 120, kind: 89 },
-    t0 + 700
-  );
+  // 7. Bitvavo is no Nostracle source: it never counts towards the own median
+  const t1 = t0 + 61_000; // the four feeds above have expired
+  const nonNostracle = tracker.recordPublic({ name: "Bitvavo", currency: "USD", price: 94_000 }, t1);
+  assert.notEqual(nonNostracle.source, "own");
+
+  // 8. Own median not computable -> the fresh Nostracles, refined to a 3-oracle median
+  tracker.recordNostracle({ pubkey: "o2", currency: "USD", price: 94_350, createdAt: nowSecs - 20, kind: 89 }, t1);
+  const n3 = tracker.recordNostracle({ pubkey: "o3", currency: "USD", price: 94_300, createdAt: nowSecs - 10, kind: 89 }, t1);
+  assert.deepEqual([n3.source, n3.price, n3.count], ["nostracle", 94_300, 3]);
+
+  // 9. Three exchanges that disagree by more than 1% give no own median: still the Nostracles
+  tracker.recordPublic({ name: "Coinbase", currency: "USD", price: 94_000 }, t1);
+  tracker.recordPublic({ name: "Kraken", currency: "USD", price: 96_000 }, t1);
+  const split = tracker.recordPublic({ name: "DIA", currency: "USD", price: 98_000 }, t1);
+  assert.deepEqual([split.source, split.price], ["nostracle", 94_300]);
+
+  // 10. Older reading for existing Nostracle pubkey must not overwrite newer reading
+  const nOld = tracker.recordNostracle({ pubkey: "o3", currency: "USD", price: 70_000, createdAt: nowSecs - 120, kind: 89 }, t1);
   assert.equal(nOld.price, 94_300);
 
-  // 8. Once Nostracles expire past nostracleMaxAgeSecs, tracker falls back cleanly to fresh public feed
+  // 11. Once the Nostracles expire, a single fresh exchange is shown
   const tLater = t0 + 4_000_000;
   tracker.recordPublic({ name: "Coinbase", currency: "USD", price: 95_000 }, tLater);
   const afterExpire = tracker.getSpot("USD", tLater);
-  assert.equal(afterExpire.source, "public");
-  assert.equal(afterExpire.price, 95_000);
+  assert.deepEqual([afterExpire.source, afterExpire.price], ["public", 95_000]);
 });
 
 test("streamPublicSpotFeeds emits first fast feed immediately without waiting for slow or failing feeds", async () => {
@@ -327,6 +320,10 @@ test("the price light: red without a price, yellow for an old one, green for a r
 
   tracker.recordPublic({ name: "Kraken", currency: "USD", price: 50_200 }, t0);
   assert.equal(level(), "green");
+  tracker.recordPublic({ name: "Coinbase", currency: "USD", price: 50_210 }, t0);
+  tracker.recordPublic({ name: "DIA", currency: "USD", price: 50_190 }, t0);
+  assert.equal(tracker.getSpot("USD", t0).source, "own");
+  assert.match(spotLight(tracker.getSpot("USD", t0)).detail, /own median of Kraken, Coinbase, DIA/);
   assert.match(spotLight(tracker.getSpot("USD", t0)).detail, /Kraken/);
 
   tracker.recordNostracle({ pubkey: "o2", currency: "USD", price: 50_300, createdAt: nowSecs - 60, kind: 89 }, t0);
