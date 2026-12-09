@@ -141,14 +141,14 @@ test("streamPublicSpotFeeds('EUR') emits direct CORS feeds and cross-converted D
   assert.ok(dia && Math.round(dia.price) === 88_000);
 });
 
-test("createLiveSpotTracker filters a single outlier public feed when >=3 public feeds arrive", () => {
+test("createLiveSpotTracker: an own median of the Nostracles' exchanges, a non-source outlier left out", () => {
   const tracker = createLiveSpotTracker();
   const t0 = 1_796_400_000_000;
   tracker.recordPublic({ name: "Coinbase", currency: "USD", price: 95_000 }, t0);
   tracker.recordPublic({ name: "Kraken", currency: "USD", price: 95_200 }, t0);
   tracker.recordPublic({ name: "Bitstamp", currency: "USD", price: 95_400 }, t0);
   const res = tracker.recordPublic({ name: "Glitched", currency: "USD", price: 950_000 }, t0);
-  assert.equal(res.source, "public");
+  assert.equal(res.source, "own");
   assert.equal(res.price, 95_200);
   assert.equal(res.count, 3);
 });

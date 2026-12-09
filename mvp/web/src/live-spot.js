@@ -8,7 +8,13 @@ import { hex } from "@scure/base";
 import { computeEventId, withLegacyReadRelays } from "./offerbook.js";
 import { parseKormirAttestation } from "./nostracle-client.js";
 import { parseFeedSpot, GUARD_SOURCE_TIMEOUT_MS } from "./autoroll.js";
-import { aggregateSpotPrices, fetchSpotReadings, medianOf } from "./spot-methodology.js";
+import {
+  aggregateSpotPrices,
+  fetchSpotReadings,
+  medianOf,
+  NOSTRACLE_EXCHANGES,
+  nostracleMedian,
+} from "./spot-methodology.js";
 
 export const NOSTRACLE_SPOT_MAX_AGE_SECS = 2 * 3600;
 /**
@@ -184,20 +190,23 @@ export function spotLight(res, { connecting = false } = {}) {
     };
   }
   const via =
-    src === "nostracle"
-      ? res.tooltip || "Nostracles"
-      : src === "public"
-        ? `public price feeds: ${(res.sources || []).join(", ") || "exchanges"}`
-        : "the LP's own quote (no Nostracle or public feed answered)";
+    src === "own"
+      ? `the app's own median of ${(res.sources || []).join(", ")}, the Nostracles' sources and method (3+ sources within 1%)`
+      : src === "nostracle"
+        ? `${res.tooltip || "Nostracles"}. Too few price sources answered for an own median`
+        : src === "public"
+          ? `public price feeds: ${(res.sources || []).join(", ") || "exchanges"} (too few for an own median, no recent Nostracle)`
+          : "the LP's own quote (no price source or Nostracle answered)";
   return { level: "green", title: "Recent price", detail: `From ${via}.` };
 }
 
 /**
  * Progressive per-currency GUI spot aggregator:
- *   1. Verified Nostracles (fresh within `nostracleMaxAgeSecs`, median of all answering oracles)
- *   2. Public exchange feeds (GUI-only bootstrap, median of answering feeds)
- *   3. LP /health or quote fallback
- *   4. Instant cached browser snapshot from last session
+ *   1. Own median of the Nostracles' exchanges, by the Nostracles' rule (3+ quotes, 3+ within 1%)
+ *   2. Verified Nostracles (fresh within `nostracleFreshSecs`, median of all answering oracles)
+ *   3. Public exchange feeds that answered, when too few for 1 (median of answering feeds)
+ *   4. LP /health or quote fallback, then older Nostracle prices
+ *   5. Instant cached browser snapshot from last session
  */
 export function createLiveSpotTracker({
   nostracleMaxAgeSecs = NOSTRACLE_SPOT_MAX_AGE_SECS,
@@ -226,7 +235,33 @@ export function createLiveSpotTracker({
     if (!st) return { price: 0, source: "none", count: 0, tooltip: "Loading BTC spot…" };
 
     const nowSecs = Math.floor(nowMs / 1000);
-    // Order: fresh Nostracles, public feeds, the LP, older Nostracles, the cache
+    // Order: own median by the Nostracles' rule, fresh Nostracles, the public feeds that
+    // answered, the LP, older Nostracles, the cache
+    const publicPrices = [];
+    const publicNames = [];
+    for (const [name, entry] of st.publicFeeds.entries()) {
+      if (nowMs - entry.atMs > publicMaxAgeMs) {
+        st.publicFeeds.delete(name);
+        continue;
+      }
+      if (entry.price > 0) {
+        publicPrices.push(entry.price);
+        publicNames.push(name);
+      }
+    }
+    const ownNames = publicNames.filter((n) => NOSTRACLE_EXCHANGES.includes(n));
+    const own = nostracleMedian(ownNames.map((n) => st.publicFeeds.get(n).price));
+    if (own) {
+      const keptNames = ownNames.filter((n) => own.kept.includes(st.publicFeeds.get(n).price));
+      return {
+        price: Math.round(own.price),
+        source: "own",
+        count: own.kept.length,
+        sources: keptNames,
+        tooltip: `Own median of ${keptNames.join(" + ")} (the Nostracles' method: 3+ sources within 1%)`,
+      };
+    }
+
     const fresh = [];
     const stale = [];
     let freshAt = 0;
@@ -263,18 +298,6 @@ export function createLiveSpotTracker({
     };
     if (fresh.length > 0) return fromNostracles(fresh, freshAt, "");
 
-    const publicPrices = [];
-    const publicNames = [];
-    for (const [name, entry] of st.publicFeeds.entries()) {
-      if (nowMs - entry.atMs > publicMaxAgeMs) {
-        st.publicFeeds.delete(name);
-        continue;
-      }
-      if (entry.price > 0) {
-        publicPrices.push(entry.price);
-        publicNames.push(name);
-      }
-    }
     if (publicPrices.length > 0) {
       const agg = aggregateSpotPrices(publicPrices);
       const price = Math.round(agg.price);
@@ -283,7 +306,7 @@ export function createLiveSpotTracker({
         source: "public",
         count: agg.kept.length,
         sources: publicNames,
-        tooltip: `${publicNames.join(" + ")} (Nostracles take over when one has attested in the last ${Math.round(nostracleFreshSecs / 60)} min)`,
+        tooltip: `${publicNames.join(" + ")} (too few sources for the Nostracles' method, and no Nostracle price in the last ${Math.round(nostracleFreshSecs / 60)} min)`,
       };
     }
 
@@ -389,6 +412,9 @@ export async function streamPublicSpotFeeds(
     fetchFn = fetch,
     timeoutMs = GUARD_SOURCE_TIMEOUT_MS,
     onPrice = null,
+    // wait for every feed instead of stopping after the first three, so the own median by the
+    // Nostracles' rule gets all of their sources (a non-Nostracle feed may be among the first three)
+    waitForAll = false,
   } = {}
 ) {
   const cur = normCur(currency) || "USD";
@@ -398,6 +424,7 @@ export async function streamPublicSpotFeeds(
       fetchFn,
       timeoutMs,
       onReading: onPrice,
+      ...(waitForAll ? { quorumCount: 0, softTimeoutMs: 0 } : {}),
     });
     return res.readings.map((r) => ({ name: r.name, currency: cur, price: r.price }));
   }

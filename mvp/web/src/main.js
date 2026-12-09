@@ -369,6 +369,8 @@ function startPublicSpotBootstrap() {
   const second = first === "EUR" ? "USD" : "EUR";
   for (const cur of [first, second]) {
     streamPublicSpotFeeds(cur, {
+      waitForAll: true,
+      timeoutMs: 10_000, // as the Nostracles: 10 s per source
       onPrice: (r) => {
         liveSpot.recordPublic(r);
         applyLiveSpot(r.currency);
