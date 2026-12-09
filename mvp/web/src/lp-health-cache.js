@@ -72,17 +72,33 @@ export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now, accep
 }
 
 /**
- * Check `caches` every `intervalMs` and refresh those older than their TTL, so a request that
- * cannot fetch a price at that moment still finds a recent one. Returns a stop function.
+ * Keep `caches` warm only while someone uses them. `touch()` marks demand: from then on the caches
+ * are checked every `intervalMs` and those older than their TTL refreshed, so a request that
+ * cannot fetch at that moment still finds a recent value. `idleMs` after the last `touch()` the
+ * checks stop, so an unused LP fetches nothing extra.
  */
-export function keepWarm(caches, intervalMs, { setIntervalFn = setInterval, clearIntervalFn = clearInterval } = {}) {
+export function createDemandWarmer(
+  caches,
+  { intervalMs, idleMs, now = Date.now, setIntervalFn = setInterval, clearIntervalFn = clearInterval }
+) {
+  let lastDemand = -Infinity;
+  let timer = null;
+  const stop = () => {
+    if (timer !== null) clearIntervalFn(timer);
+    timer = null;
+  };
   const tick = () => {
+    if (now() - lastDemand > idleMs) return stop();
     for (const c of caches) c.getNonBlocking();
   };
-  tick();
-  const timer = setIntervalFn(tick, intervalMs);
-  timer?.unref?.();
-  return () => clearIntervalFn(timer);
+  const touch = () => {
+    lastDemand = now();
+    if (timer !== null) return;
+    tick();
+    timer = setIntervalFn(tick, intervalMs);
+    timer?.unref?.();
+  };
+  return { touch, stop, active: () => timer !== null };
 }
 
 /**
