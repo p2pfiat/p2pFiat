@@ -293,6 +293,8 @@ let activeCurrency = "USD";
 let longChartMode = "btc"; // "btc" = payout in sats, "fiat" = its value in activeCurrency
 let activeSide = "short"; // "short" (USD/EUR backed by BTC) | "long" (2x Long BTC)
 let spots = { USD: 0, EUR: 0 };
+// Currencies with a live (not cached) BTC price this session: Close at Spot waits for one
+const liveSpotReady = new Set();
 let lastAvailSats = 0;
 let lastVaultSats = 0;
 let lastVaultUnconfirmedSats = 0;
@@ -320,6 +322,10 @@ function applyLiveSpot(cur = activeCurrency) {
     spots[cur] = res.price;
     if (res.source !== "cache") {
       spotQuotes[cur] = { price: res.price, at: Date.now() };
+      if (!liveSpotReady.has(cur)) {
+        liveSpotReady.add(cur);
+        if (appWallet) renderPositions();
+      }
     }
   }
   const activeRes = liveSpot.getSpot(activeCurrency);
@@ -2276,6 +2282,7 @@ function renderPositions() {
           : `${p.watchtower?.outpoint === `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}` ? `<span class="muted">🛡 Sent to Watchtower, not confirmed yet</span> ` : ""}<button class="link-btn" data-wt-nip17="${p.positionId}">🛡 Sync to Watchtower</button>`
         : `<button class="link-btn warn" data-setup-wt="1">⚠ No Watchtower — Set up in Settings →</button>`;
       const legacy = hasLegacyDisputeLeaf(p);
+      const priceReady = liveSpotReady.has((p.currency || "USD").toUpperCase());
       const csvSt = p.onchain ? l1CsvCache.get(p.vtxoTxid) : null;
       const lpState = positionLpState(p);
       const policy = isOpen
@@ -2416,7 +2423,7 @@ function renderPositions() {
              ${l1DrawerHtml}`
           : `<div class="action-row">
                <button class="btn ${rollHint?.urgent || rollHint?.good ? "primary" : "secondary"} small" data-roll="${p.positionId}" ${legacy || !arkOnlineState ? "disabled" : ""}>Roll Position</button>
-               <button class="btn danger small" data-close="${p.positionId}" ${legacy || !arkOnlineState ? "disabled" : ""}>Close at Spot</button>
+               <button class="btn danger small" data-close="${p.positionId}" ${legacy || !arkOnlineState || !priceReady ? "disabled" : ""}${priceReady ? "" : ` title="Waits for a live BTC price to check the LP's close price against"`}>${priceReady ? "Close at Spot" : "Waiting for price…"}</button>
              </div>
              ${!arkOnlineState ? `<div class="autoroll-status warn">⚠ Arkade server offline — Roll &amp; Close at Spot paused. Use <strong>⚡ Emergency / L1</strong> below to unroll to L1.</div>` : ""}
              <div class="wt-footer">
@@ -2727,6 +2734,11 @@ function renderPositions() {
         reportCaught(e, "group");
         pendingDeltas.remove(pendingId);
         renderPendingDeltas();
+        if (e?.noIndependentSpot) {
+          showToast("No live BTC price of your own yet to check the LP's close price — nothing was signed. Try again in a moment.", 6000);
+          renderPositions();
+          return;
+        }
         closeRefusedMap.set(id, { at: Date.now(), reason: e?.message || "L1 close failed" });
         openExitDrawers.add(id);
         showToast(
@@ -2974,6 +2986,11 @@ function renderPositions() {
         await refresh();
       } catch (e) {
         reportCaught(e, "main");
+        if (e?.noIndependentSpot) {
+          showToast("No live BTC price of your own yet to check the LP's close price — nothing was signed. Try again in a moment.", 6000);
+          renderPositions();
+          return;
+        }
         if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
           try {
             const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));

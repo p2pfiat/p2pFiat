@@ -70,7 +70,12 @@ const tolerance = (pos) => 10 + Math.ceil(Number(pos.totalCollateralSats) * 0.00
 export function checkSpotDrift(what, proposedSpot, independentSpot, maxPct = SETTLE_MAX_DRIFT_PCT) {
   const spot = Number(proposedSpot);
   const live = Number(independentSpot);
-  if (!(live > 0)) throw new Error(`No independent BTC price to check the ${what} with; try again later`);
+  if (!(live > 0)) {
+    // the wallet's own price is missing: not a refusal by the LP
+    const err = new Error(`No independent BTC price to check the ${what} with; try again later`);
+    err.noIndependentSpot = true;
+    throw err;
+  }
   if (!(spot > 0)) throw new Error(`LP ${what} proposal has no price — refusing to sign`);
   const drift = (Math.abs(spot - live) / live) * 100;
   if (drift > maxPct) {
