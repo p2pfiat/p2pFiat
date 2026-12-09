@@ -73,6 +73,23 @@ function buildForwardedExitParams(manifest, lockRec) {
 /**
  * Create an automated LP Blind Oracles (`kind: 8882`) watcher & Phase-2 settler.
  */
+/** First and longest pause after a round of oracle requests that did not settle a position. */
+export const BLIND_RETRY_MIN_SECS = 30;
+export const BLIND_RETRY_MAX_SECS = 30 * 60;
+
+/**
+ * The retry state after one pass over a position: cleared once settled, unchanged when no oracle
+ * was asked (nothing to wait for yet), else the wait doubles from BLIND_RETRY_MIN_SECS up to
+ * BLIND_RETRY_MAX_SECS.
+ */
+export function nextBlindRetry(prev, now, { settled, failed, askedOracles }) {
+  if (settled) return null;
+  if (!failed && !askedOracles) return prev || null;
+  const failures = (prev?.failures || 0) + 1;
+  const wait = Math.min(BLIND_RETRY_MAX_SECS, BLIND_RETRY_MIN_SECS * 2 ** (failures - 1));
+  return { failures, wait, nextAt: now + wait };
+}
+
 export function createBlindExitWatcher({
   store,
   arkProvider,
@@ -88,6 +105,14 @@ export function createBlindExitWatcher({
   nowSecs = () => Math.floor(Date.now() / 1000),
   log = console,
 }) {
+  // Each round asks every oracle again, with large messages (tap tree, slot proofs) that relays
+  // keep and replay to the oracles. A round that did not settle waits longer before the next one,
+  // so a stuck exit cannot flood the oracles every 30 seconds.
+  const retry = new Map(); // positionId -> { failures, nextAt }
+  let oracleCalls = 0;
+  const counted = (fn) => (typeof fn === "function" ? (...args) => (oracleCalls++, fn(...args)) : fn);
+  requestExit = counted(requestExit);
+  requestDisputeSig = counted(requestDisputeSig);
   const serverPubHex = hex.encode(serverXOnly).toLowerCase();
   const patch = (id, fields) =>
     store.update((d) => {
@@ -296,10 +321,25 @@ export function createBlindExitWatcher({
         (p) => p.status === "open" && Number(p.disputeManifest?.manifest_version) >= 6
       );
       for (const pos of open) {
+        const now = nowSecs();
+        const r = retry.get(pos.positionId);
+        if (r && now < r.nextAt) continue;
+        const callsBefore = oracleCalls;
+        let settled = false;
+        let failed = false;
         try {
-          await checkPosition(pos);
+          settled = (await checkPosition(pos))?.status === "settled";
         } catch (err) {
+          failed = true;
           log.warn?.(`  Blind watch    : ${pos.positionId} ${err?.message || err}`);
+        }
+        const next = nextBlindRetry(r, now, { settled, failed, askedOracles: oracleCalls > callsBefore });
+        if (!next) retry.delete(pos.positionId);
+        else if (next !== r) {
+          retry.set(pos.positionId, next);
+          if (next.failures === 1 || (next.wait === BLIND_RETRY_MAX_SECS && r?.wait !== BLIND_RETRY_MAX_SECS)) {
+            log.log?.(`  Blind watch    : ${pos.positionId} not settled; next try in ${next.wait}s`);
+          }
         }
       }
     } finally {
@@ -307,5 +347,5 @@ export function createBlindExitWatcher({
     }
   }
 
-  return { checkPosition, hasActiveBlindExit, tick };
+  return { checkPosition, hasActiveBlindExit, tick, retryState: (id) => retry.get(id) || null };
 }
