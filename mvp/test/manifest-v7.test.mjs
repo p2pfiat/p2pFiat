@@ -205,10 +205,14 @@ test("Measure #2: L1 & Ark offchain disputes embed sorted oracle fee outputs and
   assert.equal(offchain.arkTx.getOutput(3).amount, 500n);
   assert.equal(offchain.userSats + offchain.lpSats + 1_000n, BigInt(f.split.totalCollateralSats));
 
-  // Round-2 L1 dispute fallback when oracle 0 is offline: builds & signs fallback leaf paying [1, 2]
-  const sortedOracles = [...f.oracles].sort((a, b) => (a.pubHex < b.pubHex ? -1 : 1));
-  const offlinePub = sortedOracles[0].pubHex;
-  const oracleByPub = new Map(sortedOracles.map((o) => [o.pubHex, o]));
+  // Round-2 L1 dispute fallback when an oracle of the first leaf tried is offline: builds & signs
+  // the fallback leaf with the other two. The first leaf tried is the user's first committed L1
+  // leaf; take one of its oracles offline (the lowest key overall is not always in it).
+  const committedLeaves = new Set((f.manifest.dispute_leaf_hashes_hex || []).map((h) => String(h).toLowerCase()));
+  const firstLeaf = leaves.find((l) => l.mode === "l1" && l.partyPubHex === f.userKey.pubHex && committedLeaves.has(l.leafHashHex));
+  const oracleByPub = new Map(f.oracles.map((o) => [o.pubHex, o]));
+  const offlinePub = firstLeaf.pubkeysHex.find((pk) => oracleByPub.has(pk));
+  assert.ok(offlinePub, "the first leaf tried holds an oracle");
   const buildForLeaf = (leafObj) =>
     buildDisputeTx(f.manifest, {
       disputeTimestamp: f.endsAt + 100,
