@@ -952,8 +952,11 @@ async fn decoupled_external_oracle_and_nip17_flow_on_local_relay() {
     let oracle_secret = SecretKey::from_slice(&[55u8; 32]).unwrap();
     let oracle = Oracle::from_signing_key(MemoryStorage::default(), oracle_secret).unwrap();
     let oracle_nostr_keys = oracle.nostr_keys();
-    let ann = oracle.create_numeric_event("btcusd-9000".into(), 20, false, 0, "USD".into(), 9000).await.unwrap();
-    let att = oracle.sign_numeric_event("btcusd-9000".into(), 102_400).await.unwrap();
+    // A Nostracle event id carries its maturity; the attestation is signed after it.
+    let maturity = ark_watchtower::service::now().saturating_sub(60) as u32;
+    let ev_id = format!("btcusd-{maturity}");
+    let ann = oracle.create_numeric_event(ev_id.clone(), 20, false, 0, "USD".into(), maturity).await.unwrap();
+    let att = oracle.sign_numeric_event(ev_id.clone(), 102_400).await.unwrap();
 
     // External oracle publishes kind-88 announcement & kind-89 attestation on the relay.
     let oracle_client = nostr_io::connect_client(oracle_nostr_keys.clone(), &[url.clone()]).await.unwrap();
@@ -997,7 +1000,7 @@ async fn decoupled_external_oracle_and_nip17_flow_on_local_relay() {
         "decoupled-1",
         spec,
         Some(oracle_nostr_keys.public_key().to_hex()),
-        Some("btcusd-9000".into()),
+        Some(ev_id.clone()),
         Some((prefix, t_point)),
         700,
         9,
@@ -1065,7 +1068,7 @@ async fn decoupled_external_oracle_and_nip17_flow_on_local_relay() {
 
     // Fetch external oracle attestation from relay & run watchtower lifecycle to completion!
     let atts = nostr_io::fetch_external_attestations(&wt_client, &svc, &mut Default::default(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()).await.unwrap();
-    assert!(atts.contains_key("btcusd-9000"), "external oracle attestation must be fetched & verified");
+    assert!(atts.contains_key(&ev_id), "external oracle attestation must be fetched & verified");
 
     for _ in 0..3 {
         svc.tick(&atts, t).await.unwrap();

@@ -217,6 +217,12 @@ pub async fn connect_client(keys: Keys, relays: &[String]) -> Result<Client> {
 
 pub type ChunkBuf = HashMap<(PublicKey, String), (usize, BTreeMap<usize, String>)>;
 
+/// Gift wraps a relay may return for one query, or replay when a subscription opens. NIP-59
+/// randomizes their timestamps up to two days back, so these filters cannot be incremental:
+/// without a limit a relay returns every stored wrap of the last days each time (the oracles'
+/// version of this replayed hundreds of MB per reconnect).
+pub const STORED_GIFT_WRAPS: usize = 200;
+
 fn incoming_gift_wrap_filter(own_pk: PublicKey, now: u64) -> Filter {
     // NIP-59 randomizes gift-wrap timestamps up to 2 days into the past.
     let since = Timestamp::from(now.saturating_sub(3 * 86400));
@@ -224,6 +230,7 @@ fn incoming_gift_wrap_filter(own_pk: PublicKey, now: u64) -> Filter {
         .kind(Kind::GiftWrap)
         .pubkey(own_pk)
         .since(since)
+        .limit(STORED_GIFT_WRAPS)
 }
 
 /// Subscribe persistently to incoming NIP-17 GiftWraps addressed to this watchtower.
@@ -393,6 +400,92 @@ pub const ORACLE_FETCH_OVERLAP_SECS: u64 = 600;
 /// most expensive fetch: it runs at most this often, not on every tick.
 pub const GIFT_WRAP_RESCAN_SECS: u64 = 15 * 60;
 const MAX_SEEN_WRAPS: usize = 10_000;
+/// Most events one oracle fetch may return.
+pub const ORACLE_FETCH_LIMIT: usize = 500;
+/// How long after its maturity an attestation is still looked for. Nostracle attests within an
+/// hour; two days leave room for an oracle that was down.
+pub const ATTESTATION_LATE_SECS: u64 = 2 * 86400;
+
+/// The maturity (unix seconds) in a Nostracle DLC event id such as `BTCUSD-1765000000`.
+pub fn event_maturity(event_id: &str) -> Option<u64> {
+    let (_, m) = event_id.rsplit_once('-')?;
+    m.parse().ok()
+}
+
+/// Which of an oracle's attestations to fetch for the wanted DLC events.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AttestationWindow {
+    /// No wanted event has matured: nothing can be attested yet.
+    NotYet,
+    /// Attestations created in this window (`until` None: up to now).
+    Window { since: u64, until: Option<u64> },
+    /// An event id without a maturity: fall back to the oracle's announcements and attestations.
+    Unknown,
+}
+
+/// An attestation is signed at or after its event's maturity, so the window starts at the
+/// earliest wanted maturity (or the last fetch, if later) and ends a while after the latest one.
+pub fn attestation_window<'a>(
+    wanted: impl IntoIterator<Item = &'a String>,
+    last_since: Option<u64>,
+    now: u64,
+) -> AttestationWindow {
+    let mut maturities = Vec::new();
+    for ev in wanted {
+        match event_maturity(ev) {
+            Some(m) => maturities.push(m),
+            None => return AttestationWindow::Unknown,
+        }
+    }
+    let (Some(&first), Some(&last)) = (maturities.iter().min(), maturities.iter().max()) else {
+        return AttestationWindow::NotYet;
+    };
+    if now < first {
+        return AttestationWindow::NotYet;
+    }
+    let floor = first.saturating_sub(ORACLE_FETCH_OVERLAP_SECS);
+    let since = last_since.map_or(floor, |s| s.max(floor));
+    let end = last.saturating_add(ATTESTATION_LATE_SECS);
+    let until = (now > end).then_some(end);
+    if until.is_some_and(|u| u < since) {
+        return AttestationWindow::NotYet; // already covered by an earlier fetch
+    }
+    AttestationWindow::Window { since, until }
+}
+
+/// The DLC event id an attestation event claims, read without verifying it.
+fn claimed_event_id(ev: &Event) -> Option<String> {
+    let bytes = B64.decode(ev.content.trim()).ok()?;
+    let att = OracleAttestation::read(&mut std::io::Cursor::new(bytes)).ok()?;
+    Some(att.event_id)
+}
+
+/// Fetch announcements by nostr id and keep the verified ones of wanted DLC events.
+async fn fetch_announcements(
+    client: &Client,
+    cache: &mut OracleFeedCache,
+    oracle: PublicKey,
+    ids: BTreeSet<EventId>,
+    wanted_ids: &HashSet<String>,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let filter = Filter::new()
+        .author(oracle)
+        .kind(Kind::Custom(KIND_ANNOUNCEMENT))
+        .ids(ids);
+    let Ok(events) = client.fetch_events(filter, Duration::from_secs(10)).await else {
+        return;
+    };
+    for ev in events.into_iter() {
+        if let Ok(ann) = verify_announcement(&ev, &oracle) {
+            if wanted_ids.contains(&ann.oracle_event.event_id) {
+                cache.anns.insert((oracle, ev.id), ann);
+            }
+        }
+    }
+}
 
 /// What the watchtower already knows from the oracles, kept across ticks so a tick does not
 /// download every oracle's whole history again (that was hundreds of KB/s on a home connection).
@@ -492,17 +585,37 @@ pub async fn fetch_external_attestations(
     };
 
     for oracle_pk in &missing {
-        let mut filter = Filter::new()
-            .author(*oracle_pk)
-            .kinds([Kind::Custom(KIND_ANNOUNCEMENT), Kind::Custom(KIND_ATTESTATION)]);
-        if let Some(since) = cache.since_for(oracle_pk) {
-            filter = filter.since(Timestamp::from(since));
-        }
+        let wanted_ids = wanted_ids_of(oracle_pk);
+        // Only attestations from the wanted events' maturity on, and their announcements by id:
+        // an oracle's whole history (hundreds of announcements a day) is not needed.
+        let filter = match attestation_window(&wanted_ids, cache.since_for(oracle_pk), now) {
+            AttestationWindow::NotYet => continue,
+            AttestationWindow::Window { since, until } => {
+                let f = Filter::new()
+                    .author(*oracle_pk)
+                    .kind(Kind::Custom(KIND_ATTESTATION))
+                    .since(Timestamp::from(since))
+                    .limit(ORACLE_FETCH_LIMIT);
+                match until {
+                    Some(u) => f.until(Timestamp::from(u)),
+                    None => f,
+                }
+            }
+            AttestationWindow::Unknown => {
+                let f = Filter::new()
+                    .author(*oracle_pk)
+                    .kinds([Kind::Custom(KIND_ANNOUNCEMENT), Kind::Custom(KIND_ATTESTATION)])
+                    .limit(ORACLE_FETCH_LIMIT);
+                match cache.since_for(oracle_pk) {
+                    Some(since) => f.since(Timestamp::from(since)),
+                    None => f,
+                }
+            }
+        };
         let Ok(events) = client.fetch_events(filter, Duration::from_secs(10)).await else {
             continue;
         };
         cache.record_fetch(*oracle_pk, now);
-        let wanted_ids = wanted_ids_of(oracle_pk);
         let mut atts: Vec<Event> = Vec::new();
         for ev in events.into_iter() {
             if ev.kind == Kind::Custom(KIND_ANNOUNCEMENT) {
@@ -514,10 +627,18 @@ pub async fn fetch_external_attestations(
                         cache.anns.insert((*oracle_pk, ev.id), ann);
                     }
                 }
-            } else if ev.kind == Kind::Custom(KIND_ATTESTATION) {
+            } else if ev.kind == Kind::Custom(KIND_ATTESTATION)
+                && claimed_event_id(&ev).is_some_and(|id| wanted_ids.contains(&id))
+            {
                 atts.push(ev);
             }
         }
+        let need: BTreeSet<EventId> = atts
+            .iter()
+            .filter_map(|a| a.tags.event_ids().next().copied())
+            .filter(|id| !cache.anns.contains_key(&(*oracle_pk, *id)))
+            .collect();
+        fetch_announcements(client, cache, *oracle_pk, need, &wanted_ids).await;
         for att_ev in atts {
             let Some(ann_id) = att_ev.tags.event_ids().next().copied() else { continue };
             let Some(ann) = cache.anns.get(&(*oracle_pk, ann_id)) else { continue };
@@ -537,7 +658,8 @@ pub async fn fetch_external_attestations(
         let wrap_filter = Filter::new()
             .kind(Kind::GiftWrap)
             .pubkey(own_pk)
-            .since(since);
+            .since(since)
+            .limit(STORED_GIFT_WRAPS);
         if let Ok(wraps) = client.fetch_events(wrap_filter, Duration::from_secs(10)).await {
             cache.last_wrap_scan = Some(now);
             let oracles: HashSet<PublicKey> = wanted_events.iter().map(|(pk, _)| *pk).collect();
@@ -567,6 +689,10 @@ pub async fn fetch_external_attestations(
                 }
                 // Not marked seen until it verified: its announcement may arrive in a later fetch
                 let Ok(ann_id) = EventId::from_hex(&announcement_id) else { continue };
+                if !cache.anns.contains_key(&(gift.sender, ann_id)) {
+                    let ids = BTreeSet::from([ann_id]);
+                    fetch_announcements(client, cache, gift.sender, ids, &wanted_ids_of(&gift.sender)).await;
+                }
                 let Some(ann) = cache.anns.get(&(gift.sender, ann_id)) else { continue };
                 let Ok(att_ev) = Event::from_json(&attestation) else { continue };
                 if att_ev.pubkey != gift.sender {
@@ -831,7 +957,8 @@ pub async fn request_dispute_signatures(
         let filter = Filter::new()
             .kind(Kind::GiftWrap)
             .pubkey(own_pk)
-            .since(since);
+            .since(since)
+            .limit(STORED_GIFT_WRAPS);
         let Ok(wraps) = client.fetch_events(filter, Duration::from_secs(5)).await else {
             continue;
         };
@@ -1078,6 +1205,41 @@ mod feed_cache_tests {
         c.note_wanted(&wanted);
         assert_eq!(c.since_for(&o1), None, "new event of o1: full fetch again");
         assert!(c.since_for(&o2).is_some(), "other oracles stay incremental");
+    }
+
+    #[test]
+    fn event_maturity_reads_nostracle_event_ids() {
+        assert_eq!(event_maturity("BTCUSD-1765000000"), Some(1_765_000_000));
+        assert_eq!(event_maturity("ev-a"), None);
+        assert_eq!(event_maturity("nodash"), None);
+    }
+
+    #[test]
+    fn attestation_window_starts_at_the_earliest_maturity() {
+        let w = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = w(&["BTCUSD-10000", "BTCEUR-20000"]);
+        assert_eq!(attestation_window(&a, None, 5_000), AttestationWindow::NotYet);
+        assert_eq!(
+            attestation_window(&a, None, 12_000),
+            AttestationWindow::Window { since: 10_000 - ORACLE_FETCH_OVERLAP_SECS, until: None }
+        );
+        // incremental after a fetch, never before the earliest maturity
+        assert_eq!(
+            attestation_window(&a, Some(15_000), 16_000),
+            AttestationWindow::Window { since: 15_000, until: None }
+        );
+        assert_eq!(
+            attestation_window(&a, Some(1_000), 16_000),
+            AttestationWindow::Window { since: 10_000 - ORACLE_FETCH_OVERLAP_SECS, until: None }
+        );
+        // long after the latest maturity the window is closed at the end
+        let end = 20_000 + ATTESTATION_LATE_SECS;
+        assert_eq!(
+            attestation_window(&a, None, end + 1),
+            AttestationWindow::Window { since: 10_000 - ORACLE_FETCH_OVERLAP_SECS, until: Some(end) }
+        );
+        assert_eq!(attestation_window(&a, Some(end + 100), end + 200), AttestationWindow::NotYet);
+        assert_eq!(attestation_window(&w(&["BTCUSD-1", "custom"]), None, 9), AttestationWindow::Unknown);
     }
 
     #[test]
