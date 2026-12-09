@@ -4305,6 +4305,7 @@ export class BrowserP2pFiatWallet {
     try {
       checkSpotDrift("close", prop.closeSpotUsd, liveSpot, allowedPct);
     } catch (err) {
+      if (err.noIndependentSpot) throw err;
       const lpSpot = Number(prop.closeSpotUsd);
       err.spotMismatch = {
         action: "close",

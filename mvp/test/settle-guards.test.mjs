@@ -97,6 +97,9 @@ test("the wallet refuses a price away from the independent one, or none", () => 
   assert.throws(() => checkSpotDrift("close", undefined, E), /no price/);
   assert.throws(() => checkSpotDrift("close", E, 0), /No independent BTC price/);
   assert.throws(() => checkSpotDrift("close", E, NaN), /No independent BTC price/);
+  // a missing own price is marked, so the app does not treat it as a refusal by the LP
+  assert.throws(() => checkSpotDrift("close", E, 0), (e) => e.noIndependentSpot === true);
+  assert.throws(() => checkSpotDrift("close", 61_300, E), (e) => !e.noIndependentSpot);
 });
 
 test("the wallet refuses a roll that takes value out", () => {
