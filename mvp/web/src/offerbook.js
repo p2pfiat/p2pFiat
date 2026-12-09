@@ -6,6 +6,7 @@
  */
 
 import { containsMarkup } from "./markup.js";
+import { parseIrohRoute, rememberIrohRoute } from "./iroh-transport.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { hex, bech32 } from "@scure/base";
@@ -292,9 +293,13 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
     const askVal = Number(content.askPrice ?? content.askUsd ?? spotVal);
     const dTag = event.tags.find((t) => Array.isArray(t) && t[0] === "d")?.[1] || "";
     const offerKey = `${event.pubkey}:${dTag || pair}`;
+    // the LP's iroh lane: bound to the LP by this offer's signature
+    const iroh = parseIrohRoute(content.iroh);
+    if (iroh) rememberIrohRoute(event.pubkey, iroh, event.created_at);
 
     return {
       ...content,
+      iroh,
       pair,
       currency,
       dTag,

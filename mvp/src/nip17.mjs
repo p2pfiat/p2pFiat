@@ -673,35 +673,7 @@ export class Nip17Peer {
     if (msg?.type === "p2pfiat-rpc-req" && msg.reqId && msg.method && this.onRequest) {
       const age = Date.now() / 1000 - Number(unwrapped.rumor?.created_at || 0);
       if (!(age <= MAX_REQUEST_AGE_SECS)) return;
-      const nowMs = Date.now();
-      for (const [k, v] of this._recentReqs.entries()) {
-        if (nowMs - v.at > 120_000) this._recentReqs.delete(k);
-      }
-      const dedupKey = `${unwrapped.senderPubkey}\0${msg.reqId}\0${msg.method}`;
-      let entry = this._recentReqs.get(dedupKey);
-      if (!entry) {
-        while (this._recentReqs.size >= 256) {
-          const oldest = this._recentReqs.keys().next().value;
-          if (!oldest) break;
-          this._recentReqs.delete(oldest);
-        }
-        const promise = (async () => {
-          try {
-            const result = await this.onRequest(msg.method, msg.params || {}, unwrapped.senderPubkey);
-            return { type: "p2pfiat-rpc-res", reqId: msg.reqId, ok: true, result };
-          } catch (err) {
-            return {
-              type: "p2pfiat-rpc-res",
-              reqId: msg.reqId,
-              ok: false,
-              error: err?.message || String(err),
-            };
-          }
-        })();
-        entry = { promise, at: nowMs };
-        this._recentReqs.set(dedupKey, entry);
-      }
-      const reply = await entry.promise;
+      const reply = await this._runRequest(unwrapped, msg);
       if (this._openCount() === 0 && this.relays.length > 0) {
         await this.connect(4000).catch(() => {});
       }
@@ -725,6 +697,75 @@ export class Nip17Peer {
           );
         } catch {}
       }
+    }
+  }
+
+  /** Run a request once per (sender, reqId, method): a resend (over Nostr or iroh) shares the result. */
+  _runRequest(unwrapped, msg) {
+    const nowMs = Date.now();
+    for (const [k, v] of this._recentReqs.entries()) {
+      if (nowMs - v.at > 120_000) this._recentReqs.delete(k);
+    }
+    const dedupKey = `${unwrapped.senderPubkey}\0${msg.reqId}\0${msg.method}`;
+    let entry = this._recentReqs.get(dedupKey);
+    if (!entry) {
+      while (this._recentReqs.size >= 256) {
+        const oldest = this._recentReqs.keys().next().value;
+        if (!oldest) break;
+        this._recentReqs.delete(oldest);
+      }
+      const promise = (async () => {
+        try {
+          const result = await this.onRequest(msg.method, msg.params || {}, unwrapped.senderPubkey);
+          return { type: "p2pfiat-rpc-res", reqId: msg.reqId, ok: true, result };
+        } catch (err) {
+          return {
+            type: "p2pfiat-rpc-res",
+            reqId: msg.reqId,
+            ok: false,
+            error: err?.message || String(err),
+          };
+        }
+      })();
+      entry = { promise, at: nowMs };
+      this._recentReqs.set(dedupKey, entry);
+    }
+    return entry.promise;
+  }
+
+  /**
+   * A request that arrived over a direct lane (iroh) as a gift wrap: same checks and dedup as over
+   * Nostr. Returns the reply gift wrap, or null when the wrap is no request for us.
+   */
+  async handleDirectWrap(wrap) {
+    if (!this.onRequest || !wrap || typeof wrap !== "object") return null;
+    let unwrapped;
+    let msg;
+    try {
+      unwrapped = unwrapGift(this.myKey, wrap);
+      msg = JSON.parse(unwrapped.content);
+    } catch {
+      return null;
+    }
+    if (msg?.type !== "p2pfiat-rpc-req" || !msg.reqId || !msg.method) return null;
+    const age = Date.now() / 1000 - Number(unwrapped.rumor?.created_at || 0);
+    if (!(age <= MAX_REQUEST_AGE_SECS)) return null;
+    const reply = await this._runRequest(unwrapped, msg);
+    try {
+      return wrapGift(this.myKey, unwrapped.senderPubkey, JSON.stringify(reply));
+    } catch (err) {
+      const size = JSON.stringify(reply).length;
+      console.warn(`[iroh] reply to ${msg.method} not sent (${size} bytes): ${err?.message || err}`);
+      return wrapGift(
+        this.myKey,
+        unwrapped.senderPubkey,
+        JSON.stringify({
+          type: "p2pfiat-rpc-res",
+          reqId: msg.reqId,
+          ok: false,
+          error: `reply too large to send over NIP-17 (${size} bytes); narrow the request (e.g. offset/limit/positionId)`,
+        })
+      );
     }
   }
 

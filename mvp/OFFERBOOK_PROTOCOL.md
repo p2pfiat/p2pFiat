@@ -71,7 +71,8 @@ Any self-custodial wallet or institutional Liquidity Provider (LP) can publish s
 - `spreadBps`: execution spread charged by the LP (non-negative bps).
 - `fundingRateBpsPerDay`: **signed** daily interest rate from the USD-stable user's perspective (`> 0` = user **earns** yield in contango/bull markets, e.g. `+3 bps/day ≈ +10.95% APR`; `< 0` = user pays funding in backwardation).
 - `endpointUrl`: Optional HTTP/HTTPS negotiation endpoint (`POST /quote`, `POST /open/propose`, `POST /open/finalize`, `POST /close/propose`, `POST /close/finalize`). May be empty (`""`) for serverless P2P LPs.
-- `transports`: Array of supported negotiation transports, e.g. `["http", "nostr-nip17"]` or `["nostr-nip17"]` (serverless P2P over Nostr Gift-Wrapped DMs).
+- `transports`: Array of supported negotiation transports, e.g. `["http", "nostr-nip17"]` or `["nostr-nip17", "iroh"]` (serverless P2P over Nostr Gift-Wrapped DMs).
+- `iroh` (optional): `{ "endpointId": "<64 hex>", "relayUrl": "https://…" }`, a faster lane for the same NIP-17 gift wraps over an [iroh](https://github.com/n0-computer/iroh) relay. Relay only: neither side learns the other's IP address. Wallets fall back to Nostr with the same request id; see `web/iroh-wasm/README.md`.
 
 ### NIP-17 Encrypted P2P Negotiation (`transport: "nostr-nip17"`)
 When an LP has no public HTTP server (or the wallet prefers private P2P transport), all trade RPC calls (`health`, `quote`, `open/propose`, `open/finalize`, `roll/propose`, `roll/finalize`, `close/propose`, `close/finalize`) are sent as JSON inside a **NIP-17 / NIP-59 Gift Wrap** (`kind: 14` rumor → `kind: 13` seal → `kind: 1059` ephemeral gift wrap, NIP-44 v2 ChaCha20 + HMAC-SHA256):

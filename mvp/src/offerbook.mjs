@@ -119,6 +119,9 @@ export function createSignedOfferEvent(
     nip17Relays: Array.isArray(offerPayload.nip17Relays)
       ? offerPayload.nip17Relays.filter((r) => typeof r === "string" && (r.startsWith("wss://") || r.startsWith("ws://")))
       : [],
+    ...(offerPayload.iroh?.endpointId && offerPayload.iroh?.relayUrl
+      ? { iroh: { endpointId: String(offerPayload.iroh.endpointId), relayUrl: String(offerPayload.iroh.relayUrl) } }
+      : {}),
     oracleMode: offerPayload.oracleMode || "nostracle-quorum-2of3",
     oracleQuorum: offerPayload.oracleQuorum || DEFAULT_NOSTRACLE_QUORUM,
     proofMode: offerPayload.proofMode || "arkade-default-vtxo",

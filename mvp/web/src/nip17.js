@@ -296,8 +296,10 @@ export const STORED_WRAPS_LIMIT = 50;
 export const MAX_REQUEST_AGE_SECS = 300;
 
 export class Nip17Peer {
-  constructor(myKey, relays = DEFAULT_RELAYS, { onRequest, onMessage, fallbackRelays = [] } = {}) {
+  constructor(myKey, relays = DEFAULT_RELAYS, { onRequest, onMessage, fallbackRelays = [], directTransport = null } = {}) {
     this.myKey = myKey;
+    // (recipientPubHex) => { exchange(bytes, timeoutMs) } | null: a faster lane to some peers (iroh)
+    this.directTransport = directTransport;
     this.relays = [...relays];
     this.onRequest = onRequest || null;
     this.onMessage = onMessage || null; // (message, sender): everything that is no RPC
@@ -787,8 +789,40 @@ export class Nip17Peer {
     return this._sendWrappedDetailed(recipientPubHex, contentStr).wrapId;
   }
 
+  /**
+   * One request over the direct lane: the same gift wrap as on Nostr, and the reply must be a gift
+   * wrap from the recipient for this reqId. An error the peer returned is final (`err.rpcError`);
+   * any other failure lets the caller fall back to Nostr.
+   */
+  async _requestDirect(direct, recipientPubHex, reqId, payload, timeoutMs) {
+    const wrap = wrapGift(this.myKey, recipientPubHex, payload);
+    const replyBytes = await direct.exchange(new TextEncoder().encode(JSON.stringify(wrap)), timeoutMs);
+    const replyWrap = JSON.parse(new TextDecoder().decode(replyBytes));
+    const unwrapped = unwrapGift(this.myKey, replyWrap);
+    if (unwrapped.senderPubkey !== recipientPubHex) throw new Error("direct reply from another key");
+    const msg = JSON.parse(unwrapped.content);
+    if (msg?.type !== "p2pfiat-rpc-res" || msg.reqId !== reqId) throw new Error("direct reply for another request");
+    if (msg.ok) return msg.result;
+    const err = new Error(msg.error || "NIP-17 RPC error");
+    err.rpcError = true;
+    throw err;
+  }
+
   async request(recipientPubHex, method, params = {}, timeoutMs = 25_000, { retryDelaysMs = null } = {}) {
     if (this.closed) throw new Error("Nip17Peer closed");
+    const reqId = `r-${hex.encode(randomBytes(6))}`;
+    const payload = JSON.stringify({ type: "p2pfiat-rpc-req", reqId, method, params });
+    const direct = this.directTransport?.(recipientPubHex) || null;
+    if (direct) {
+      const started = Date.now();
+      try {
+        return await this._requestDirect(direct, recipientPubHex, reqId, payload, Math.min(timeoutMs, 12_000));
+      } catch (err) {
+        if (err?.rpcError) throw err;
+        // fall back to Nostr with the same reqId: the peer dedups it, so nothing runs twice
+        timeoutMs = Math.max(8_000, timeoutMs - (Date.now() - started));
+      }
+    }
     const usableCount = this.relays.filter((u) => !this._isBackedOff(u)).length;
     if (this._openCount() === 0) {
       await this.ensureConnected(5000);
@@ -801,9 +835,6 @@ export class Nip17Peer {
       err.code = NIP17_NO_RELAY;
       throw err;
     }
-    const reqId = `r-${hex.encode(randomBytes(6))}`;
-    const payload = JSON.stringify({ type: "p2pfiat-rpc-req", reqId, method, params });
-
     return new Promise((resolve, reject) => {
       const retryTimers = [];
       let lastSend = null;
