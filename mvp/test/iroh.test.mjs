@@ -17,7 +17,6 @@ import {
   irohDirectFor,
   forgetIrohRoutes,
   irohEnabled,
-  isLowEndDevice,
 } from "../web/src/iroh-transport.js";
 
 const ID = "a".repeat(64);
@@ -184,24 +183,21 @@ test("no direct lane until the endpoint is online, and none for a route that jus
     calls++;
     return { request: async () => { throw new Error("relay down"); } };
   };
-  assert.equal(irohDirectFor(lp, { endpoint, ready: () => false }), null);
-  const d = irohDirectFor(lp, { endpoint, ready: () => true });
+  const on = () => true;
+  assert.equal(irohDirectFor(lp, { endpoint, ready: () => true }), null, "off unless the user turned it on");
+  assert.equal(irohDirectFor(lp, { endpoint, ready: () => false, enabled: on }), null);
+  const d = irohDirectFor(lp, { endpoint, ready: () => true, enabled: on });
   await assert.rejects(d.exchange(new Uint8Array(), 1_000), /relay down/);
   assert.equal(calls, 1);
-  assert.equal(irohDirectFor(lp, { endpoint, ready: () => true }), null, "skipped for a while after a failure");
-  assert.ok(irohDirectFor(lp, { endpoint, ready: () => true, now: Date.now() + 6 * 60_000 }), "tried again later");
+  assert.equal(irohDirectFor(lp, { endpoint, ready: () => true, enabled: on }), null, "skipped for a while after a failure");
+  assert.ok(irohDirectFor(lp, { endpoint, ready: () => true, enabled: on, now: Date.now() + 6 * 60_000 }), "tried again later");
 });
 
-test("iroh is on by default, off on a low-end device, and the user's choice wins", () => {
+test("iroh is off unless the user turned it on", () => {
   const store = (v) => ({ getItem: () => v });
-  const fast = { connection: { effectiveType: "4g" }, deviceMemory: 8 };
-  assert.equal(isLowEndDevice(fast), false);
-  assert.equal(isLowEndDevice({ connection: { saveData: true } }), true);
-  assert.equal(isLowEndDevice({ connection: { effectiveType: "3g" } }), true);
-  assert.equal(isLowEndDevice({ deviceMemory: 2 }), true);
-  assert.equal(isLowEndDevice({}), false, "unknown (Safari, Firefox): no reason to switch it off");
-  assert.equal(irohEnabled({ storage: store(null), nav: fast }), true);
-  assert.equal(irohEnabled({ storage: store(null), nav: { deviceMemory: 1 } }), false);
-  assert.equal(irohEnabled({ storage: store("1"), nav: { deviceMemory: 1 } }), true);
-  assert.equal(irohEnabled({ storage: store("0"), nav: fast }), false);
+  assert.equal(irohEnabled({ storage: store(null) }), false);
+  assert.equal(irohEnabled({ storage: store("0") }), false);
+  assert.equal(irohEnabled({ storage: store("1") }), true);
+  assert.equal(irohEnabled({ storage: { getItem: () => { throw new Error("blocked"); } } }), false);
+  assert.equal(irohEnabled({ storage: null }), false);
 });

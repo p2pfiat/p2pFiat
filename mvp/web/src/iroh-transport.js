@@ -26,27 +26,16 @@ let endpointFailedUntil = 0;
 export const IROH_START_DELAY_MS = 3_000;
 
 /**
- * A device or connection where the iroh download (about 1 MB) and its upkeep cost more than they
- * bring: data saver on, a slow connection, or little memory. Nostr alone works there.
+ * Off unless the user turned it on. Measured against a live LP, Nostr answered faster (median
+ * ~230 ms against ~330 ms over iroh) and iroh had stalls of up to a minute, which cost up to 12 s
+ * before the fallback to Nostr; iroh also downloads about 1 MB.
  */
-export function isLowEndDevice(nav = globalThis.navigator) {
-  const conn = nav?.connection;
-  if (conn?.saveData) return true;
-  if (["slow-2g", "2g", "3g"].includes(conn?.effectiveType)) return true;
-  const mem = Number(nav?.deviceMemory);
-  if (Number.isFinite(mem) && mem > 0 && mem <= 2) return true;
-  return false;
-}
-
-/** The user's choice if they made one; otherwise on, except on a low-end device. */
-export function irohEnabled({ storage = globalThis.localStorage, nav = globalThis.navigator } = {}) {
-  let saved = null;
+export function irohEnabled({ storage = globalThis.localStorage } = {}) {
   try {
-    saved = storage?.getItem(LS_IROH) ?? null;
-  } catch {}
-  if (saved === "1") return true;
-  if (saved === "0") return false;
-  return !isLowEndDevice(nav);
+    return storage?.getItem(LS_IROH) === "1";
+  } catch {
+    return false;
+  }
 }
 
 export function setIrohEnabled(on) {
@@ -54,6 +43,7 @@ export function setIrohEnabled(on) {
     globalThis.localStorage?.setItem(LS_IROH, on ? "1" : "0");
   } catch {}
   if (!on) stopIroh();
+  else if (routes.size > 0) warmIroh(); // start now, not at the next offer
 }
 
 /** Close the endpoint (iroh turned off); requests go over Nostr. */
@@ -166,8 +156,11 @@ function getEndpoint(now = Date.now()) {
  * The direct transport for `lpPubHex`, or null when iroh is off, the LP has no route, its route
  * failed recently, or the endpoint is not online yet. `exchange(bytes, timeoutMs)` resolves with the reply bytes.
  */
-export function irohDirectFor(lpPubHex, { now = Date.now(), endpoint = getEndpoint, ready = () => endpointReady } = {}) {
-  if (!irohEnabled()) return null;
+export function irohDirectFor(
+  lpPubHex,
+  { now = Date.now(), endpoint = getEndpoint, ready = () => endpointReady, enabled = irohEnabled } = {},
+) {
+  if (!enabled()) return null;
   const route = irohRouteFor(lpPubHex);
   if (!route) return null;
   if ((failedUntil.get(routeKey(route)) || 0) > now) return null;
