@@ -818,9 +818,9 @@
                 <input type="checkbox" id="relay-topup" checked />
                 <span>Add backup relays when fewer than 5 work</span>
               </label>
-              <label class="autoroll-toggle" style="margin-top:6px" title="Talks to LPs that offer it through an iroh relay instead of Nostr relays: faster. The messages stay end-to-end encrypted, and the LP does not see your IP address; the iroh relay does. Falls back to Nostr when it fails.">
+              <label class="autoroll-toggle" style="margin-top:6px" title="Talks to LPs that offer it through an iroh relay instead of Nostr relays: faster, but it downloads about 1 MB once and keeps one more connection open. Off by default on slow connections, data saver or low-memory phones. The messages stay end-to-end encrypted, and the LP does not see your IP address; the iroh relay does. Falls back to Nostr when it fails.">
                 <input type="checkbox" id="iroh-toggle" checked />
-                <span>Fast lane to LPs (iroh)</span>
+                <span>Fast lane to LPs (iroh, ~1 MB download)</span>
               </label>
             </div>
 

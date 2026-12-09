@@ -16,6 +16,8 @@ import {
   irohRouteFor,
   irohDirectFor,
   forgetIrohRoutes,
+  irohEnabled,
+  isLowEndDevice,
 } from "../web/src/iroh-transport.js";
 
 const ID = "a".repeat(64);
@@ -188,4 +190,18 @@ test("no direct lane until the endpoint is online, and none for a route that jus
   assert.equal(calls, 1);
   assert.equal(irohDirectFor(lp, { endpoint, ready: () => true }), null, "skipped for a while after a failure");
   assert.ok(irohDirectFor(lp, { endpoint, ready: () => true, now: Date.now() + 6 * 60_000 }), "tried again later");
+});
+
+test("iroh is on by default, off on a low-end device, and the user's choice wins", () => {
+  const store = (v) => ({ getItem: () => v });
+  const fast = { connection: { effectiveType: "4g" }, deviceMemory: 8 };
+  assert.equal(isLowEndDevice(fast), false);
+  assert.equal(isLowEndDevice({ connection: { saveData: true } }), true);
+  assert.equal(isLowEndDevice({ connection: { effectiveType: "3g" } }), true);
+  assert.equal(isLowEndDevice({ deviceMemory: 2 }), true);
+  assert.equal(isLowEndDevice({}), false, "unknown (Safari, Firefox): no reason to switch it off");
+  assert.equal(irohEnabled({ storage: store(null), nav: fast }), true);
+  assert.equal(irohEnabled({ storage: store(null), nav: { deviceMemory: 1 } }), false);
+  assert.equal(irohEnabled({ storage: store("1"), nav: { deviceMemory: 1 } }), true);
+  assert.equal(irohEnabled({ storage: store("0"), nav: fast }), false);
 });

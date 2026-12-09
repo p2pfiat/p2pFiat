@@ -22,18 +22,46 @@ let endpointPromise = null;
 let endpointReady = false;
 let endpointFailedUntil = 0;
 
-export function irohEnabled() {
+/** How long after the page finished loading iroh may start, at the earliest. */
+export const IROH_START_DELAY_MS = 3_000;
+
+/**
+ * A device or connection where the iroh download (about 1 MB) and its upkeep cost more than they
+ * bring: data saver on, a slow connection, or little memory. Nostr alone works there.
+ */
+export function isLowEndDevice(nav = globalThis.navigator) {
+  const conn = nav?.connection;
+  if (conn?.saveData) return true;
+  if (["slow-2g", "2g", "3g"].includes(conn?.effectiveType)) return true;
+  const mem = Number(nav?.deviceMemory);
+  if (Number.isFinite(mem) && mem > 0 && mem <= 2) return true;
+  return false;
+}
+
+/** The user's choice if they made one; otherwise on, except on a low-end device. */
+export function irohEnabled({ storage = globalThis.localStorage, nav = globalThis.navigator } = {}) {
+  let saved = null;
   try {
-    return globalThis.localStorage?.getItem(LS_IROH) !== "0";
-  } catch {
-    return true;
-  }
+    saved = storage?.getItem(LS_IROH) ?? null;
+  } catch {}
+  if (saved === "1") return true;
+  if (saved === "0") return false;
+  return !isLowEndDevice(nav);
 }
 
 export function setIrohEnabled(on) {
   try {
     globalThis.localStorage?.setItem(LS_IROH, on ? "1" : "0");
   } catch {}
+  if (!on) stopIroh();
+}
+
+/** Close the endpoint (iroh turned off); requests go over Nostr. */
+export function stopIroh() {
+  const p = endpointPromise;
+  endpointPromise = null;
+  endpointReady = false;
+  p?.then((ep) => ep.close()).catch(() => {});
 }
 
 /** A route as an LP offer carries it, checked; null if malformed. */
@@ -64,9 +92,26 @@ export function rememberIrohRoute(lpPubHex, raw, createdAt = 0) {
   if (typeof document !== "undefined" && irohEnabled()) warmIroh();
 }
 
-/** Start the endpoint without waiting for it; requests use Nostr until it is online. */
+let warmScheduled = false;
+
+/**
+ * Start the endpoint in the background, once the page has loaded and the browser is idle, so iroh
+ * never slows the app's start. Requests use Nostr until it is online.
+ */
 export function warmIroh() {
-  getEndpoint().catch(() => {});
+  if (warmScheduled || endpointPromise) return;
+  warmScheduled = true;
+  const start = () => {
+    warmScheduled = false;
+    if (irohEnabled()) getEndpoint().catch(() => {});
+  };
+  const whenIdle = () =>
+    setTimeout(() => {
+      if (typeof globalThis.requestIdleCallback === "function") globalThis.requestIdleCallback(start, { timeout: 10_000 });
+      else start();
+    }, IROH_START_DELAY_MS);
+  if (typeof document === "undefined" || document.readyState === "complete") whenIdle();
+  else globalThis.addEventListener("load", whenIdle, { once: true });
 }
 
 export function irohRouteFor(lpPubHex) {
