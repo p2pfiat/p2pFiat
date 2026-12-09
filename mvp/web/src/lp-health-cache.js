@@ -72,6 +72,20 @@ export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now, accep
 }
 
 /**
+ * Check `caches` every `intervalMs` and refresh those older than their TTL, so a request that
+ * cannot fetch a price at that moment still finds a recent one. Returns a stop function.
+ */
+export function keepWarm(caches, intervalMs, { setIntervalFn = setInterval, clearIntervalFn = clearInterval } = {}) {
+  const tick = () => {
+    for (const c of caches) c.getNonBlocking();
+  };
+  tick();
+  const timer = setIntervalFn(tick, intervalMs);
+  timer?.unref?.();
+  return () => clearIntervalFn(timer);
+}
+
+/**
  * What a failed LP health check says about the LP: "unknown" when this device reached no Nostr
  * relay (the request never left, so the LP may be fine), else "offline".
  */

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createWarmCache, lpHealthFailureVerdict, resolveLpStatusPill, spotHasPrice } from "../web/src/lp-health-cache.js";
+import { createWarmCache, keepWarm, lpHealthFailureVerdict, resolveLpStatusPill, spotHasPrice } from "../web/src/lp-health-cache.js";
 import { NIP17_NO_RELAY } from "../web/src/nip17.js";
 
 test("createWarmCache serves synchronously without blocking, deduplicates refreshes, and retains last value on error", async () => {
@@ -199,4 +199,39 @@ test("refreshFresh never returns a cached spot older than maxAgeMs, even when th
   // Once the feeds answer again, the new price is served.
   fail = false;
   assert.equal((await cache.refreshFresh(30_000)).price, 82_000);
+});
+
+test("keepWarm refreshes a stale price in the background, so a failed fetch later falls back to it", async () => {
+  let t = 0;
+  let fail = false;
+  let fetches = 0;
+  const cache = createWarmCache({
+    fetcher: async () => {
+      fetches++;
+      if (fail) throw new Error("feeds stalled");
+      return { price: 50_000 + t, sources: 3 };
+    },
+    ttlMs: 15_000,
+    now: () => t,
+    accept: (s) => spotHasPrice(s, 2),
+  });
+  let tick = null;
+  let cleared = false;
+  const stop = keepWarm([cache], 5_000, { setIntervalFn: (fn) => (tick = fn), clearIntervalFn: () => (cleared = true) });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetches, 1, "fetched at start");
+  t = 10_000;
+  tick();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetches, 1, "not yet stale");
+  t = 20_000;
+  tick();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(fetches, 2, "stale: refreshed");
+  // a quote 25 s later whose own fetch fails still gets the background price (at most 30 s old)
+  fail = true;
+  t = 45_000;
+  assert.equal((await cache.refreshFresh(30_000))?.price, 50_000 + 20_000);
+  stop();
+  assert.ok(cleared);
 });

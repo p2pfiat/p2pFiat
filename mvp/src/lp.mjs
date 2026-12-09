@@ -125,7 +125,7 @@ import {
   contributionOf,
 } from "../web/src/pending-recovery.js";
 import { fetchLatestNostracleAnnouncement } from "./nostracle-client.mjs";
-import { createWarmCache, spotHasPrice } from "../web/src/lp-health-cache.js";
+import { createWarmCache, keepWarm, spotHasPrice } from "../web/src/lp-health-cache.js";
 import {
   buildCooperativeL1CloseTx,
   computeL1CloseFeeSats,
@@ -179,6 +179,8 @@ async function esploraFetch(url, body) {
 }
 // The LP prices nothing with fewer sources than this: fetchBtcSpot then returns a fallback price.
 const MIN_SPOT_SOURCES = 2;
+/** How often the LP checks whether its cached BTC prices need a refresh. */
+const SPOT_WARM_CHECK_MS = 5_000;
 const hasPrice = (spot) => spotHasPrice(spot, MIN_SPOT_SOURCES);
 
 function readJsonBody(req) {
@@ -629,8 +631,10 @@ export async function createLpServer({
     cachedArkAddress = await wallet.getAddress().catch(() => "");
     return cachedArkAddress;
   };
-  spotCacheUsd.getNonBlocking();
-  spotCacheEur.getNonBlocking();
+  // Prices are fetched in the background too, not only when a quote comes in: when the feeds
+  // stall at that moment (a flaky home connection), the quote then falls back to a price of at
+  // most 30 s old instead of failing. A cache refetches only once it is 15 s old.
+  const stopSpotWarm = keepWarm([spotCacheUsd, spotCacheEur], SPOT_WARM_CHECK_MS);
   getCachedArkAddress();
   if (logStartup) {
     const bootBal = await getArkBalance().catch(() => ({ available: 0, settled: 0, preconfirmed: 0 }));
@@ -3220,6 +3224,7 @@ export async function createLpServer({
       clearTimeout(bootOnboardTimer);
       clearInterval(settleTimer);
       clearInterval(netTimer);
+      stopSpotWarm();
       clearInterval(bugPollTimer);
       clearTimeout(bugFirstPoll);
       clearInterval(finalizeRetryTimer);
