@@ -95,6 +95,38 @@ body {
 .pill.ok { color: var(--green); border-color: rgba(34, 197, 94, 0.35); }
 .pill.err { color: var(--red); border-color: rgba(239, 68, 68, 0.35); }
 
+/* status light next to the BTC price, with its explanation on hover or tap */
+.spot-light { position: relative; display: inline-flex; align-items: center; padding: 4px; cursor: help; outline: none; }
+.spot-light-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+.spot-light.green .spot-light-dot { background: var(--green); box-shadow: 0 0 6px rgba(34, 197, 94, 0.7); }
+.spot-light.yellow .spot-light-dot { background: #eab308; box-shadow: 0 0 6px rgba(234, 179, 8, 0.7); }
+.spot-light.red .spot-light-dot { background: var(--red); box-shadow: 0 0 6px rgba(239, 68, 68, 0.7); }
+.spot-light-tip {
+  display: none;
+  position: absolute;
+  left: calc(100% + 6px);
+  top: 50%;
+  transform: translateY(-50%);
+  width: 240px;
+  z-index: 50;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #1a2436;
+  border: 1px solid var(--card-border);
+  color: var(--text);
+  font-size: 0.75rem;
+  line-height: 1.35;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+.spot-light-tip strong { display: block; margin-bottom: 2px; }
+.spot-light:hover .spot-light-tip,
+.spot-light:focus .spot-light-tip,
+.spot-light:focus-within .spot-light-tip { display: block; }
+@media (max-width: 600px) {
+  /* no room on the right on a phone: show the explanation below the light */
+  .spot-light-tip { left: 50%; top: calc(100% + 6px); transform: translateX(-50%); width: min(240px, 80vw); }
+}
+
 .icon-btn {
   background: var(--card);
   border: 1px solid var(--card-border);

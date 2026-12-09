@@ -11,6 +11,7 @@ import {
   parseKormirAttestationBrowser,
   parseNostraclePriceEvent,
   createLiveSpotTracker,
+  spotLight,
   streamPublicSpotFeeds,
   priceTimeOfEventId,
 } from "../web/src/live-spot.js";
@@ -306,4 +307,32 @@ test("only a fresh Nostracle price goes before the public feeds; an older one co
   tracker.recordNostracle({ pubkey: "o2", currency: "USD", price: 51_540, createdAt: nowSecs - 300, kind: 89 }, t0);
   const fresh = tracker.getSpot("USD", t0);
   assert.deepEqual([fresh.source, fresh.price, fresh.count], ["nostracle", 51_540, 1]);
+});
+
+test("the price light: red without a price, yellow for an old one, green for a recent one", () => {
+  const t0 = 1_800_000_000_000;
+  const nowSecs = Math.floor(t0 / 1000);
+  const tracker = createLiveSpotTracker();
+  const level = () => spotLight(tracker.getSpot("USD", t0)).level;
+
+  assert.equal(level(), "red");
+  assert.equal(spotLight(tracker.getSpot("USD", t0), { connecting: true }).level, "grey");
+
+  tracker.recordCache({ currency: "USD", price: 50_000 });
+  assert.equal(level(), "yellow");
+
+  // a Nostracle price older than 10 minutes, with nothing fresher, is an old price
+  tracker.recordNostracle({ pubkey: "o1", currency: "USD", price: 50_100, createdAt: nowSecs - 1800, kind: 89 }, t0);
+  assert.equal(level(), "yellow");
+
+  tracker.recordPublic({ name: "Kraken", currency: "USD", price: 50_200 }, t0);
+  assert.equal(level(), "green");
+  assert.match(spotLight(tracker.getSpot("USD", t0)).detail, /Kraken/);
+
+  tracker.recordNostracle({ pubkey: "o2", currency: "USD", price: 50_300, createdAt: nowSecs - 60, kind: 89 }, t0);
+  assert.equal(level(), "green");
+
+  // the public feed and the fresh Nostracle age out: back to the old Nostracle price
+  const later = t0 + 11 * 60_000;
+  assert.equal(spotLight(tracker.getSpot("USD", later)).level, "yellow");
 });

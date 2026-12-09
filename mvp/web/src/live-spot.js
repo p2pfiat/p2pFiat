@@ -152,6 +152,47 @@ function fmtAgeShort(secs) {
 }
 
 /**
+ * The status light next to the price: green for a recent price, yellow while an older one is
+ * shown, red when no price feed or Nostracle answers. `connecting` is grey for the first seconds.
+ */
+export function spotLight(res, { connecting = false } = {}) {
+  const src = res?.source || "none";
+  const price = Number(res?.price || 0);
+  if (!(price > 0) || src === "none") {
+    if (connecting) {
+      return { level: "grey", title: "Connecting…", detail: "Looking for a BTC price from the Nostracles and public price feeds." };
+    }
+    return {
+      level: "red",
+      title: "No BTC price",
+      detail:
+        "No price feed and no Nostracle answers, so the app has no price of its own. It retries by itself. Opening, rolling and closing wait until a price is back.",
+    };
+  }
+  if (src === "cache") {
+    return {
+      level: "yellow",
+      title: "Old price",
+      detail: "Shown: the last price from a previous session. No live price has arrived yet; the app keeps trying.",
+    };
+  }
+  if (src === "nostracle" && res.stale) {
+    return {
+      level: "yellow",
+      title: "Old price",
+      detail: `Shown: the last Nostracle price (${res.tooltip || "older than 10 min"}). No fresher price from the Nostracles or public feeds.`,
+    };
+  }
+  const via =
+    src === "nostracle"
+      ? res.tooltip || "Nostracles"
+      : src === "public"
+        ? `public price feeds: ${(res.sources || []).join(", ") || "exchanges"}`
+        : "the LP's own quote (no Nostracle or public feed answered)";
+  return { level: "green", title: "Recent price", detail: `From ${via}.` };
+}
+
+/**
  * Progressive per-currency GUI spot aggregator:
  *   1. Verified Nostracles (fresh within `nostracleMaxAgeSecs`, median of all answering oracles)
  *   2. Public exchange feeds (GUI-only bootstrap, median of answering feeds)
@@ -213,6 +254,7 @@ export function createLiveSpotTracker({
         source: "nostracle",
         count,
         latestAtSecs,
+        stale: note !== "",
         tooltip:
           (count === 1
             ? `Nostracle (1 oracle · ${age} — refining as more arrive)`

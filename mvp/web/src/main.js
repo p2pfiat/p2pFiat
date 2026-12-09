@@ -23,6 +23,7 @@ import { lpHealthFailureVerdict, resolveLpStatusPill } from "./lp-health-cache.j
 import { initPwaInstallPrompt } from "./pwa-install.js";
 import {
   createLiveSpotTracker,
+  spotLight,
   streamPublicSpotFeeds,
   subscribeNostracleSpots,
 } from "./live-spot.js";
@@ -316,6 +317,25 @@ const liveSpot = createLiveSpotTracker();
 let nostracleSpotSub = null;
 let publicSpotTimer = null;
 
+const SPOT_CONNECTING_MS = 15_000;
+const pageStartedAtMs = Date.now();
+let spotLightTimer = null;
+
+/** Sets the red/yellow/green light next to the price, and its explanation. */
+function renderSpotLight() {
+  const el = $("spot-light");
+  if (!el) return;
+  const light = spotLight(liveSpot.getSpot(activeCurrency), {
+    connecting: Date.now() - pageStartedAtMs < SPOT_CONNECTING_MS,
+  });
+  el.className = `spot-light ${light.level}`;
+  el.setAttribute("aria-label", `Price status: ${light.title}. ${light.detail}`);
+  if ($("spot-light-title")) $("spot-light-title").textContent = light.title;
+  if ($("spot-light-detail")) $("spot-light-detail").textContent = light.detail;
+  // prices age without a new event: look again regularly
+  if (!spotLightTimer) spotLightTimer = setInterval(renderSpotLight, 15_000);
+}
+
 function applyLiveSpot(cur = activeCurrency) {
   const res = liveSpot.getSpot(cur);
   if (res.price > 0) {
@@ -337,6 +357,7 @@ function applyLiveSpot(cur = activeCurrency) {
     }
     pill.title = activeRes.tooltip || "Loading BTC spot…";
   }
+  renderSpotLight();
   tickInterest();
   if (res.price > 0 && res.source !== "cache") {
     saveCurrentBalanceSnapshot();
@@ -449,6 +470,7 @@ function renderCachedBalancesToDom() {
     if (shownSpot > 0) $("spot-pill").textContent = `BTC ${curSym()}${shownSpot.toLocaleString()}`;
     $("spot-pill").title = activeRes.tooltip || "";
   }
+  renderSpotLight();
 }
 
 function currentTierBalances() {
@@ -5705,9 +5727,11 @@ function applyCurrencyUi() {
     if (sp) $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
     $("spot-pill").title = activeRes.tooltip || "";
   }
+  renderSpotLight();
 }
 
 async function boot() {
+  renderSpotLight();
   initPwaInstallPrompt({ showToast });
   $("relays-input").value = getSavedNostrRelays().join(", ");
   $("relay-topup").checked = isRelayTopUpEnabled();
