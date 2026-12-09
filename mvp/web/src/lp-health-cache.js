@@ -72,6 +72,36 @@ export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now, accep
 }
 
 /**
+ * Keep `caches` warm only while someone uses them. `touch()` marks demand: from then on the caches
+ * are checked every `intervalMs` and those older than their TTL refreshed, so a request that
+ * cannot fetch at that moment still finds a recent value. `idleMs` after the last `touch()` the
+ * checks stop, so an unused LP fetches nothing extra.
+ */
+export function createDemandWarmer(
+  caches,
+  { intervalMs, idleMs, now = Date.now, setIntervalFn = setInterval, clearIntervalFn = clearInterval }
+) {
+  let lastDemand = -Infinity;
+  let timer = null;
+  const stop = () => {
+    if (timer !== null) clearIntervalFn(timer);
+    timer = null;
+  };
+  const tick = () => {
+    if (now() - lastDemand > idleMs) return stop();
+    for (const c of caches) c.getNonBlocking();
+  };
+  const touch = () => {
+    lastDemand = now();
+    if (timer !== null) return;
+    tick();
+    timer = setIntervalFn(tick, intervalMs);
+    timer?.unref?.();
+  };
+  return { touch, stop, active: () => timer !== null };
+}
+
+/**
  * What a failed LP health check says about the LP: "unknown" when this device reached no Nostr
  * relay (the request never left, so the LP may be fine), else "offline".
  */

@@ -125,7 +125,7 @@ import {
   contributionOf,
 } from "../web/src/pending-recovery.js";
 import { fetchLatestNostracleAnnouncement } from "./nostracle-client.mjs";
-import { createWarmCache, spotHasPrice } from "../web/src/lp-health-cache.js";
+import { createWarmCache, createDemandWarmer, spotHasPrice } from "../web/src/lp-health-cache.js";
 import {
   buildCooperativeL1CloseTx,
   computeL1CloseFeeSats,
@@ -179,6 +179,10 @@ async function esploraFetch(url, body) {
 }
 // The LP prices nothing with fewer sources than this: fetchBtcSpot then returns a fallback price.
 const MIN_SPOT_SOURCES = 2;
+/** While users are active, how often the LP checks whether its cached BTC prices need a refresh. */
+const SPOT_WARM_CHECK_MS = 5_000;
+/** How long after the last user request the LP keeps its prices warm. */
+const SPOT_WARM_IDLE_MS = 10 * 60_000;
 const hasPrice = (spot) => spotHasPrice(spot, MIN_SPOT_SOURCES);
 
 function readJsonBody(req) {
@@ -631,6 +635,14 @@ export async function createLpServer({
   };
   spotCacheUsd.getNonBlocking();
   spotCacheEur.getNonBlocking();
+  // While users are active, prices are also fetched in the background, not only when a quote
+  // comes in: when the feeds stall at that moment (a flaky home connection), the quote then falls
+  // back to a price of at most 30 s old instead of failing. A cache refetches once it is 15 s old.
+  // An unused LP fetches nothing extra.
+  const spotWarmer = createDemandWarmer([spotCacheUsd, spotCacheEur], {
+    intervalMs: SPOT_WARM_CHECK_MS,
+    idleMs: SPOT_WARM_IDLE_MS,
+  });
   getCachedArkAddress();
   if (logStartup) {
     const bootBal = await getArkBalance().catch(() => ({ available: 0, settled: 0, preconfirmed: 0 }));
@@ -1226,6 +1238,7 @@ export async function createLpServer({
 
   // Transport-agnostic LP RPC dispatcher (shared by HTTP and NIP-17 encrypted DMs)
   async function handleRpc(method, body = {}, senderPubkey = "") {
+    spotWarmer.touch(); // a user is active: keep prices warm for their next quote
     if (method === "faucet") {
       const net = String(info.network || "mutinynet").toLowerCase();
       if (net === "bitcoin" || net === "mainnet") {
@@ -3220,6 +3233,7 @@ export async function createLpServer({
       clearTimeout(bootOnboardTimer);
       clearInterval(settleTimer);
       clearInterval(netTimer);
+      spotWarmer.stop();
       clearInterval(bugPollTimer);
       clearTimeout(bugFirstPoll);
       clearInterval(finalizeRetryTimer);

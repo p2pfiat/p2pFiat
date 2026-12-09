@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createWarmCache, lpHealthFailureVerdict, resolveLpStatusPill, spotHasPrice } from "../web/src/lp-health-cache.js";
+import { createWarmCache, createDemandWarmer, lpHealthFailureVerdict, resolveLpStatusPill, spotHasPrice } from "../web/src/lp-health-cache.js";
 import { NIP17_NO_RELAY } from "../web/src/nip17.js";
 
 test("createWarmCache serves synchronously without blocking, deduplicates refreshes, and retains last value on error", async () => {
@@ -199,4 +199,69 @@ test("refreshFresh never returns a cached spot older than maxAgeMs, even when th
   // Once the feeds answer again, the new price is served.
   fail = false;
   assert.equal((await cache.refreshFresh(30_000)).price, 82_000);
+});
+
+test("prices stay warm only while users are active, and a failed fetch then falls back to them", async () => {
+  let t = 0;
+  let fail = false;
+  let fetches = 0;
+  const cache = createWarmCache({
+    fetcher: async () => {
+      fetches++;
+      if (fail) throw new Error("feeds stalled");
+      return { price: 50_000 + t, sources: 3 };
+    },
+    ttlMs: 15_000,
+    now: () => t,
+    accept: (s) => spotHasPrice(s, 2),
+  });
+  let tick = null;
+  let cleared = 0;
+  const warmer = createDemandWarmer([cache], {
+    intervalMs: 5_000,
+    idleMs: 60_000,
+    now: () => t,
+    setIntervalFn: (fn) => (tick = fn),
+    clearIntervalFn: () => cleared++,
+  });
+  const flush = () => new Promise((r) => setImmediate(r));
+  assert.equal(warmer.active(), false, "nothing fetched before anyone uses the LP");
+  assert.equal(fetches, 0);
+
+  warmer.touch();
+  await flush();
+  assert.equal(fetches, 1, "first request: fetched");
+  assert.ok(warmer.active());
+  t = 10_000;
+  tick();
+  await flush();
+  assert.equal(fetches, 1, "not yet stale");
+  t = 20_000;
+  tick();
+  await flush();
+  assert.equal(fetches, 2, "stale: refreshed in the background");
+
+  // a quote 25 s later whose own fetch fails still gets the background price (at most 30 s old)
+  fail = true;
+  t = 45_000;
+  assert.equal((await cache.refreshFresh(30_000))?.price, 50_000 + 20_000);
+
+  // idle for longer than idleMs: the checks stop and nothing more is fetched
+  fail = false;
+  t = 61_000;
+  tick();
+  assert.equal(warmer.active(), false);
+  assert.equal(cleared, 1);
+  const before = fetches;
+  t = 200_000;
+  await flush();
+  assert.equal(fetches, before);
+
+  // a new request starts it again
+  warmer.touch();
+  await flush();
+  assert.equal(fetches, before + 1);
+  assert.ok(warmer.active());
+  warmer.stop();
+  assert.equal(warmer.active(), false);
 });
