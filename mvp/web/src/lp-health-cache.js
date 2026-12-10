@@ -51,6 +51,9 @@ export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now, accep
 
   const peek = () => (hasCached ? cachedValue : null);
 
+  /** How old the cached value is in ms, or null when nothing is cached. */
+  const ageMs = () => (hasCached ? Math.max(0, now() - cachedAt) : null);
+
   const getFresh = (maxAgeMs = ttlMs) =>
     hasCached && now() - cachedAt <= maxAgeMs ? cachedValue : null;
 
@@ -68,7 +71,7 @@ export function createWarmCache({ fetcher, ttlMs = 15_000, now = Date.now, accep
     cachedAt = now();
   };
 
-  return { getNonBlocking, refreshNow, peek, prime, getFresh, refreshFresh };
+  return { getNonBlocking, refreshNow, peek, prime, getFresh, refreshFresh, ageMs };
 }
 
 /**

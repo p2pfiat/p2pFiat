@@ -59,6 +59,17 @@ import {
   spentByTx,
 } from "./position-sync.js";
 import {
+  CLOSE_CONFIRM_INTERVAL_MS,
+  CLOSE_CONFIRM_TRIES,
+  CLOSE_PRICE_RETRY_MS,
+  CLOSE_PRICE_TRIES,
+  closedPositionFrom,
+  closePayoutFromCoin,
+  isLpNoPriceError,
+  isPositionGoneError,
+  pendingCloseRecord,
+} from "./close-recovery.js";
+import {
   sanitizeP2pSpreadBps,
   priceP2pQuote,
   isP2pPosition,
@@ -2461,7 +2472,18 @@ export class BrowserP2pFiatWallet {
       { userPubHex: this.userKey.pubHex, target: t }
     );
     if (recoveredCount > 0) savePositions(merged);
-    return { recoveredCount, recoveredIds };
+    // Open here but no longer open at the LP: closed from another device or after a lost reply.
+    // Marked closed only when Arkade shows the close coin paying this wallet.
+    const lpPub = String(t.pubkey || "").toLowerCase();
+    const remoteOpen = new Set(remote.map((p) => p?.positionId));
+    const closedIds = [];
+    for (const p of Object.values(loadPositions())) {
+      if (p?.status !== "open" || remoteOpen.has(p.positionId)) continue;
+      if (!lpPub || String(p.lpPubkey || p.lpPubHex || "").toLowerCase() !== lpPub) continue;
+      const done = await this.confirmClosedPosition(p.positionId).catch(() => null);
+      if (done) closedIds.push(p.positionId);
+    }
+    return { recoveredCount, recoveredIds, closedIds };
   }
 
   /**
@@ -3730,7 +3752,7 @@ export class BrowserP2pFiatWallet {
           signedCkB64: base64.encode(ck.toPSBT()),
         });
       } catch (err) {
-        if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
+        if (!(await closeWentThrough())) throw err;
       }
     } else {
       attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
@@ -4283,7 +4305,12 @@ export class BrowserP2pFiatWallet {
     return { settled: false, position: pos };
   }
 
-  async closePosition(positionId, { maxDriftPct = null } = {}) {
+  async closePosition(positionId, { maxDriftPct = null, onStatus = null } = {}) {
+    const status = (text) => {
+      try {
+        onStatus?.(text);
+      } catch {}
+    };
     const map = loadPositions();
     const pos = map[positionId];
     if (!pos) throw new Error("Unknown position");
@@ -4294,10 +4321,43 @@ export class BrowserP2pFiatWallet {
       preferNip17: pos.lpTransport === "nostr-nip17",
     };
 
-    const [liveSpot, prop] = await Promise.all([
-      this._independentSpot(pos),
-      this.callLp(target, "close/propose", { positionId }),
-    ]);
+    // A close this wallet already signed may have gone through while the reply was lost
+    if (pos.pendingClose?.closeTxid) {
+      status("Checking on Arkade whether an earlier close went through…");
+      const done = await this.confirmClosedPosition(positionId).catch(() => null);
+      if (done) return done;
+    }
+
+    status("Asking the LP for its close price…");
+    const proposeOnce = () => this.callLp(target, "close/propose", { positionId });
+    const proposeWithRetry = async () => {
+      for (let i = 1; ; i++) {
+        try {
+          return await proposeOnce();
+        } catch (err) {
+          if (!isLpNoPriceError(err) || i >= CLOSE_PRICE_TRIES) throw err;
+          status(
+            `The LP has no fresh BTC price right now — asking again in ${CLOSE_PRICE_RETRY_MS / 1000} s (try ${i + 1} of ${CLOSE_PRICE_TRIES})…`
+          );
+          await new Promise((r) => setTimeout(r, CLOSE_PRICE_RETRY_MS));
+          status(`Asking the LP for its close price again (try ${i + 1} of ${CLOSE_PRICE_TRIES})…`);
+        }
+      }
+    };
+    let liveSpot;
+    let prop;
+    try {
+      [liveSpot, prop] = await Promise.all([this._independentSpot(pos), proposeWithRetry()]);
+    } catch (err) {
+      // The LP already closed it (a lost reply, another device): take that over if Arkade proves it
+      if (isPositionGoneError(err)) {
+        status("The LP says this position is already closed — checking that on Arkade…");
+        const done = await this.confirmClosedPosition(positionId).catch(() => null);
+        if (done) return done;
+      }
+      throw err;
+    }
+    status("Checking the LP's close price against your own price…");
     const allowedPct =
       maxDriftPct != null && Number.isFinite(Number(maxDriftPct)) && Number(maxDriftPct) >= 0
         ? Math.min(MAX_PRICE_TOLERANCE_PCT, Number(maxDriftPct))
@@ -4342,7 +4402,36 @@ export class BrowserP2pFiatWallet {
 
     const ckHash = tapscriptSighash(ck, 0, [contractPkScript], [BigInt(pos.totalCollateralSats)], settleScript);
     const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
+    status("Signing the close…");
     attachTapscriptSig(arkTx, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, arkHash));
+
+    // Saved before it is sent: if the reply gets lost, Arkade can still prove the close
+    {
+      const m = loadPositions();
+      if (m[positionId]) {
+        m[positionId] = {
+          ...m[positionId],
+          pendingClose: pendingCloseRecord({
+            closeTxid: arkTx.id,
+            userPayoutSats: Number(arkTx.getOutput(0).amount),
+            closeSpotUsd: Number(prop.closeSpotUsd),
+            accruedInterestUsd: accruedFiat(pos, Math.floor(Date.now() / 1000)),
+            nowSecs: Math.floor(Date.now() / 1000),
+          }),
+        };
+        savePositions(m);
+      }
+    }
+    // A lost reply: check Arkade a few times before giving up, telling the user each time
+    const closeWentThrough = async () => {
+      for (let i = 1; i <= CLOSE_CONFIRM_TRIES; i++) {
+        status(`No answer from the LP — checking on Arkade whether the close went through (${i} of ${CLOSE_CONFIRM_TRIES})…`);
+        if (await this._outpointExists(arkTx.id, 0).catch(() => false)) return true;
+        if (i < CLOSE_CONFIRM_TRIES) await new Promise((r) => setTimeout(r, CLOSE_CONFIRM_INTERVAL_MS));
+      }
+      return false;
+    };
+    status("Sending the signed close to the LP; waiting for it to submit to Arkade…");
 
     const partyKeys = [
       String(pos.userPubHex || this.userKey.pubHex).toLowerCase(),
@@ -4399,24 +4488,72 @@ export class BrowserP2pFiatWallet {
         }
       } catch (err) {
         // the reply may be lost while the close went through
-        if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
+        if (!(await closeWentThrough())) throw err;
       }
     }
     // The record is built from what was checked and signed, not from the LP's reply
     const closedAt = Math.floor(Date.now() / 1000);
-    const closed = {
-      ...pos,
-      status: "closed",
-      closedAt,
-      closeSpotUsd: Number(prop.closeSpotUsd),
-      accruedInterestUsd: accruedFiat(pos, closedAt),
+    const closed = closedPositionFrom(loadPositions()[positionId] || pos, {
       closeTxid: arkTx.id,
       userPayoutSats: Number(arkTx.getOutput(0).amount),
-      lpPayoutSats: Number(pos.totalCollateralSats) - Number(arkTx.getOutput(0).amount),
-    };
-    map[positionId] = closed;
-    savePositions(map);
+      closeSpotUsd: Number(prop.closeSpotUsd),
+      accruedInterestUsd: accruedFiat(pos, closedAt),
+      closedAt,
+    });
+    const after = loadPositions();
+    after[positionId] = closed;
+    savePositions(after);
+    status("Closed.");
     return closed;
+  }
+
+  /**
+   * An open position whose close went through without this wallet hearing it (a lost reply, a
+   * close from another device): marks it closed when Arkade proves a close coin pays this wallet.
+   * First the close this wallet saved before sending it, else the LP's close record, never the
+   * LP's word alone. Returns the closed position, or null when nothing proves a close.
+   */
+  async confirmClosedPosition(positionId) {
+    const pos = loadPositions()[positionId];
+    if (!pos || pos.status !== "open") return null;
+    const userScriptHex = hex.encode(this.userArkScript.pkScript);
+    const coinAt = async (txid) => {
+      const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid, vout: 0 }] });
+      return (r?.vtxos || [])[0] || null;
+    };
+    const save = (record) => {
+      const m = loadPositions();
+      if (!m[positionId] || m[positionId].status !== "open") return m[positionId] || null;
+      m[positionId] = closedPositionFrom(m[positionId], record);
+      savePositions(m);
+      return m[positionId];
+    };
+    const mine = pos.pendingClose;
+    if (mine?.closeTxid) {
+      const paid = closePayoutFromCoin(await coinAt(mine.closeTxid), userScriptHex);
+      if (paid != null) {
+        return save({ ...mine, userPayoutSats: paid, closedAt: Math.floor(Date.now() / 1000) });
+      }
+    }
+    const target = {
+      url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
+      pubkey: pos.lpPubkey || pos.lpPubHex || null,
+      preferNip17: pos.lpTransport === "nostr-nip17",
+    };
+    const res = await this.callLp(target, "positions", { userPubHex: this.userKey.pubHex, positionId });
+    const lpRec = (res?.positions || []).find((p) => p?.positionId === positionId);
+    if (!lpRec || String(lpRec.status) !== "closed" || !/^[0-9a-f]{64}$/i.test(String(lpRec.closeTxid || ""))) {
+      return null;
+    }
+    const paid = closePayoutFromCoin(await coinAt(lpRec.closeTxid), userScriptHex);
+    if (paid == null) return null;
+    return save({
+      closeTxid: lpRec.closeTxid,
+      userPayoutSats: paid,
+      closeSpotUsd: Number(lpRec.closeSpotUsd) || 0,
+      accruedInterestUsd: Number(lpRec.accruedInterestUsd) || 0,
+      closedAt: Number(lpRec.closedAt) || Math.floor(Date.now() / 1000),
+    });
   }
 
   /**

@@ -180,6 +180,8 @@ async function esploraFetch(url, body) {
 // The LP prices nothing with fewer sources than this: fetchBtcSpot then returns a fallback price.
 const MIN_SPOT_SOURCES = 2;
 /** While users are active, how often the LP checks whether its cached BTC prices need a refresh. */
+// A close may be priced with the last good price up to this old (quotes and rolls: 30 s).
+export const CLOSE_SPOT_MAX_AGE_MS = 120_000;
 const SPOT_WARM_CHECK_MS = 5_000;
 /** How long after the last user request the LP keeps its prices warm. */
 const SPOT_WARM_IDLE_MS = 10 * 60_000;
@@ -618,11 +620,12 @@ export async function createLpServer({
     ttlMs: 15_000,
     accept: hasPrice,
   });
-  async function requireSpot(currency) {
+  async function requireSpot(currency, maxAgeMs = SPOT_FALLBACK_MAX_AGE_MS) {
     const cur = String(currency || "USD").toUpperCase();
     const cache = cur === "USD" ? spotCacheUsd : cur === "EUR" ? spotCacheEur : null;
-    // Through the cache: a fresh price, else the last good one if at most 30 s old, never older.
-    const spot = cache ? await cache.refreshFresh(SPOT_FALLBACK_MAX_AGE_MS) : await fetchBtcSpot(cur);
+    // Through the cache: a fresh price, else the last good one if at most `maxAgeMs` old (30 s,
+    // 2 min for a close), never older.
+    const spot = cache ? await cache.refreshFresh(maxAgeMs) : await fetchBtcSpot(cur);
     if (hasPrice(spot)) return spot;
     throw new RpcError(503, `no reliable BTC/${cur} price right now; try again later`);
   }
@@ -1324,6 +1327,11 @@ export async function createLpServer({
         spotUsd: hasPrice(spotUsd) ? spotUsd.price : 0,
         spotEur: hasPrice(spotEur) ? spotEur.price : 0,
         spotReady: hasPrice(spotUsd) || hasPrice(spotEur),
+        // how old each price is: the app does not offer a close on a price the LP may not use
+        spotAgesMs: {
+          USD: hasPrice(spotUsd) ? spotCacheUsd.ageMs() : null,
+          EUR: hasPrice(spotEur) ? spotCacheEur.ageMs() : null,
+        },
         spots: {
           USD: hasPrice(spotUsd) ? spotUsd.price : 0,
           EUR: hasPrice(spotEur) ? spotEur.price : 0,
@@ -2403,7 +2411,9 @@ export async function createLpServer({
       const cur = (pos.currency || "USD").toUpperCase();
       const side = pos.side === "long" ? "long" : "short";
       const notional = Number(pos.notional ?? pos.notionalUsd);
-      const spot = await requireSpot(cur);
+      // A close may use a price up to 2 min old when the feeds stall: the user's app checks it
+      // against its own live price before signing, so an old price cannot pay the user less.
+      const spot = await requireSpot(cur, CLOSE_SPOT_MAX_AGE_MS);
       const closeSpotUsd = spot.price;
       const elapsedSecs = fundedSecs(pos);
       const defaultSideFunding = side === "long" ? -fundingRateBpsPerDay : fundingRateBpsPerDay;
