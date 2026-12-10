@@ -16,6 +16,24 @@ export const LP_RETRY_MS = 10_000;
 /** After this long of failing on the LP's side, the Nostracle exit is offered next to the button. */
 export const LP_GIVE_UP_MS = 60_000;
 
+/**
+ * The oldest LP price a close may use: the LP prices a close with its last good price up to
+ * 2 min old (`CLOSE_SPOT_MAX_AGE_MS` in lp.mjs). An older one would be refused at the click.
+ */
+export const LP_SPOT_MAX_AGE_MS = 120_000;
+
+/**
+ * The LP's price for `currency` from its `/health`, and how old it is (`null` when an older LP
+ * does not say).
+ */
+export function lpSpotFromHealth(health, currency = "USD") {
+  const cur = String(currency || "USD").toUpperCase();
+  const v = Number(health?.spots?.[cur] ?? (cur === "EUR" ? health?.spotEur : cur === "USD" ? health?.spotUsd : 0));
+  const lpSpot = Number.isFinite(v) && v > 0 ? v : 0;
+  const age = Number(health?.spotAgesMs?.[cur]);
+  return { lpSpot, lpSpotAgeMs: lpSpot > 0 && Number.isFinite(age) && age >= 0 ? age : null };
+}
+
 /** Reasons that lie with the LP: these count towards offering the Nostracle exit. */
 export const LP_SIDE_KINDS = ["unreachable", "nolpprice", "mismatch"];
 
@@ -30,7 +48,7 @@ export function nextFailingSince(prevFailingSince, verdict, nowMs = Date.now()) 
 }
 
 /**
- * `check`: `{ state: "checking" | "unreachable" | "answered", lpSpot, error }`.
+ * `check`: `{ state: "checking" | "unreachable" | "answered", lpSpot, lpSpotAgeMs, error }`.
  * `own`: the live-spot result `{ price, source, stale }`.
  * Returns `{ ok, text, title }`; `text` is shown next to the button when `ok` is false.
  */
@@ -61,6 +79,15 @@ function baseVerdict(check, own, { limitPct = 0.5, sym = "$" } = {}) {
   const lpSpot = Number(check.lpSpot || 0);
   if (!(lpSpot > 0)) {
     return { ok: false, kind: "nolpprice", text: "No price from the LP yet", title: "The LP answered without a price for this currency" };
+  }
+  const lpAge = Number(check.lpSpotAgeMs);
+  if (check.lpSpotAgeMs != null && Number.isFinite(lpAge) && lpAge > LP_SPOT_MAX_AGE_MS) {
+    return {
+      ok: false,
+      kind: "nolpprice",
+      text: "The LP has no fresh price",
+      title: `The LP's last price is ${Math.round(lpAge / 60_000)} min old: its price feeds do not answer, so it would refuse the close. Checked again every 10 s.`,
+    };
   }
   const ownSpot = Number(own?.price || 0);
   const independent = ownSpot > 0 && INDEPENDENT_SPOT_SOURCES.includes(own?.source) && !own?.stale;

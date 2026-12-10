@@ -110,7 +110,8 @@ import {
   fetchCuratedWatchtowerList,
 } from "./nostracle-client.js";
 import { isP2pPosition, sanitizeP2pSpreadBps } from "./p2p-close.js";
-import { closeAtSpotVerdict, LP_CHECK_TTL_MS, LP_RETRY_MS, nextFailingSince } from "./position-lp-check.js";
+import { closeProgress, isPositionGoneError } from "./close-recovery.js";
+import { closeAtSpotVerdict, LP_CHECK_TTL_MS, LP_RETRY_MS, lpSpotFromHealth, nextFailingSince } from "./position-lp-check.js";
 import { MAX_PRICE_TOLERANCE_PCT } from "./price-negotiation.js";
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
@@ -1291,6 +1292,33 @@ function showToast(msg, ms = 3500) {
   showToast._t = setTimeout(() => el.classList.add("hidden"), ms);
 }
 
+/**
+ * Shows the steps of a close in the toast, refreshed at least every 10 s with the time elapsed,
+ * so the user sees it is still working. Returns `{ set, stop }`; pass `set` as `onStatus`.
+ */
+function startCloseStatus(id) {
+  return closeProgress((text) => showToast(`${id}: ${text}`, 25_000), { everyMs: 10_000 });
+}
+
+/**
+ * When an action failed because the position's coin is already gone (closed from another device
+ * or after a lost reply), marks it closed if Arkade proves the payout to this wallet. Returns true
+ * when it did, after telling the user.
+ */
+async function settleGonePosition(id, err) {
+  if (!isPositionGoneError(err)) return false;
+  const done = await appWallet.confirmClosedPosition(id).catch(() => null);
+  if (!done) return false;
+  closeRefusedMap.delete(id);
+  openExitDrawers.delete(id);
+  showToast(
+    `✓ ${id} was already closed (from another device or after a lost reply): ${Number(done.userPayoutSats || 0).toLocaleString()} sats are in your wallet`,
+    9000
+  );
+  await refresh().catch(() => {});
+  return true;
+}
+
 function getActiveTradeNotionalFiat() {
   const raw = Number($("usd-input")?.value || 0);
   if (activeSide === "long") {
@@ -2191,7 +2219,7 @@ async function checkPositionLp(id, { force = false } = {}) {
   try {
     const health = await withTimeout(appWallet.fetchLpHealth(positionLpTarget(p)), 25_000, "LP health");
     const cur = (p.currency || "USD").toUpperCase();
-    next = { state: "answered", lpSpot: spotFromHealth(health, cur), at: Date.now() };
+    next = { state: "answered", ...lpSpotFromHealth(health, cur), at: Date.now() };
     if (pk) lpOnlineMap.set(pk, { online: true, checkedAt: Date.now() });
   } catch (e) {
     // not marked offline: one missed answer must not unlock the emergency routes
@@ -2943,6 +2971,7 @@ function renderPositions() {
         await refresh();
       } catch (e) {
         reportCaught(e, "group");
+        if (await settleGonePosition(id, e)) return;
         const latestPos = loadPositions()[id];
         const unlockedV6 = Number(latestPos?.disputeManifest?.manifest_version || 1) >= 6 && !latestPos?.pendingBlindExit;
         showToast(
@@ -3088,15 +3117,19 @@ function renderPositions() {
       renderPendingDeltas();
       btn.disabled = true;
       btn.textContent = "Closing…";
+      const progress = startCloseStatus(id);
       try {
         const closed = await walletTx.run(`Closing ${id}`, () =>
-          runOwnPayoutOp(() => appWallet.closePosition(id), (r) => r?.userPayoutSats)
+          runOwnPayoutOp(() => appWallet.closePosition(id, { onStatus: progress.set }), (r) => r?.userPayoutSats)
         );
+        progress.stop();
         closeRefusedMap.delete(id);
-        showToast(`Closed ${id}: received ${closed.userPayoutSats} sats at $${closed.closeSpotUsd}`);
+        showToast(`Closed ${id}: received ${closed.userPayoutSats} sats at $${closed.closeSpotUsd}`, 6000);
         await refresh();
       } catch (e) {
+        progress.stop();
         reportCaught(e, "main");
+        if (await settleGonePosition(id, e)) return;
         if (e?.noIndependentSpot) {
           showToast("No live BTC price of your own yet to check the LP's close price — nothing was signed. Try again in a moment.", 6000);
           renderPositions();
@@ -3105,12 +3138,15 @@ function renderPositions() {
         if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
           try {
             const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));
-            const closed = await walletTx.run(`Closing ${id}`, () =>
-              runOwnPayoutOp(
-                () => appWallet.closePosition(id, { maxDriftPct: overridePct }),
-                (r) => r?.userPayoutSats
+            const progress2 = startCloseStatus(id);
+            const closed = await walletTx
+              .run(`Closing ${id}`, () =>
+                runOwnPayoutOp(
+                  () => appWallet.closePosition(id, { maxDriftPct: overridePct, onStatus: progress2.set }),
+                  (r) => r?.userPayoutSats
+                )
               )
-            );
+              .finally(() => progress2.stop());
             closeRefusedMap.delete(id);
             showToast(`Closed ${id}: received ${closed.userPayoutSats} sats at $${closed.closeSpotUsd}`);
             await refresh();
@@ -4632,6 +4668,7 @@ async function renewPositionNow(id, { auto = false, allowPaid = false, reason = 
     );
   } catch (err) {
     reportCaught(err, "renewPositionNow");
+    if (await settleGonePosition(id, err)) return;
     if (isTransientRenewRelayError(err)) {
       if (auto) {
         console.warn(`[renew] ${id} deferred (no Nostr relay):`, err?.message || err);
@@ -4888,7 +4925,12 @@ function fiatSendWallet(btn, needSats = 0) {
     },
     close: async (id) => {
       if (btn) btn.textContent = "Releasing the position…";
-      await runOwnPayoutOp(() => appWallet.closePosition(id), (r) => r?.userPayoutSats);
+      const progress = startCloseStatus(id);
+      try {
+        await runOwnPayoutOp(() => appWallet.closePosition(id, { onStatus: progress.set }), (r) => r?.userPayoutSats);
+      } finally {
+        progress.stop();
+      }
     },
     open: async ({ notional, minNotional, currency, from, tag }) => {
       if (btn) btn.textContent = `Locking the other ${fmtFiat(notional, currency)}…`;
@@ -5078,6 +5120,10 @@ async function settleBlindExit(id) {
     await refresh();
   } catch (e) {
     reportCaught(e, "settleBlindExit");
+    if (await settleGonePosition(id, e)) {
+      blindSettleState.delete(id);
+      return;
+    }
     st.attempts += 1;
     st.nextAt = Date.now() + 60_000;
     showToast(
@@ -5510,6 +5556,14 @@ async function refreshSelectedLpHealth({ force = false } = {}) {
         appWallet
           .syncPositionsFromLp(selected)
           .then((syncRes) => {
+            if (syncRes?.closedIds?.length > 0) {
+              renderPositions();
+              refresh().catch(() => {});
+              showToast(
+                `✓ ${syncRes.closedIds.length} position${syncRes.closedIds.length === 1 ? " was" : "s were"} already closed (from another device or after a lost reply); Arkade shows the payout in your wallet`,
+                8000
+              );
+            }
             if (syncRes?.recoveredCount > 0) {
               renderPositions();
               tickInterest();
