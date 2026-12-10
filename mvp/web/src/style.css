@@ -999,9 +999,12 @@ body.wallet-busy [data-recover] {
   left: 50%;
   bottom: 16px;
   transform: translateX(-50%);
-  max-width: calc(100vw - 32px);
+  width: max-content;
+  max-width: min(560px, calc(100vw - 32px));
   padding: 8px 14px;
-  border-radius: 999px;
+  border-radius: 14px;
+  text-align: center;
+  line-height: 1.35;
   background: #1e293b;
   border: 1px solid #f59e0b;
   color: #fde68a;
@@ -1011,6 +1014,23 @@ body.wallet-busy [data-recover] {
 }
 .wallet-busy-pill[hidden] {
   display: none;
+}
+.wallet-busy-head {
+  font-weight: 600;
+}
+.wallet-busy-step {
+  color: var(--text);
+  margin-top: 2px;
+}
+.wallet-busy-note {
+  font-size: 0.75rem;
+  opacity: 0.75;
+  margin-top: 2px;
+}
+/* while the busy pill is shown, other messages appear above it instead of behind it */
+body.wallet-busy .toast {
+  bottom: calc(var(--busy-pill-h, 84px) + 24px);
+  z-index: 1001;
 }
 body.wallet-busy [data-recover-tx] {
   opacity: 0.45;
