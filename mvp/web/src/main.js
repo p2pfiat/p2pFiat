@@ -110,6 +110,8 @@ import {
   fetchCuratedWatchtowerList,
 } from "./nostracle-client.js";
 import { isP2pPosition, sanitizeP2pSpreadBps } from "./p2p-close.js";
+import { closeAtSpotVerdict, LP_CHECK_TTL_MS } from "./position-lp-check.js";
+import { MAX_PRICE_TOLERANCE_PCT } from "./price-negotiation.js";
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
@@ -2155,6 +2157,44 @@ let closedPositionsOpen = false; // renderPositions rewrites the list, so keep t
 // Open by default: a position may need attention (a lock to recover, an expired term)
 let fiatPegsOpen = true;
 let longPositionsOpen = true;
+// Each position card starts closed. Opening one asks its LP for a price over NIP-17; Close at
+// Spot is offered only once the LP answered and its price agrees with the app's own.
+const expandedPositions = new Set();
+const positionLpChecks = new Map(); // positionId -> { state, lpSpot, error, at }
+const positionLpInFlight = new Set();
+let positionLpCheckTimer = null;
+
+async function checkPositionLp(id, { force = false } = {}) {
+  const p = loadPositions()[id];
+  if (!p || p.status !== "open" || p.onchain || !appWallet || positionLpInFlight.has(id)) return;
+  const prev = positionLpChecks.get(id);
+  if (!force && prev && prev.state !== "checking" && Date.now() - prev.at < LP_CHECK_TTL_MS) return;
+  positionLpInFlight.add(id);
+  // keep showing the last answer while it is checked again
+  if (!prev || prev.state !== "answered") {
+    positionLpChecks.set(id, { state: "checking", at: Date.now() });
+    renderPositions();
+  }
+  const pk = String(p.lpPubkey || p.lpPubHex || "").toLowerCase();
+  try {
+    const health = await withTimeout(appWallet.fetchLpHealth(positionLpTarget(p)), 25_000, "LP health");
+    const cur = (p.currency || "USD").toUpperCase();
+    positionLpChecks.set(id, { state: "answered", lpSpot: spotFromHealth(health, cur), at: Date.now() });
+    if (pk) lpOnlineMap.set(pk, { online: true, checkedAt: Date.now() });
+  } catch (e) {
+    // not marked offline: one missed answer must not unlock the emergency routes
+    positionLpChecks.set(id, { state: "unreachable", error: e?.message || "no answer", at: Date.now() });
+  } finally {
+    positionLpInFlight.delete(id);
+    renderPositions();
+  }
+  if (!positionLpCheckTimer) {
+    positionLpCheckTimer = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      for (const pid of expandedPositions) checkPositionLp(pid);
+    }, LP_CHECK_TTL_MS);
+  }
+}
 
 // Simple view: the fiat balance and a short summary; the rest is under Advanced. The choice lasts
 // for this visit.
@@ -2306,7 +2346,15 @@ function renderPositions() {
           : `${p.watchtower?.outpoint === `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}` ? `<span class="muted">🛡 Sent to Watchtower, not confirmed yet</span> ` : ""}<button class="link-btn" data-wt-nip17="${p.positionId}">🛡 Sync to Watchtower</button>`
         : `<button class="link-btn warn" data-setup-wt="1">⚠ No Watchtower — Set up in Settings →</button>`;
       const legacy = hasLegacyDisputeLeaf(p);
-      const priceReady = liveSpotReady.has((p.currency || "USD").toUpperCase());
+      const closeVerdict =
+        isOpen && !p.onchain
+          ? closeAtSpotVerdict(positionLpChecks.get(p.positionId), liveSpot.getSpot(pCur), {
+              limitPct: effectiveSpotDriftPct(loadPriceNegotiation(), MAX_PRICE_TOLERANCE_PCT),
+              sym: pSym,
+            })
+          : null;
+      const expanded =
+        expandedPositions.has(p.positionId) || openExitDrawers.has(p.positionId) || Boolean(isOpen && p.pendingBlindExit);
       const csvSt = p.onchain ? l1CsvCache.get(p.vtxoTxid) : null;
       const lpState = positionLpState(p);
       const policy = isOpen
@@ -2447,7 +2495,8 @@ function renderPositions() {
              ${l1DrawerHtml}`
           : `<div class="action-row">
                <button class="btn ${rollHint?.urgent || rollHint?.good ? "primary" : "secondary"} small" data-roll="${p.positionId}" ${legacy || !arkOnlineState ? "disabled" : ""}>Roll Position</button>
-               <button class="btn danger small" data-close="${p.positionId}" ${legacy || !arkOnlineState || !priceReady ? "disabled" : ""}${priceReady ? "" : ` title="Waits for a live BTC price to check the LP's close price against"`}>${priceReady ? "Close at Spot" : "Waiting for price…"}</button>
+               <button class="btn danger small" data-close="${p.positionId}" ${legacy || !arkOnlineState || !closeVerdict?.ok ? "disabled" : ""} title="${escapeHtml(closeVerdict?.title || "")}">Close at Spot</button>
+               ${closeVerdict && !closeVerdict.ok ? `<span class="close-reason" title="${escapeHtml(closeVerdict.title)}">⚠ ${escapeHtml(closeVerdict.text)}</span>` : ""}
              </div>
              ${!arkOnlineState ? `<div class="autoroll-status warn">⚠ Arkade server offline — Roll &amp; Close at Spot paused. Use <strong>⚡ Emergency / L1</strong> below to unroll to L1.</div>` : ""}
              <div class="wt-footer">
@@ -2467,11 +2516,12 @@ function renderPositions() {
              <div data-autoroll-status="${p.positionId}" class="autoroll-status" hidden></div>`
         : "";
       return `
-        <div class="pos-item">
-          <div class="pos-top">
+        <details class="pos-item" data-pos-details="${escapeHtml(p.positionId)}"${expanded ? " open" : ""}>
+          <summary class="pos-top">
             <strong>${isLong ? `🚀 2× Long BTC (${fmtFiat(pNotional, pCur)} margin)` : `${fmtFiat(pNotional, pCur)} ${pCur} Peg`} ${lpLinkHtml(p)}${isOpen ? lpStateBadgeHtml(p) : ""}</strong>
             <span class="pill ${isOpen ? (p.onchain ? "l1-pill" : "ok") : "muted-pill"}">${isOpen && p.onchain ? "⛓ L1" : p.status}</span>
-          </div>
+          </summary>
+          <div class="pos-body">
           ${isOpen && p.pendingBlindExit ? blindExitBannerHtml(p) : ""}
           <div class="pos-meta">
             ID: <code>${p.positionId}</code>${p.rollCount ? ` · <span class="accent-green">Rolled ${p.rollCount}×</span>` : ""} · ${isLong ? "Funding" : "Yield"}: <span class="${yieldBps >= 0 ? "accent-green" : "accent-red"}">${fmtYield(yieldBps)}</span><br/>
@@ -2515,7 +2565,8 @@ function renderPositions() {
               : ""
           }
           ${actionsHtml}
-        </div>`;
+          </div>
+        </details>`;
   };
   // Active positions grouped by kind (collapsible); closed ones at the bottom.
   const fiatPegs = active.filter((p) => p.side !== "long");
@@ -2530,6 +2581,18 @@ function renderPositions() {
     (closed.length
       ? `<details class="pos-closed"${closedPositionsOpen ? " open" : ""}><summary>Closed (${closed.length})</summary>${closed.map(card).join("")}</details>`
       : "");
+  container.querySelectorAll("details[data-pos-details]").forEach((d) => {
+    d.addEventListener("toggle", () => {
+      const id = d.getAttribute("data-pos-details");
+      if (d.open) {
+        expandedPositions.add(id);
+        checkPositionLp(id);
+      } else {
+        expandedPositions.delete(id);
+        openExitDrawers.delete(id);
+      }
+    });
+  });
   container.querySelectorAll("details.pos-group").forEach((d) => {
     d.addEventListener("toggle", () => {
       if (d.id === "pos-group-fiat") fiatPegsOpen = d.open;
@@ -7797,7 +7860,10 @@ async function boot() {
     $("settings-exit-positions-btn").onclick = async () => {
       $("settings-panel")?.classList.add("hidden");
       const openArkPos = Object.values(loadPositions()).filter((p) => p?.status === "open" && !p.onchain);
-      if (openArkPos[0]?.positionId) openExitDrawers.add(openArkPos[0].positionId);
+      if (openArkPos[0]?.positionId) {
+        openExitDrawers.add(openArkPos[0].positionId);
+        expandedPositions.add(openArkPos[0].positionId);
+      }
       setSectionOpen("positions-body", true);
       reveal($("positions-card"));
       renderPositions();
