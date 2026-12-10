@@ -111,6 +111,7 @@ import {
 } from "./nostracle-client.js";
 import { isP2pPosition, sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { closeProgress, isPositionGoneError } from "./close-recovery.js";
+import { inHowLong } from "./coin-cleanup.js";
 import { closeAtSpotVerdict, LP_CHECK_TTL_MS, LP_RETRY_MS, lpSpotFromHealth, nextFailingSince } from "./position-lp-check.js";
 import { MAX_PRICE_TOLERANCE_PCT } from "./price-negotiation.js";
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
@@ -1019,6 +1020,7 @@ function renderEmergencyL1Summary() {
       `<br/>${feeLine}`;
   }
   renderFoundContracts();
+  renderCoinCleanup();
 
   const spBtn = $("settings-exit-spending-btn");
   if (spBtn) {
@@ -1034,6 +1036,70 @@ function renderEmergencyL1Summary() {
         ? `⛓ Exit DLC Positions to L1 (${summary.openArkPositionsCount + summary.l1PositionsCount})`
         : "⛓ Exit DLC Positions to L1";
   }
+}
+
+// "Clean up Spending coins" in Settings → Emergency Exit to L1: what it costs, what it saves, and
+// from when it is free. Worked out at most once a minute (it asks Arkade for each coin's chain).
+let coinCleanupInfo = null;
+let coinCleanupAt = 0;
+let coinCleanupBusy = false;
+async function renderCoinCleanup(force = false) {
+  const el = $("cleanup-coins-info");
+  const btn = $("cleanup-coins-btn");
+  if (!el || !btn || !appWallet) return;
+  if (!arkOnlineState) {
+    el.textContent = "Arkade is offline: cleaning up needs Arkade.";
+    btn.disabled = true;
+    return;
+  }
+  if (coinCleanupBusy) return;
+  if (force || !coinCleanupInfo || Date.now() - coinCleanupAt > 60_000) {
+    coinCleanupBusy = true;
+    try {
+      coinCleanupInfo = await appWallet.spendingCleanupInfo();
+      coinCleanupAt = Date.now();
+    } catch (e) {
+      el.textContent = `Could not work out the cost right now (${e?.message || e}).`;
+      btn.disabled = true;
+      return;
+    } finally {
+      coinCleanupBusy = false;
+    }
+  }
+  const c = coinCleanupInfo;
+  if (!c) return;
+  const n = (v) => Number(v || 0).toLocaleString("en-US");
+  if (c.count === 0) {
+    el.textContent = "You have no Spending coins on Arkade.";
+    btn.disabled = true;
+    return;
+  }
+  const exitLine =
+    `Your Spending is <strong>${c.count} coin${c.count === 1 ? "" : "s"}</strong> (${n(c.totalSats)} sats). ` +
+    `An exit to L1 now takes about <strong>${c.stepsNow}</strong> L1 transaction${c.stepsNow === 1 ? "" : "s"}: ` +
+    `~<strong>${n(c.exitCostNow)} sats</strong> at ${c.feeRate} sat/vB.`;
+  if (!c.needed) {
+    el.innerHTML = `${exitLine}<br/>Nothing to clean up: it is already one coin with a short exit.`;
+    btn.disabled = true;
+    return;
+  }
+  const afterLine =
+    `After cleaning up: <strong>1 coin</strong>, about <strong>${c.stepsAfter}</strong> L1 transaction${c.stepsAfter === 1 ? "" : "s"}: ` +
+    `~<strong>${n(c.exitCostAfter)} sats</strong> (saves ~<strong>${n(c.savingSats)} sats</strong> at today's L1 fee rate; ` +
+    `the depth of the new coin depends on the Arkade batch).`;
+  const freeAt = c.freeFromSecs ? new Date(c.freeFromSecs * 1000) : null;
+  const freeWhen = freeAt
+    ? `${freeAt.toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} (${inHowLong(c.freeFromSecs)})`
+    : "once every coin has less than 6 days left";
+  const costLine = c.freeNow
+    ? `Cost now: <strong class="ok">free</strong> (every coin has less than 6 days left on Arkade).`
+    : `Cost now: Arkade fee <strong>${n(c.renewFeeSats)} sats</strong>, taken from your coins. ` +
+      `It is <strong>free from ${escapeHtml(freeWhen)}</strong>, when every coin has less than 6 days left on Arkade (about a day after the newest coin was made).`;
+  const autoLine =
+    `<span class="muted">The app also renews coins by itself, for free, once one has less than 5 days left or its exit takes more than 6 transactions.</span>`;
+  el.innerHTML = `${exitLine}<br/>${afterLine}<br/>${costLine}<br/>${autoLine}`;
+  btn.disabled = false;
+  btn.textContent = c.freeNow ? "🧹 Clean up Spending coins (free)" : `🧹 Clean up now (${n(c.renewFeeSats)} sats fee)`;
 }
 
 function updateArkStatusUi(online) {
@@ -7995,6 +8061,35 @@ async function boot() {
   if ($("offline-open-settings-btn")) {
     $("offline-open-settings-btn").onclick = () =>
       openSettingsAt({ expandAdvanced: true, focusId: "ark-url-input", scrollTarget: "ark-url-input" });
+  }
+  if ($("cleanup-coins-refresh")) $("cleanup-coins-refresh").onclick = () => renderCoinCleanup(true);
+  if ($("cleanup-coins-btn")) {
+    $("cleanup-coins-btn").onclick = async () => {
+      if (walletBusyGuard()) return;
+      const c = coinCleanupInfo;
+      if (!c?.needed) return;
+      const ok = window.confirm(
+        c.freeNow
+          ? `Renew your ${c.count} Spending coins as one coin in the next Arkade batch?\n\nFree. An exit to L1 then takes about ${c.stepsAfter} instead of ${c.stepsNow} L1 transactions.`
+          : `Renew your ${c.count} Spending coins as one coin in the next Arkade batch?\n\nArkade fee: about ${c.renewFeeSats.toLocaleString("en-US")} sats, taken from your coins. Waiting until every coin has less than 6 days left makes it free.\nAn exit to L1 then takes about ${c.stepsAfter} instead of ${c.stepsNow} L1 transactions (saves ~${c.savingSats.toLocaleString("en-US")} sats at today's fee rate).`
+      );
+      if (!ok) return;
+      const btn = $("cleanup-coins-btn");
+      btn.disabled = true;
+      const progress = startTxStatus();
+      try {
+        const r = await walletTx
+          .run("Cleaning up Spending coins", () => appWallet.cleanupSpendingCoins({ onStatus: progress.set }))
+          .finally(() => progress.stop());
+        showToast(`🧹 ${r.count} Spending coins are now one coin in an Arkade batch, with a short exit to L1`, 7000);
+        await refresh();
+      } catch (e) {
+        reportCaught(e, "cleanupSpendingCoins");
+        showToast(`Clean-up failed: ${e?.message || e}. Your coins are unchanged.`, 7000);
+      } finally {
+        renderCoinCleanup(true);
+      }
+    };
   }
   if ($("settings-exit-spending-btn")) {
     $("settings-exit-spending-btn").onclick = async () => {
