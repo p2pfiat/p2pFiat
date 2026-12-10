@@ -138,6 +138,7 @@ import { splitClosePayout } from "./close-split.mjs";
 import {
   verifyFinalArkTx,
   verifyServerSignedCheckpoint,
+  serverCheckpointFor,
   deprecatedServerXOnlyKeys,
 } from "../web/src/ark-tx-verify.js";
 
@@ -1719,13 +1720,13 @@ export async function createLpServer({
           deprecatedServerPubkeys,
         });
         ({ serverCk: serverCk0 } = verifyServerSignedCheckpoint({
-          serverCkB64: sub.signedCheckpointTxs?.[0],
+          serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, localUserCk, 0),
           localCk: localUserCk,
           serverXOnly,
           deprecatedServerPubkeys,
         }));
         ({ serverCk: serverCk1 } = verifyServerSignedCheckpoint({
-          serverCkB64: sub.signedCheckpointTxs?.[1],
+          serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, localLpCk, 1),
           localCk: localLpCk,
           serverXOnly,
           deprecatedServerPubkeys,

@@ -184,6 +184,7 @@ import {
 import {
   verifyFinalArkTx,
   verifyServerSignedCheckpoint,
+  serverCheckpointFor,
   deprecatedServerXOnlyKeys,
 } from "./ark-tx-verify.js";
 import {
@@ -2040,13 +2041,13 @@ export class BrowserP2pFiatWallet {
         requiredSignersByInput: [[pend.takerPubHex], [this.userKey.pubHex]],
       });
       const { serverCk: serverCk0 } = verifyServerSignedCheckpoint({
-        serverCkB64: sub.signedCheckpointTxs?.[0],
+        serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, localTakerCk, 0),
         localCk: localTakerCk,
         serverXOnly: this.serverXOnly,
         deprecatedServerPubkeys,
       });
       const { serverCk: serverCk1 } = verifyServerSignedCheckpoint({
-        serverCkB64: sub.signedCheckpointTxs?.[1],
+        serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, localMakerCk, 1),
         localCk: localMakerCk,
         serverXOnly: this.serverXOnly,
         deprecatedServerPubkeys,
@@ -2707,7 +2708,7 @@ export class BrowserP2pFiatWallet {
           preferNip17: pos.lpTransport === "nostr-nip17" || !pos.lpUrl,
         }
       : { url: "", pubkey: lpPub, preferNip17: true };
-    await this.callLp(target, "finalize/recover", {
+    const fin = await this.callLp(target, "finalize/recover", {
       positionId: stuck.positionId || undefined,
       arkTxid: txid,
       finalArkTxB64: pend.finalArkTx,
@@ -2717,6 +2718,11 @@ export class BrowserP2pFiatWallet {
       throw new Error("The LP finalized, but the transaction is not visible on Arkade yet; try again in a minute");
     }
 
+    // A position here that the LP has no record of (its open failed at the LP): pay both back
+    if (pos && fin?.recorded === false) {
+      const refunded = await this.refundUnknownPosition(pos.positionId);
+      return { status: "recovered-and-refunded", positionId: pos.positionId, ...refunded };
+    }
     if (pos) {
       const m = loadPositions();
       if (m[pos.positionId] && m[pos.positionId].status !== "open") {
@@ -2730,6 +2736,61 @@ export class BrowserP2pFiatWallet {
     // No record on this side: the first output is a contract nobody can manage. Refund it.
     const refund = await this.refundOrphanContract({ contractTxid: txid, createTx: arkTx, checkpoints, target });
     return { status: "recovered-and-refunded", ...refund };
+  }
+
+  /**
+   * A position this wallet holds that the LP has no record of: the open failed at the LP after
+   * Arkade had taken the transaction, so the LP never stored it. The contract is finished on
+   * Arkade first when it is still pending; then the LP pays both sides back exactly what they put
+   * in (no profit or loss: for the LP the position never existed), through the cooperative settle
+   * leaf. The wallet checks it gets back at least its own share before signing. The position is
+   * then marked closed, as refunded.
+   */
+  async refundUnknownPosition(positionId, { onStatus = null } = {}) {
+    const status = (text) => {
+      try {
+        onStatus?.(text);
+      } catch {}
+    };
+    const pos = loadPositions()[positionId];
+    if (!pos?.vtxoTxid) throw new Error("Unknown position");
+    const txid = String(pos.vtxoTxid).toLowerCase();
+    if (Number(pos.vtxoVout || 0) !== 0) throw new Error("This position's contract is not output 0; ask the LP to refund it");
+    const target = {
+      url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
+      pubkey: pos.lpPubkey || pos.lpPubHex || null,
+      preferNip17: pos.lpTransport === "nostr-nip17",
+    };
+    if (!(await this._outpointExists(txid, 0))) {
+      status("The contract was never finished on Arkade; finishing it together with the LP…");
+      return this.recoverStuckTx(txid); // finalizes, then comes back here once the coin exists
+    }
+    status("The LP has no record of this position; asking it to pay both sides back what they put in…");
+    const vt = await this.indexerProvider.getVirtualTxs([txid]);
+    if (!vt?.txs?.length) throw new Error("The transaction that created this contract is not on Arkade");
+    const createTx = Transaction.fromPSBT(base64.decode(vt.txs[0]), { allowUnknown: true });
+    const ckTxids = [];
+    for (let i = 0; i < createTx.inputsLength; i++) ckTxids.push(hex.encode(createTx.getInput(i).txid));
+    const ckRes = await this.indexerProvider.getVirtualTxs(ckTxids);
+    const checkpoints = (ckRes?.txs || []).map((b) => Transaction.fromPSBT(base64.decode(b), { allowUnknown: true }));
+    const refund = await this.refundOrphanContract({ contractTxid: txid, createTx, checkpoints, target });
+    const closedAt = Math.floor(Date.now() / 1000);
+    const m = loadPositions();
+    if (m[positionId]) {
+      m[positionId] = {
+        ...closedPositionFrom(m[positionId], {
+          closeTxid: refund.refundTxid || "",
+          userPayoutSats: refund.userRefundSats,
+          closeSpotUsd: 0,
+          accruedInterestUsd: 0,
+          closedAt,
+        }),
+        refunded: true,
+      };
+      savePositions(m);
+    }
+    status("Refunded.");
+    return { ...(m[positionId] || {}), ...refund };
   }
 
   /**
@@ -4448,6 +4509,11 @@ export class BrowserP2pFiatWallet {
     try {
       [liveSpot, prop] = await Promise.all([this._independentSpot(pos), proposeWithRetry()]);
     } catch (err) {
+      // The LP has no record of it (its open failed at the LP after Arkade took it): refund
+      if (/unknown positionId/i.test(String(err?.message || ""))) {
+        status("The LP has no record of this position; getting back what you put in…");
+        return this.refundUnknownPosition(positionId, { onStatus });
+      }
       // The LP already closed it (a lost reply, another device): take that over if Arkade proves it
       if (isPositionGoneError(err)) {
         status("The LP says this position is already closed — checking that on Arkade…");
