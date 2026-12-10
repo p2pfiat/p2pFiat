@@ -647,23 +647,72 @@ function walletBusyGuard() {
   showToast(`⏳ Wait until "${walletTx.current() || "the previous transaction"}" has finished`, 3500);
   return true;
 }
-walletTx.onChange(({ running, waiting }) => {
+// The step a running transaction is at (e.g. "Asking the LP for its close price… (20 s)"),
+// shown inside the busy pill so it is never hidden behind it.
+let walletTxDetail = "";
+let walletTxState = { running: null, waiting: 0 };
+function renderWalletBusyPill() {
+  const { running, waiting } = walletTxState;
   const busy = running !== null || waiting > 0;
-  if (!busy) lastWalletTxEndedAtMs = Date.now();
-  queueMicrotask(() => renderFiatSendPending());
-  document.body.classList.toggle("wallet-busy", busy);
   let pill = document.getElementById("wallet-busy-pill");
   if (!pill) {
     pill = document.createElement("div");
     pill.id = "wallet-busy-pill";
     pill.className = "wallet-busy-pill";
+    pill.setAttribute("role", "status");
+    pill.setAttribute("aria-live", "polite");
     document.body.appendChild(pill);
   }
-  pill.textContent = busy
-    ? `⏳ ${running || "Waiting"}…${waiting > 0 ? ` (+${waiting} waiting)` : ""} — other transactions wait until this one is done`
-    : "";
+  pill.replaceChildren();
+  if (busy) {
+    const head = document.createElement("div");
+    head.className = "wallet-busy-head";
+    head.textContent = `⏳ ${running || "Waiting"}…${waiting > 0 ? ` (+${waiting} waiting)` : ""}`;
+    pill.appendChild(head);
+    if (walletTxDetail) {
+      const step = document.createElement("div");
+      step.className = "wallet-busy-step";
+      step.textContent = walletTxDetail;
+      pill.appendChild(step);
+    }
+    const note = document.createElement("div");
+    note.className = "wallet-busy-note";
+    note.textContent = "Other transactions wait until this one is done";
+    pill.appendChild(note);
+  }
   pill.hidden = !busy;
+  // messages shown meanwhile go just above the pill (see .toast in style.css)
+  if (busy) document.body.style.setProperty("--busy-pill-h", `${pill.offsetHeight || 84}px`);
+}
+/** Shows `text` as the current step of the running transaction (empty clears it). */
+function setWalletTxDetail(text) {
+  walletTxDetail = String(text || "");
+  renderWalletBusyPill();
+}
+walletTx.onChange(({ running, waiting }) => {
+  const busy = running !== null || waiting > 0;
+  if (!busy) lastWalletTxEndedAtMs = Date.now();
+  if (!busy || running !== walletTxState.running) walletTxDetail = ""; // a new step list per transaction
+  walletTxState = { running, waiting };
+  queueMicrotask(() => renderFiatSendPending());
+  document.body.classList.toggle("wallet-busy", busy);
+  renderWalletBusyPill();
 });
+
+/**
+ * Steps of a running transaction in the busy pill, refreshed at least every 10 s with the time
+ * elapsed, so the user sees it is still working. Returns `{ set, stop }`; pass `set` as `onStatus`.
+ */
+function startTxStatus() {
+  const p = closeProgress((text) => setWalletTxDetail(text), { everyMs: 10_000 });
+  return {
+    set: p.set,
+    stop() {
+      p.stop();
+      setWalletTxDetail("");
+    },
+  };
+}
 
 const rollFlow = createRollCoordinator({
   prepare: (id, opts) => appWallet.prepareRoll(id, opts),
@@ -1296,8 +1345,8 @@ function showToast(msg, ms = 3500) {
  * Shows the steps of a close in the toast, refreshed at least every 10 s with the time elapsed,
  * so the user sees it is still working. Returns `{ set, stop }`; pass `set` as `onStatus`.
  */
-function startCloseStatus(id) {
-  return closeProgress((text) => showToast(`${id}: ${text}`, 25_000), { everyMs: 10_000 });
+function startCloseStatus(_id) {
+  return startTxStatus();
 }
 
 /**
@@ -4942,7 +4991,7 @@ function fiatSendWallet(btn, needSats = 0) {
     open: async ({ notional, minNotional, currency, from, tag }) => {
       if (btn) btn.textContent = `Locking the other ${fmtFiat(notional, currency)}…`;
       const target = fiatReopenTarget(from, notional);
-      const progress = closeProgress((text) => showToast(text, 25_000), { everyMs: 10_000 });
+      const progress = startTxStatus();
       const pos = await appWallet
         .openPosition(notional, target, target.lpName, currency, "short", {
           autoRoll: from.autoRoll,
@@ -8626,7 +8675,7 @@ async function boot() {
     $("open-btn").disabled = true;
     $("open-btn").textContent = "Signing & Opening…";
     // the steps of the open in the toast, at least every 10 s with the time elapsed
-    const progress = closeProgress((text) => showToast(text, 25_000), { everyMs: 10_000 });
+    const progress = startTxStatus();
     try {
       const pos = await walletTx
         .run(`Locking ${fmtFiat(amt, cur)}`, () =>
@@ -8645,7 +8694,7 @@ async function boot() {
       if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
         try {
           const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));
-          const progress2 = closeProgress((text) => showToast(text, 25_000), { everyMs: 10_000 });
+          const progress2 = startTxStatus();
           const pos = await walletTx
             .run(`Locking ${fmtFiat(amt, cur)}`, () =>
               appWallet.openPosition(amt, selected, selected.lpName, cur, side, {
