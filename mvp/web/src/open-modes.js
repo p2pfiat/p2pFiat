@@ -15,7 +15,7 @@ import { hex } from "@scure/base";
 import { FREE_REFRESH_SECS, secsLeft } from "./vtxo-refresh.js";
 
 export const OPEN_MODES = ["strict", "next-batch", "fast"];
-export const DEFAULT_OPEN_MODE = "strict";
+export const DEFAULT_OPEN_MODE = "fast";
 export const DUST_SATS = 330;
 const LS_OPEN_MODE = "p2pfiat_open_mode";
 

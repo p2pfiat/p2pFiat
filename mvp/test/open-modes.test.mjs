@@ -27,16 +27,16 @@ const fresh = (value) => ({ value, expiresAt: at(6.9) });
 const old = (value) => ({ value, expiresAt: at(3) });
 const S = (b) => "5120" + b.repeat(32);
 
-test("the open mode setting: strict by default, unknown values fall back", () => {
-  assert.equal(DEFAULT_OPEN_MODE, "strict");
+test("the open mode setting: fast by default, unknown values fall back", () => {
+  assert.equal(DEFAULT_OPEN_MODE, "fast");
   assert.equal(normalizeOpenMode("FAST"), "fast");
-  assert.equal(normalizeOpenMode("bogus"), "strict");
+  assert.equal(normalizeOpenMode("bogus"), "fast");
   const mem = new Map();
   const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
-  assert.equal(getOpenMode(storage), "strict");
+  assert.equal(getOpenMode(storage), "fast");
   setOpenMode("next-batch", storage);
   assert.equal(getOpenMode(storage), "next-batch");
-  assert.equal(getOpenMode({ getItem: () => { throw new Error("blocked"); } }), "strict");
+  assert.equal(getOpenMode({ getItem: () => { throw new Error("blocked"); } }), "fast");
 });
 
 test("which modes an LP offers, and the refusal for one it does not", () => {
