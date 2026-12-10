@@ -69,6 +69,7 @@ import {
   isPositionGoneError,
   pendingCloseRecord,
 } from "./close-recovery.js";
+import { batchEventText, cleanupPlan } from "./coin-cleanup.js";
 import {
   combineAmount,
   isRetryableOpenError,
@@ -1280,6 +1281,72 @@ export class BrowserP2pFiatWallet {
     const manager = await this.wallet.getVtxoManager();
     await manager.renewVtxos(undefined, { thresholdSeconds: plan.thresholdSeconds });
     return plan.reason;
+  }
+
+  /**
+   * What cleaning up the Spending coins would cost and save (see coin-cleanup.js): the coins, the
+   * L1 transactions their exits take now and after, the L1 fee rate, the Arkade fee to renew them
+   * all now, and from when that renewal is free.
+   */
+  async spendingCleanupInfo() {
+    if (!this.wallet || this.arkOnline === false) return null;
+    const coins = await this.freeCoins();
+    if (coins.length === 0) return cleanupPlan({ coins: [], stepsOf: () => 0, feeRate: 1, renewFeeSats: 0 });
+    // exit steps per coin; a coin's chain never changes, so each is asked once
+    this._cleanupSteps ??= new Map();
+    const sample = coins.slice(0, 25);
+    for (let i = 0; i < sample.length; i += 5) {
+      await Promise.all(
+        sample.slice(i, i + 5).map(async (c) => {
+          const key = `${c.txid}:${c.vout}`;
+          if (this._cleanupSteps.has(key)) return;
+          const n = await chainHops(this.indexerProvider, [{ ...c, isPreconfirmed: true }], 1);
+          if (n > 0) this._cleanupSteps.set(key, n);
+        })
+      );
+    }
+    const known = sample.map((c) => this._cleanupSteps.get(`${c.txid}:${c.vout}`)).filter(Boolean);
+    const avg = known.length ? Math.round(known.reduce((a, b) => a + b, 0) / known.length) : 1;
+    const stepsOf = (c) => this._cleanupSteps.get(`${c.txid}:${c.vout}`) || avg;
+    const feeRate = Math.max(1, Number(await this.esploraProvider.getFeeRate().catch(() => 2)) || 2);
+    const info = this.info || (await this.arkProvider.getInfo().catch(() => null));
+    const total = coins.reduce((s, c) => s + Number(c.value), 0);
+    let renewFeeSats = 0;
+    try {
+      renewFeeSats = estimateRenewIntentFeeSats(info, coins[0], coins.slice(1), [
+        { scriptHex: hex.encode(this.userArkScript.pkScript), amount: total },
+      ]);
+    } catch {}
+    return cleanupPlan({ coins, stepsOf, feeRate, renewFeeSats });
+  }
+
+  /**
+   * Renew all free Spending coins in the next Arkade batch, as one new coin: a short exit to L1
+   * and 7 new days. Arkade takes its fee from the coins (0 once they have less than ~6 days left).
+   */
+  async cleanupSpendingCoins({ onStatus = null } = {}) {
+    const status = (text) => {
+      try {
+        onStatus?.(text);
+      } catch {}
+    };
+    if (this.arkOnline === false) throw new Error("Arkade is offline; try again when it is back");
+    if (this._coins.size() > 0) throw new Error("Another transaction is using your coins; try again when it is done");
+    const before = await this.freeCoins();
+    if (before.length === 0) throw new Error("There are no Spending coins to clean up");
+    status(`Asking Arkade to renew your ${before.length} Spending coin${before.length === 1 ? "" : "s"} as one in its next batch…`);
+    const manager = await this.wallet.getVtxoManager();
+    const txid = await manager.renewVtxos(
+      (evt) => {
+        const text = batchEventText(evt);
+        if (text) status(text);
+      },
+      // every coin: a batch coin lives 7 days, so 8 days takes them all
+      { thresholdSeconds: 8 * 86_400 }
+    );
+    this._cleanupSteps?.clear();
+    status("Done: your Spending is now one coin in an Arkade batch.");
+    return { txid, count: before.length };
   }
 
   /**

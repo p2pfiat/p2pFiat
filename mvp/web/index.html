@@ -873,6 +873,18 @@
                 <button id="nostr-restore-exit-cache-btn" class="btn small secondary" type="button" title="Fetch and decrypt your latest exit cache backup from Nostr relays">☁ Restore from Nostr</button>
                 <input id="import-unroll-cache-file" type="file" accept=".json,application/json" class="hidden" />
               </div>
+              <div class="l1-exit-section" style="margin:4px 0 10px">
+                <div class="l1-exit-section-head">
+                  <strong>🧹 Clean up Spending coins</strong>
+                </div>
+                <div id="cleanup-coins-info" class="muted" style="font-size:0.76rem;line-height:1.45;margin-bottom:6px">
+                  Checking your Spending coins…
+                </div>
+                <div class="action-row" style="flex-wrap:wrap;gap:6px">
+                  <button id="cleanup-coins-btn" class="btn small secondary" type="button" disabled>🧹 Clean up Spending coins</button>
+                  <button id="cleanup-coins-refresh" class="link-btn" type="button">↻ Recalculate</button>
+                </div>
+              </div>
               <div class="muted" style="font-size:0.73rem;line-height:1.4">
                 Unrolling from Ark requires a small L1 fee in your Bitcoin Vault (CPFP on pre-signed txs; can be topped up at exit time). Final L1 claims/closes pay fees from the exited coin itself; Watchtower can also front DLC unrolls.
               </div>
