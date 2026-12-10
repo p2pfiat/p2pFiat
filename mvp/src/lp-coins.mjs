@@ -58,3 +58,18 @@ export function renewFee(coins, nowSecs = Date.now() / 1000) {
     .filter((c) => isLiveCoin(c, nowSecs) && (secsLeft(c, nowSecs) ?? 0) > FREE_BELOW_SECS)
     .reduce((sum, c) => sum + Math.ceil(Number(c.value) * FEE_RATE), 0);
 }
+
+/**
+ * The LP's coin for a strict (batch) open of `minValue` sats. The new contract coin is born in the
+ * batch, so the coin need not outlive the term. One that is free to renew comes first (then the
+ * LP pays no Arkade fee on its change), then the fewest exit steps, then the smallest.
+ */
+export function chooseStrictCoin(coins, minValue, nowSecs = Date.now() / 1000) {
+  const fit = (coins || []).filter((c) => isLiveCoin(c, nowSecs) && !c.isSwept && Number(c.value) >= Number(minValue));
+  const free = (c) => ((secsLeft(c, nowSecs) ?? Infinity) <= FREE_BELOW_SECS ? 0 : 1);
+  return (
+    fit.sort(
+      (a, b) => free(a) - free(b) || Number(a.steps ?? 0) - Number(b.steps ?? 0) || Number(a.value) - Number(b.value)
+    )[0] || null
+  );
+}

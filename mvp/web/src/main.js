@@ -123,7 +123,8 @@ import { createAutoRecoverer } from "./auto-recover.js";
 import { marginSats, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
-import { isTransientRenewRelayError, mayRetryRenew, renewDue, batchAtOpenDue } from "./renew.js";
+import { isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
+import { OPEN_MODE_TEXT, OPEN_MODES, anchorNow, getOpenMode, lpOpenModes, setOpenMode } from "./open-modes.js";
 import { cameraErrorText, startQrScan } from "./qr-scan.js";
 import {
   canFundSend,
@@ -4768,19 +4769,19 @@ async function recoverPayoutNow(id) {
   renderPendingDeltas();
 }
 
-async function renewPositionNow(id, { auto = false, allowPaid = false, reason = "renew" } = {}) {
+async function renewPositionNow(id, { auto = false, allowPaid = false, userPays = false, reason = "renew" } = {}) {
   if (contractCoins[loadPositions()[id]?.vtxoTxid]?.swept && appWallet.needsPayout(loadPositions()[id])) return recoverPayoutNow(id);
   const isBatchAtOpen = reason === "batch-at-open";
   showToast(
     isBatchAtOpen
-      ? `Anchoring ${id} in an Arkade batch (0 fee for you)…`
+      ? `Anchoring ${id} in an Arkade batch (${userPays ? "you pay the Arkade fee" : "0 fee for you"})…`
       : `Renewing ${id}: keep this tab open, it takes up to a minute…`,
     6000
   );
   try {
     const p = loadPositions()[id];
     await walletTx.run(isBatchAtOpen ? `Anchoring ${id} in batch` : `Renewing ${id}`, () =>
-      appWallet.renewPosition(id, { relays: positionLpTarget(p).relays, allowPaid })
+      appWallet.renewPosition(id, { relays: positionLpTarget(p).relays, allowPaid, userPays })
     );
     noteRenewTry(id, null);
     showToast(
@@ -4831,16 +4832,35 @@ function lpSponsorsBatchAtOpen(p) {
   return false;
 }
 
+/** True when the LP of `p` takes a user's own coin for the Arkade fee of anchoring (next batch). */
+function lpTakesUserPaidAnchor(p) {
+  const t = positionLpTarget(p);
+  const want = [t.pubkey, t.url].filter(Boolean).map((k) => String(k).toLowerCase());
+  for (const [key, entry] of lastLpHealthOk) {
+    if (want.includes(String(key).toLowerCase())) return lpOpenModes(entry?.health).includes("next-batch") && Array.isArray(entry?.health?.openModes);
+  }
+  return false;
+}
+
+/** When and how the contract coin of `p` is anchored in a batch now (see open-modes.js), or null. */
+function anchorPlanFor(p) {
+  return anchorNow(p, contractCoins[p.vtxoTxid], {
+    lpSponsors: lpSponsorsBatchAtOpen(p),
+    lpUserPaid: lpTakesUserPaidAnchor(p),
+  });
+}
+
 function scheduleBatchAtOpen(pos) {
   if (!pos?.positionId || !appWallet || hasLegacyDisputeLeaf(pos)) return;
-  if (!lpSponsorsBatchAtOpen(pos)) return;
+  const userPays = pos.openMode === "next-batch" && !lpSponsorsBatchAtOpen(pos) && lpTakesUserPaidAnchor(pos);
+  if (!lpSponsorsBatchAtOpen(pos) && !userPays) return;
   const id = pos.positionId;
   setTimeout(() => {
     if (!appWallet || renewInFlight || walletTx.busy()) return;
     const cur = loadPositions()[id];
     if (!cur || cur.status !== "open" || cur.pendingDispute || cur.onchain) return;
     renewInFlight = true;
-    renewPositionNow(id, { auto: true, allowPaid: true, reason: "batch-at-open" })
+    renewPositionNow(id, { auto: true, allowPaid: true, userPays, reason: "batch-at-open" })
       .catch(() => {})
       .finally(() => {
         renewInFlight = false;
@@ -4861,9 +4881,8 @@ async function checkRenewals() {
         !p.onchain &&
         !contractCoins[p.vtxoTxid]?.swept &&
         mayRetryRenew(tries, p.positionId) &&
-        renewDue(contractCoins[p.vtxoTxid]?.expiresAt, contractCoins[p.vtxoTxid]?.steps, undefined, {
-          isPreconfirmed: batchAtOpenDue(p, contractCoins[p.vtxoTxid], { lpSponsors: lpSponsorsBatchAtOpen(p) }),
-        })
+        (Boolean(anchorPlanFor(p)) ||
+          renewDue(contractCoins[p.vtxoTxid]?.expiresAt, contractCoins[p.vtxoTxid]?.steps))
     )
     // one that keeps failing must not hold up the others: the longest untried first, then by expiry
     .sort(
@@ -4882,11 +4901,12 @@ async function checkRenewals() {
         return;
       }
     }
-    const isPreconf = batchAtOpenDue(due, contractCoins[due.vtxoTxid], { lpSponsors: lpSponsorsBatchAtOpen(due) });
+    const anchor = anchorPlanFor(due);
     await renewPositionNow(due.positionId, {
       auto: true,
-      allowPaid: isPreconf,
-      reason: isPreconf ? "batch-at-open" : "renew",
+      allowPaid: Boolean(anchor?.allowPaid),
+      userPays: Boolean(anchor?.userPays),
+      reason: anchor ? anchor.reason : "renew",
     }); // one at a time: others may want the wallet too
   } finally {
     renewInFlight = false;
@@ -8744,6 +8764,17 @@ async function boot() {
 
   $("lock-autoroll").checked = autoRollNewPositions();
   $("lock-autoroll").onchange = (e) => setAutoRollNewPositions(e.target.checked);
+  {
+    const sel = $("open-mode-select");
+    const showDetail = () => ($("open-mode-detail").textContent = OPEN_MODE_TEXT[sel.value].detail);
+    sel.innerHTML = OPEN_MODES.map((m) => `<option value="${m}">${OPEN_MODE_TEXT[m].label}</option>`).join("");
+    sel.value = getOpenMode();
+    showDetail();
+    sel.onchange = () => {
+      setOpenMode(sel.value);
+      showDetail();
+    };
+  }
 
   $("open-btn").onclick = async () => {
     const amt = getActiveTradeNotionalFiat();

@@ -81,7 +81,8 @@ import { createBlindExitWatcher } from "./lp-blind-watch.mjs";
 import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
 import { buildOverview } from "./lp-overview.mjs";
-import { chooseCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
+import { chooseCoin, chooseStrictCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
+import { OPEN_MODES, planStrictOpen, planUserPaidAnchor } from "../web/src/open-modes.js";
 import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
@@ -108,7 +109,11 @@ import {
   MAX_BATCH_AT_OPEN_FEE_BPS,
   RENEW_INTENT_SECS,
   attachSigs,
+  buildBatchIntent,
   buildRenewIntent,
+  extraCoinInput,
+  followBatch,
+  leafHasPubkey,
   estimateRenewIntentFeeSats,
   followRenewBatch,
   newTreeKey,
@@ -838,12 +843,15 @@ export async function createLpServer({
   }
   // Contract coins being renewed through a batch: renewId -> { pos, treeKey, ... }
   const renewals = new Map();
+  // Positions being opened in a batch (strict open): openId -> { position, treeKey, ... }
+  const strictOpens = new Map();
   const RENEW_PROPOSAL_MS = 60_000;
   const MAX_RENEW_PROPOSALS = 50;
   const reservedLpOutpoints = () =>
     new Set([
       ...[...pendingOpen.values()].map((p) => p.lpOutpoint),
       ...[...renewals.values()].map((r) => r.lpFeeOutpoint).filter(Boolean),
+      ...[...strictOpens.values()].map((o) => o.lpOutpoint),
     ]);
   const isRenewing = (positionId) =>
     [...renewals.values()].some((r) => r.started && r.pos.positionId === positionId);
@@ -1046,7 +1054,7 @@ export async function createLpServer({
   function applyFinalized(arkTxid) {
     const rec = store.read().pendingFinalizes?.[arkTxid];
     const pos = store.update((d) => applyPendingFinalize(d, arkTxid));
-    if (rec && ["open", "roll", "renew"].includes(rec.kind) && rec.positionId) {
+    if (rec && ["open", "open-strict", "roll", "renew"].includes(rec.kind) && rec.positionId) {
       cachePositionUnroll(rec.positionId).catch(() => {});
     }
     return pos;
@@ -1069,6 +1077,10 @@ export async function createLpServer({
       for (const [arkTxid, rec] of pending) {
         if (rec.kind === "renew") {
           await settleRenewal(arkTxid, rec);
+          continue;
+        }
+        if (rec.kind === "open-strict") {
+          await settleStrictOpen(arkTxid, rec);
           continue;
         }
         try {
@@ -1123,6 +1135,30 @@ export async function createLpServer({
     }
   }
 
+  // A strict open whose batch outcome is not known yet: the batch either made the contract coin,
+  // or the user's coin is still unspent long after it, and the open never happened.
+  async function settleStrictOpen(txid, rec) {
+    if ([...strictOpens.values()].some((o) => o.position.positionId === rec.positionId)) return;
+    try {
+      const pos = store.read().positions[rec.positionId];
+      const [t, v] = String(pos?.userInputOutpoint || ":").split(":");
+      const r = await indexerProvider.getVtxos({
+        outpoints: [{ txid, vout: 0 }, ...(t ? [{ txid: t, vout: Number(v) }] : [])],
+      });
+      const coins = r?.vtxos || [];
+      if (coins.some((c) => c.txid === txid)) {
+        applyFinalized(txid);
+        console.log(`  LP open strict : ${rec.positionId} is open (${txid.slice(0, 14)}...)`);
+      } else if (Date.now() / 1000 - rec.at > 900 && coins.some((c) => c.txid === t && !c.isSpent)) {
+        store.update((d) => {
+          dropPendingFinalize(d, txid);
+          if (d.positions[rec.positionId]?.status === "submitted") delete d.positions[rec.positionId];
+        });
+        console.log(`  LP open strict : ${rec.positionId} was never opened (the batch did not happen)`);
+      }
+    } catch {} // next time
+  }
+
   // A renewal whose outcome is not known yet (the event stream or the LP stopped at the wrong
   // moment): the batch either created the new coin or left the old one as it was.
   async function settleRenewal(txid, rec) {
@@ -1137,6 +1173,52 @@ export async function createLpServer({
         store.update((d) => dropPendingFinalize(d, txid));
       }
     } catch {} // next time
+  }
+
+  /** The dispute manifest of a new position's coin `txid`: the terms of its quote. */
+  function openManifestFor({ positionId, txid, quote, userPubHex, contractScript, disputeClosure, posQuorum, openedAt, endsAt, useV5, useV6, useV7 }) {
+    const cur = (quote.currency || "USD").toUpperCase();
+    const userArkScript = buildDefaultArkScript(hex.decode(userPubHex), serverXOnly, exitDelaySecs);
+    return buildDisputeManifest({
+          contractId: positionId,
+          txid,
+          currency: cur,
+          side: quote.side || "short",
+          totalSats: quote.totalCollateralSats,
+          notional: quote.notional ?? quote.notionalUsd,
+          openedAt,
+          fundingBps: quote.fundingRateBpsPerDay,
+          userPubHex,
+          lpKey,
+          contractScript,
+          disputeClosure,
+          endsAt,
+          ...(useV5
+            ? {
+                userArkScriptHex: hex.encode(userArkScript.pkScript),
+                lpArkScriptHex: hex.encode(lpArkScript.pkScript),
+                arkServerPubkeyHex: hex.encode(serverXOnly),
+              }
+            : {}),
+          ...(useV6 ? { earlyExitFeeBps: useV7 && Number(quote.openingFeeBps || 0) > 0 ? 0 : EARLY_EXIT_FEE_BPS } : {}),
+          ...(useV7
+            ? {
+                openingFeeBps: Number(quote.openingFeeBps ?? activeOpeningFeeBps),
+                feePayerRole: quote.feePayerRole || "user",
+                exitReserveSats: Number(quote.exitReserveSats || 0),
+                oracleFeeSats: Number(quote.oracleFeeSats ?? activeOracleFeeSats),
+                oraclePayoutScripts:
+                  Number(quote.oracleFeeSats ?? activeOracleFeeSats) > 0
+                    ? defaultOraclePayoutScripts(
+                        (posQuorum?.oracles || []).map((o) => o.pubkey),
+                        serverXOnly,
+                        exitDelaySecs
+                      )
+                    : [],
+                wipeoutThresholdBps: Number(quote.wipeoutThresholdBps ?? activeWipeoutBps),
+              }
+            : {}),
+        });
   }
 
   /** The dispute manifest and exit suite of a position's renewed coin: the terms do not change. */
@@ -1322,6 +1404,8 @@ export async function createLpServer({
         minNotionalUsd: await effectiveMinNotional(hasPrice(spotUsd) ? spotUsd.price : hasPrice(spotEur) ? spotEur.price : 0),
         maxNotionalUsd: maxNotional,
         batchAtOpen: Boolean(batchAtOpen),
+        // strict: a batch open; next-batch: an instant open the user anchors (and pays) at once
+        openModes: OPEN_MODES,
         lpPubkey: lpKey.pubHex,
         lpArkAddress: arkAddress,
         // 0: spot still warming / no reliable price yet (LP is still online)
@@ -1551,46 +1635,19 @@ export async function createLpServer({
       const useLeanDisputeMode = Boolean(disputeClosure);
       let disputeManifest = null;
       if (useLeanDisputeMode) {
-        const userArkScript = buildDefaultArkScript(userPubXOnly, serverXOnly, exitDelaySecs);
-        disputeManifest = buildDisputeManifest({
-          contractId: positionId,
+        disputeManifest = openManifestFor({
+          positionId,
           txid: arkTx.id,
-          currency: cur,
-          side: quote.side || "short",
-          totalSats: quote.totalCollateralSats,
-          notional: quote.notional ?? quote.notionalUsd,
-          openedAt,
-          fundingBps: quote.fundingRateBpsPerDay,
+          quote,
           userPubHex: body.userPubHex,
-          lpKey,
           contractScript,
           disputeClosure,
+          posQuorum,
+          openedAt,
           endsAt,
-          ...(useV5
-            ? {
-                userArkScriptHex: hex.encode(userArkScript.pkScript),
-                lpArkScriptHex: hex.encode(lpArkScript.pkScript),
-                arkServerPubkeyHex: hex.encode(serverXOnly),
-              }
-            : {}),
-          ...(useV6 ? { earlyExitFeeBps: useV7 && Number(quote.openingFeeBps || 0) > 0 ? 0 : EARLY_EXIT_FEE_BPS } : {}),
-          ...(useV7
-            ? {
-                openingFeeBps: Number(quote.openingFeeBps ?? activeOpeningFeeBps),
-                feePayerRole: quote.feePayerRole || "user",
-                exitReserveSats: Number(quote.exitReserveSats || 0),
-                oracleFeeSats: Number(quote.oracleFeeSats ?? activeOracleFeeSats),
-                oraclePayoutScripts:
-                  Number(quote.oracleFeeSats ?? activeOracleFeeSats) > 0
-                    ? defaultOraclePayoutScripts(
-                        (posQuorum?.oracles || []).map((o) => o.pubkey),
-                        serverXOnly,
-                        exitDelaySecs
-                      )
-                    : [],
-                wipeoutThresholdBps: Number(quote.wipeoutThresholdBps ?? activeWipeoutBps),
-              }
-            : {}),
+          useV5,
+          useV6,
+          useV7,
         });
       }
       const liveAnn =
@@ -1803,9 +1860,336 @@ export async function createLpServer({
       return position;
     }
 
+    // Strict open: the user's coin and the LP's coin go into one batch intent, so the contract coin
+    // is born in the batch and the open is all-or-nothing without trusting the operator.
+    // propose -> start (registers the intent) -> coin (papers of the new coin) -> forfeit.
+    if (method === "open/strict/propose") {
+      refuseWhilePaused();
+      requireV4(body);
+      const quote = store.read().quotes[body.quoteId];
+      if (!quote) throw new RpcError(404, "unknown quoteId");
+      if (Math.floor(Date.now() / 1000) > quote.expiresAt) throw new RpcError(400, "quote expired");
+      const userTreeKey = String(body.userTreeKeyHex || "").toLowerCase();
+      if (!/^0[23][0-9a-f]{64}$/.test(userTreeKey)) throw new RpcError(400, "userTreeKeyHex must be a compressed key");
+      const userPubXOnly = hex.decode(body.userPubHex);
+      const posQuorum = quote.oracleQuorum || oracleQuorum;
+      const useV7 = Boolean(quote.manifestV7 ?? useV7Server);
+      const useV6 = useV6Server || useV7;
+      const useV5 = useV5Server || useV6;
+      const { vtxoScript: contractScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
+        userPubXOnly,
+        lpKey.pubXOnly,
+        serverXOnly,
+        exitDelaySecs,
+        posQuorum,
+        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7 }
+      );
+      if (!disputeClosure) throw new RpcError(400, "a strict open needs a contract with dispute leaves");
+      const ui = body.userInput || {};
+      const userRecord = {
+        txid: String(ui.txid || "").toLowerCase(),
+        vout: Number(ui.vout),
+        value: Number(ui.value),
+        tapTreeHex: String(ui.tapTreeHex || "").toLowerCase(),
+        leafScriptHex: String(ui.leafScriptHex || "").toLowerCase(),
+      };
+      try {
+        if (!/^[0-9a-f]{64}$/.test(userRecord.txid) || !Number.isInteger(userRecord.vout)) throw new Error("no outpoint");
+        const leaf = extraCoinInput(userRecord).tapLeafScript[0][1].subarray(0, -1);
+        // the LP signs every input whose leaf has its key: never one of the user's
+        if (leafHasPubkey(leaf, lpKey.pubXOnly)) throw new Error("it names the LP's key");
+      } catch (err) {
+        throw new RpcError(400, `bad userInput: ${err.message}`);
+      }
+      if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
+      for (const [id, x] of strictOpens) if (!x.started && Date.now() - x.at > RENEW_PROPOSAL_MS) strictOpens.delete(id);
+      if (strictOpens.size >= MAX_RENEW_PROPOSALS) throw new RpcError(503, "too many opens in progress; try again later");
+      opensInProgress();
+      const promised = reservedLpOutpoints();
+      const [info, allCoins] = await Promise.all([arkProvider.getInfo(), coinsWithSteps()]);
+      const lpPick = chooseStrictCoin(
+        allCoins.filter((c) => !promised.has(`${c.txid}:${c.vout}`)),
+        quote.lpCollateralSats
+      );
+      if (!lpPick) throw new RpcError(503, `LP lacks a VTXO >= ${quote.lpCollateralSats} sats`);
+      // both coins as the indexer reports them: the user checks the fee against the same data
+      const seen = await indexerProvider
+        .getVtxos({
+          outpoints: [
+            { txid: userRecord.txid, vout: userRecord.vout },
+            { txid: lpPick.txid, vout: Number(lpPick.vout) },
+          ],
+        })
+        .catch(() => null);
+      const find = (txid, vout) => (seen?.vtxos || []).find((v) => v.txid === txid && Number(v.vout) === Number(vout));
+      const userCoin = find(userRecord.txid, userRecord.vout);
+      const lpCoin = find(lpPick.txid, lpPick.vout);
+      if (!userCoin || userCoin.isSpent || Number(userCoin.value) !== userRecord.value) {
+        throw new RpcError(400, "your coin is not on Arkade with that value");
+      }
+      if (!lpCoin) throw new RpcError(503, "Arkade did not report the LP's coin; try again in a minute");
+      const lpRecord = {
+        txid: lpPick.txid,
+        vout: Number(lpPick.vout),
+        value: Number(lpPick.value),
+        tapTreeHex: hex.encode(lpArkScript.encode()),
+        leafScriptHex: hex.encode(lpDefaultLeafScript),
+      };
+      let plan;
+      try {
+        plan = planStrictOpen({
+          info,
+          userCoin,
+          lpCoin,
+          userCollateralSats: quote.userCollateralSats,
+          lpCollateralSats: quote.lpCollateralSats,
+          contractScriptHex: hex.encode(contractScript.pkScript),
+          userChangeScriptHex: String(body.userChangeScriptHex || ""),
+          lpChangeScriptHex: hex.encode(lpArkScript.pkScript),
+        });
+      } catch (err) {
+        throw new RpcError(400, err.message);
+      }
+
+      const positionId = `pos-${crypto.randomBytes(6).toString("hex")}`;
+      const openedAt = Math.floor(Date.now() / 1000);
+      const termSecs = Number(quote.termSecs || tiers[0].termSecs);
+      const endsAt = openedAt + termSecs;
+      const disputeControlBlockHex = hex.encode(
+        btc.TaprootControlBlock.encode(contractScript.findLeaf(disputeClosure.scriptHex)[0])
+      );
+      // the manifest's terms; the coin it names is known only in the batch
+      const draftManifest = openManifestFor({
+        positionId,
+        txid: "00".repeat(32),
+        quote,
+        userPubHex: body.userPubHex,
+        contractScript,
+        disputeClosure,
+        posQuorum,
+        openedAt,
+        endsAt,
+        useV5,
+        useV6,
+        useV7,
+      });
+      const position = {
+        positionId,
+        side: quote.side || "short",
+        leverage: quote.leverage || (quote.side === "long" ? 2 : 1),
+        liquidationPrice: quote.liquidationPrice || 0,
+        currency: quote.currency || "USD",
+        pair: quote.pair || `BTC-${quote.currency || "USD"}`,
+        openedAt,
+        notional: quote.notional ?? quote.notionalUsd,
+        notionalUsd: quote.notional ?? quote.notionalUsd,
+        openSpotPrice: quote.spotPrice ?? quote.spotUsd,
+        openSpotUsd: quote.spotPrice ?? quote.spotUsd,
+        spreadBps: quote.spreadBps,
+        termSecs,
+        fundingRateBpsPerDay: quote.fundingRateBpsPerDay,
+        oracleQuorum: posQuorum,
+        userCollateralSats: quote.userCollateralSats,
+        lpCollateralSats: quote.lpCollateralSats,
+        totalCollateralSats: quote.totalCollateralSats,
+        ...(quote.manifestV7
+          ? {
+              openingFeeBps: quote.openingFeeBps,
+              feePayerRole: quote.feePayerRole,
+              exitReserveSats: quote.exitReserveSats,
+              oracleFeeSats: quote.oracleFeeSats,
+              wipeoutThresholdBps: quote.wipeoutThresholdBps,
+            }
+          : {}),
+        userPubHex: String(body.userPubHex).toLowerCase(),
+        lpPubHex: lpKey.pubHex,
+        contractPkScriptHex: hex.encode(contractScript.pkScript),
+        contractTapTreeHex: hex.encode(contractScript.encode()),
+        settleScriptHex: hex.encode(settleClosure.script),
+        exitScriptHex: hex.encode(exitClosure.script),
+        disputeScriptHex: disputeClosure.scriptHex,
+        disputeControlBlockHex,
+        disputeCsvSequence: disputeClosure.csvSequence,
+        disputeManifest: draftManifest,
+        exitDelaySecs: Number(exitDelaySecs),
+        openMode: "strict",
+        userInputOutpoint: `${userRecord.txid}:${userRecord.vout}`,
+      };
+      renewedPapers(position, "00".repeat(32)); // refuse here what could not be signed later
+      store.update((st) => {
+        delete st.quotes[body.quoteId]; // one position per quote: it is a price
+      });
+      const treeKey = await newTreeKey();
+      const openId = crypto.randomBytes(16).toString("hex");
+      const expireAt = Math.floor(Date.now() / 1000) + RENEW_INTENT_SECS;
+      strictOpens.set(openId, {
+        position,
+        treeKey,
+        cosigners: [userTreeKey, treeKey.pubHex],
+        inputs: [userRecord, lpRecord],
+        outputs: plan.outputs,
+        feeSats: plan.feeSats,
+        expireAt,
+        lpOutpoint: `${lpRecord.txid}:${lpRecord.vout}`,
+        watchtowerPubHex: body.watchtowerPubHex,
+        at: Date.now(),
+        coin: deferred(),
+        forfeit: deferred(),
+      });
+      return {
+        openId,
+        positionId,
+        openedAt,
+        lpPubHex: lpKey.pubHex,
+        lpTreeKeyHex: treeKey.pubHex,
+        expireAt,
+        contractPkScriptHex: position.contractPkScriptHex,
+        contractTapTreeHex: position.contractTapTreeHex,
+        settleScriptHex: position.settleScriptHex,
+        exitScriptHex: position.exitScriptHex,
+        disputeScriptHex: position.disputeScriptHex,
+        disputeControlBlockHex,
+        disputeCsvSequence: position.disputeCsvSequence,
+        exitDelaySecs: Number(exitDelaySecs),
+        lpInput: lpRecord,
+        lpChangeScriptHex: hex.encode(lpArkScript.pkScript),
+        disputeManifest: draftManifest,
+        outputs: plan.outputs,
+        feeSats: plan.feeSats,
+        userFeeSats: plan.userFeeSats,
+      };
+    }
+
+    if (method === "open/strict/start") {
+      const o = strictOpens.get(body.openId);
+      if (!o || o.started || Date.now() - o.at > RENEW_PROPOSAL_MS) throw new RpcError(410, "unknown or expired open");
+      const userPub = hex.decode(o.position.userPubHex);
+      const intent = buildBatchIntent({
+        inputs: o.inputs,
+        outputs: o.outputs,
+        cosigners: o.cosigners,
+        expireAt: o.expireAt,
+        feeSats: o.feeSats,
+      });
+      try {
+        attachSigs(intent.proof, userPub, body.userProofSigs, "user");
+        attachSigs(intent.deleteProof, userPub, body.userDeleteSigs, "user");
+      } catch (err) {
+        throw new RpcError(400, err.message);
+      }
+      o.started = true;
+      const lpDeleteSigs = signScriptInputs(intent.deleteProof, lpKey);
+      attachSigs(intent.proof, lpKey.pubXOnly, signScriptInputs(intent.proof, lpKey), "LP");
+      attachSigs(intent.deleteProof, lpKey.pubXOnly, lpDeleteSigs, "LP");
+
+      const intentId = deferred();
+      const abort = new AbortController();
+      const finish = (why) => {
+        if (!strictOpens.delete(body.openId) || !why) return;
+        o.coin.reject(new RpcError(502, why));
+        o.forfeit.reject(new RpcError(502, why));
+        console.warn(`  LP open strict : ${o.position.positionId} not opened (${why})`);
+      };
+      try {
+        followBatch({
+          arkProvider,
+          info: await arkProvider.getInfo(),
+          inputs: o.inputs,
+          treeKey: o.treeKey,
+          cosigners: o.cosigners,
+          intentId: intentId.promise,
+          abort,
+          outputs: o.outputs,
+          onCoin: async (outpoint) => {
+            o.outpoint = outpoint;
+            o.papers = renewedPapers(o.position, outpoint.split(":")[0], o.watchtowerPubHex);
+            o.coin.resolve(o.papers);
+          },
+          onForfeit: (forfeits) => o.forfeit.resolve(forfeits),
+        }).then(
+          ({ commitmentTxid }) => {
+            finish();
+            applyFinalized(o.outpoint.split(":")[0]);
+            console.log(
+              `  LP open strict : ${o.position.positionId} (${o.position.currency} ${o.position.notional}, ${o.position.totalCollateralSats} sats) in batch ${commitmentTxid.slice(0, 14)}...`
+            );
+          },
+          async (err) => {
+            finish(err?.message || String(err));
+            // after the forfeits were sent the batch may still finish: settleStrictOpen finds out
+            if (o.registered) await withdrawIntent(arkProvider, intent);
+          }
+        );
+        intentId.resolve(await arkProvider.registerIntent({ message: intent.message, proof: psbtB64(intent.proof) }));
+        o.registered = true;
+      } catch (err) {
+        intentId.reject(err);
+        abort.abort();
+        finish(`Arkade refused it: ${err?.message || err}`);
+        throw new RpcError(502, `Arkade refused the open: ${err?.message || err}`);
+      }
+      return { intentId: await intentId.promise, lpDeleteSigs };
+    }
+
+    if (method === "open/strict/coin") {
+      const o = strictOpens.get(body.openId);
+      if (!o?.started) throw new RpcError(404, "unknown open");
+      const papers = await within(o.coin.promise, 15_000, "the batch");
+      if (body.outpoint !== o.outpoint) throw new RpcError(409, "the LP sees another new coin");
+      return { positionId: o.position.positionId, ...papers };
+    }
+
+    if (method === "open/strict/forfeit") {
+      const o = strictOpens.get(body.openId);
+      if (!o?.started || o.forfeited) throw new RpcError(404, "unknown open");
+      const forfeits = await within(o.forfeit.promise, 15_000, "the batch");
+      if (!o.papers) throw new RpcError(409, "the new coin is not known yet");
+      // without both signatures the LP could not force an exit of the new coin
+      if (!body.userManifestSigHex) throw new RpcError(400, "the manifest signature is missing");
+      const pos = o.position;
+      const disputeManifest = withUserSig(o.papers.disputeManifest, body.userManifestSigHex);
+      const exitSuite = withUserRefundSig(o.papers.exitSuite, body.userRefundSigHex, {
+        contractPkScriptHex: pos.contractPkScriptHex,
+        totalCollateralSats: pos.totalCollateralSats,
+        exitScriptHex: pos.exitScriptHex,
+        userPubHex: pos.userPubHex,
+      });
+      if (o.forfeited) throw new RpcError(409, "already done");
+      const [userForfeit, lpForfeit] = forfeits;
+      try {
+        attachSigs(userForfeit, hex.decode(pos.userPubHex), body.userForfeitSigs, "user");
+      } catch (err) {
+        throw new RpcError(400, err.message);
+      }
+      o.forfeited = true;
+      attachSigs(lpForfeit, lpKey.pubXOnly, signScriptInputs(lpForfeit, lpKey), "LP");
+      const txid = o.outpoint.split(":")[0];
+      // kept before the LP's coin is signed away, as "submitted" until the batch is final
+      store.update((d) => {
+        d.positions[pos.positionId] = {
+          ...pos,
+          status: "submitted",
+          vtxoTxid: txid,
+          vtxoVout: 0,
+          disputeManifest,
+          exitSuite,
+        };
+        queuePendingFinalize(d, txid, {
+          kind: "open-strict",
+          positionId: pos.positionId,
+          checkpoints: [],
+          patch: { status: "open" },
+        });
+      });
+      await arkProvider.submitSignedForfeitTxs([psbtB64(userForfeit), psbtB64(lpForfeit)]);
+      return { submitted: true, positionId: pos.positionId, vtxoTxid: txid };
+    }
+
     if (method === "renew/propose" || method === "recover/propose") {
       const payout = method === "recover/propose";
       const allowPaid = Boolean(body.allowPaid) && !payout;
+      // next batch: the user anchors a fresh coin and pays the fee with a coin of its own
+      const userPays = allowPaid && Boolean(body.userFeeInput);
       const pos = store.read().positions[body.positionId];
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
@@ -1823,7 +2207,7 @@ export async function createLpServer({
       const contractOut = { scriptHex: pos.contractPkScriptHex, amount: Number(pos.totalCollateralSats) };
       const baseFee = payout ? 0 : estimateRenewIntentFeeSats(info, oldCoin, [], [contractOut]);
       const blocked = renewBlocked(oldCoin, pos.totalCollateralSats, undefined, {
-        allowPaid: allowPaid && Boolean(batchAtOpen),
+        allowPaid: allowPaid && (Boolean(batchAtOpen) || userPays),
         feeSats: baseFee,
       });
       if (blocked) throw new RpcError(400, blocked);
@@ -1851,6 +2235,39 @@ export async function createLpServer({
           { scriptHex: hex.encode(lpArkScript.pkScript), amount: lpPayoutSats },
         ];
         terms = { closeSpotUsd: spot.price, userPayoutSats, lpPayoutSats, accruedInterestUsd: accruedFiat(pos, now) };
+      } else if (!recover && baseFee > 0 && userPays) {
+        const fi = body.userFeeInput;
+        const rec = {
+          txid: String(fi.txid || "").toLowerCase(),
+          vout: Number(fi.vout),
+          value: Number(fi.value),
+          tapTreeHex: String(fi.tapTreeHex || "").toLowerCase(),
+          leafScriptHex: String(fi.leafScriptHex || "").toLowerCase(),
+        };
+        try {
+          if (!/^[0-9a-f]{64}$/.test(rec.txid) || !Number.isInteger(rec.vout) || rec.txid === pos.vtxoTxid) {
+            throw new Error("no other outpoint");
+          }
+          const leaf = extraCoinInput(rec).tapLeafScript[0][1].subarray(0, -1);
+          if (leafHasPubkey(leaf, lpKey.pubXOnly)) throw new Error("it names the LP's key");
+        } catch (err) {
+          throw new RpcError(400, `bad userFeeInput: ${err.message}`);
+        }
+        const seen = await indexerProvider.getVtxos({ outpoints: [{ txid: rec.txid, vout: rec.vout }] }).catch(() => null);
+        const feeCoin = (seen?.vtxos || [])[0];
+        if (!feeCoin || feeCoin.isSpent || Number(feeCoin.value) !== rec.value) {
+          throw new RpcError(400, "the fee coin is not on Arkade with that value");
+        }
+        let plan;
+        try {
+          plan = planUserPaidAnchor(info, oldCoin, feeCoin, contractOut, String(body.userChangeScriptHex || ""));
+        } catch (err) {
+          throw new RpcError(400, err.message);
+        }
+        extraInputs = [rec];
+        feeSats = plan.feeSats;
+        outputs = plan.outputs;
+        feePayer = { userPays: true, feeSats, userChangeSats: plan.changeSats };
       } else if (!recover && baseFee > 0) {
         if (!allowPaid || !batchAtOpen) throw new RpcError(400, "LP does not sponsor paid batch-at-open");
         opensInProgress();
@@ -1925,6 +2342,7 @@ export async function createLpServer({
         extraInputs,
         feeSats,
         lpFeeOutpoint,
+        userPays,
         terms,
         coin: deferred(),
         forfeit: deferred(),
@@ -2067,6 +2485,12 @@ export async function createLpServer({
       if (tx) {
         try {
           attachSigs(tx, hex.decode(s.pos.userPubHex), body.userForfeitSigs, "user");
+          // a fee coin of the user is forfeited by the user
+          if (s.userPays) {
+            extraForfeits.forEach((etx, i) =>
+              attachSigs(etx, hex.decode(s.pos.userPubHex), body.userExtraForfeitSigs?.[i], "user")
+            );
+          }
         } catch (err) {
           throw new RpcError(400, err.message);
         }
@@ -2074,7 +2498,9 @@ export async function createLpServer({
       s.forfeited = true;
       if (tx) {
         attachSigs(tx, lpKey.pubXOnly, signScriptInputs(tx, lpKey), "LP");
-        for (const etx of extraForfeits) attachSigs(etx, lpKey.pubXOnly, signScriptInputs(etx, lpKey), "LP");
+        if (!s.userPays) {
+          for (const etx of extraForfeits) attachSigs(etx, lpKey.pubXOnly, signScriptInputs(etx, lpKey), "LP");
+        }
       }
       const txid = s.outpoint.split(":")[0];
       store.update((d) =>

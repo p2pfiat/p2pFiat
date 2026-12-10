@@ -1,0 +1,124 @@
+// The open modes (strict, next batch, fast): settings, fee split and when to anchor.
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  DEFAULT_OPEN_MODE,
+  anchorNow,
+  fastAnchorDue,
+  getOpenMode,
+  lpOpenModes,
+  normalizeOpenMode,
+  openModeRefusal,
+  pickAnchorFeeCoin,
+  planStrictOpen,
+  planUserPaidAnchor,
+  setOpenMode,
+  strictOpenFees,
+  strictOpenNeed,
+} from "../web/src/open-modes.js";
+
+const DAY = 86_400;
+const NOW = Math.floor(Date.now() / 1000);
+const at = (days) => new Date((NOW + days * DAY) * 1000);
+const INFO = { fees: { intentFee: { offchainInput: "expiry - now() > 518400.0 ? 0.002 * amount : 0.0", offchainOutput: "" } } };
+const fresh = (value) => ({ value, expiresAt: at(6.9) });
+const old = (value) => ({ value, expiresAt: at(3) });
+
+test("the open mode setting: strict by default, unknown values fall back", () => {
+  assert.equal(DEFAULT_OPEN_MODE, "strict");
+  assert.equal(normalizeOpenMode("FAST"), "fast");
+  assert.equal(normalizeOpenMode("bogus"), "strict");
+  const mem = new Map();
+  const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+  assert.equal(getOpenMode(storage), "strict");
+  setOpenMode("next-batch", storage);
+  assert.equal(getOpenMode(storage), "next-batch");
+  assert.equal(getOpenMode({ getItem: () => { throw new Error("blocked"); } }), "strict");
+});
+
+test("which modes an LP offers, and the refusal for one it does not", () => {
+  assert.deepEqual(lpOpenModes({}), ["fast"]);
+  assert.deepEqual(lpOpenModes({ batchAtOpen: true }), ["next-batch", "fast"]);
+  assert.deepEqual(lpOpenModes({ openModes: ["fast", "strict", "x"] }), ["strict", "fast"]);
+  assert.equal(openModeRefusal("fast", {}), null);
+  assert.equal(openModeRefusal("strict", { openModes: ["strict", "next-batch", "fast"] }), null);
+  assert.match(openModeRefusal("strict", {}), /does not offer/);
+  assert.match(openModeRefusal("next-batch", { openModes: ["strict"] }), /does not offer/);
+  assert.match(openModeRefusal("strict", null, { p2p: true }), /P2P maker/);
+  assert.equal(openModeRefusal("fast", null, { p2p: true }), null);
+});
+
+test("a strict open: the user pays the fee on its coin and on the LP's collateral", () => {
+  // both coins fresh: 0.2% of each
+  let f = strictOpenFees(INFO, fresh(30_000), fresh(50_000), 11_111);
+  assert.equal(f.totalFee, 60 + 100);
+  assert.equal(f.userFee, 60 + 23);
+  assert.equal(f.lpFee, 160 - 83);
+  // the LP spends a coin that is free: its part costs nothing, nor does the user's share of it
+  f = strictOpenFees(INFO, fresh(30_000), old(50_000), 11_111);
+  assert.deepEqual(f, { totalFee: 60, userFee: 60, lpFee: 0 });
+  const plan = planStrictOpen({
+    info: INFO, userCoin: fresh(30_000), lpCoin: old(50_000), userCollateralSats: 11_111, lpCollateralSats: 11_111,
+    contractScriptHex: "AA", userChangeScriptHex: "bb", lpChangeScriptHex: "cc",
+  });
+  assert.deepEqual(plan.outputs, [
+    { scriptHex: "aa", amount: 22_222 },
+    { scriptHex: "bb", amount: 30_000 - 11_111 - 60 },
+    { scriptHex: "cc", amount: 50_000 - 11_111 },
+  ]);
+  assert.equal(plan.feeSats, 60);
+  assert.equal(plan.userFeeSats, 60);
+});
+
+test("a strict open: change below dust goes to the fee, a short coin is refused", () => {
+  const base = { info: INFO, lpCoin: old(11_111), userCollateralSats: 11_111, lpCollateralSats: 11_111, contractScriptHex: "aa", userChangeScriptHex: "bb", lpChangeScriptHex: "cc" };
+  const plan = planStrictOpen({ ...base, userCoin: old(11_400) });
+  assert.deepEqual(plan.outputs, [{ scriptHex: "aa", amount: 22_222 }]);
+  assert.equal(plan.feeSats, 289);
+  assert.equal(plan.userFeeSats, 289);
+  assert.throws(() => planStrictOpen({ ...base, userCoin: fresh(11_111) }), /does not cover/);
+  assert.throws(() => planStrictOpen({ ...base, userCoin: old(20_000), lpCoin: old(11_000) }), /LP's coin/);
+});
+
+test("the coin a strict open needs covers the collateral and its fee", () => {
+  const need = strictOpenNeed(INFO, 11_111, 11_111);
+  const plan = planStrictOpen({
+    info: INFO, userCoin: fresh(need), lpCoin: fresh(50_000), userCollateralSats: 11_111, lpCollateralSats: 11_111,
+    contractScriptHex: "aa", userChangeScriptHex: "bb", lpChangeScriptHex: "cc",
+  });
+  assert.ok(plan.userFeeSats >= 0 && need < 11_111 * 1.01);
+  assert.equal(strictOpenNeed({}, 11_111, 11_111), 11_113, "no fee rule: the collateral, and a margin");
+});
+
+test("next batch, user-paid: the fee coin pays the fee on the contract coin", () => {
+  const contract = fresh(22_222);
+  const out = { scriptHex: "aa", amount: 22_222 };
+  const plan = planUserPaidAnchor(INFO, contract, old(2_000), out, "BB");
+  assert.equal(plan.feeSats, 45);
+  assert.deepEqual(plan.outputs, [out, { scriptHex: "bb", amount: 1_955 }]);
+  assert.throws(() => planUserPaidAnchor(INFO, contract, old(40), out, "bb"), /does not cover/);
+  // a fresh fee coin costs its own fee too; one free to renew is picked first, then the one that
+  // loses least to dust, then the smallest
+  const coins = [fresh(5_000), old(10_000), old(3_000), old(100)];
+  assert.equal(pickAnchorFeeCoin(INFO, contract, coins, out, "bb", NOW).coin.value, 3_000);
+  assert.equal(pickAnchorFeeCoin(INFO, contract, [fresh(5_000)], out, "bb", NOW).plan.feeSats, 45 + 10);
+  assert.equal(pickAnchorFeeCoin(INFO, contract, [old(100)], out, "bb", NOW).plan.feeSats, 100, "dust change goes to the fee");
+  assert.equal(pickAnchorFeeCoin(INFO, contract, [old(40)], out, "bb", NOW), null);
+});
+
+test("when a preconfirmed contract coin is anchored, and who pays", () => {
+  const pre = (days) => ({ isPreconfirmed: true, expiresAt: at(days) });
+  assert.equal(fastAnchorDue(pre(6.9), NOW), false, "not free yet");
+  assert.equal(fastAnchorDue(pre(5.9), NOW), true);
+  assert.equal(fastAnchorDue(pre(-0.1), NOW), false);
+  assert.equal(fastAnchorDue({ expiresAt: at(3) }, NOW), false, "already in a batch");
+  const pos = { openMode: "next-batch" };
+  assert.deepEqual(anchorNow(pos, pre(6.9), { lpSponsors: true }, NOW), { allowPaid: true, userPays: false, reason: "batch-at-open" });
+  assert.deepEqual(anchorNow(pos, pre(6.9), { lpUserPaid: true }, NOW), { allowPaid: true, userPays: true, reason: "batch-at-open" });
+  assert.equal(anchorNow(pos, pre(6.9), {}, NOW), null, "an LP that takes no fee coin: wait until free");
+  assert.equal(anchorNow({ openMode: "fast" }, pre(6.9), { lpUserPaid: true }, NOW), null);
+  assert.deepEqual(anchorNow({ openMode: "fast" }, pre(5.9), {}, NOW), { allowPaid: false, userPays: false, reason: "batch-at-open" });
+  // a rolled coin is not a fresh open: anchored only once it is free
+  assert.equal(anchorNow({ openMode: "next-batch", rollCount: 1 }, pre(6.9), { lpUserPaid: true }, NOW), null);
+  assert.equal(anchorNow(pos, { expiresAt: at(6.9) }, { lpUserPaid: true }, NOW), null);
+});
