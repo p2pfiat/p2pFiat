@@ -845,6 +845,17 @@ export async function createLpServer({
   const renewals = new Map();
   // Positions being opened in a batch (strict open): openId -> { position, treeKey, ... }
   const strictOpens = new Map();
+  // LP coins picked for a strict open that is still being proposed
+  const strictHolds = new Set();
+  /** A coin the indexer reports as live, with the value and (when it says) the script claimed. */
+  const usableCoin = (coin, rec) =>
+    Boolean(coin) &&
+    !coin.isSpent &&
+    !coin.isSwept &&
+    !coin.isUnrolled &&
+    (secsLeft(coin) ?? 1) > 0 &&
+    Number(coin.value) === Number(rec.value) &&
+    (!coin.script || String(coin.script).toLowerCase() === hex.encode(extraCoinInput(rec).witnessUtxo.script));
   const RENEW_PROPOSAL_MS = 60_000;
   const MAX_RENEW_PROPOSALS = 50;
   const reservedLpOutpoints = () =>
@@ -852,6 +863,7 @@ export async function createLpServer({
       ...[...pendingOpen.values()].map((p) => p.lpOutpoint),
       ...[...renewals.values()].map((r) => r.lpFeeOutpoint).filter(Boolean),
       ...[...strictOpens.values()].map((o) => o.lpOutpoint),
+      ...strictHolds,
     ]);
   const isRenewing = (positionId) =>
     [...renewals.values()].some((r) => r.started && r.pos.positionId === positionId);
@@ -1146,10 +1158,10 @@ export async function createLpServer({
         outpoints: [{ txid, vout: 0 }, ...(t ? [{ txid: t, vout: Number(v) }] : [])],
       });
       const coins = r?.vtxos || [];
-      if (coins.some((c) => c.txid === txid)) {
+      if (coins.some((c) => c.txid === txid && Number(c.vout) === 0)) {
         applyFinalized(txid);
         console.log(`  LP open strict : ${rec.positionId} is open (${txid.slice(0, 14)}...)`);
-      } else if (Date.now() / 1000 - rec.at > 900 && coins.some((c) => c.txid === t && !c.isSpent)) {
+      } else if (Date.now() / 1000 - rec.at > 900 && coins.some((c) => c.txid === t && Number(c.vout) === Number(v) && !c.isSpent)) {
         store.update((d) => {
           dropPendingFinalize(d, txid);
           if (d.positions[rec.positionId]?.status === "submitted") delete d.positions[rec.positionId];
@@ -1894,7 +1906,9 @@ export async function createLpServer({
         leafScriptHex: String(ui.leafScriptHex || "").toLowerCase(),
       };
       try {
-        if (!/^[0-9a-f]{64}$/.test(userRecord.txid) || !Number.isInteger(userRecord.vout)) throw new Error("no outpoint");
+        if (!/^[0-9a-f]{64}$/.test(userRecord.txid) || !Number.isInteger(userRecord.vout) || userRecord.vout < 0) {
+          throw new Error("no outpoint");
+        }
         const leaf = extraCoinInput(userRecord).tapLeafScript[0][1].subarray(0, -1);
         // the LP signs every input whose leaf has its key: never one of the user's
         if (leafHasPubkey(leaf, lpKey.pubXOnly)) throw new Error("it names the LP's key");
@@ -1905,159 +1919,171 @@ export async function createLpServer({
       for (const [id, x] of strictOpens) if (!x.started && Date.now() - x.at > RENEW_PROPOSAL_MS) strictOpens.delete(id);
       if (strictOpens.size >= MAX_RENEW_PROPOSALS) throw new RpcError(503, "too many opens in progress; try again later");
       opensInProgress();
-      const promised = reservedLpOutpoints();
       const [info, allCoins] = await Promise.all([arkProvider.getInfo(), coinsWithSteps()]);
-      const lpPick = chooseStrictCoin(
-        allCoins.filter((c) => !promised.has(`${c.txid}:${c.vout}`)),
-        quote.lpCollateralSats
-      );
-      if (!lpPick) throw new RpcError(503, `LP lacks a VTXO >= ${quote.lpCollateralSats} sats`);
-      // both coins as the indexer reports them: the user checks the fee against the same data
+      const lpRecordOf = (c) => ({
+        txid: c.txid,
+        vout: Number(c.vout),
+        value: Number(c.value),
+        tapTreeHex: hex.encode(lpArkScript.encode()),
+        leafScriptHex: hex.encode(lpDefaultLeafScript),
+      });
+      const userKey = `${userRecord.txid}:${userRecord.vout}`;
+      const candidates = allCoins
+        .filter((c) => Number(c.value) >= Number(quote.lpCollateralSats) && `${c.txid}:${c.vout}` !== userKey)
+        .slice(0, 50);
+      // every coin as the indexer reports it: the wallet's list can lag, and the user checks the
+      // fee against the same data
       const seen = await indexerProvider
         .getVtxos({
           outpoints: [
             { txid: userRecord.txid, vout: userRecord.vout },
-            { txid: lpPick.txid, vout: Number(lpPick.vout) },
+            ...candidates.map((c) => ({ txid: c.txid, vout: Number(c.vout) })),
           ],
         })
         .catch(() => null);
       const find = (txid, vout) => (seen?.vtxos || []).find((v) => v.txid === txid && Number(v.vout) === Number(vout));
       const userCoin = find(userRecord.txid, userRecord.vout);
-      const lpCoin = find(lpPick.txid, lpPick.vout);
-      if (!userCoin || userCoin.isSpent || Number(userCoin.value) !== userRecord.value) {
-        throw new RpcError(400, "your coin is not on Arkade with that value");
+      if (!usableCoin(userCoin, userRecord)) {
+        throw new RpcError(400, "your coin is not a live coin on Arkade with that value and script");
       }
-      if (!lpCoin) throw new RpcError(503, "Arkade did not report the LP's coin; try again in a minute");
-      const lpRecord = {
-        txid: lpPick.txid,
-        vout: Number(lpPick.vout),
-        value: Number(lpPick.value),
-        tapTreeHex: hex.encode(lpArkScript.encode()),
-        leafScriptHex: hex.encode(lpDefaultLeafScript),
-      };
-      let plan;
+      // taken now, not before the wait: another open may have picked a coin meanwhile
+      const taken = reservedLpOutpoints();
+      const lpPick = chooseStrictCoin(
+        candidates.filter((c) => !taken.has(`${c.txid}:${c.vout}`) && usableCoin(find(c.txid, c.vout), lpRecordOf(c))),
+        quote.lpCollateralSats
+      );
+      if (!lpPick) throw new RpcError(503, `LP lacks a live VTXO >= ${quote.lpCollateralSats} sats`);
+      const lpCoin = find(lpPick.txid, lpPick.vout);
+      const lpRecord = lpRecordOf(lpPick);
+      const lpHold = `${lpPick.txid}:${lpPick.vout}`;
+      strictHolds.add(lpHold); // held from here, until the open is kept or refused
       try {
-        plan = planStrictOpen({
-          info,
-          userCoin,
-          lpCoin,
+        let plan;
+        try {
+          plan = planStrictOpen({
+            info,
+            userCoin,
+            lpCoin,
+            userCollateralSats: quote.userCollateralSats,
+            lpCollateralSats: quote.lpCollateralSats,
+            contractScriptHex: hex.encode(contractScript.pkScript),
+            userChangeScriptHex: String(body.userChangeScriptHex || "").toLowerCase(),
+            lpChangeScriptHex: hex.encode(lpArkScript.pkScript),
+          });
+        } catch (err) {
+          throw new RpcError(400, err.message);
+        }
+
+        const positionId = `pos-${crypto.randomBytes(6).toString("hex")}`;
+        const openedAt = Math.floor(Date.now() / 1000);
+        const termSecs = Number(quote.termSecs || tiers[0].termSecs);
+        const endsAt = openedAt + termSecs;
+        const disputeControlBlockHex = hex.encode(
+          btc.TaprootControlBlock.encode(contractScript.findLeaf(disputeClosure.scriptHex)[0])
+        );
+        // the manifest's terms; the coin it names is known only in the batch
+        const draftManifest = openManifestFor({
+          positionId,
+          txid: "00".repeat(32),
+          quote,
+          userPubHex: body.userPubHex,
+          contractScript,
+          disputeClosure,
+          posQuorum,
+          openedAt,
+          endsAt,
+          useV5,
+          useV6,
+          useV7,
+        });
+        const position = {
+          positionId,
+          side: quote.side || "short",
+          leverage: quote.leverage || (quote.side === "long" ? 2 : 1),
+          liquidationPrice: quote.liquidationPrice || 0,
+          currency: quote.currency || "USD",
+          pair: quote.pair || `BTC-${quote.currency || "USD"}`,
+          openedAt,
+          notional: quote.notional ?? quote.notionalUsd,
+          notionalUsd: quote.notional ?? quote.notionalUsd,
+          openSpotPrice: quote.spotPrice ?? quote.spotUsd,
+          openSpotUsd: quote.spotPrice ?? quote.spotUsd,
+          spreadBps: quote.spreadBps,
+          termSecs,
+          fundingRateBpsPerDay: quote.fundingRateBpsPerDay,
+          oracleQuorum: posQuorum,
           userCollateralSats: quote.userCollateralSats,
           lpCollateralSats: quote.lpCollateralSats,
-          contractScriptHex: hex.encode(contractScript.pkScript),
-          userChangeScriptHex: String(body.userChangeScriptHex || ""),
-          lpChangeScriptHex: hex.encode(lpArkScript.pkScript),
+          totalCollateralSats: quote.totalCollateralSats,
+          ...(quote.manifestV7
+            ? {
+                openingFeeBps: quote.openingFeeBps,
+                feePayerRole: quote.feePayerRole,
+                exitReserveSats: quote.exitReserveSats,
+                oracleFeeSats: quote.oracleFeeSats,
+                wipeoutThresholdBps: quote.wipeoutThresholdBps,
+              }
+            : {}),
+          userPubHex: String(body.userPubHex).toLowerCase(),
+          lpPubHex: lpKey.pubHex,
+          contractPkScriptHex: hex.encode(contractScript.pkScript),
+          contractTapTreeHex: hex.encode(contractScript.encode()),
+          settleScriptHex: hex.encode(settleClosure.script),
+          exitScriptHex: hex.encode(exitClosure.script),
+          disputeScriptHex: disputeClosure.scriptHex,
+          disputeControlBlockHex,
+          disputeCsvSequence: disputeClosure.csvSequence,
+          disputeManifest: draftManifest,
+          exitDelaySecs: Number(exitDelaySecs),
+          openMode: "strict",
+          userInputOutpoint: `${userRecord.txid}:${userRecord.vout}`,
+        };
+        renewedPapers(position, "00".repeat(32)); // refuse here what could not be signed later
+        store.update((st) => {
+          delete st.quotes[body.quoteId]; // one position per quote: it is a price
         });
-      } catch (err) {
-        throw new RpcError(400, err.message);
+        const treeKey = await newTreeKey();
+        const openId = crypto.randomBytes(16).toString("hex");
+        const expireAt = Math.floor(Date.now() / 1000) + RENEW_INTENT_SECS;
+        strictOpens.set(openId, {
+          position,
+          treeKey,
+          cosigners: [userTreeKey, treeKey.pubHex],
+          inputs: [userRecord, lpRecord],
+          outputs: plan.outputs,
+          feeSats: plan.feeSats,
+          expireAt,
+          lpOutpoint: `${lpRecord.txid}:${lpRecord.vout}`,
+          watchtowerPubHex: body.watchtowerPubHex,
+          at: Date.now(),
+          coin: deferred(),
+          forfeit: deferred(),
+        });
+        return {
+          openId,
+          positionId,
+          openedAt,
+          lpPubHex: lpKey.pubHex,
+          lpTreeKeyHex: treeKey.pubHex,
+          expireAt,
+          contractPkScriptHex: position.contractPkScriptHex,
+          contractTapTreeHex: position.contractTapTreeHex,
+          settleScriptHex: position.settleScriptHex,
+          exitScriptHex: position.exitScriptHex,
+          disputeScriptHex: position.disputeScriptHex,
+          disputeControlBlockHex,
+          disputeCsvSequence: position.disputeCsvSequence,
+          exitDelaySecs: Number(exitDelaySecs),
+          lpInput: lpRecord,
+          lpChangeScriptHex: hex.encode(lpArkScript.pkScript),
+          disputeManifest: draftManifest,
+          outputs: plan.outputs,
+          feeSats: plan.feeSats,
+          userFeeSats: plan.userFeeSats,
+        };
+      } finally {
+        strictHolds.delete(lpHold);
       }
-
-      const positionId = `pos-${crypto.randomBytes(6).toString("hex")}`;
-      const openedAt = Math.floor(Date.now() / 1000);
-      const termSecs = Number(quote.termSecs || tiers[0].termSecs);
-      const endsAt = openedAt + termSecs;
-      const disputeControlBlockHex = hex.encode(
-        btc.TaprootControlBlock.encode(contractScript.findLeaf(disputeClosure.scriptHex)[0])
-      );
-      // the manifest's terms; the coin it names is known only in the batch
-      const draftManifest = openManifestFor({
-        positionId,
-        txid: "00".repeat(32),
-        quote,
-        userPubHex: body.userPubHex,
-        contractScript,
-        disputeClosure,
-        posQuorum,
-        openedAt,
-        endsAt,
-        useV5,
-        useV6,
-        useV7,
-      });
-      const position = {
-        positionId,
-        side: quote.side || "short",
-        leverage: quote.leverage || (quote.side === "long" ? 2 : 1),
-        liquidationPrice: quote.liquidationPrice || 0,
-        currency: quote.currency || "USD",
-        pair: quote.pair || `BTC-${quote.currency || "USD"}`,
-        openedAt,
-        notional: quote.notional ?? quote.notionalUsd,
-        notionalUsd: quote.notional ?? quote.notionalUsd,
-        openSpotPrice: quote.spotPrice ?? quote.spotUsd,
-        openSpotUsd: quote.spotPrice ?? quote.spotUsd,
-        spreadBps: quote.spreadBps,
-        termSecs,
-        fundingRateBpsPerDay: quote.fundingRateBpsPerDay,
-        oracleQuorum: posQuorum,
-        userCollateralSats: quote.userCollateralSats,
-        lpCollateralSats: quote.lpCollateralSats,
-        totalCollateralSats: quote.totalCollateralSats,
-        ...(quote.manifestV7
-          ? {
-              openingFeeBps: quote.openingFeeBps,
-              feePayerRole: quote.feePayerRole,
-              exitReserveSats: quote.exitReserveSats,
-              oracleFeeSats: quote.oracleFeeSats,
-              wipeoutThresholdBps: quote.wipeoutThresholdBps,
-            }
-          : {}),
-        userPubHex: String(body.userPubHex).toLowerCase(),
-        lpPubHex: lpKey.pubHex,
-        contractPkScriptHex: hex.encode(contractScript.pkScript),
-        contractTapTreeHex: hex.encode(contractScript.encode()),
-        settleScriptHex: hex.encode(settleClosure.script),
-        exitScriptHex: hex.encode(exitClosure.script),
-        disputeScriptHex: disputeClosure.scriptHex,
-        disputeControlBlockHex,
-        disputeCsvSequence: disputeClosure.csvSequence,
-        disputeManifest: draftManifest,
-        exitDelaySecs: Number(exitDelaySecs),
-        openMode: "strict",
-        userInputOutpoint: `${userRecord.txid}:${userRecord.vout}`,
-      };
-      renewedPapers(position, "00".repeat(32)); // refuse here what could not be signed later
-      store.update((st) => {
-        delete st.quotes[body.quoteId]; // one position per quote: it is a price
-      });
-      const treeKey = await newTreeKey();
-      const openId = crypto.randomBytes(16).toString("hex");
-      const expireAt = Math.floor(Date.now() / 1000) + RENEW_INTENT_SECS;
-      strictOpens.set(openId, {
-        position,
-        treeKey,
-        cosigners: [userTreeKey, treeKey.pubHex],
-        inputs: [userRecord, lpRecord],
-        outputs: plan.outputs,
-        feeSats: plan.feeSats,
-        expireAt,
-        lpOutpoint: `${lpRecord.txid}:${lpRecord.vout}`,
-        watchtowerPubHex: body.watchtowerPubHex,
-        at: Date.now(),
-        coin: deferred(),
-        forfeit: deferred(),
-      });
-      return {
-        openId,
-        positionId,
-        openedAt,
-        lpPubHex: lpKey.pubHex,
-        lpTreeKeyHex: treeKey.pubHex,
-        expireAt,
-        contractPkScriptHex: position.contractPkScriptHex,
-        contractTapTreeHex: position.contractTapTreeHex,
-        settleScriptHex: position.settleScriptHex,
-        exitScriptHex: position.exitScriptHex,
-        disputeScriptHex: position.disputeScriptHex,
-        disputeControlBlockHex,
-        disputeCsvSequence: position.disputeCsvSequence,
-        exitDelaySecs: Number(exitDelaySecs),
-        lpInput: lpRecord,
-        lpChangeScriptHex: hex.encode(lpArkScript.pkScript),
-        disputeManifest: draftManifest,
-        outputs: plan.outputs,
-        feeSats: plan.feeSats,
-        userFeeSats: plan.userFeeSats,
-      };
     }
 
     if (method === "open/strict/start") {
@@ -2146,6 +2172,7 @@ export async function createLpServer({
       if (!o.papers) throw new RpcError(409, "the new coin is not known yet");
       // without both signatures the LP could not force an exit of the new coin
       if (!body.userManifestSigHex) throw new RpcError(400, "the manifest signature is missing");
+      if (!body.userRefundSigHex) throw new RpcError(400, "the refund signature is missing");
       const pos = o.position;
       const disputeManifest = withUserSig(o.papers.disputeManifest, body.userManifestSigHex);
       const exitSuite = withUserRefundSig(o.papers.exitSuite, body.userRefundSigHex, {
@@ -2207,7 +2234,8 @@ export async function createLpServer({
       const contractOut = { scriptHex: pos.contractPkScriptHex, amount: Number(pos.totalCollateralSats) };
       const baseFee = payout ? 0 : estimateRenewIntentFeeSats(info, oldCoin, [], [contractOut]);
       const blocked = renewBlocked(oldCoin, pos.totalCollateralSats, undefined, {
-        allowPaid: allowPaid && (Boolean(batchAtOpen) || userPays),
+        // a paid batch only anchors a coin that is not in a batch yet
+        allowPaid: allowPaid && Boolean(oldCoin?.isPreconfirmed) && (Boolean(batchAtOpen) || userPays),
         feeSats: baseFee,
       });
       if (blocked) throw new RpcError(400, blocked);
@@ -2245,7 +2273,7 @@ export async function createLpServer({
           leafScriptHex: String(fi.leafScriptHex || "").toLowerCase(),
         };
         try {
-          if (!/^[0-9a-f]{64}$/.test(rec.txid) || !Number.isInteger(rec.vout) || rec.txid === pos.vtxoTxid) {
+          if (!/^[0-9a-f]{64}$/.test(rec.txid) || !Number.isInteger(rec.vout) || rec.vout < 0 || rec.txid === pos.vtxoTxid) {
             throw new Error("no other outpoint");
           }
           const leaf = extraCoinInput(rec).tapLeafScript[0][1].subarray(0, -1);
@@ -2255,12 +2283,10 @@ export async function createLpServer({
         }
         const seen = await indexerProvider.getVtxos({ outpoints: [{ txid: rec.txid, vout: rec.vout }] }).catch(() => null);
         const feeCoin = (seen?.vtxos || [])[0];
-        if (!feeCoin || feeCoin.isSpent || Number(feeCoin.value) !== rec.value) {
-          throw new RpcError(400, "the fee coin is not on Arkade with that value");
-        }
+        if (!usableCoin(feeCoin, rec)) throw new RpcError(400, "the fee coin is not a live coin on Arkade with that value and script");
         let plan;
         try {
-          plan = planUserPaidAnchor(info, oldCoin, feeCoin, contractOut, String(body.userChangeScriptHex || ""));
+          plan = planUserPaidAnchor(info, oldCoin, feeCoin, contractOut, String(body.userChangeScriptHex || "").toLowerCase());
         } catch (err) {
           throw new RpcError(400, err.message);
         }

@@ -108,6 +108,7 @@ import { autoRollNewPositions } from "./autoroll.js";
 import {
   checkStrictOpenProposal,
   getOpenMode,
+  pickStrictUserCoin,
   normalizeOpenMode,
   openModeRefusal,
   pickAnchorFeeCoin,
@@ -3607,7 +3608,11 @@ export class BrowserP2pFiatWallet {
     const info = await this.arkProvider.getInfo();
     let q = getQ();
     const pickStarted = Date.now();
-    const userVtxo = await this._pickOpenCoin(strictOpenNeed(info, q.userCollateralSats, q.lpCollateralSats), status);
+    // the coin that costs the least fee (one free to renew costs none); else wait or combine
+    const free = (await this.wallet.getVtxos()).filter((c) => isLiveCoin(c) && !this._coins.isReserved(c));
+    let userVtxo = pickStrictUserCoin(info, free, q.userCollateralSats, q.lpCollateralSats);
+    if (userVtxo) this._coins.reserve(userVtxo);
+    else userVtxo = await this._pickOpenCoin(strictOpenNeed(info, q.userCollateralSats, q.lpCollateralSats), status);
     held.push(userVtxo);
     if (Date.now() - pickStarted > 20_000) {
       await getQuote("Getting a new quote from the LP…");
@@ -3639,6 +3644,7 @@ export class BrowserP2pFiatWallet {
     // Rebuild the contract from our own key and the quoted oracles; nothing the LP sends is trusted
     const lpPubHex = String(prop.lpPubHex || "").toLowerCase();
     const manifestVer = Number(prop.disputeManifest?.manifest_version || 4);
+    if (q.manifestV7 && manifestVer < 7) throw new Error("LP proposed an older manifest than its quote — refusing to sign");
     const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
       this.userKey.pubXOnly,
       hex.decode(lpPubHex),
@@ -3710,7 +3716,7 @@ export class BrowserP2pFiatWallet {
       onCoin: async (outpoint) => {
         const txid = outpoint.split(":")[0];
         const got = await this.callLp(t, "open/strict/coin", { openId: prop.openId, outpoint });
-        papers = this._checkStrictPapers(got, { prop, q, txid, cur, posSide, notional, lpPubHex, leafHashesHex });
+        papers = this._checkStrictPapers(got, { prop, q, txid, cur, posSide, notional, lpPubHex, leafHashesHex, manifestVer });
         pendingPos = buildPendingPosition({
           prop: { ...prop, positionId: prop.positionId, disputeManifest: papers.disputeManifest, exitSuite: papers.exitSuite },
           quote: q,
@@ -3778,9 +3784,13 @@ export class BrowserP2pFiatWallet {
   }
 
   /** The LP's papers for a strictly opened coin, checked against the quote; signed by this wallet. */
-  _checkStrictPapers(got, { prop, q, txid, cur, posSide, notional, lpPubHex, leafHashesHex }) {
+  _checkStrictPapers(got, { prop, q, txid, cur, posSide, notional, lpPubHex, leafHashesHex, manifestVer }) {
     if (got?.positionId !== prop.positionId) throw new Error("LP sent papers of another position — refusing to sign");
     const manifest = got.disputeManifest;
+    // the version the contract was built for: an older one would skip the newer checks
+    if (Number(manifest?.manifest_version) !== Number(manifestVer)) {
+      throw new Error("LP sent a manifest of another version than proposed — refusing to sign");
+    }
     checkManifest(manifest, {
       contractId: prop.positionId,
       outpoint: `${txid}:0`,

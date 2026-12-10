@@ -11,6 +11,7 @@
 // Arkade charges 0.2% for every input coin with more than about 6 days left; outputs are free.
 
 import { batchAtOpenDue, estimateRenewIntentFeeSats, extraCoinInput, leafHasPubkey } from "./renew.js";
+import { hex } from "@scure/base";
 import { FREE_REFRESH_SECS, secsLeft } from "./vtxo-refresh.js";
 
 export const OPEN_MODES = ["strict", "next-batch", "fast"];
@@ -75,6 +76,18 @@ export function openModeRefusal(mode, health, { p2p = false } = {}) {
   return null;
 }
 
+/** A taproot output script (all Arkade outputs are), lowercased; throws for anything else. */
+export function taprootScriptHex(scriptHex, what = "script") {
+  const s = String(scriptHex || "").toLowerCase();
+  if (!/^5120[0-9a-f]{64}$/.test(s)) throw new Error(`the ${what} is not a taproot output script`);
+  return s;
+}
+
+/** A coin the indexer reports as live: not spent, swept, onchain or expired. */
+export function liveIndexerCoin(coin, nowSecs = Date.now() / 1000) {
+  return Boolean(coin) && !coin.isSpent && !coin.isSwept && !coin.isUnrolled && (secsLeft(coin, nowSecs) ?? 1) > 0;
+}
+
 /**
  * The Arkade fee of a strict open, split between the two sides. The user pays the fee on its own
  * coin and on the part of the LP's coin that goes into the contract; the LP pays the rest of the
@@ -119,12 +132,28 @@ export function planStrictOpen({
   if (userChange < DUST_SATS) userChange = 0;
   if (lpChange < DUST_SATS) lpChange = 0;
   const outputs = [
-    { scriptHex: String(contractScriptHex).toLowerCase(), amount: Number(userCollateralSats) + Number(lpCollateralSats) },
-    ...(userChange > 0 ? [{ scriptHex: String(userChangeScriptHex).toLowerCase(), amount: userChange }] : []),
-    ...(lpChange > 0 ? [{ scriptHex: String(lpChangeScriptHex).toLowerCase(), amount: lpChange }] : []),
+    { scriptHex: taprootScriptHex(contractScriptHex, "contract script"), amount: Number(userCollateralSats) + Number(lpCollateralSats) },
+    ...(userChange > 0 ? [{ scriptHex: taprootScriptHex(userChangeScriptHex, "change script"), amount: userChange }] : []),
+    ...(lpChange > 0 ? [{ scriptHex: taprootScriptHex(lpChangeScriptHex, "LP's change script"), amount: lpChange }] : []),
   ];
   const feeSats = userIn + lpIn - outputs.reduce((sum, o) => sum + o.amount, 0);
   return { outputs, feeSats, userFeeSats: userIn - Number(userCollateralSats) - userChange, userChangeSats: userChange, lpChangeSats: lpChange };
+}
+
+/**
+ * The user's coin for a strict open: the one that costs the least Arkade fee (a coin free to
+ * renew costs none), then the smallest. The LP's share of the fee is counted as if its coin were
+ * fresh, so the coin covers it whatever coin the LP picks. Null when no coin covers it.
+ */
+export function pickStrictUserCoin(info, coins, userCollateralSats, lpCollateralSats, nowSecs = Date.now() / 1000) {
+  const far = { expiresAt: new Date((nowSecs + 30 * 86_400) * 1000) };
+  const lpShare = estimateRenewIntentFeeSats(info, { ...far, value: Number(lpCollateralSats) }, [], []);
+  const fits = (coins || [])
+    .filter((c) => liveIndexerCoin(c, nowSecs))
+    .map((c) => ({ coin: c, fee: estimateRenewIntentFeeSats(info, c, [], []) }))
+    .filter(({ coin, fee }) => Number(coin.value) >= Number(userCollateralSats) + fee + lpShare);
+  fits.sort((a, b) => a.fee - b.fee || Number(a.coin.value) - Number(b.coin.value));
+  return fits[0]?.coin || null;
 }
 
 /** About how big the user's coin must be for a strict open: the collateral plus a fresh coin's fee. */
@@ -143,7 +172,7 @@ export function strictOpenNeed(info, userCollateralSats, lpCollateralSats) {
  */
 export function checkStrictOpenProposal(prop, { info, userCoin, lpCoinSeen, userPubXOnly, userCollateralSats, lpCollateralSats, contractScriptHex, userChangeScriptHex }) {
   const li = prop?.lpInput;
-  if (!li || !/^[0-9a-f]{64}$/i.test(String(li.txid || "")) || !Number.isInteger(Number(li.vout))) {
+  if (!li || !/^[0-9a-f]{64}$/i.test(String(li.txid || "")) || !Number.isInteger(Number(li.vout)) || Number(li.vout) < 0) {
     throw new Error("LP sent no valid coin for the batch — refusing to sign");
   }
   if (String(li.txid).toLowerCase() === String(userCoin.txid).toLowerCase() && Number(li.vout) === Number(userCoin.vout)) {
@@ -157,8 +186,11 @@ export function checkStrictOpenProposal(prop, { info, userCoin, lpCoinSeen, user
   }
   const leaf = encoded.tapLeafScript?.[0]?.[1]?.subarray(0, -1);
   if (leafHasPubkey(leaf, userPubXOnly)) throw new Error("LP coin references your key — refusing to sign");
-  if (!lpCoinSeen || Number(lpCoinSeen.value) !== Number(li.value)) {
-    throw new Error("the LP's coin is not on Arkade with the value it says — refusing to sign");
+  if (!liveIndexerCoin(lpCoinSeen) || Number(lpCoinSeen.value) !== Number(li.value)) {
+    throw new Error("the LP's coin is not a live coin on Arkade with the value it says — refusing to sign");
+  }
+  if (lpCoinSeen.script && String(lpCoinSeen.script).toLowerCase() !== hex.encode(encoded.witnessUtxo.script)) {
+    throw new Error("the LP's coin has another script on Arkade than it says — refusing to sign");
   }
   const plan = planStrictOpen({
     info,
@@ -187,7 +219,7 @@ export function planUserPaidAnchor(info, contractCoin, feeCoin, contractOut, cha
   let change = Number(feeCoin.value) - fee;
   if (change < 0) throw new Error(`the coin (${feeCoin.value} sats) does not cover the Arkade fee (${fee} sats)`);
   if (change < DUST_SATS) change = 0;
-  const outputs = [contractOut, ...(change > 0 ? [{ scriptHex: String(changeScriptHex).toLowerCase(), amount: change }] : [])];
+  const outputs = [contractOut, ...(change > 0 ? [{ scriptHex: taprootScriptHex(changeScriptHex, "change script"), amount: change }] : [])];
   return { outputs, feeSats: Number(feeCoin.value) - change, changeSats: change };
 }
 

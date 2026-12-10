@@ -10,6 +10,8 @@ import {
   normalizeOpenMode,
   openModeRefusal,
   pickAnchorFeeCoin,
+  pickStrictUserCoin,
+  taprootScriptHex,
   planStrictOpen,
   planUserPaidAnchor,
   setOpenMode,
@@ -23,6 +25,7 @@ const at = (days) => new Date((NOW + days * DAY) * 1000);
 const INFO = { fees: { intentFee: { offchainInput: "expiry - now() > 518400.0 ? 0.002 * amount : 0.0", offchainOutput: "" } } };
 const fresh = (value) => ({ value, expiresAt: at(6.9) });
 const old = (value) => ({ value, expiresAt: at(3) });
+const S = (b) => "5120" + b.repeat(32);
 
 test("the open mode setting: strict by default, unknown values fall back", () => {
   assert.equal(DEFAULT_OPEN_MODE, "strict");
@@ -59,21 +62,21 @@ test("a strict open: the user pays the fee on its coin and on the LP's collatera
   assert.deepEqual(f, { totalFee: 60, userFee: 60, lpFee: 0 });
   const plan = planStrictOpen({
     info: INFO, userCoin: fresh(30_000), lpCoin: old(50_000), userCollateralSats: 11_111, lpCollateralSats: 11_111,
-    contractScriptHex: "AA", userChangeScriptHex: "bb", lpChangeScriptHex: "cc",
+    contractScriptHex: S("AA"), userChangeScriptHex: S("bb"), lpChangeScriptHex: S("cc"),
   });
   assert.deepEqual(plan.outputs, [
-    { scriptHex: "aa", amount: 22_222 },
-    { scriptHex: "bb", amount: 30_000 - 11_111 - 60 },
-    { scriptHex: "cc", amount: 50_000 - 11_111 },
+    { scriptHex: S("aa"), amount: 22_222 },
+    { scriptHex: S("bb"), amount: 30_000 - 11_111 - 60 },
+    { scriptHex: S("cc"), amount: 50_000 - 11_111 },
   ]);
   assert.equal(plan.feeSats, 60);
   assert.equal(plan.userFeeSats, 60);
 });
 
 test("a strict open: change below dust goes to the fee, a short coin is refused", () => {
-  const base = { info: INFO, lpCoin: old(11_111), userCollateralSats: 11_111, lpCollateralSats: 11_111, contractScriptHex: "aa", userChangeScriptHex: "bb", lpChangeScriptHex: "cc" };
+  const base = { info: INFO, lpCoin: old(11_111), userCollateralSats: 11_111, lpCollateralSats: 11_111, contractScriptHex: S("aa"), userChangeScriptHex: S("bb"), lpChangeScriptHex: S("cc") };
   const plan = planStrictOpen({ ...base, userCoin: old(11_400) });
-  assert.deepEqual(plan.outputs, [{ scriptHex: "aa", amount: 22_222 }]);
+  assert.deepEqual(plan.outputs, [{ scriptHex: S("aa"), amount: 22_222 }]);
   assert.equal(plan.feeSats, 289);
   assert.equal(plan.userFeeSats, 289);
   assert.throws(() => planStrictOpen({ ...base, userCoin: fresh(11_111) }), /does not cover/);
@@ -84,7 +87,7 @@ test("the coin a strict open needs covers the collateral and its fee", () => {
   const need = strictOpenNeed(INFO, 11_111, 11_111);
   const plan = planStrictOpen({
     info: INFO, userCoin: fresh(need), lpCoin: fresh(50_000), userCollateralSats: 11_111, lpCollateralSats: 11_111,
-    contractScriptHex: "aa", userChangeScriptHex: "bb", lpChangeScriptHex: "cc",
+    contractScriptHex: S("aa"), userChangeScriptHex: S("bb"), lpChangeScriptHex: S("cc"),
   });
   assert.ok(plan.userFeeSats >= 0 && need < 11_111 * 1.01);
   assert.equal(strictOpenNeed({}, 11_111, 11_111), 11_113, "no fee rule: the collateral, and a margin");
@@ -92,18 +95,18 @@ test("the coin a strict open needs covers the collateral and its fee", () => {
 
 test("next batch, user-paid: the fee coin pays the fee on the contract coin", () => {
   const contract = fresh(22_222);
-  const out = { scriptHex: "aa", amount: 22_222 };
-  const plan = planUserPaidAnchor(INFO, contract, old(2_000), out, "BB");
+  const out = { scriptHex: S("aa"), amount: 22_222 };
+  const plan = planUserPaidAnchor(INFO, contract, old(2_000), out, S("BB"));
   assert.equal(plan.feeSats, 45);
-  assert.deepEqual(plan.outputs, [out, { scriptHex: "bb", amount: 1_955 }]);
-  assert.throws(() => planUserPaidAnchor(INFO, contract, old(40), out, "bb"), /does not cover/);
+  assert.deepEqual(plan.outputs, [out, { scriptHex: S("bb"), amount: 1_955 }]);
+  assert.throws(() => planUserPaidAnchor(INFO, contract, old(40), out, S("bb")), /does not cover/);
   // a fresh fee coin costs its own fee too; one free to renew is picked first, then the one that
   // loses least to dust, then the smallest
   const coins = [fresh(5_000), old(10_000), old(3_000), old(100)];
-  assert.equal(pickAnchorFeeCoin(INFO, contract, coins, out, "bb", NOW).coin.value, 3_000);
-  assert.equal(pickAnchorFeeCoin(INFO, contract, [fresh(5_000)], out, "bb", NOW).plan.feeSats, 45 + 10);
-  assert.equal(pickAnchorFeeCoin(INFO, contract, [old(100)], out, "bb", NOW).plan.feeSats, 100, "dust change goes to the fee");
-  assert.equal(pickAnchorFeeCoin(INFO, contract, [old(40)], out, "bb", NOW), null);
+  assert.equal(pickAnchorFeeCoin(INFO, contract, coins, out, S("bb"), NOW).coin.value, 3_000);
+  assert.equal(pickAnchorFeeCoin(INFO, contract, [fresh(5_000)], out, S("bb"), NOW).plan.feeSats, 45 + 10);
+  assert.equal(pickAnchorFeeCoin(INFO, contract, [old(100)], out, S("bb"), NOW).plan.feeSats, 100, "dust change goes to the fee");
+  assert.equal(pickAnchorFeeCoin(INFO, contract, [old(40)], out, S("bb"), NOW), null);
 });
 
 test("when a preconfirmed contract coin is anchored, and who pays", () => {
@@ -121,4 +124,21 @@ test("when a preconfirmed contract coin is anchored, and who pays", () => {
   // a rolled coin is not a fresh open: anchored only once it is free
   assert.equal(anchorNow({ openMode: "next-batch", rollCount: 1 }, pre(6.9), { lpUserPaid: true }, NOW), null);
   assert.equal(anchorNow(pos, { expiresAt: at(6.9) }, { lpUserPaid: true }, NOW), null);
+});
+
+test("change goes only to a taproot script", () => {
+  assert.equal(taprootScriptHex(S("AB")), S("ab"));
+  for (const bad of ["", "51", "0014" + "11".repeat(20), S("ab") + "00"]) assert.throws(() => taprootScriptHex(bad), /taproot/);
+  const base = { info: INFO, userCoin: old(30_000), lpCoin: old(50_000), userCollateralSats: 11_111, lpCollateralSats: 11_111, contractScriptHex: S("aa"), userChangeScriptHex: S("bb") };
+  assert.throws(() => planStrictOpen({ ...base, lpChangeScriptHex: "" }), /LP's change script/);
+  assert.throws(() => planUserPaidAnchor(INFO, fresh(22_222), old(2_000), { scriptHex: S("aa"), amount: 22_222 }, ""), /change script/);
+});
+
+test("a strict open spends the user's coin that costs the least fee", () => {
+  // a coin free to renew costs nothing, however big; among fresh ones the smallest that covers it
+  assert.equal(pickStrictUserCoin(INFO, [fresh(1_000_000), old(500_000), fresh(12_000)], 11_111, 11_111, NOW).value, 500_000);
+  assert.equal(pickStrictUserCoin(INFO, [fresh(1_000_000), fresh(12_000)], 11_111, 11_111, NOW).value, 12_000);
+  // the coin covers the LP's share of the fee too, whatever coin the LP picks
+  assert.equal(pickStrictUserCoin(INFO, [fresh(11_150)], 11_111, 11_111, NOW), null);
+  assert.equal(pickStrictUserCoin(INFO, [{ ...old(50_000), isSpent: true }], 11_111, 11_111, NOW), null);
 });

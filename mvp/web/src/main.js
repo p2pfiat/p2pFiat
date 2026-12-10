@@ -4852,6 +4852,8 @@ function anchorPlanFor(p) {
 
 function scheduleBatchAtOpen(pos) {
   if (!pos?.positionId || !appWallet || hasLegacyDisputeLeaf(pos)) return;
+  // a strict open's coin is born in a batch: there is nothing to anchor
+  if (pos.openMode === "strict" || contractCoins[pos.vtxoTxid]?.isPreconfirmed === false) return;
   const userPays = pos.openMode === "next-batch" && !lpSponsorsBatchAtOpen(pos) && lpTakesUserPaidAnchor(pos);
   if (!lpSponsorsBatchAtOpen(pos) && !userPays) return;
   const id = pos.positionId;
