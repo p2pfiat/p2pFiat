@@ -256,13 +256,17 @@ class FakeArk {
       tx.addOutput(sdk.P2A);
       return tx;
     };
+    // like arkd: one leaf per intent holding all its outputs (or, as a fault, one leaf per output)
+    const groups = this.fault.leafPerOutput ? outs.map((o) => [o]) : [this.fault.reversedLeaf ? [...outs].reverse() : outs];
     const root = node(commitment.id, 0, rootKeys, [
-      ...outs.map((o) => ({ amount: o.amount, script: aggScript(leafKeys) })),
+      ...groups.map((g) => ({ amount: g.reduce((sum, o) => sum + o.amount, 0n), script: aggScript(leafKeys) })),
       { amount: 7_000n, script: aggScript([strangerPub, opPub]) },
     ]);
-    const leaves = outs.map((o, i) => node(root.id, i, leafKeys, [{ amount: o.amount, script: o.script }]));
+    const leaves = groups.map((g, i) => node(root.id, i, leafKeys, g.map((o) => ({ amount: o.amount, script: o.script }))));
     this.leaves = leaves;
     this.leaf = leaves[0];
+    // the intent's outputs in order, wherever they sit in the tree
+    this.outRefs = leaves.flatMap((l) => Array.from({ length: l.outputsLength - 1 }, (_, vout) => ({ leaf: l, vout })));
     const chunk = (tx, children) => ({ txid: tx.id, tx: base64.encode(tx.toPSBT()), children });
     const chunks = [chunk(root, Object.fromEntries(leaves.map((l, i) => [i, l.id]))), ...leaves.map((l) => chunk(l, {}))];
     this.tree = sdk.TxTree.create(chunks);
@@ -385,8 +389,8 @@ class FakeArk {
         if (this.fault.badTreeSignature || this.fault.noTreeSignature || this.fault.otherCommitment) return;
         const coin = this.coins.get(this.old);
         coin.isSpent = true;
-        for (const l of this.leaves) {
-          this.coins.set(`${l.id}:0`, { ...coin, txid: l.id, value: Number(l.getOutput(0).amount), isSpent: false, isSwept: false, isPreconfirmed: false, expiresAt: new Date(Date.now() + 7 * DAY * 1000) });
+        for (const { leaf: l, vout } of this.outRefs) {
+          this.coins.set(`${l.id}:${vout}`, { ...coin, txid: l.id, vout, value: Number(l.getOutput(vout).amount), isSpent: false, isSwept: false, isPreconfirmed: false, expiresAt: new Date(Date.now() + 7 * DAY * 1000) });
         }
         if (this.fault.streamLost) {
           for (const s of [...this.streams]) s.push({ type: "batch_failed", id: "batch-1", reason: "connection lost" });
@@ -419,13 +423,13 @@ class FakeArk {
       if (c) c.isSpent = true;
     }
     const baseCoin = this.coins.get(this.old);
-    for (const l of this.leaves) {
-      this.coins.set(`${l.id}:0`, {
+    for (const { leaf: l, vout } of this.outRefs) {
+      this.coins.set(`${l.id}:${vout}`, {
         ...baseCoin,
         txid: l.id,
-        vout: 0,
-        value: Number(l.getOutput(0).amount),
-        script: low(l.getOutput(0).script),
+        vout,
+        value: Number(l.getOutput(vout).amount),
+        script: low(l.getOutput(vout).script),
         isSpent: false,
         isPreconfirmed: false,
         expiresAt: new Date(Date.now() + 7 * DAY * 1000),
@@ -437,6 +441,11 @@ class FakeArk {
     }
     this.emit({ type: "batch_finalized", id: "batch-1", commitmentTxid: this.commitment.id });
   };
+  /** The i-th output of the intent, as it sits in the batch tree. */
+  out(i) {
+    const { leaf, vout } = this.outRefs[i];
+    return leaf.getOutput(vout);
+  }
   getVtxos = async ({ outpoints, scripts, pendingOnly } = {}) => {
     if (outpoints) return { vtxos: outpoints.map((o) => this.coins.get(`${o.txid}:${o.vout}`)).filter(Boolean) };
     if (scripts?.length) {
@@ -781,9 +790,9 @@ test("a swept contract of the old format is paid out to both", async () => {
     assert.ok(Math.abs(r.userPayoutSats - due) <= 20, `${r.userPayoutSats} ${due}`);
     assert.equal(r.userPayoutSats + r.lpPayoutSats, pos.totalCollateralSats);
     for (const k of ["userPayoutSats", "lpPayoutSats", "closeSpotUsd", "closeTxid", "recovered"]) assert.equal(rec[k], r[k], k);
-    assert.equal(r.closeTxid, ark.leaves[0].id);
-    assert.deepEqual(ark.leaves.map((l) => Number(l.getOutput(0).amount)), [r.userPayoutSats, r.lpPayoutSats]);
-    assert.equal(hex.encode(ark.leaves[0].getOutput(0).script), hex.encode(wallet.userArkScript.pkScript));
+    assert.equal(r.closeTxid, ark.outRefs[0].leaf.id);
+    assert.deepEqual([0, 1].map((i) => Number(ark.out(i).amount)), [r.userPayoutSats, r.lpPayoutSats]);
+    assert.equal(hex.encode(ark.out(0).script), hex.encode(wallet.userArkScript.pkScript));
     assert.ok(!ark.calls.includes("forfeit"));
     assert.equal(r.pendingPayout, undefined);
     assert.equal(Object.keys(lp.store.read().pendingFinalizes || {}).filter((k) => ark.leaves.some((l) => l.id === k)).length, 0);
@@ -1085,10 +1094,10 @@ test("batch-at-open: LP sponsors 0.2% Arkade fresh-coin fee without deducting co
     // Both contract coin and LP fee coin are spent; LP receives change output
     assert.equal(ark.coins.get(`${pos.vtxoTxid}:0`).isSpent, true);
     assert.equal(ark.coins.get(`${lpCoinTxid}:0`).isSpent, true);
-    const lpChangeLeaf = ark.leaves[1];
-    assert.ok(lpChangeLeaf, "expected LP change leaf in batch");
-    assert.equal(Number(lpChangeLeaf.getOutput(0).amount), 10_000 - Math.ceil(0.002 * pos.totalCollateralSats));
-    assert.equal(low(lpChangeLeaf.getOutput(0).script), lpScriptHex);
+    const lpChange = ark.out(1);
+    assert.ok(lpChange, "expected LP change in batch");
+    assert.equal(Number(lpChange.amount), 10_000 - Math.ceil(0.002 * pos.totalCollateralSats));
+    assert.equal(low(lpChange.script), lpScriptHex);
   } finally {
     ark.info = INFO;
   }
@@ -1255,8 +1264,8 @@ test("a strict open puts both coins in one batch and both sides keep the same po
     assert.equal(contract.isPreconfirmed, false);
     // the user's change: its coin less its collateral and the fee on its coin and on the LP's part
     const userFee = Math.ceil(0.002 * 30_000) + 0; // the LP coin is free, so its part costs nothing
-    assert.equal(Number(ark.leaves[1].getOutput(0).amount), 30_000 - 11_111 - userFee);
-    assert.equal(Number(ark.leaves[2].getOutput(0).amount), 50_000 - 11_111);
+    assert.equal(Number(ark.out(1).amount), 30_000 - 11_111 - userFee);
+    assert.equal(Number(ark.out(2).amount), 50_000 - 11_111);
     const rec = atLp(pos.positionId);
     assert.equal(rec.vtxoTxid, pos.vtxoTxid);
     for (const m of [pos.disputeManifest, rec.disputeManifest]) {
@@ -1268,6 +1277,39 @@ test("a strict open puts both coins in one batch and both sides keep the same po
     assert.equal(rec.exitSuite.refund.user_sig, pos.exitSuite.refund.user_sig);
     assert.equal(ark.streams.size, 0, "event streams closed");
   } finally {
+    ark.info = INFO;
+  }
+});
+
+test("a strict open works with a leaf per intent (arkd) and a leaf per output", async () => {
+  ark.info = FEE_INFO;
+  try {
+    for (const fault of [{}, { leafPerOutput: true }]) {
+      const userCoin = plainCoin(user, 30_000);
+      plainCoin(lpKey, 50_000, { days: 3 });
+      ark.fault = fault;
+      const pos = await openStrict(strictQuote(), userCoin);
+      assert.equal(pos.vtxoTxid, ark.leaf.id, JSON.stringify(fault));
+      assert.equal(ark.coins.get(`${pos.vtxoTxid}:0`).value, 22_222);
+      assert.equal(ark.leaves.length, fault.leafPerOutput ? 3 : 1);
+    }
+  } finally {
+    ark.fault = {};
+    ark.info = INFO;
+  }
+});
+
+test("a batch that puts the contract at another output than the first gets no forfeit", async () => {
+  ark.info = FEE_INFO;
+  try {
+    const userCoin = plainCoin(user, 30_000);
+    plainCoin(lpKey, 50_000, { days: 3 });
+    ark.fault = { reversedLeaf: true };
+    await assert.rejects(openStrict(strictQuote(), userCoin), /another output than the first/);
+    assert.ok(!ark.calls.includes("forfeit"));
+    assert.equal(ark.coins.get(`${userCoin.txid}:0`).isSpent, false);
+  } finally {
+    ark.fault = {};
     ark.info = INFO;
   }
 });
@@ -1378,8 +1420,8 @@ test("next batch: the user pays the anchoring fee with a coin of its own", async
     assert.equal(r.totalCollateralSats, pos.totalCollateralSats);
     assert.equal(ark.coins.get(`${r.vtxoTxid}:0`).value, pos.totalCollateralSats);
     assert.equal(ark.coins.get(`${feeCoin.txid}:0`).isSpent, true);
-    assert.equal(Number(ark.leaves[1].getOutput(0).amount), 2_000 - Math.ceil(0.002 * pos.totalCollateralSats));
-    assert.equal(low(ark.leaves[1].getOutput(0).script), feeCoin.script);
+    assert.equal(Number(ark.out(1).amount), 2_000 - Math.ceil(0.002 * pos.totalCollateralSats));
+    assert.equal(low(ark.out(1).script), feeCoin.script);
   } finally {
     ark.info = INFO;
   }
