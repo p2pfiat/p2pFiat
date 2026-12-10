@@ -1319,6 +1319,13 @@ async function settleGonePosition(id, err) {
   return true;
 }
 
+/** The message after Close at Spot: a normal close, or a refund when the LP had no record. */
+function closedToastText(id, closed) {
+  return closed?.refunded
+    ? `Refunded ${id}: the LP had no record of this position (its open failed at the LP), so both sides got back what they put in — ${Number(closed.userPayoutSats || 0).toLocaleString()} sats to you`
+    : `Closed ${id}: received ${closed.userPayoutSats} sats at $${closed.closeSpotUsd}`;
+}
+
 function getActiveTradeNotionalFiat() {
   const raw = Number($("usd-input")?.value || 0);
   if (activeSide === "long") {
@@ -3124,7 +3131,7 @@ function renderPositions() {
         );
         progress.stop();
         closeRefusedMap.delete(id);
-        showToast(`Closed ${id}: received ${closed.userPayoutSats} sats at $${closed.closeSpotUsd}`, 6000);
+        showToast(closedToastText(id, closed), 8000);
         await refresh();
       } catch (e) {
         progress.stop();
@@ -3148,7 +3155,7 @@ function renderPositions() {
               )
               .finally(() => progress2.stop());
             closeRefusedMap.delete(id);
-            showToast(`Closed ${id}: received ${closed.userPayoutSats} sats at $${closed.closeSpotUsd}`);
+            showToast(closedToastText(id, closed), 8000);
             await refresh();
             return;
           } catch (retryErr) {

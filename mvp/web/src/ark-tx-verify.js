@@ -151,6 +151,22 @@ export function verifyFinalArkTx({
 }
 
 /**
+ * The server's signed copy of `localCk` among `signedCheckpointTxs` from `submitTx`, matched by
+ * txid: Arkade does not promise to return them in the order they were sent (the Arkade SDK
+ * matches them by txid too). When none matches, the one at `index`, so the check below reports
+ * the mismatch.
+ */
+export function serverCheckpointFor(signedCheckpointTxs, localCk, index = 0) {
+  const list = Array.isArray(signedCheckpointTxs) ? signedCheckpointTxs : [];
+  for (const b64 of list) {
+    try {
+      if (Transaction.fromPSBT(base64.decode(String(b64).trim()), PSBT_OPTS).id === localCk.id) return b64;
+    } catch {}
+  }
+  return list[index];
+}
+
+/**
  * Verify that `serverCkB64` returned by `submitTx` matches `localCk.id` and carries a valid
  * 64-byte `SigHash.DEFAULT` BIP-342 Tapscript signature from the Arkade server computed over
  * `localCk`'s own `witnessUtxo` and leaf script.
