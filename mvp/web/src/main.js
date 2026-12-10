@@ -4935,11 +4935,15 @@ function fiatSendWallet(btn, needSats = 0) {
     open: async ({ notional, minNotional, currency, from, tag }) => {
       if (btn) btn.textContent = `Locking the other ${fmtFiat(notional, currency)}…`;
       const target = fiatReopenTarget(from, notional);
-      const pos = await appWallet.openPosition(notional, target, target.lpName, currency, "short", {
-        autoRoll: from.autoRoll,
-        fiatSendTag: tag,
-        minNotional,
-      });
+      const progress = closeProgress((text) => showToast(text, 25_000), { everyMs: 10_000 });
+      const pos = await appWallet
+        .openPosition(notional, target, target.lpName, currency, "short", {
+          autoRoll: from.autoRoll,
+          fiatSendTag: tag,
+          minNotional,
+          onStatus: progress.set,
+        })
+        .finally(() => progress.stop());
       scheduleBatchAtOpen(pos);
       return pos;
     },
@@ -5933,9 +5937,18 @@ async function boot() {
           renderCachedBalancesToDom();
           renderPendingDeltas();
           banner.innerHTML = `⏳ Received <strong>+${deltaSats.toLocaleString()} sats</strong> — auto-locking <strong>${fmtFiat(deltaFiat, cur)} backed by BTC</strong> via ${selected.lpName}…`;
-          const pos = await walletTx.run(`Auto-Stabilize ${fmtFiat(deltaFiat, cur)}`, () =>
-            appWallet.openPosition(deltaFiat, selected, selected.lpName, cur, "short")
+          // the banner shows each step of the open, at least every 10 s with the time elapsed
+          const progress = closeProgress(
+            (text) => {
+              banner.textContent = `⏳ Auto-locking ${fmtFiat(deltaFiat, cur)}: ${text}`;
+            },
+            { everyMs: 10_000 }
           );
+          const pos = await walletTx
+            .run(`Auto-Stabilize ${fmtFiat(deltaFiat, cur)}`, () =>
+              appWallet.openPosition(deltaFiat, selected, selected.lpName, cur, "short", { onStatus: progress.set })
+            )
+            .finally(() => progress.stop());
           scheduleBatchAtOpen(pos);
           stableRecvBaselineSats = Number((await appWallet.getBalance()).available || 0);
           lastSeenAvailSats = stableRecvBaselineSats;
@@ -8605,10 +8618,14 @@ async function boot() {
     renderPendingDeltas();
     $("open-btn").disabled = true;
     $("open-btn").textContent = "Signing & Opening…";
+    // the steps of the open in the toast, at least every 10 s with the time elapsed
+    const progress = closeProgress((text) => showToast(text, 25_000), { everyMs: 10_000 });
     try {
-      const pos = await walletTx.run(`Locking ${fmtFiat(amt, cur)}`, () =>
-        appWallet.openPosition(amt, selected, selected.lpName, cur, side)
-      );
+      const pos = await walletTx
+        .run(`Locking ${fmtFiat(amt, cur)}`, () =>
+          appWallet.openPosition(amt, selected, selected.lpName, cur, side, { onStatus: progress.set })
+        )
+        .finally(() => progress.stop());
       showToast(
         side === "long"
           ? `Opened 2× Long BTC (${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} margin) via ${pos.lpName}`
@@ -8621,9 +8638,15 @@ async function boot() {
       if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
         try {
           const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));
-          const pos = await walletTx.run(`Locking ${fmtFiat(amt, cur)}`, () =>
-            appWallet.openPosition(amt, selected, selected.lpName, cur, side, { maxDriftPct: overridePct })
-          );
+          const progress2 = closeProgress((text) => showToast(text, 25_000), { everyMs: 10_000 });
+          const pos = await walletTx
+            .run(`Locking ${fmtFiat(amt, cur)}`, () =>
+              appWallet.openPosition(amt, selected, selected.lpName, cur, side, {
+                maxDriftPct: overridePct,
+                onStatus: progress2.set,
+              })
+            )
+            .finally(() => progress2.stop());
           showToast(
             side === "long"
               ? `Opened 2× Long BTC (${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} margin) via ${pos.lpName}`

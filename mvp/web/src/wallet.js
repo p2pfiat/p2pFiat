@@ -70,6 +70,16 @@ import {
   pendingCloseRecord,
 } from "./close-recovery.js";
 import {
+  combineAmount,
+  isRetryableOpenError,
+  notEnoughText,
+  OPEN_COIN_POLL_MS,
+  OPEN_COIN_WAIT_MS,
+  OPEN_RETRY_MS,
+  OPEN_TRIES,
+  planOpenCoin,
+} from "./open-recovery.js";
+import {
   sanitizeP2pSpreadBps,
   priceP2pQuote,
   isP2pPosition,
@@ -3043,17 +3053,75 @@ export class BrowserP2pFiatWallet {
     }
   }
 
+  /**
+   * One coin of at least `need` sats for an open, reserved for the caller. When no single free
+   * coin is big enough but together they are, they are combined first (sent to oneself on Arkade);
+   * when the coin is only in use by another transaction in progress, this waits up to a minute.
+   */
+  async _pickOpenCoin(need, status = () => {}) {
+    const deadline = Date.now() + OPEN_COIN_WAIT_MS;
+    let combined = false;
+    for (;;) {
+      const coins = (await this.wallet.getVtxos()).filter((v) => isLiveCoin(v));
+      // Pick and reserve together: a coin used by another transaction in progress is skipped.
+      const picked = this._coins.pick(coins, need);
+      if (picked) return picked;
+      const plan = planOpenCoin(coins, need, (c) => this._coins.isReserved(c));
+      if (plan.action === "short") throw new Error(notEnoughText(plan));
+      if (plan.action === "combine" && !combined) {
+        combined = true;
+        status(
+          `Your Spending is split over ${plan.freeCount} coins (largest ${plan.largestFree.toLocaleString("en-US")} sats, needed ${Number(need).toLocaleString("en-US")}); combining them into one by sending to yourself on Arkade…`
+        );
+        await this.wallet.send({ address: await this.wallet.getAddress(), amount: combineAmount(need, plan.freeSum) });
+        status("Coins combined; waiting for the new coin to appear on Arkade…");
+      } else if (combined) {
+        status("Waiting for the combined coin to appear on Arkade…");
+      } else {
+        status("Your coin is in use by another transaction in progress (a roll or a renewal); waiting for it to finish…");
+      }
+      if (Date.now() > deadline) {
+        throw new Error(
+          combined
+            ? "The combined coin did not appear on Arkade within a minute; nothing was locked. Try again shortly."
+            : "Your coin stayed in use by another transaction in progress for a minute; nothing was locked. Try again shortly."
+        );
+      }
+      await new Promise((r) => setTimeout(r, combined ? 1_000 : OPEN_COIN_POLL_MS));
+    }
+  }
+
   async _openPosition(held, notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short", opts = {}) {
     const cur = String(currency || "USD").toUpperCase();
     const posSide = side === "long" ? "long" : "short";
     const t = this._normalizeTarget(target);
+    const status = (text) => {
+      try {
+        opts.onStatus?.(text);
+      } catch {}
+    };
     let q;
-    if (opts.minNotional) ({ q, notional } = await this._quoteForCoins(notional, opts.minNotional, t, cur, posSide));
-    else q = await this.checkedQuote(notional, t, cur, posSide, { maxDriftPct: opts.maxDriftPct ?? null });
-    // Pick and reserve together: a coin used by another transaction in progress is skipped.
-    let userVtxo = this._coins.pick(await this.wallet.getVtxos(), q.userCollateralSats);
+    // A quote, asked again when the LP does not answer in time or cannot answer right now
+    const getQuote = async (label) => {
+      for (let i = 1; ; i++) {
+        status(i === 1 ? label : `Asking the LP for a quote again (try ${i} of ${OPEN_TRIES})…`);
+        try {
+          if (opts.minNotional) ({ q, notional } = await this._quoteForCoins(notional, opts.minNotional, t, cur, posSide));
+          else q = await this.checkedQuote(notional, t, cur, posSide, { maxDriftPct: opts.maxDriftPct ?? null });
+          return;
+        } catch (err) {
+          if (!isRetryableOpenError(err) || i >= OPEN_TRIES) throw err;
+          status(`The LP did not give a quote (${err.message}); asking again in ${OPEN_RETRY_MS / 1000} s…`);
+          await new Promise((r) => setTimeout(r, OPEN_RETRY_MS));
+        }
+      }
+    };
+    await getQuote("Getting a quote from the LP and checking its price against your own…");
+    const pickStarted = Date.now();
+    let userVtxo = await this._pickOpenCoin(q.userCollateralSats, status);
     if (userVtxo && !outlivesTerm(userVtxo, q.termSecs)) {
       // The contract would expire on Arkade with this coin: renew first
+      status("Your coin expires on Arkade before the term ends; renewing your coins first…");
       this._coins.release(userVtxo);
       await this.refreshCoins();
       q = await this.checkedQuote(notional, t, cur, posSide); // a renewal outlasts the first quote
@@ -3069,25 +3137,56 @@ export class BrowserP2pFiatWallet {
       );
     }
     held.push(userVtxo);
+    // Combining or waiting for a coin took a while: the quote may have run out (45 s)
+    if (Date.now() - pickStarted > 20_000) await getQuote("Getting a new quote from the LP…");
 
     const defaultLeaf = this.userArkScript.forfeit();
     const defaultLeafScript = defaultLeaf[1].slice(0, -1);
     const defaultLeafHash = tapLeafHash(defaultLeafScript);
 
-    const prop = await this.callLp(t, "open/propose", {
-      quoteId: q.quoteId,
-      userPubHex: this.userKey.pubHex,
-      manifestVersion: 4,
-      watchtowerPubHex: getWatchtowerPubkey() || undefined,
-      userInput: {
-        txid: userVtxo.txid,
-        vout: userVtxo.vout,
-        value: Number(userVtxo.value),
-        tapTreeHex: hex.encode(this.userArkScript.encode()),
-        leafScriptHex: hex.encode(defaultLeafScript),
-      },
-      userChangeScriptHex: hex.encode(this.userArkScript.pkScript),
-    });
+    // Asked again with a new quote when the LP does not answer in time or cannot answer right
+    // now. Safe: nothing is signed before a proposal is checked, and the LP's coin reservation
+    // for an unanswered proposal runs out by itself.
+    let prop;
+    for (let attempt = 1; ; attempt++) {
+      status(
+        attempt === 1
+          ? "Asking the LP for the contract…"
+          : `Asking the LP for the contract again (try ${attempt} of ${OPEN_TRIES})…`
+      );
+      try {
+        prop = await this.callLp(t, "open/propose", {
+          quoteId: q.quoteId,
+          userPubHex: this.userKey.pubHex,
+          manifestVersion: 4,
+          watchtowerPubHex: getWatchtowerPubkey() || undefined,
+          userInput: {
+            txid: userVtxo.txid,
+            vout: userVtxo.vout,
+            value: Number(userVtxo.value),
+            tapTreeHex: hex.encode(this.userArkScript.encode()),
+            leafScriptHex: hex.encode(defaultLeafScript),
+          },
+          userChangeScriptHex: hex.encode(this.userArkScript.pkScript),
+        });
+        break;
+      } catch (err) {
+        if (!isRetryableOpenError(err) || attempt >= OPEN_TRIES) throw err;
+        status(
+          `${/timeout|timed out/i.test(String(err?.message || "")) ? "The LP did not answer in time" : `The LP could not answer right now (${err.message})`}; asking again in ${OPEN_RETRY_MS / 1000} s with a new quote (try ${attempt + 1} of ${OPEN_TRIES})…`
+        );
+        await new Promise((r) => setTimeout(r, OPEN_RETRY_MS));
+        await getQuote(`Getting a new quote from the LP (try ${attempt + 1} of ${OPEN_TRIES})…`);
+        if (Number(userVtxo.value) < Number(q.userCollateralSats)) {
+          // the price moved: the coin no longer covers the new quote
+          this._coins.release(userVtxo);
+          held.splice(held.indexOf(userVtxo), 1);
+          userVtxo = await this._pickOpenCoin(q.userCollateralSats, status);
+          held.push(userVtxo);
+        }
+      }
+    }
+    status("Checking the LP's contract and signing it…");
 
     const arkTx = Transaction.fromPSBT(base64.decode(prop.arkTxB64));
     const userCk = Transaction.fromPSBT(base64.decode(prop.userCkB64));
