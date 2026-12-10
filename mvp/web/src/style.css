@@ -735,6 +735,14 @@ details.pos-closed .pos-item { margin-top: 10px; opacity: 0.85; }
   gap: 8px;
 }
 .pos-top { display: flex; justify-content: space-between; align-items: center; }
+/* each position is a card that opens on a click */
+details.pos-item { display: block; }
+details.pos-item > summary { list-style: none; cursor: pointer; gap: 8px; user-select: none; }
+details.pos-item > summary::-webkit-details-marker { display: none; }
+details.pos-item > summary strong::before { content: "▸ "; color: var(--muted); }
+details.pos-item[open] > summary strong::before { content: "▾ "; }
+.pos-body { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.close-reason { font-size: 0.76rem; color: #eab308; align-self: center; }
 .pos-meta { font-size: 0.78rem; color: var(--muted); line-height: 1.45; }
 .roll-hint {
   font-size: 0.76rem;
