@@ -1187,3 +1187,200 @@ test("batch-at-open: validateRenewFeePayer rejects tampered LP fee proposals bef
     /invalid fee input txid/
   );
 });
+
+// ---------------------------------------------------------------- open modes (strict, next batch)
+const FEE_INFO = {
+  ...INFO,
+  fees: { ...INFO.fees, intentFee: { offchainInput: "expiry - now() > 518400.0 ? 0.002 * amount : 0.0", offchainOutput: "" } },
+};
+let coinN = 0;
+/** A plain Arkade coin of `who` on the simulated operator. */
+function plainCoin(who, value, { days = 6.9, preconfirmed = false } = {}) {
+  const script = buildDefaultArkScript(who.pubXOnly, server.pubXOnly, BigInt(INFO.unilateralExitDelay));
+  const txid = `c${String(++coinN).padStart(63, "0")}`;
+  const coin = {
+    txid, vout: 0, value, script: low(script.pkScript), isSpent: false, isPreconfirmed: preconfirmed, isSwept: false, isUnrolled: false,
+    virtualStatus: { state: preconfirmed ? "preconfirmed" : "settled" }, status: { confirmed: true },
+    createdAt: new Date(Date.now() - DAY * 1000), expiresAt: new Date(Date.now() + days * DAY * 1000),
+  };
+  ark.coins.set(`${txid}:0`, coin);
+  return coin;
+}
+const QUORUM = { threshold: 2, oracles: [1, 2, 3].map((i) => ({ pubkey: keyFromHex(String(i).repeat(64)).pubHex })) };
+function strictQuote(extra = {}) {
+  const quoteId = `q-strict-${++coinN}`;
+  const q = {
+    quoteId, side: "short", currency: "USD", pair: "BTC-USD", notional: 10, notionalUsd: 10, spotPrice: 90_000, spotUsd: 90_000,
+    termSecs: DAY, fundingRateBpsPerDay: 3, oracleQuorum: QUORUM, userCollateralSats: 11_111, lpCollateralSats: 11_111,
+    totalCollateralSats: 22_222, expiresAt: NOW + 600, lpPubkey: lpKey.pubHex, ...extra,
+  };
+  lp.store.update((d) => void (d.quotes[quoteId] = structuredClone(q)));
+  return q;
+}
+/** The wallet's strict open against the LP and the simulated operator. */
+async function openStrict(q, userCoin, { change } = {}) {
+  sent = [];
+  ark.calls = [];
+  tamper = change || ((_m, r) => r);
+  const w = Object.create(wallet);
+  w.wallet = { getVtxos: async () => [userCoin] };
+  w._coins = { isReserved: () => false, reserve: () => {}, release: () => {} };
+  w._pickOpenCoin = async () => userCoin;
+  try {
+    return await w._openStrict([], {
+      getQ: () => q, getQuote: async () => {}, t: { pubkey: lpKey.pubHex, preferNip17: true }, lpName: "test",
+      cur: "USD", posSide: "short", opts: {}, status: () => {},
+    });
+  } finally {
+    tamper = (_m, r) => r;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+}
+
+test("a strict open puts both coins in one batch and both sides keep the same position", async () => {
+  ark.info = FEE_INFO;
+  try {
+    const userCoin = plainCoin(user, 30_000); // fresh: the user pays 0.2% of it
+    const lpCoin = plainCoin(lpKey, 50_000, { days: 3 }); // free for the LP
+    const q = strictQuote();
+    const pos = await openStrict(q, userCoin);
+    assert.equal(pos.status, "open");
+    assert.equal(pos.openMode, "strict");
+    assert.equal(pos.vtxoTxid, ark.leaf.id);
+    assert.ok(ark.calls.includes("forfeit"));
+    assert.equal(ark.coins.get(`${userCoin.txid}:0`).isSpent, true);
+    assert.equal(ark.coins.get(`${lpCoin.txid}:0`).isSpent, true);
+    const contract = ark.coins.get(`${pos.vtxoTxid}:0`);
+    assert.equal(contract.value, 22_222);
+    assert.equal(contract.isPreconfirmed, false);
+    // the user's change: its coin less its collateral and the fee on its coin and on the LP's part
+    const userFee = Math.ceil(0.002 * 30_000) + 0; // the LP coin is free, so its part costs nothing
+    assert.equal(Number(ark.leaves[1].getOutput(0).amount), 30_000 - 11_111 - userFee);
+    assert.equal(Number(ark.leaves[2].getOutput(0).amount), 50_000 - 11_111);
+    const rec = atLp(pos.positionId);
+    assert.equal(rec.vtxoTxid, pos.vtxoTxid);
+    for (const m of [pos.disputeManifest, rec.disputeManifest]) {
+      assert.equal(m.vtxo_outpoint, `${pos.vtxoTxid}:0`);
+      assert.ok(manifestSigValid(m, m.user_manifest_sig_hex, user.pubHex));
+      assert.ok(manifestSigValid(m, m.lp_manifest_sig_hex, lpKey.pubHex));
+    }
+    assert.ok(pos.exitSuite.refund.user_sig);
+    assert.equal(rec.exitSuite.refund.user_sig, pos.exitSuite.refund.user_sig);
+    assert.equal(ark.streams.size, 0, "event streams closed");
+  } finally {
+    ark.info = INFO;
+  }
+});
+
+test("a strict open is refused before signing when the LP cheats", async () => {
+  ark.info = FEE_INFO;
+  try {
+    const cases = [
+      ["outputs", (m, r) => (m === "open/strict/propose" ? { ...r, outputs: r.outputs.map((o, i) => (i === 1 ? { ...o, amount: o.amount - 50 } : o)) } : r), /other batch outputs/],
+      ["fee", (m, r) => (m === "open/strict/propose" ? { ...r, feeSats: r.feeSats + 50 } : r), /other batch outputs/],
+      ["coin", (m, r) => (m === "open/strict/propose" ? { ...r, lpInput: { ...r.lpInput, value: r.lpInput.value + 1 } } : r), /not a live coin/],
+      ["contract", (m, r) => (m === "open/strict/propose" ? { ...r, contractPkScriptHex: r.contractPkScriptHex.slice(0, -2) + "00" } : r), /wrong contract/],
+      ["notional", (m, r) => {
+        if (m !== "open/strict/coin") return r;
+        const { lp_manifest_sig_hex, ...f } = r.disputeManifest;
+        return { ...r, disputeManifest: { ...f, notional_fiat: 5, lp_manifest_sig_hex } };
+      }, /notional/],
+      ["manifest version", (m, r) => {
+        if (m !== "open/strict/coin") return r;
+        const { lp_manifest_sig_hex, ...f } = r.disputeManifest;
+        return { ...r, disputeManifest: { ...f, manifest_version: 5, lp_manifest_sig_hex } };
+      }, /another version/],
+      ["LP change script", (m, r) => {
+        if (m !== "open/strict/propose") return r;
+        return { ...r, lpChangeScriptHex: "", outputs: r.outputs.map((o, i) => (i === 2 ? { ...o, scriptHex: "" } : o)) };
+      }, /not a taproot/],
+    ];
+    for (const [what, change, why] of cases) {
+      const userCoin = plainCoin(user, 30_000);
+      plainCoin(lpKey, 50_000, { days: 3 });
+      await assert.rejects(openStrict(strictQuote(), userCoin, { change }), why, what);
+      assert.ok(!sent.includes("open/strict/forfeit"), what);
+      assert.equal(ark.coins.get(`${userCoin.txid}:0`).isSpent, false, what);
+    }
+    // the LP names the user's own coin as its input
+    const userCoin = plainCoin(user, 30_000);
+    plainCoin(lpKey, 50_000, { days: 3 });
+    await assert.rejects(
+      openStrict(strictQuote(), userCoin, {
+        change: (m, r) => (m === "open/strict/propose" ? { ...r, lpInput: { ...r.lpInput, txid: userCoin.txid, vout: 0 } } : r),
+      }),
+      /your own coin/
+    );
+  } finally {
+    ark.info = INFO;
+  }
+});
+
+test("the LP refuses a strict open with a user coin that is swept, or not the one it says", async () => {
+  const userScript = buildDefaultArkScript(user.pubXOnly, server.pubXOnly, BigInt(INFO.unilateralExitDelay));
+  plainCoin(lpKey, 50_000, { days: 3 });
+  const rec = (c, value = c.value) => ({ txid: c.txid, vout: 0, value, tapTreeHex: low(userScript.encode()), leafScriptHex: low(userScript.forfeit()[1].subarray(0, -1)) });
+  const propose = (userInput) =>
+    lp.handleRpc("open/strict/propose", {
+      quoteId: strictQuote().quoteId, userPubHex: user.pubHex, manifestVersion: 4, userTreeKeyHex: `02${randomEvenKey().pubHex}`,
+      userInput, userChangeScriptHex: low(userScript.pkScript),
+    });
+  const swept = plainCoin(user, 30_000);
+  swept.isSwept = true;
+  await assert.rejects(propose(rec(swept)), /not a live coin/);
+  const c = plainCoin(user, 30_000);
+  await assert.rejects(propose(rec(c, 29_000)), /not a live coin/);
+  await assert.rejects(propose({ ...rec(c), vout: -1 }), /bad userInput/);
+  c.script = "5120" + "11".repeat(32);
+  await assert.rejects(propose(rec(c)), /not a live coin/);
+});
+
+test("the LP refuses a strict open with a user coin that names the LP's key", async () => {
+  const lpScript = buildDefaultArkScript(lpKey.pubXOnly, server.pubXOnly, BigInt(INFO.unilateralExitDelay));
+  const c = plainCoin(lpKey, 30_000);
+  const q = strictQuote();
+  await assert.rejects(
+    lp.handleRpc("open/strict/propose", {
+      quoteId: q.quoteId, userPubHex: user.pubHex, manifestVersion: 4, userTreeKeyHex: `02${randomEvenKey().pubHex}`,
+      userInput: { txid: c.txid, vout: 0, value: 30_000, tapTreeHex: low(lpScript.encode()), leafScriptHex: low(lpScript.forfeit()[1].subarray(0, -1)) },
+      userChangeScriptHex: c.script,
+    }),
+    /LP's key/
+  );
+});
+
+test("a paid batch only anchors a coin that is not in a batch yet", async () => {
+  ark.info = FEE_INFO;
+  try {
+    // a fresh coin that is already in a batch (a strict open's): neither side pays to batch it again
+    const pos = openPosition({}, { isPreconfirmed: false, expiresAt: new Date(Date.now() + 6.9 * DAY * 1000) });
+    await assert.rejects(
+      lp.handleRpc("renew/propose", { positionId: pos.positionId, vtxoTxid: pos.vtxoTxid, userTreeKeyHex: `02${randomEvenKey().pubHex}`, allowPaid: true }),
+      /free/
+    );
+    unchanged(pos);
+  } finally {
+    ark.info = INFO;
+  }
+});
+
+test("next batch: the user pays the anchoring fee with a coin of its own", async () => {
+  ark.info = FEE_INFO;
+  try {
+    const pos = openPosition({}, { isPreconfirmed: true, expiresAt: new Date(Date.now() + 6.9 * DAY * 1000) });
+    const feeCoin = plainCoin(user, 2_000, { days: 3 }); // free itself
+    const w = Object.create(wallet);
+    w._coins = { isReserved: () => false, reserve: () => {}, release: () => {} };
+    w.wallet = { getVtxos: async () => [feeCoin] };
+    ark.fault = {};
+    const r = await w.renewPosition(pos.positionId, { allowPaid: true, userPays: true });
+    await new Promise((res) => setTimeout(res, 30));
+    assert.equal(r.totalCollateralSats, pos.totalCollateralSats);
+    assert.equal(ark.coins.get(`${r.vtxoTxid}:0`).value, pos.totalCollateralSats);
+    assert.equal(ark.coins.get(`${feeCoin.txid}:0`).isSpent, true);
+    assert.equal(Number(ark.leaves[1].getOutput(0).amount), 2_000 - Math.ceil(0.002 * pos.totalCollateralSats));
+    assert.equal(low(ark.leaves[1].getOutput(0).script), feeCoin.script);
+  } finally {
+    ark.info = INFO;
+  }
+});

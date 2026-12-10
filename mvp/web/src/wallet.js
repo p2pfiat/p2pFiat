@@ -105,6 +105,16 @@ import { assertPreparedRollStillValid } from "./roll-flow.js";
 import { chainHops, FREE_REFRESH_SECS, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
+import {
+  checkStrictOpenProposal,
+  getOpenMode,
+  pickStrictUserCoin,
+  normalizeOpenMode,
+  openModeRefusal,
+  pickAnchorFeeCoin,
+  planUserPaidAnchor,
+  strictOpenNeed,
+} from "./open-modes.js";
 import { checkQuoteOracles } from "./oracle-choice.js";
 import {
   loadPriceNegotiation,
@@ -139,7 +149,9 @@ import {
 import {
   RENEW_INTENT_SECS,
   attachSigs,
+  buildBatchIntent,
   buildRenewIntent,
+  followBatch,
   estimateRenewIntentFeeSats,
   followRenewBatch,
   newTreeKey,
@@ -3245,6 +3257,17 @@ export class BrowserP2pFiatWallet {
       }
     };
     await getQuote("Getting a quote from the LP and checking its price against your own…");
+    // How to open (Settings): strict waits for a batch; next-batch and fast open at once
+    const openMode = normalizeOpenMode(opts.openMode ?? getOpenMode());
+    if (openMode !== "fast") {
+      const p2p = String(q.quoteId).startsWith("p2pq-") || q.makerType === "p2p";
+      const health = p2p ? null : await this.fetchLpHealth(t).catch(() => null);
+      const why = openModeRefusal(openMode, health, { p2p });
+      if (why) throw new Error(why);
+    }
+    if (openMode === "strict") {
+      return this._openStrict(held, { getQ: () => q, getQuote, t, lpName, cur, posSide, opts, status });
+    }
     const pickStarted = Date.now();
     let userVtxo = await this._pickOpenCoin(q.userCollateralSats, status);
     if (userVtxo && !outlivesTerm(userVtxo, q.termSecs)) {
@@ -3447,6 +3470,7 @@ export class BrowserP2pFiatWallet {
     // a P2P maker answers no roll requests
     pendingPos.p2p = String(q.quoteId).startsWith("p2pq-");
     pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !pendingPos.p2p;
+    pendingPos.openMode = openMode;
     if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
     const preMap = loadPositions();
     preMap[pendingPos.positionId] = pendingPos;
@@ -3564,6 +3588,286 @@ export class BrowserP2pFiatWallet {
     this.cachePositionUnroll(pos).catch(() => {});
 
     // Automatically register keyless Watchtower package via NIP-17 if configured in Settings
+    const wtPub = getWatchtowerPubkey();
+    if (wtPub) {
+      try {
+        await this.registerWithWatchtower(pos.positionId, wtPub);
+        pos = loadPositions()[pos.positionId] || pos;
+      } catch {} // the app sends it again later
+    }
+    return pos;
+  }
+
+  /**
+   * Strict open: the user's coin and the LP's coin go into one Arkade batch intent, and the
+   * contract coin is born in the batch. Nothing is signed away before the LP's signed papers for
+   * the new coin are checked, and the batch makes the open all-or-nothing, so neither the LP nor
+   * the operator, nor both together, can keep this wallet's coin without the contract.
+   */
+  async _openStrict(held, { getQ, getQuote, t, lpName, cur, posSide, opts, status }) {
+    const info = await this.arkProvider.getInfo();
+    let q = getQ();
+    const pickStarted = Date.now();
+    // the coin that costs the least fee (one free to renew costs none); else wait or combine
+    const free = (await this.wallet.getVtxos()).filter((c) => isLiveCoin(c) && !this._coins.isReserved(c));
+    let userVtxo = pickStrictUserCoin(info, free, q.userCollateralSats, q.lpCollateralSats);
+    if (userVtxo) this._coins.reserve(userVtxo);
+    else userVtxo = await this._pickOpenCoin(strictOpenNeed(info, q.userCollateralSats, q.lpCollateralSats), status);
+    held.push(userVtxo);
+    if (Date.now() - pickStarted > 20_000) {
+      await getQuote("Getting a new quote from the LP…");
+      q = getQ();
+    }
+    const notional = Number(q.notional ?? q.notionalUsd);
+    const defaultLeafScript = this.userArkScript.forfeit()[1].slice(0, -1);
+    const userRecord = {
+      txid: String(userVtxo.txid).toLowerCase(),
+      vout: Number(userVtxo.vout),
+      value: Number(userVtxo.value),
+      tapTreeHex: hex.encode(this.userArkScript.encode()),
+      leafScriptHex: hex.encode(defaultLeafScript),
+    };
+    const userChangeScriptHex = hex.encode(this.userArkScript.pkScript);
+    const treeKey = await newTreeKey();
+    status("Asking the LP for a contract in the next Arkade batch…");
+    const prop = await this.callLp(t, "open/strict/propose", {
+      quoteId: q.quoteId,
+      userPubHex: this.userKey.pubHex,
+      manifestVersion: 4,
+      watchtowerPubHex: getWatchtowerPubkey() || undefined,
+      userTreeKeyHex: treeKey.pubHex,
+      userInput: userRecord,
+      userChangeScriptHex,
+    });
+    status("Checking the LP's contract and the batch it proposes…");
+
+    // Rebuild the contract from our own key and the quoted oracles; nothing the LP sends is trusted
+    const lpPubHex = String(prop.lpPubHex || "").toLowerCase();
+    const manifestVer = Number(prop.disputeManifest?.manifest_version || 4);
+    if (q.manifestV7 && manifestVer < 7) throw new Error("LP proposed an older manifest than its quote — refusing to sign");
+    const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
+      this.userKey.pubXOnly,
+      hex.decode(lpPubHex),
+      q.oracleQuorum,
+      { offchainDisputeV5: manifestVer >= 5, blindOracleV6: manifestVer >= 6, manifestV7: manifestVer >= 7 }
+    );
+    if (!disputeClosure) throw new Error("A strict open needs a contract with dispute leaves");
+    const contractPkHex = hex.encode(contractScript.pkScript);
+    for (const [what, got, want] of [
+      ["contract", prop.contractPkScriptHex, contractPkHex],
+      ["contract tree", prop.contractTapTreeHex, hex.encode(contractScript.encode())],
+      ["settle script", prop.settleScriptHex, hex.encode(settleClosure.script)],
+      ["exit script", prop.exitScriptHex, hex.encode(exitClosure.script)],
+    ]) {
+      if (String(got || "").toLowerCase() !== want) throw new Error(`LP proposal has the wrong ${what} — refusing to sign`);
+    }
+    const lpTreeKey = String(prop.lpTreeKeyHex || "").toLowerCase();
+    if (!/^0[23][0-9a-f]{64}$/.test(lpTreeKey) || lpTreeKey === treeKey.pubHex) throw new Error("LP sent a bad batch key");
+    const nowSecs = Math.floor(Date.now() / 1000);
+    if (!(Number(prop.expireAt) > nowSecs && Number(prop.expireAt) <= nowSecs + RENEW_INTENT_SECS + MAX_CLOCK_SKEW_SECS)) {
+      throw new Error("LP sent a bad expiry time");
+    }
+    if (Math.abs(Number(prop.openedAt) - nowSecs) > MAX_CLOCK_SKEW_SECS) throw new Error("LP sent a bad opening time");
+    const li = prop.lpInput || {};
+    const seen = await this.indexerProvider.getVtxos({
+      outpoints: [
+        { txid: userRecord.txid, vout: userRecord.vout },
+        { txid: String(li.txid || "").toLowerCase(), vout: Number(li.vout) },
+      ],
+    });
+    const find = (txid, vout) =>
+      (seen?.vtxos || []).find((v) => v.txid === String(txid).toLowerCase() && Number(v.vout) === Number(vout));
+    const userCoin = find(userRecord.txid, userRecord.vout);
+    if (!userCoin) throw new Error("Arkade does not report your coin; try again in a minute");
+    const plan = checkStrictOpenProposal(prop, {
+      info,
+      userCoin,
+      lpCoinSeen: find(li.txid, li.vout),
+      userPubXOnly: this.userKey.pubXOnly,
+      userCollateralSats: q.userCollateralSats,
+      lpCollateralSats: q.lpCollateralSats,
+      contractScriptHex: contractPkHex,
+      userChangeScriptHex,
+    });
+    const leafHashesHex = disputeClosure.leafHashesHex;
+    const cosigners = [treeKey.pubHex, lpTreeKey];
+    const inputs = [userRecord, li];
+    const intent = buildBatchIntent({ inputs, outputs: plan.outputs, cosigners, expireAt: prop.expireAt, feeSats: plan.feeSats });
+    const userDeleteSigs = signScriptInputs(intent.deleteProof, this.userKey);
+
+    let resolveId;
+    let rejectId;
+    const intentId = new Promise((resolve, reject) => ([resolveId, rejectId] = [resolve, reject]));
+    intentId.catch(() => {});
+    const abort = new AbortController();
+    let papers = null; // the new coin's papers, checked and signed by this wallet
+    let pendingPos = null;
+    let handedOver = false;
+    const done = followBatch({
+      arkProvider: this.arkProvider,
+      info,
+      inputs,
+      treeKey,
+      cosigners,
+      intentId,
+      confirm: true, // a wallet that is gone by now keeps its coin out of the batch
+      abort,
+      outputs: plan.outputs,
+      onCoin: async (outpoint) => {
+        const txid = outpoint.split(":")[0];
+        const got = await this.callLp(t, "open/strict/coin", { openId: prop.openId, outpoint });
+        papers = this._checkStrictPapers(got, { prop, q, txid, cur, posSide, notional, lpPubHex, leafHashesHex, manifestVer });
+        pendingPos = buildPendingPosition({
+          prop: { ...prop, positionId: prop.positionId, disputeManifest: papers.disputeManifest, exitSuite: papers.exitSuite },
+          quote: q,
+          arkTxId: txid,
+          userPubHex: this.userKey.pubHex,
+          target: t,
+          lpName,
+          preSignedManifest: papers.disputeManifest,
+        });
+        // while it is unspent the batch did not take it, and the record may be dropped
+        pendingPos.inputOutpoint = { txid: userRecord.txid, vout: userRecord.vout };
+        pendingPos.openMode = "strict";
+        pendingPos.disputeManifest = papers.disputeManifest;
+        pendingPos.exitSuite = papers.exitSuite;
+        pendingPos.autoRoll = opts.autoRoll ?? autoRollNewPositions();
+        if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
+      },
+      onForfeit: async (forfeits) => {
+        // kept before this wallet's coin is signed away, so a closed tab cannot lose the contract
+        const map = loadPositions();
+        map[pendingPos.positionId] = pendingPos;
+        savePositions(map);
+        handedOver = true;
+        await this.callLp(t, "open/strict/forfeit", {
+          openId: prop.openId,
+          userForfeitSigs: signScriptInputs(forfeits[0], this.userKey),
+          userManifestSigHex: papers.disputeManifest.user_manifest_sig_hex,
+          userRefundSigHex: papers.exitSuite?.refund?.user_sig || undefined,
+        });
+      },
+    });
+    done.catch(() => {});
+    let start = null;
+    try {
+      status("Waiting for the next Arkade batch (about a minute)…");
+      start = await this.callLp(t, "open/strict/start", {
+        openId: prop.openId,
+        userProofSigs: signScriptInputs(intent.proof, this.userKey),
+        userDeleteSigs,
+      });
+      resolveId(start.intentId);
+      await done;
+    } catch (err) {
+      rejectId(err);
+      abort.abort();
+      if (start) {
+        // free this wallet's coin, in case the LP does not
+        try {
+          attachSigs(intent.deleteProof, this.userKey.pubXOnly, userDeleteSigs, "user");
+          attachSigs(intent.deleteProof, hex.decode(lpPubHex), start.lpDeleteSigs, "LP");
+          await withdrawIntent(this.arkProvider, intent);
+        } catch {}
+      }
+      if (!handedOver) throw err;
+      // the batch may have finished all the same
+      for (const waitMs of [0, 3_000, 8_000]) {
+        await new Promise((res) => setTimeout(res, waitMs));
+        if (await this._outpointExists(pendingPos.vtxoTxid, 0).catch(() => false)) {
+          return this._afterStrictOpen(pendingPos, t, q, lpName);
+        }
+      }
+      throw err;
+    }
+    return this._afterStrictOpen(pendingPos, t, q, lpName);
+  }
+
+  /** The LP's papers for a strictly opened coin, checked against the quote; signed by this wallet. */
+  _checkStrictPapers(got, { prop, q, txid, cur, posSide, notional, lpPubHex, leafHashesHex, manifestVer }) {
+    if (got?.positionId !== prop.positionId) throw new Error("LP sent papers of another position — refusing to sign");
+    const manifest = got.disputeManifest;
+    // the version the contract was built for: an older one would skip the newer checks
+    if (Number(manifest?.manifest_version) !== Number(manifestVer)) {
+      throw new Error("LP sent a manifest of another version than proposed — refusing to sign");
+    }
+    checkManifest(manifest, {
+      contractId: prop.positionId,
+      outpoint: `${txid}:0`,
+      currency: cur,
+      side: posSide,
+      totalSats: q.totalCollateralSats,
+      notional,
+      fundingBps: q.fundingRateBpsPerDay,
+      userPubHex: this.userKey.pubHex,
+      lpPubHex,
+      pkScriptHex: prop.contractPkScriptHex,
+      leafHashesHex,
+      nowSecs: Number(prop.openedAt),
+      termSecs: Number(q.termSecs || 86_400),
+      ...this._manifestVersionExpected(lpPubHex, manifest, q.oracleQuorum),
+      ...(Number(manifest?.manifest_version) >= 7 && q.manifestV7
+        ? {
+            openingFeeBps: Number(q.openingFeeBps || 0),
+            feePayerRole: q.feePayerRole || "user",
+            exitReserveSats: Number(q.exitReserveSats || 0),
+            oracleFeeSats: Number(q.oracleFeeSats || 0),
+            wipeoutThresholdBps: Number(q.wipeoutThresholdBps ?? manifest?.wipeout_threshold_bps),
+          }
+        : {}),
+    });
+    const endsAt = Number(manifest?.ends_at || Number(prop.openedAt) + Number(q.termSecs || 86_400));
+    const refundLock = computeRefundLockTime({ endsAt });
+    const suite = got.exitSuite;
+    this._checkExitSuite(suite, {
+      txid,
+      totalSats: q.totalCollateralSats,
+      lpPubHex,
+      lean: true,
+      notional,
+      spotPrice: Number(q.spotPrice ?? q.spotUsd),
+      side: posSide,
+      carriedInterest: 0,
+      fundingBps: Number(q.fundingRateBpsPerDay ?? 0),
+      termSecs: Number(q.termSecs || 86_400),
+      minLockTime: refundLock - MAX_CLOCK_SKEW_SECS,
+      maxLockTime: refundLock + MAX_CLOCK_SKEW_SECS,
+      exitReserveSats: Number(manifest?.exit_reserve_sats ?? q.exitReserveSats ?? 0),
+      contractPkScriptHex: prop.contractPkScriptHex,
+      exitScriptHex: prop.exitScriptHex,
+    });
+    if (!suite?.refund?.tx_hex) throw new Error("LP sent no refund transaction — refusing to sign");
+    const refHash = exitTxSighash(
+      suite.refund.tx_hex,
+      hex.decode(prop.contractPkScriptHex),
+      q.totalCollateralSats,
+      hex.decode(prop.exitScriptHex)
+    );
+    return {
+      disputeManifest: {
+        ...manifest,
+        user_manifest_sig_hex: hex.encode(schnorrSign(this.userKey, computeDisputeManifestHash(manifest))),
+      },
+      exitSuite: { ...suite, payouts: [], refund: { ...suite.refund, user_sig: hex.encode(schnorrSign(this.userKey, refHash)) } },
+    };
+  }
+
+  /** A strictly opened position is in the batch: keep it as open and tell the watchtower. */
+  async _afterStrictOpen(pendingPos, t, q, lpName) {
+    const { pendingSince, inputOutpoint, awaitingFinalize, ...agreed } = pendingPos;
+    let pos = {
+      ...agreed,
+      status: "open",
+      lpUrl: t.url || "",
+      lpPubkey: t.pubkey || q.lpPubkey || pendingPos.lpPubHex || null,
+      lpName: lpName || t.lpName || q.lpName || "LP",
+      lpTransport: !t.url || t.preferNip17 ? "nostr-nip17" : "http",
+      p2p: false,
+    };
+    const map = loadPositions();
+    map[pos.positionId] = pos;
+    savePositions(map);
+    this.cachePositionUnroll(pos).catch(() => {});
     const wtPub = getWatchtowerPubkey();
     if (wtPub) {
       try {
@@ -4085,16 +4389,18 @@ export class BrowserP2pFiatWallet {
    * both must stay online. If it fails, the old coin stays as it was.
    */
   async renewPosition(positionId, opts = {}) {
-    const progress = { inBatch: false };
+    const progress = { inBatch: false, feeCoin: null };
     try {
       return await this._renewPosition(positionId, opts, progress);
     } catch (err) {
       err.beforeBatch = !progress.inBatch; // Arkade never saw it
       throw err;
+    } finally {
+      if (progress.feeCoin) this._coins.release(progress.feeCoin);
     }
   }
 
-  async _renewPosition(positionId, { relays = [], allowPaid = false }, progress) {
+  async _renewPosition(positionId, { relays = [], allowPaid = false, userPays = false }, progress) {
     const pos = loadPositions()[positionId];
     if (!pos || pos.status !== "open") throw new Error("Not an open position");
     if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
@@ -4124,6 +4430,26 @@ export class BrowserP2pFiatWallet {
       relays: Array.isArray(relays) ? relays : [],
     };
 
+    // Next batch: this wallet anchors a fresh contract coin and pays the fee with a coin of its own
+    const contractOut = { scriptHex: String(pos.contractPkScriptHex).toLowerCase(), amount: Number(pos.totalCollateralSats) };
+    const changeScriptHex = hex.encode(this.userArkScript.pkScript);
+    let feeRec = null;
+    if (userPays && allowPaid && !recover && baseFee > 0) {
+      const coins = (await this.wallet.getVtxos()).filter(
+        (c) => isLiveCoin(c) && !this._coins.isReserved(c) && !(c.txid === pos.vtxoTxid)
+      );
+      const pick = pickAnchorFeeCoin(info, oldCoin, coins, contractOut, changeScriptHex);
+      if (!pick) throw new Error("No coin of yours covers the Arkade fee for anchoring this contract");
+      this._coins.reserve(pick.coin);
+      progress.feeCoin = pick.coin;
+      feeRec = {
+        txid: String(pick.coin.txid).toLowerCase(),
+        vout: Number(pick.coin.vout),
+        value: Number(pick.coin.value),
+        tapTreeHex: hex.encode(this.userArkScript.encode()),
+        leafScriptHex: hex.encode(this.userArkScript.forfeit()[1].slice(0, -1)),
+      };
+    }
     const treeKey = await newTreeKey();
     const prop = await this.callLp(target, "renew/propose", {
       positionId,
@@ -4131,6 +4457,7 @@ export class BrowserP2pFiatWallet {
       userTreeKeyHex: treeKey.pubHex,
       allowPaid: Boolean(allowPaid),
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
+      ...(feeRec ? { userFeeInput: feeRec, userChangeScriptHex: changeScriptHex } : {}),
     });
     if (recover && prop.recover !== true) throw new Error("This LP cannot recover swept contracts yet");
     if (!recover && prop.recover === true) throw new Error("The LP sees another state of the contract coin; try again in a minute");
@@ -4140,14 +4467,25 @@ export class BrowserP2pFiatWallet {
     if (!(Number(prop.expireAt) > nowSecs && Number(prop.expireAt) <= nowSecs + RENEW_INTENT_SECS + MAX_CLOCK_SKEW_SECS)) {
       throw new Error("LP sent a bad expiry time");
     }
-    const { outputs, extraInputs, feeSats } = validateRenewFeePayer(
-      pos,
-      info,
-      oldCoin,
-      prop.feePayer,
-      this.userKey.pubXOnly,
-      { allowPaid, recover }
-    );
+    let outputs;
+    let extraInputs;
+    let feeSats;
+    if (feeRec) {
+      // the fee as this wallet computes it from the coins as the indexer reports them
+      if (prop.feePayer?.userPays !== true) throw new Error("The LP did not take your coin for the fee");
+      const r2 = await this.indexerProvider.getVtxos({ outpoints: [{ txid: feeRec.txid, vout: feeRec.vout }] });
+      const feeCoin = (r2?.vtxos || [])[0];
+      if (!feeCoin) throw new Error("Arkade does not report your fee coin; try again in a minute");
+      const plan = planUserPaidAnchor(info, oldCoin, feeCoin, contractOut, changeScriptHex);
+      if (Number(prop.feePayer.feeSats) !== plan.feeSats) throw new Error("The LP proposed another fee than agreed — refusing to sign");
+      ({ outputs, feeSats } = plan);
+      extraInputs = [feeRec];
+    } else {
+      ({ outputs, extraInputs, feeSats } = validateRenewFeePayer(pos, info, oldCoin, prop.feePayer, this.userKey.pubXOnly, {
+        allowPaid,
+        recover,
+      }));
+    }
     const cosigners = [treeKey.pubHex, lpTreeKey];
     const intent = buildRenewIntent(pos, { cosigners, expireAt: prop.expireAt, outputs, extraInputs, feeSats });
     const userDeleteSigs = signScriptInputs(intent.deleteProof, this.userKey);
@@ -4159,7 +4497,7 @@ export class BrowserP2pFiatWallet {
     const abort = new AbortController();
     let renewed = null; // the fields of the new coin, once that is known and checked
     let handedOver = false;
-    const handOver = async (forfeitTx) => {
+    const handOver = async (forfeitTx, extraForfeits = []) => {
       // kept before the old coin is signed away, so a closed tab cannot lose the new one
       const map = loadPositions();
       map[positionId] = { ...map[positionId], pendingRenew: { at: Math.floor(Date.now() / 1000), coin: renewed } };
@@ -4168,6 +4506,7 @@ export class BrowserP2pFiatWallet {
       await this.callLp(target, "renew/forfeit", {
         renewId: prop.renewId,
         userForfeitSigs: forfeitTx ? signScriptInputs(forfeitTx, this.userKey) : undefined,
+        userExtraForfeitSigs: feeRec ? extraForfeits.map((tx) => signScriptInputs(tx, this.userKey)) : undefined,
         userManifestSigHex: renewed.disputeManifest.user_manifest_sig_hex,
         userRefundSigHex: renewed.exitSuite?.refund?.user_sig || undefined,
       });
@@ -4190,7 +4529,7 @@ export class BrowserP2pFiatWallet {
         renewed = this._renewedCoin(pos, outpoint, papers, { leaves, lpPubHex });
         if (recover) await handOver(null); // before this wallet signs the batch tree
       },
-      onForfeit: (tx) => handOver(tx),
+      onForfeit: (tx, _outpoint, extraForfeits) => handOver(tx, extraForfeits),
     });
     done.catch(() => {});
     let start = null;

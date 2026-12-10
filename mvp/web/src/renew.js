@@ -273,6 +273,33 @@ export function validateRenewFeePayer(pos, info, oldCoin, feePayer, userPubXOnly
  * fund Arkade intent fees when renewing/anchoring before the free window.
  */
 export function buildRenewIntent(pos, { cosigners, expireAt, outputs = null, extraInputs = [], feeSats = 0 }) {
+  coinInput(pos); // throws when the contract script does not match the position
+  return buildBatchIntent({
+    inputs: [coinRecord(pos), ...(extraInputs || [])],
+    outputs: outputs || sameContract(pos),
+    cosigners,
+    expireAt,
+    feeSats,
+  });
+}
+
+/** The contract coin of a position as an input record ({ txid, vout, value, tapTreeHex, leafScriptHex }). */
+export function coinRecord(pos) {
+  return {
+    txid: low(pos.vtxoTxid),
+    vout: Number(pos.vtxoVout || 0),
+    value: Number(pos.totalCollateralSats),
+    tapTreeHex: low(pos.contractTapTreeHex),
+    leafScriptHex: low(pos.settleScriptHex),
+  };
+}
+
+/**
+ * The unsigned intent (and the one to withdraw it) for any set of coins: `inputs` are records
+ * ({ txid, vout, value, tapTreeHex, leafScriptHex }), possibly of different owners, `outputs`
+ * ([{ scriptHex, amount }]) what comes out. The inputs minus the outputs must be `feeSats`.
+ */
+export function buildBatchIntent({ inputs: records, outputs, cosigners, expireAt, feeSats = 0 }) {
   const message = {
     type: "register",
     onchain_output_indexes: [],
@@ -281,8 +308,8 @@ export function buildRenewIntent(pos, { cosigners, expireAt, outputs = null, ext
     cosigners_public_keys: cosigners.map(low),
   };
   const deleteMessage = { type: "delete", expire_at: 0 };
-  const inputs = [coinInput(pos), ...(extraInputs || []).map(extraCoinInput)];
-  const out = (outputs || sameContract(pos)).map((o) => ({ script: hex.decode(o.scriptHex), amount: BigInt(o.amount) }));
+  const inputs = records.map(extraCoinInput);
+  const out = outputs.map((o) => ({ script: hex.decode(o.scriptHex), amount: BigInt(o.amount) }));
   const totalIn = inputs.reduce((sum, inp) => sum + inp.witnessUtxo.amount, 0n);
   const totalOut = out.reduce((sum, o) => sum + o.amount, 0n);
   const fee = BigInt(feeSats || 0);
@@ -408,20 +435,7 @@ function untweakedKey(keys) {
   return keyAggExport(keyAggregate(sortKeys(keys)));
 }
 
-/** The transaction that gives the old coin to the operator, valid only with this batch. */
-function buildForfeit(pos, connectorLeaf, forfeitScript) {
-  const { unknown, tapLeafScript, ...input } = coinInput(pos);
-  const c = connectorLeaf.getOutput(0);
-  return buildForfeitTx(
-    [
-      { ...input, txid: pos.vtxoTxid, tapLeafScript, sighashType: btc.SigHash.DEFAULT },
-      { txid: connectorLeaf.id, index: 0, witnessUtxo: { amount: c.amount, script: c.script } },
-    ],
-    forfeitScript
-  );
-}
-
-/** The transaction that gives an extra (LP fee) coin to the operator, valid only with this batch. */
+/** The transaction that gives one input coin to the operator, valid only with this batch. */
 function buildExtraForfeit(inp, connectorLeaf, forfeitScript) {
   const { unknown, tapLeafScript, ...input } = extraCoinInput(inp);
   const c = connectorLeaf.getOutput(0);
@@ -451,17 +465,31 @@ export async function newTreeKey() {
  *    signatures included, before this side signs the tree.
  * Resolves with { commitmentTxid, outpoint } when the batch is final.
  */
-export async function followRenewBatch({
+export async function followRenewBatch({ pos, outputs, extraInputs = [], onForfeit, ...rest }) {
+  coinInput(pos); // throws when the contract script does not match the position
+  return followBatch({
+    ...rest,
+    inputs: [coinRecord(pos), ...(extraInputs || [])],
+    outputs: outputs || sameContract(pos),
+    onForfeit: (forfeits, outpoints) => onForfeit(forfeits[0], outpoints[0], forfeits.slice(1)),
+  });
+}
+
+/**
+ * Follow a batch for an intent of any coins (see `buildBatchIntent`). As `followRenewBatch`, but
+ * `onForfeit(forfeits, outpoints)` gets one forfeit per input, in the order of `inputs`; each
+ * owner signs the forfeit of its own coin. With `recover` there is no forfeit.
+ */
+export async function followBatch({
   arkProvider,
   info,
-  pos,
+  inputs,
   treeKey,
   cosigners,
   intentId,
   confirm = false,
   recover = false,
-  outputs = sameContract(pos),
-  extraInputs = [],
+  outputs,
   onCoin,
   onForfeit,
   abort = new AbortController(),
@@ -528,20 +556,13 @@ export async function followRenewBatch({
       if (!connectors) throw new Error("the batch has no connector for the old coin");
       validateConnectorsTxGraph(event.commitmentTx, connectors);
       const connLeaves = connectors.leaves();
-      const needed = 1 + (extraInputs?.length || 0);
-      if (connLeaves.length < needed) throw new Error("the batch has too few connectors for the inputs");
-      const extraForfeits = (extraInputs || []).map((inp, idx) =>
-        buildExtraForfeit(inp, connLeaves[idx + 1], forfeitScript)
-      );
-      await onForfeit(buildForfeit(pos, connLeaves[0], forfeitScript), outpoints[0], extraForfeits);
+      if (connLeaves.length < inputs.length) throw new Error("the batch has too few connectors for the inputs");
+      const forfeits = inputs.map((inp, idx) => buildExtraForfeit(inp, connLeaves[idx], forfeitScript));
+      await onForfeit(forfeits, outpoints);
     },
   };
 
-  const topics = [
-    treeKey.pubHex,
-    `${low(pos.vtxoTxid)}:${Number(pos.vtxoVout || 0)}`,
-    ...(extraInputs || []).map((e) => `${low(e.txid)}:${Number(e.vout || 0)}`),
-  ];
+  const topics = [treeKey.pubHex, ...inputs.map((e) => `${low(e.txid)}:${Number(e.vout || 0)}`)];
   const stream = arkProvider.getEventStream(abort.signal, topics);
   let timer;
   const timeout = new Promise((_, reject) => {
