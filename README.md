@@ -277,4 +277,4 @@ Licensed under the **Business Source License 1.1 (BSL 1.1)** — see [`LICENSE`]
 
 ---
 
-*Follow updates on [X (@p2pfiat)](https://x.com/p2pfiat) and [Nostr](https://primal.net/p/npub1p2ppegcr9j875e2d76vzn9za9s3rd6npgvde8d5cwjza8c80en3sj72l43).*
+*Follow updates on [X (@p2pfiat)](https://x.com/p2pfiat) and [Nostr](https://njump.me/npub1p2ppegcr9j875e2d76vzn9za9s3rd6npgvde8d5cwjza8c80en3sj72l43).*

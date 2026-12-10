@@ -112,6 +112,7 @@ import {
 import { isP2pPosition, sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { closeProgress, isPositionGoneError } from "./close-recovery.js";
 import { inHowLong } from "./coin-cleanup.js";
+import { nostrProfileUrl } from "./nostr-links.js";
 import { closeAtSpotVerdict, LP_CHECK_TTL_MS, LP_RETRY_MS, lpSpotFromHealth, nextFailingSince } from "./position-lp-check.js";
 import { MAX_PRICE_TOLERANCE_PCT } from "./price-negotiation.js";
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
@@ -835,7 +836,7 @@ async function refreshLpStatusFeed(selected) {
   const msgSpan = document.createElement("span");
   msgSpan.textContent = `${note.content} (${fmtRelativeAge(note.createdAt)})`;
   const link = document.createElement("a");
-  link.href = `https://primal.net/p/${pubkeyHexToNpub(pk)}`;
+  link.href = nostrProfileUrl(pubkeyHexToNpub(pk));
   link.target = "_blank";
   link.rel = "noopener noreferrer";
   link.textContent = "Nostr feed ↗";
@@ -848,7 +849,7 @@ function lpLinkHtml(p) {
   const name = String(p?.lpName || "").replace(/[<>&"]/g, "");
   const pk = String(p?.lpPubkey || p?.lpPubHex || "").trim().toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(pk)) return name ? `<span class="muted">(${name})</span>` : "";
-  return `<a class="muted lp-link" href="https://primal.net/p/${pubkeyHexToNpub(pk)}" target="_blank" rel="noopener noreferrer" title="${name || "LP"} on Nostr: status and maintenance notes">(${name || "LP"} ↗)</a>`;
+  return `<a class="muted lp-link" href="${nostrProfileUrl(pubkeyHexToNpub(pk))}" target="_blank" rel="noopener noreferrer" title="${name || "LP"} on Nostr: status and maintenance notes">(${name || "LP"} ↗)</a>`;
 }
 
 function positionLpState(p) {
@@ -1481,7 +1482,7 @@ function offerOraclesHtml(quorum) {
     const npub = pubkeyHexToNpub(o.pubkey);
     const label = o.approved ? escapeHtml(o.name || shortNpub(npub)) : shortNpub(npub);
     const why = o.own ? "you added this oracle" : o.approved ? "on the p2pFiat list" : "not on the p2pFiat list";
-    return `<span class="${o.approved ? "accent-green" : "accent-red"}" title="${why}">${o.approved ? "☑" : "☐"}</span> <a class="tx-link" data-oracle-link href="https://primal.net/p/${npub}" target="_blank" rel="noopener noreferrer" title="${why}: ${npub}">${label}</a>`;
+    return `<span class="${o.approved ? "accent-green" : "accent-red"}" title="${why}">${o.approved ? "☑" : "☐"}</span> <a class="tx-link" data-oracle-link href="${nostrProfileUrl(npub)}" target="_blank" rel="noopener noreferrer" title="${why}: ${npub}">${label}</a>`;
   });
   return `Oracles ${r.threshold} of ${r.oracles.length}: ${items.join(" · ")}`;
 }
@@ -1573,8 +1574,8 @@ function renderNostrAccount() {
 
   // Advanced → Nostr section
   $("nostr-npub").textContent = id.npub;
-  const primalLink = $("nostr-primal-link");
-  if (primalLink) primalLink.href = `https://primal.net/p/${id.npub}`;
+  const profileLink = $("nostr-profile-link");
+  if (profileLink) profileLink.href = nostrProfileUrl(id.npub);
   if (displayName && !$("nostr-name-input").value) {
     $("nostr-name-input").value = displayName;
   }
@@ -1747,7 +1748,7 @@ function renderNostracles() {
             <span style="font-size:0.8rem;font-weight:600">${o.name}${o.custom ? ` <span class="pill ok" style="font-size:0.65rem;padding:1px 6px">Custom</span>` : ""} <span class="muted" style="font-family:monospace;font-weight:400" title="${npub}">${shortNpub(npub)}</span></span>
             <span class="mini-actions" style="margin-top:0">
               <button class="btn small secondary" data-copy-text="${npub}" style="flex:0 0 auto">Copy</button>
-              <a class="btn small secondary" href="https://primal.net/p/${npub}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;flex:0 0 auto">Feed ↗</a>
+              <a class="btn small secondary" href="${nostrProfileUrl(npub)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;flex:0 0 auto">Feed ↗</a>
               ${o.custom ? `<button class="close-x" data-rm-nostracle="${o.pubkey}" title="Remove custom Nostracle" aria-label="Remove">✕</button>` : ""}
             </span>
           </div>
@@ -5170,7 +5171,7 @@ function positionOraclesHtml(p) {
         : `<span class="muted">?</span>`;
     const last = ageSecs !== null ? `last seen ${fmtAgo(ageSecs)} ago` : "not seen yet";
     const seen = state === "unknown" ? `${last}; not every relay has answered` : last;
-    return `${dot} <a class="tx-link" href="https://primal.net/p/${npub}" target="_blank" rel="noopener noreferrer" title="${name}: ${seen}">${name} ↗</a>`;
+    return `${dot} <a class="tx-link" href="${nostrProfileUrl(npub)}" target="_blank" rel="noopener noreferrer" title="${name}: ${seen}">${name} ↗</a>`;
   });
   // quiet only when every relay answered; an unknown oracle never counts as down
   const possible = states.filter((x) => x.state !== "quiet").length;
