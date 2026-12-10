@@ -110,7 +110,7 @@ import {
   fetchCuratedWatchtowerList,
 } from "./nostracle-client.js";
 import { isP2pPosition, sanitizeP2pSpreadBps } from "./p2p-close.js";
-import { closeAtSpotVerdict, LP_CHECK_TTL_MS } from "./position-lp-check.js";
+import { closeAtSpotVerdict, LP_CHECK_TTL_MS, LP_RETRY_MS, nextFailingSince } from "./position-lp-check.js";
 import { MAX_PRICE_TOLERANCE_PCT } from "./price-negotiation.js";
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
@@ -2160,31 +2160,46 @@ let longPositionsOpen = true;
 // Each position card starts closed. Opening one asks its LP for a price over NIP-17; Close at
 // Spot is offered only once the LP answered and its price agrees with the app's own.
 const expandedPositions = new Set();
-const positionLpChecks = new Map(); // positionId -> { state, lpSpot, error, at }
+const positionLpChecks = new Map(); // positionId -> { state, lpSpot, error, at, failingSince }
 const positionLpInFlight = new Set();
 let positionLpCheckTimer = null;
+
+/** Whether Close at Spot is possible for `p` now, and if not why (see position-lp-check.js). */
+function positionCloseVerdict(p, check = positionLpChecks.get(p.positionId)) {
+  const cur = (p.currency || "USD").toUpperCase();
+  return closeAtSpotVerdict(check, liveSpot.getSpot(cur), {
+    limitPct: effectiveSpotDriftPct(loadPriceNegotiation(), MAX_PRICE_TOLERANCE_PCT),
+    sym: curSym(cur),
+  });
+}
 
 async function checkPositionLp(id, { force = false } = {}) {
   const p = loadPositions()[id];
   if (!p || p.status !== "open" || p.onchain || !appWallet || positionLpInFlight.has(id)) return;
   const prev = positionLpChecks.get(id);
-  if (!force && prev && prev.state !== "checking" && Date.now() - prev.at < LP_CHECK_TTL_MS) return;
+  // a working close is checked again every 30 s, a failing one every 10 s until the prices agree
+  const ttl = prev && positionCloseVerdict(p, prev).ok ? LP_CHECK_TTL_MS : LP_RETRY_MS;
+  if (!force && prev && prev.state !== "checking" && Date.now() - prev.at < ttl) return;
   positionLpInFlight.add(id);
   // keep showing the last answer while it is checked again
   if (!prev || prev.state !== "answered") {
-    positionLpChecks.set(id, { state: "checking", at: Date.now() });
+    positionLpChecks.set(id, { state: "checking", at: Date.now(), failingSince: prev?.failingSince || null });
     renderPositions();
   }
   const pk = String(p.lpPubkey || p.lpPubHex || "").toLowerCase();
+  let next;
   try {
     const health = await withTimeout(appWallet.fetchLpHealth(positionLpTarget(p)), 25_000, "LP health");
     const cur = (p.currency || "USD").toUpperCase();
-    positionLpChecks.set(id, { state: "answered", lpSpot: spotFromHealth(health, cur), at: Date.now() });
+    next = { state: "answered", lpSpot: spotFromHealth(health, cur), at: Date.now() };
     if (pk) lpOnlineMap.set(pk, { online: true, checkedAt: Date.now() });
   } catch (e) {
     // not marked offline: one missed answer must not unlock the emergency routes
-    positionLpChecks.set(id, { state: "unreachable", error: e?.message || "no answer", at: Date.now() });
+    next = { state: "unreachable", error: e?.message || "no answer", at: Date.now() };
   } finally {
+    // how long the LP side has failed: after a minute the Nostracle exit is offered
+    if (next) next.failingSince = nextFailingSince(prev?.failingSince, positionCloseVerdict(p, next));
+    if (next) positionLpChecks.set(id, next);
     positionLpInFlight.delete(id);
     renderPositions();
   }
@@ -2192,7 +2207,7 @@ async function checkPositionLp(id, { force = false } = {}) {
     positionLpCheckTimer = setInterval(() => {
       if (document.visibilityState !== "visible") return;
       for (const pid of expandedPositions) checkPositionLp(pid);
-    }, LP_CHECK_TTL_MS);
+    }, LP_RETRY_MS);
   }
 }
 
@@ -2346,13 +2361,7 @@ function renderPositions() {
           : `${p.watchtower?.outpoint === `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}` ? `<span class="muted">🛡 Sent to Watchtower, not confirmed yet</span> ` : ""}<button class="link-btn" data-wt-nip17="${p.positionId}">🛡 Sync to Watchtower</button>`
         : `<button class="link-btn warn" data-setup-wt="1">⚠ No Watchtower — Set up in Settings →</button>`;
       const legacy = hasLegacyDisputeLeaf(p);
-      const closeVerdict =
-        isOpen && !p.onchain
-          ? closeAtSpotVerdict(positionLpChecks.get(p.positionId), liveSpot.getSpot(pCur), {
-              limitPct: effectiveSpotDriftPct(loadPriceNegotiation(), MAX_PRICE_TOLERANCE_PCT),
-              sym: pSym,
-            })
-          : null;
+      const closeVerdict = isOpen && !p.onchain ? positionCloseVerdict(p) : null;
       const expanded =
         expandedPositions.has(p.positionId) || openExitDrawers.has(p.positionId) || Boolean(isOpen && p.pendingBlindExit);
       const csvSt = p.onchain ? l1CsvCache.get(p.vtxoTxid) : null;
@@ -2496,7 +2505,7 @@ function renderPositions() {
           : `<div class="action-row">
                <button class="btn ${rollHint?.urgent || rollHint?.good ? "primary" : "secondary"} small" data-roll="${p.positionId}" ${legacy || !arkOnlineState ? "disabled" : ""}>Roll Position</button>
                <button class="btn danger small" data-close="${p.positionId}" ${legacy || !arkOnlineState || !closeVerdict?.ok ? "disabled" : ""} title="${escapeHtml(closeVerdict?.title || "")}">Close at Spot</button>
-               ${closeVerdict && !closeVerdict.ok ? `<span class="close-reason" title="${escapeHtml(closeVerdict.title)}">⚠ ${escapeHtml(closeVerdict.text)}</span>` : ""}
+               ${closeVerdict && !closeVerdict.ok ? `<span class="close-reason" title="${escapeHtml(closeVerdict.title)}">⚠ ${escapeHtml(closeVerdict.text)}${closeVerdict.offerNostracles ? ` · <button class="link-btn warn" data-nostracle-exit="${p.positionId}" title="Opens ⚡ Emergency with the forced exit through the Nostracles, which settles without the LP">Exit with the Nostracles →</button>` : ""}</span>` : ""}
              </div>
              ${!arkOnlineState ? `<div class="autoroll-status warn">⚠ Arkade server offline — Roll &amp; Close at Spot paused. Use <strong>⚡ Emergency / L1</strong> below to unroll to L1.</div>` : ""}
              <div class="wt-footer">
@@ -2714,6 +2723,21 @@ function renderPositions() {
         await ensureUnrollPlan(op, "position", id);
         if (openExitDrawers.has(id)) renderPositions();
       }
+    };
+  });
+
+  container.querySelectorAll("[data-nostracle-exit]").forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.getAttribute("data-nostracle-exit");
+      const pos = loadPositions()[id];
+      if (!pos) return;
+      const v = positionCloseVerdict(pos);
+      // the same as a refused Close at Spot: unlocks the forced exit, which the user starts in the drawer
+      closeRefusedMap.set(id, { at: Date.now(), reason: `${v.text}: ${v.title}` });
+      openExitDrawers.add(id);
+      expandedPositions.add(id);
+      renderPositions();
+      document.querySelector(`details[data-pos-details="${CSS.escape(id)}"] .l1-exit-drawer, details[data-pos-details="${CSS.escape(id)}"] [data-dispute]`)?.scrollIntoView({ behavior: "smooth", block: "center" });
     };
   });
 
