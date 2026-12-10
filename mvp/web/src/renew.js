@@ -55,7 +55,7 @@ export const RENEW_TIMEOUT_MS = 180_000;
  * against the contract's script, and refuses a script for a while after a few of those.
  */
 export const RENEW_RETRY_MS = 30 * 60_000;
-const OUTPOINT = /^[0-9a-f]{64}:0$/;
+const OUTPOINT = /^[0-9a-f]{64}:[0-9]+$/;
 
 const low = (v) => String(v ?? "").toLowerCase();
 
@@ -382,23 +382,33 @@ export const psbtB64 = (tx) => base64.encode(tx.toPSBT());
 const cosignersOf = (tx) => getArkPsbtFields(tx, 0, CosignerPublicKey).map((k) => hex.encode(k.key));
 
 /**
- * The leaves with what must come out, in that order. Positions of one user with one LP share a
- * script, so a leaf is also told by our two tree keys, which no other intent has.
+ * Where each output that must come out sits in the batch tree, in that order: { leaf, vout }.
+ * arkd puts all outputs of one intent in one leaf transaction (vout 0, 1, ...), but a leaf per
+ * output is accepted too. Positions of one user with one LP share a script, so a leaf is also
+ * told by our two tree keys, which no other intent has. The first output (the contract, or the
+ * user's payout) must be output 0 of its leaf: a position's coin is always `${txid}:0`.
  */
-function findNewCoins(tree, outputs, cosigners) {
+export function findNewCoins(tree, outputs, cosigners) {
   const ours = tree.leaves().filter((leaf) => {
     const keys = cosignersOf(leaf);
     return cosigners.every((k) => keys.includes(low(k)));
   });
-  return outputs.map(({ scriptHex, amount }) => {
-    const hits = ours.filter((leaf) => {
-      const o = leaf.getOutput(0);
-      return hex.encode(o.script) === low(scriptHex) && BigInt(o.amount) === BigInt(amount);
-    });
+  const found = outputs.map(({ scriptHex, amount }) => {
+    const hits = [];
+    for (const leaf of ours) {
+      for (let vout = 0; vout < leaf.outputsLength; vout++) {
+        const o = leaf.getOutput(vout);
+        if (o?.script && hex.encode(o.script) === low(scriptHex) && BigInt(o.amount) === BigInt(amount)) {
+          hits.push({ leaf, vout });
+        }
+      }
+    }
     const what = outputs.length > 1 ? "a payout" : "the contract";
     if (hits.length !== 1) throw new Error(`the batch holds ${what} ${hits.length} times, expected once`);
     return hits[0];
   });
+  if (found[0].vout !== 0) throw new Error("the batch puts the new coin at another output than the first");
+  return found;
 }
 
 /** The transactions from the batch output down to the new coin. */
@@ -524,15 +534,15 @@ export async function followBatch({
       }
       const commitmentTx = Transaction.fromPSBT(base64.decode(event.unsignedCommitmentTx));
       validateVtxoTxGraph(tree, commitmentTx, sweepRoot);
-      const leaves = findNewCoins(tree, outputs, cosigners);
-      for (const leaf of leaves) {
+      const found = findNewCoins(tree, outputs, cosigners);
+      for (const { leaf } of found) {
         for (const node of pathTo(tree, leaf.id)) {
           const keys = cosignersOf(node.root);
           if (!cosigners.every((c) => keys.includes(low(c)))) throw new Error("a tree transaction lacks one of our keys");
         }
       }
       commitmentTxid = commitmentTx.id;
-      outpoints = leaves.map((leaf) => `${leaf.id}:0`);
+      outpoints = found.map(({ leaf, vout }) => `${leaf.id}:${vout}`);
       if (!outpoints.every((o) => OUTPOINT.test(o)) || new Set(outpoints).size !== outpoints.length) throw new Error("bad batch leaf");
       coinReady = Promise.resolve(onCoin?.(outpoints[0], outpoints));
       coinReady.catch(() => {}); // thrown where it is awaited
