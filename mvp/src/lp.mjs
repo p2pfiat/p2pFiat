@@ -413,6 +413,37 @@ export function sumSpendableVtxos(vtxos) {
 }
 
 /**
+ * The LP's HTTP routes: "VERB /path" -> RPC method. The app calls every RPC at `${url}/${method}`
+ * (GET for health, offer and positions; POST for the rest), so each RPC it calls needs one here.
+ */
+export const LP_HTTP_ROUTES = Object.freeze({
+  "GET /health": "health",
+  "GET /offer": "offer",
+  "GET /positions": "positions",
+  "POST /quote": "quote",
+  "POST /open/propose": "open/propose",
+  "POST /open/finalize": "open/finalize",
+  "POST /roll/propose": "roll/propose",
+  "POST /roll/finalize": "roll/finalize",
+  "POST /renew/propose": "renew/propose",
+  "POST /recover/propose": "recover/propose",
+  "POST /renew/start": "renew/start",
+  "POST /renew/coin": "renew/coin",
+  "POST /renew/forfeit": "renew/forfeit",
+  "POST /close/propose": "close/propose",
+  "POST /close/finalize": "close/finalize",
+  "POST /close_l1/propose": "close_l1/propose",
+  "POST /close_l1/finalize": "close_l1/finalize",
+  "POST /open/strict/propose": "open/strict/propose",
+  "POST /open/strict/start": "open/strict/start",
+  "POST /open/strict/coin": "open/strict/coin",
+  "POST /open/strict/forfeit": "open/strict/forfeit",
+  "POST /finalize/recover": "finalize/recover",
+  "POST /refund/propose": "refund/propose",
+  "POST /refund/finalize": "refund/finalize",
+});
+
+/**
  * Record a submitted Arkade tx whose finalize may still fail: its signed checkpoints and the
  * position change to apply once it is final (`data` is the LP store document).
  */
@@ -3360,25 +3391,7 @@ export async function createLpServer({
         }
         const url = new URL(req.url, `http://127.0.0.1:${actualPort}`);
         const routeKey = `${req.method} ${url.pathname}`;
-        const routeMap = {
-          "GET /health": "health",
-          "GET /offer": "offer",
-          "GET /positions": "positions",
-          "POST /quote": "quote",
-          "POST /open/propose": "open/propose",
-          "POST /open/finalize": "open/finalize",
-          "POST /roll/propose": "roll/propose",
-          "POST /roll/finalize": "roll/finalize",
-          "POST /renew/propose": "renew/propose",
-          "POST /recover/propose": "recover/propose",
-          "POST /renew/start": "renew/start",
-          "POST /renew/coin": "renew/coin",
-          "POST /renew/forfeit": "renew/forfeit",
-          "POST /close/propose": "close/propose",
-          "POST /close/finalize": "close/finalize",
-          "POST /close_l1/propose": "close_l1/propose",
-          "POST /close_l1/finalize": "close_l1/finalize",
-        };
+        const routeMap = LP_HTTP_ROUTES;
         const method = routeMap[routeKey];
         if (!method) return sendJson(res, 404, { error: "not found" });
         const body = req.method === "POST" ? await readJsonBody(req) : {};
