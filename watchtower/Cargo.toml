@@ -3,7 +3,7 @@ name = "ark-watchtower"
 version = "0.1.0"
 edition = "2021"
 description = "Keyless Ark watchtower with tiered Taproot onchain exit bounties (p2pFiat Experiment 13)"
-license = "MIT"
+license = "BUSL-1.1"
 repository = "https://github.com/p2pfiat/p2pFiat"
 
 [dependencies]
