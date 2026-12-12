@@ -163,11 +163,14 @@ test("the bounty is due only when the watchtower paid the step that put the coin
   await assert.rejects(watchtowerBountyDue(manifest, async () => { throw new Error("down"); }), /down/);
 });
 
-test("the wallet signs only its own watchtower's bounty, or none", () => {
+test("the wallet signs only its own watchtower's bounty, and none only when none is due", () => {
   const c = contract();
   checkManifest(c.manifest, c.expected);
   const none = contract(null);
   assert.equal(none.manifest.manifest_version, 8);
+  // left out although this wallet has a watchtower and the expiry is known
+  assert.throws(() => checkManifest(none.manifest, none.expected), /watchtower bounty/);
+  none.expected.watchtowerPubHex = null;
   checkManifest(none.manifest, none.expected);
   for (const change of [
     { watchtower_bounty_sats: 4_000 },

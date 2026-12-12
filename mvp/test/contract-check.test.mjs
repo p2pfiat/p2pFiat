@@ -14,6 +14,7 @@ import { computeDisputeManifestHash } from "../web/src/dispute-manifest.js";
 import {
   checkManifest,
   checkOpenOutputs,
+  checkSpends,
   checkQuote,
   checkRefundTx,
   checkRollRate,
@@ -202,6 +203,28 @@ test("the opening transaction must lock the agreed contract and return the chang
   refuses([[pk, 333_334], [other, 5_000]], /change/);
   refuses([[pk, 333_334], [mine, 4_999]], /change/);
   refuses([[pk, 333_334]], /change/);
+});
+
+test("the LP cannot add a coin to the contract unseen", () => {
+  const tx = (ins) => {
+    const t = new btc.Transaction({ allowUnknownOutputs: true });
+    for (const [txid, index] of ins) t.addInput({ txid, index });
+    t.addOutput({ script: vtxoScript.pkScript, amount: 1_000n });
+    return t;
+  };
+  const [mine, lps, old] = ["aa", "bb", "cc"].map((b) => b.repeat(32));
+  const userCk = tx([[mine, 1]]);
+  const lpCk = tx([[lps, 2]]);
+  const coins = [{ ck: userCk, txid: mine, vout: 1 }, { ck: lpCk }];
+  assert.deepEqual(checkSpends(tx([[userCk.id, 0], [lpCk.id, 0]]), coins), [{ txid: mine, vout: 1 }, { txid: lps, vout: 2 }]);
+  const refuses = (ins, list, why) => assert.throws(() => checkSpends(tx(ins), list), why);
+  refuses([[userCk.id, 0], [lpCk.id, 0], [old, 0]], coins, /3 coins instead of 2/);
+  refuses([[userCk.id, 0]], coins, /1 coins instead of 2/);
+  refuses([[userCk.id, 0], [old, 0]], coins, /checkpoint it sent/);
+  refuses([[userCk.id, 0], [lpCk.id, 1]], coins, /checkpoint it sent/);
+  const two = tx([[lps, 2], [old, 0]]);
+  refuses([[userCk.id, 0], [two.id, 0]], [coins[0], { ck: two }], /more than one coin/);
+  refuses([[userCk.id, 0], [lpCk.id, 0]], [{ ...coins[0], vout: 0 }, coins[1]], /another coin of yours/);
 });
 
 test("quotes and roll rates", () => {

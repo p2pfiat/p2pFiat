@@ -333,13 +333,14 @@ export function checkManifest(m, expected) {
     }
   }
   if (version >= 8) {
-    // either no bounty at all, or exactly the one of the watchtower this wallet chose, from the time
-    // that follows from the expiry of the coin (`coinExpiresAt`, which the caller looked up)
+    // exactly the bounty of the watchtower this wallet chose, from the time that follows from the
+    // expiry of the coin (`coinExpiresAt`, which the caller looked up). None only when none is due:
+    // the refund pays that watchtower in any case, so it must not be left out of the disputes
     const line = (t) => [Number(t.watchtower_bounty_sats || 0), low(t.watchtower_bounty_script_hex), low(t.watchtower_fee_script_hex)].join("/");
     const startAt = watchtowerStartAt({ expiresAt: expected.coinExpiresAt, endsAt: m.ends_at, openedAt: m.opened_at });
     const want = line(watchtowerBountyTerms(expected.watchtowerPubHex, m.total_collateral_sats, startAt));
-    if (line(m) !== line({})) {
-      if (line(m) !== want) refuse("watchtower bounty", line(m), want);
+    if (line(m) !== want) refuse("watchtower bounty", line(m), want);
+    if (want !== line({})) {
       // the batch of a new coin has no exact expiry yet: both computed it from their own clock
       const got = Number(m.watchtower_start_at);
       if (!(Math.abs(got - startAt) <= MAX_CLOCK_SKEW_SECS)) refuse("watchtower start", got, startAt);
@@ -427,6 +428,28 @@ export function checkRefundTx(txHex, expected) {
     });
     if (!ok) refuse("LP signature is invalid");
   }
+}
+
+/**
+ * Throws unless `arkTx` spends exactly the given checkpoints, in this order, and each of those only
+ * one coin: `coins` is [{ ck, txid, vout }], without txid where the coin is the LP's to choose. An
+ * extra input would let a coin into the contract whose batch expires before the ones checked.
+ * Returns the coins.
+ */
+export function checkSpends(arkTx, coins) {
+  const refuse = (why) => {
+    throw new Error(`LP proposal ${why} — refusing to sign`);
+  };
+  if (arkTx.inputsLength !== coins.length) refuse(`spends ${arkTx.inputsLength} coins instead of ${coins.length}`);
+  return coins.map(({ ck, txid, vout }, i) => {
+    const spent = arkTx.getInput(i);
+    if (hex.encode(spent.txid) !== ck.id || Number(spent.index) !== 0) refuse("does not spend the checkpoint it sent");
+    if (ck.inputsLength !== 1) refuse("has a checkpoint of more than one coin");
+    const input = ck.getInput(0);
+    const coin = { txid: hex.encode(input.txid), vout: Number(input.index) };
+    if (txid !== undefined && (coin.txid !== low(txid) || coin.vout !== Number(vout))) refuse("spends another coin of yours");
+    return coin;
+  });
 }
 
 /**

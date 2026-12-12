@@ -361,7 +361,7 @@ impl ArkIndexerClient for HttpArkIndexer {
             Ok(body
                 .vtxos
                 .iter()
-                .find(|v| format!("{}:{}", v.outpoint.txid, v.outpoint.vout) == target)
+                .find(|v| format!("{}:{}", v.outpoint.txid, v.outpoint.vout).eq_ignore_ascii_case(target.trim()))
                 .and_then(|v| parse_expiry(v.expires_at.as_deref()?)))
         })
     }

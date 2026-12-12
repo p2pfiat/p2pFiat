@@ -1511,9 +1511,18 @@ test("the wallet opens a v8 contract, offchain and in a batch, only with the rig
     await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), later("open/propose")), /watchtower start/);
     await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), early("open/propose")), /refund.*(lock|early|time)/i);
     const hidden = (m, r) => (m === "open/propose" ? { ...r, lpCkB64: undefined } : r);
-    await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), hidden), /watchtower bounty/);
+    await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), hidden), /which coin it uses/);
     const swapped = (m, r) => (m === "open/propose" ? { ...r, lpCkB64: r.userCkB64 } : r);
-    await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), swapped), /another checkpoint/);
+    await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), swapped), /checkpoint it sent/);
+    // another coin of the LP next to the ones it shows, which may expire sooner
+    const extra = (field) => (m, r) => {
+      if (m !== "open/propose") return r;
+      const tx = btc.Transaction.fromPSBT(base64.decode(r[field]), { allowUnknown: true, allowUnknownInputs: true, allowUnknownOutputs: true });
+      tx.addInput({ txid: "cc".repeat(32), index: 0, witnessUtxo: { script: tx.getOutput(0).script, amount: 1_000n } });
+      return { ...r, [field]: base64.encode(tx.toPSBT()) };
+    };
+    await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), extra("arkTxB64")), /3 coins instead of 2/);
+    await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), extra("lpCkB64")), /checkpoint/);
     assert.ok(!sent.includes("open/finalize"));
 
     lpCoin = plainCoin(lpKey, 50_000, { days: 5 }); // the other one is still promised

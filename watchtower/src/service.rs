@@ -4,7 +4,7 @@ use crate::adaptor::{attestation_outcome_string, finalize_exit_tx, sum_attestati
 use crate::bounty::{parse_xonly, BountyScript, WatchtowerRole};
 use crate::client::{parse_outpoint, ArkIndexerClient, ArkVtxoState, ChainClient};
 use crate::config::Config;
-use crate::dispute::verify_dispute_manifest;
+use crate::dispute::{check_v8_binding, verify_dispute_manifest};
 use crate::storage::{OperatorOutage, WatchState, WatchedContract, WatchtowerPackage, WatchtowerStorage};
 use crate::wallet::WatchtowerWallet;
 use anyhow::{anyhow, ensure, Context, Result};
@@ -186,6 +186,13 @@ impl WatchtowerService {
             );
             if let Some(m) = &d.manifest {
                 verify_dispute_manifest(m).context("invalid dispute manifest")?;
+                check_v8_binding(
+                    m,
+                    &pkg.vtxo_outpoint,
+                    pkg.bounty.amount_sats,
+                    &compiled.script_pubkey,
+                    &self.wallet.script_pubkey,
+                )?;
             }
         }
 
