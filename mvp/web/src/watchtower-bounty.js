@@ -113,8 +113,9 @@ const P2A_SCRIPT_HEX = "51024e73";
 
 /**
  * Whether a dispute onchain must pay the watchtower of a v8 contract: yes when the watchtower's
- * wallet paid the fee of the transaction that put the coin onchain, and its block is not older than
- * the contract's `watchtower_start_at`. The oracles apply the same rule
+ * wallet paid the fee of the transaction that put the coin onchain, and the median time of its block
+ * is not before the contract's `watchtower_start_at` (a miner can date the block itself up to two
+ * hours ahead). The oracles apply the same rule
  * (nostracle `chain.rs`) and refuse a transaction that does otherwise. That transaction pays no fee
  * itself: the child that spends its anchor, in the same block, does.
  * `get(path)` reads JSON from an esplora server and throws when it cannot.
@@ -124,17 +125,19 @@ export async function watchtowerBountyDue(manifest, get) {
   const low = (v) => String(v ?? "").trim().toLowerCase();
   const txid = low(manifest.vtxo_outpoint).split(":")[0];
   const parent = await get(`/tx/${txid}`);
-  if (!(Number(parent.status?.block_time) >= Number(manifest.watchtower_start_at))) return false;
   const vout = parent.vout.findIndex((o) => low(o.scriptpubkey) === P2A_SCRIPT_HEX);
   if (vout < 0) return false;
   const spend = await get(`/tx/${txid}/outspend/${vout}`);
   if (!spend.spent) return false;
   const child = await get(`/tx/${spend.txid}`);
-  return (
+  const paid =
     Boolean(parent.status?.confirmed && child.status?.confirmed) &&
     Number(child.status.block_height) === Number(parent.status.block_height) &&
-    child.vin.some((i) => low(i.prevout?.scriptpubkey) === low(manifest.watchtower_fee_script_hex))
-  );
+    child.vin.some((i) => low(i.prevout?.scriptpubkey) === low(manifest.watchtower_fee_script_hex));
+  if (!paid) return false;
+  const block = await get(`/block/${parent.status.block_hash}`);
+  if (!(Number(block?.mediantime) > 0)) throw new Error("the server does not give the median time of the coin's block");
+  return Number(block.mediantime) >= Number(manifest.watchtower_start_at);
 }
 
 /** True when the watchtower accepts this position (its bounty meets the minimum). */

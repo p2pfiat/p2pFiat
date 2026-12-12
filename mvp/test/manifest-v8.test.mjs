@@ -143,7 +143,8 @@ test("the bounty is due only when the watchtower paid the step that put the coin
   const coin = manifest.vtxo_outpoint.split(":")[0];
   const chain = ({ payer = manifest.watchtower_fee_script_hex, childHeight = 100, spent = true, anchor = "51024e73", time = START } = {}) => async (path) => {
     const out = {
-      [`/tx/${coin}`]: { vout: [{ scriptpubkey: "5120aa" }, { scriptpubkey: anchor }], status: { confirmed: true, block_height: 100, block_time: time } },
+      [`/tx/${coin}`]: { vout: [{ scriptpubkey: "5120aa" }, { scriptpubkey: anchor }], status: { confirmed: true, block_height: 100, block_time: time + 7_200, block_hash: "aa" } },
+      "/block/aa": { height: 100, mediantime: time },
       [`/tx/${coin}/outspend/1`]: { spent, txid: "child" },
       "/tx/child": { vin: [{ prevout: { scriptpubkey: "51024e73" } }, { prevout: { scriptpubkey: payer } }], status: { confirmed: true, block_height: childHeight } },
     }[path];
