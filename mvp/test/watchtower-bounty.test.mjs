@@ -6,6 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   applyWatchtowerReply,
+  batchExpiresAt,
   bountyForCollateral,
   positionBountySats,
   watchtowerCanProtect,
@@ -93,4 +94,10 @@ test("without an answer it is sent again, less and less often", () => {
   }
   const refused = applyWatchtowerReply({ "pos-1": pos }, reply(pos, "rejected", { reason: "x" }), WT);
   assert.equal(watchtowerSyncDue(refused, WT, Number(refused.watchtower.at) + 359 * MIN), false);
+});
+
+test("the package carries the batch expiry in unix seconds", () => {
+  assert.equal(batchExpiresAt({ expiresAt: new Date(1_798_000_000_500) }), 1_798_000_000);
+  assert.equal(batchExpiresAt({ expiresAt: "2026-12-20T00:00:00Z" }), Date.parse("2026-12-20T00:00:00Z") / 1000);
+  for (const coin of [undefined, {}, { expiresAt: null }, { expiresAt: "soon" }]) assert.equal(batchExpiresAt(coin), null);
 });

@@ -169,7 +169,7 @@ import {
   saveFoundContracts,
   scanForContractCoins,
 } from "./position-scan.js";
-import { applyWatchtowerReply, bountyForCollateral, positionBountySats, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
+import { applyWatchtowerReply, batchExpiresAt, bountyForCollateral, positionBountySats, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   computeBlindSlotPrice,
   computeDisputeManifestHash,
@@ -5262,6 +5262,11 @@ export class BrowserP2pFiatWallet {
       for (const c of nonCommit) visit(c.txid);
     }
 
+    const coins = await this.indexerProvider
+      .getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] })
+      .catch(() => null);
+    const expiresAt = batchExpiresAt(coins?.vtxos?.[0]);
+
     const suite = pos.exitSuite || {};
     return {
       id: positionId,
@@ -5303,6 +5308,7 @@ export class BrowserP2pFiatWallet {
             }
           : null,
       trigger_height: 0,
+      ...(expiresAt ? { batch_expires_at: expiresAt } : {}),
     };
   }
 

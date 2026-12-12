@@ -375,6 +375,7 @@ async fn main() -> Result<()> {
         }),
         dispute: None,
         trigger_height: 0,
+        batch_expires_at: None,
     };
     let _ = (u_kp, l_kp, commit_kp); // User, LP, and commitment keys are gone!
 

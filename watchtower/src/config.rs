@@ -39,6 +39,10 @@ pub struct Config {
     /// cannot be undone.
     #[serde(default = "d_operator_outage")]
     pub operator_outage_secs: u64,
+    /// Put a coin onchain this long before its batch expires, also when the operator answers:
+    /// after the expiry the operator can sweep it. 0 turns this off.
+    #[serde(default = "d_expiry_lead")]
+    pub expiry_lead_secs: u64,
     /// Main loop period in seconds.
     #[serde(default = "d_tick")]
     pub tick_secs: u64,
@@ -70,6 +74,9 @@ fn d_min_profit() -> u64 {
 }
 fn d_operator_outage() -> u64 {
     3_600
+}
+fn d_expiry_lead() -> u64 {
+    36 * 3_600
 }
 fn d_tick() -> u64 {
     30

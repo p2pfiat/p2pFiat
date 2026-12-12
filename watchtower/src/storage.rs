@@ -204,6 +204,35 @@ pub struct WatchtowerPackage {
     pub dispute: Option<DisputePackageSpec>,
     #[serde(default)]
     pub trigger_height: u32,
+    /// When the coin's batch expires (unix seconds): after that the operator can sweep the coin.
+    /// Apps before 2026-12 do not send it; the watchtower then asks the indexer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_expires_at: Option<u64>,
+}
+
+/// The parties' time after the term to settle or roll offchain before the watchtower steps in.
+const AFTER_TERM_SECS: u64 = 2 * 3_600;
+/// With less than this left, the watchtower no longer waits for the end of the term.
+const LATEST_START_SECS: u64 = 22 * 3_600;
+
+fn exit_start(expires: u64, ends_at: u64, registered_at: u64, lead_secs: u64) -> u64 {
+    let start = expires.saturating_sub(lead_secs).max(ends_at.saturating_add(AFTER_TERM_SECS));
+    let latest = expires.saturating_sub(lead_secs.min(LATEST_START_SECS));
+    let half = registered_at.saturating_add(expires.saturating_sub(registered_at) / 2);
+    start.min(latest).max(half)
+}
+
+impl WatchtowerPackage {
+    /// When to put the coin onchain although the operator answers: `lead_secs` before its batch
+    /// expires. A contract may end as late as a day before its coin expires, so the watchtower
+    /// waits for the end of the term while at least `LATEST_START_SECS` are left. A coin that was
+    /// already old when the contract was registered keeps half of the time it had left.
+    pub fn expiry_exit_at(&self, registered_at: u64, lead_secs: u64) -> Option<u64> {
+        let expires = self.batch_expires_at?;
+        let manifest = self.dispute.as_ref().and_then(|d| d.manifest.as_ref());
+        let ends_at = manifest.map_or(0, |m| m.ends_at); // 0 before v3
+        Some(exit_start(expires, ends_at, registered_at, lead_secs))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -413,5 +442,28 @@ impl WatchtowerStorage {
         st.faucet_claims.insert(key, txid.to_string());
         self.persist(&st)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exit_start;
+
+    #[test]
+    fn the_exit_starts_before_the_expiry_and_after_the_term() {
+        const H: u64 = 3_600;
+        let (t0, lead) = (1_000_000, 36 * H);
+        let expires = t0 + 168 * H;
+        let before = |ends_at: u64| (expires - exit_start(expires, ends_at, t0, lead)) / H;
+        assert_eq!(before(0), 36, "no term known");
+        assert_eq!(before(t0 + 24 * H), 36, "the term ended long ago");
+        assert_eq!(before(expires - 30 * H), 28, "two hours after the term");
+        assert_eq!(before(expires - 20 * H), 22, "the term ends too late to wait for it");
+        assert_eq!(before(u64::MAX), 22);
+        // a coin with 20 h left at registration is not put onchain at once
+        assert_eq!(exit_start(t0 + 20 * H, t0 + 12 * H, t0, lead), t0 + 10 * H);
+        // a shorter lead is respected; an expiry in the past starts at once
+        assert_eq!(exit_start(expires, u64::MAX, t0, H), expires - H);
+        assert_eq!(exit_start(t0 - H, 0, t0, lead), t0);
     }
 }

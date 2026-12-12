@@ -8,6 +8,8 @@
 // Nostracle dispute protection is unaffected.
 // Pure and DOM-free so it can be unit-tested in Node.
 
+import { secsLeft } from "./vtxo-refresh.js";
+
 export const WATCHTOWER_MIN_BOUNTY_SATS = 1_000;
 
 /** Bounty sats reserved for a contract of `totalCollateralSats` (0 when it is too small). */
@@ -69,6 +71,15 @@ export function applyWatchtowerReply(positions, msg, sender) {
     ...pos,
     watchtower: { ...w, state: msg.type, ...(msg.type === "rejected" ? { reason: String(msg.reason || "").slice(0, 200) } : {}) },
   };
+}
+
+/**
+ * When a coin's batch expires, in unix seconds, for the watchtower: it puts the coin onchain before
+ * that. Null when the indexer does not say; the watchtower then asks it itself.
+ */
+export function batchExpiresAt(coin) {
+  const at = secsLeft(coin, 0);
+  return at !== null && at > 0 ? Math.floor(at) : null;
 }
 
 /** True when the watchtower accepts this position (its bounty meets the minimum). */
