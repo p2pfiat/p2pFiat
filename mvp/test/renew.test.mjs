@@ -130,7 +130,7 @@ class FakeArk {
   submitTx = async (tx, cks) => {
     const ark = decode(tx);
     for (let i = 0; i < ark.inputsLength; i++) {
-      sdk.verifyTapscriptSignatures(ark, i, this.parties.map((p) => p.pubHex));
+      sdk.verifyTapscriptSignatures(ark, i, this.expectedPubsForInput(ark, i));
     }
     const prev = Array.from({ length: ark.inputsLength }, (_, i) => ark.getInput(i).witnessUtxo);
     const prevScripts = prev.map((w) => w.script);
@@ -470,7 +470,6 @@ globalThis.fetch = async () => new Response("{}", { status: 503 });
 
 const user = randomEvenKey();
 const lpKey = randomEvenKey();
-const paidWatchtower = randomEvenKey();
 ark.parties = [user, lpKey];
 let lp;
 test("start the LP", async () => {
@@ -480,7 +479,7 @@ test("start the LP", async () => {
     lpName: "test",
     lpKeyHex: lpKey.privHex,
     relays: [],
-    bountyWatchtowers: [paidWatchtower.pubHex.toUpperCase(), " "],
+    manifestV8: true,
     batchAtOpen: true, // opt-in (LP_BATCH_AT_OPEN=1): the batch-at-open tests need it
   });
 });
@@ -1433,11 +1432,10 @@ test("next batch: the user pays the anchoring fee with a coin of its own", async
   }
 });
 
-test("a v8 contract renews into v8, with a bounty only for a watchtower on the LP's list", async () => {
-  const other = randomEvenKey();
+test("a v8 contract renews into v8; its watchtower may start near the end of the new batch", async () => {
   const before = W.getWatchtowerPubkey();
   try {
-    for (const [pub, paid] of [[paidWatchtower.pubHex, true], [other.pubHex, false]]) {
+    for (const pub of [randomEvenKey().pubHex, ""]) {
       W.setWatchtowerPubkey(pub);
       const oracles = [1, 2, 3].map((i) => keyFromHex(String(i).repeat(64)).pubHex);
       const pos = openPosition({
@@ -1449,12 +1447,75 @@ test("a v8 contract renews into v8, with a bounty only for a watchtower on the L
       });
       const m = (await renew(pos)).disputeManifest;
       assert.equal(m.manifest_version, 8);
-      const want = watchtowerBountyTerms(paid ? pub : null, 33_400);
-      assert.equal(want.watchtower_bounty_sats > 0, paid);
+      const want = watchtowerBountyTerms(pub || null, 33_400, pub ? m.watchtower_start_at : 0);
+      assert.equal(want.watchtower_bounty_sats > 0, Boolean(pub));
+      if (pub) assert.ok(Math.abs(m.watchtower_start_at - (Date.now() / 1000 + 604_672 - 1.5 * DAY)) < 60, `${m.watchtower_start_at}`);
       for (const k of Object.keys(want)) assert.equal(m[k], want[k], k);
       assert.ok(manifestSigValid(atLp(pos.positionId).disputeManifest, m.user_manifest_sig_hex, user.pubHex));
     }
   } finally {
+    W.setWatchtowerPubkey(before);
+  }
+});
+
+test("the wallet opens a v8 contract, offchain and in a batch, only with the right start for its watchtower", async () => {
+  const before = W.getWatchtowerPubkey();
+  const realCoins = lp.wallet.getVtxos;
+  const tower = randomEvenKey().pubHex;
+  W.setWatchtowerPubkey(tower);
+  const quoted = () => strictQuote({ manifestV7: true, openingFeeBps: 10, feePayerRole: "user", exitReserveSats: 400, oracleFeeSats: 0, wipeoutThresholdBps: 1_000 });
+  const openFast = async (userCoin, change) => {
+    const q = quoted();
+    sent = [];
+    tamper = change || ((_m, r) => r);
+    const w = Object.create(wallet);
+    Object.assign(w, {
+      wallet: { getVtxos: async () => [userCoin] },
+      _coins: { isReserved: () => false, reserve: () => {}, release: () => {}, pick: ([c]) => c },
+      _pickOpenCoin: async () => userCoin,
+      checkedQuote: async () => q,
+    });
+    try {
+      return await w.openPosition(10, { pubkey: lpKey.pubHex, preferNip17: true }, "test", "USD", "short", { openMode: "fast" });
+    } finally {
+      tamper = (_m, r) => r;
+    }
+  };
+  const near = (m, at) => assert.ok(Math.abs(m.watchtower_start_at - at) < 60, `${m.watchtower_start_at} is not about ${at}`);
+  const later = (method) => (m, r) =>
+    m === method ? { ...r, disputeManifest: { ...r.disputeManifest, watchtower_start_at: r.disputeManifest.watchtower_start_at - 3 * DAY } } : r;
+  try {
+    const now = Date.now() / 1000;
+    let lpCoin = plainCoin(lpKey, 50_000, { days: 5 });
+    lp.wallet.getVtxos = async () => [lpCoin];
+    // the LP's coin is the first to expire
+    const fast = await openFast(plainCoin(user, 30_000, { days: 6 }));
+    assert.equal(fast.disputeManifest.manifest_version, 8);
+    assert.deepEqual(fast.disputeManifest, atLp(fast.positionId).disputeManifest);
+    near(fast.disputeManifest, now + 3.5 * DAY);
+
+    lpCoin.isSpent = false;
+    await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), later("open/propose")), /watchtower start/);
+    const hidden = (m, r) => (m === "open/propose" ? { ...r, lpCkB64: undefined } : r);
+    await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), hidden), /watchtower bounty/);
+    const swapped = (m, r) => (m === "open/propose" ? { ...r, lpCkB64: r.userCkB64 } : r);
+    await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), swapped), /another checkpoint/);
+    assert.ok(!sent.includes("open/finalize"));
+
+    lpCoin = plainCoin(lpKey, 50_000, { days: 5 }); // the other one is still promised
+    // a fresh batch gives the whole 7 days, whatever the coins had left
+    const strict = await openStrict(quoted(), plainCoin(user, 30_000, { days: 3 }));
+    assert.equal(strict.disputeManifest.manifest_version, 8);
+    near(strict.disputeManifest, now + 604_672 - 1.5 * DAY);
+    // a roll keeps the batch, and so the start, whatever the LP says
+    await assert.rejects(roll(mine(strict.positionId), later("roll/propose")), /watchtower start/);
+    const rolled = await roll(mine(strict.positionId));
+    assert.equal(rolled.disputeManifest.manifest_version, 8);
+    near(rolled.disputeManifest, ark.coins.get(`${strict.vtxoTxid}:0`).expiresAt / 1000 - 1.5 * DAY);
+    lpCoin = plainCoin(lpKey, 50_000, { days: 5 });
+    await assert.rejects(openStrict(quoted(), plainCoin(user, 30_000, { days: 3 }), { change: later("open/strict/coin") }), /watchtower start/);
+  } finally {
+    lp.wallet.getVtxos = realCoins;
     W.setWatchtowerPubkey(before);
   }
 });

@@ -131,6 +131,9 @@ pub struct DisputeManifest {
     /// v8: the wallet the watchtower must have paid the fee from.
     #[serde(default)]
     pub watchtower_fee_script_hex: String,
+    /// v8: from when (unix seconds) the coin may go onchain for that bounty.
+    #[serde(default)]
+    pub watchtower_start_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -232,6 +235,13 @@ fn exit_start(expires: u64, ends_at: u64, registered_at: u64, lead_secs: u64) ->
 }
 
 impl WatchtowerPackage {
+    /// v8: the time both parties signed, from which putting the coin onchain is paid. Earlier it is
+    /// not, whatever the reason.
+    pub fn agreed_start(&self) -> Option<u64> {
+        let m = self.dispute.as_ref()?.manifest.as_ref()?;
+        (m.manifest_version >= 8 && m.watchtower_bounty_sats > 0).then_some(m.watchtower_start_at)
+    }
+
     /// When to put the coin onchain although the operator answers: `lead_secs` before its batch
     /// expires. A contract may end as late as a day before its coin expires, so the watchtower
     /// waits for the end of the term while at least `LATEST_START_SECS` are left. A coin that was

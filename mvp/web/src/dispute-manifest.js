@@ -166,7 +166,8 @@ export function computeOpenCollateralSplit({
  * to `dispute_leaf_hashes_hex` (sorted, comma-joined) in place of `dispute_script_hex`, `>= 3`
  * also to `ends_at`, `>= 5` to Ark scripts/server key, `>= 6` to Blind Oracle parameters,
  * `>= 7` to vesting opening fee, exit reserve, oracle fee & payout scripts, and wipe-out threshold,
- * and `8` to the watchtower bounty, its output script and the watchtower's fee wallet.
+ * and `8` to the watchtower bounty, its output script, the watchtower's fee wallet and from when it
+ * may put the coin onchain.
  */
 export function computeDisputeManifestHash(m) {
   const version = Number(m.manifest_version);
@@ -217,6 +218,7 @@ export function computeDisputeManifestHash(m) {
           String(Number(m.watchtower_bounty_sats || 0)),
           low(m.watchtower_bounty_script_hex),
           low(m.watchtower_fee_script_hex),
+          String(Number(m.watchtower_start_at || 0)),
         ]
       : []),
   ].join("|");
@@ -240,6 +242,7 @@ export function manifestBountyFields(m) {
     watchtower_bounty_sats: Number(m.watchtower_bounty_sats || 0),
     watchtower_bounty_script_hex: String(m.watchtower_bounty_script_hex || ""),
     watchtower_fee_script_hex: String(m.watchtower_fee_script_hex || ""),
+    watchtower_start_at: Number(m.watchtower_start_at || 0),
   };
 }
 

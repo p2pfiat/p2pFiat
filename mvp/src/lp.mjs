@@ -87,6 +87,7 @@ import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { FREE_REFRESH_SECS, chainHops, outlivesTerm, refreshPlan, secsLeft } from "../web/src/vtxo-refresh.js";
+import { batchExpiresAt, firstExpiry, watchtowerStartAt } from "../web/src/watchtower-bounty.js";
 import {
   computeRefundLockTime,
   manifestNotional,
@@ -150,6 +151,8 @@ import {
 
 const ARK_URL = process.env.ARK_URL || "https://mutinynet.arkade.sh";
 const ESPLORA_URL = process.env.ESPLORA_URL || "https://mutinynet.com/api";
+/** How long an Arkade batch lives, until the batch itself says so. */
+const BATCH_LIFE_SECS = 7 * 86_400;
 const ENABLE_MANIFEST_V7 = process.env.MANIFEST_V7 === "1";
 const ENABLE_BLIND_ORACLE_V6 = process.env.BLIND_ORACLE_V6 === "1" || ENABLE_MANIFEST_V7;
 const ENABLE_OFFCHAIN_DISPUTE_V5 = process.env.OFFCHAIN_DISPUTE_V5 === "1" || ENABLE_BLIND_ORACLE_V6;
@@ -552,27 +555,27 @@ export async function createLpServer({
   exitReserveBps,
   oracleFeeSats,
   wipeoutThresholdBps,
-  // v8: the watchtowers (x-only keys) that are paid when they put a coin onchain and a party settles
-  // it. The LP bears half, and the key is the user's choice: list only watchtowers you trust.
-  bountyWatchtowers = String(process.env.LP_BOUNTY_WATCHTOWERS || "").split(","),
+  // v8: pay the user's watchtower, half of it by the LP, when it put the coin onchain in the time
+  // both signed and a party settles it. Only once every oracle of the quorum knows v8.
+  manifestV8 = process.env.MANIFEST_V8 === "1",
   // opt-in: Arkade charges 0.2% of a fresh coin, which the LP pays for every batch-at-open
   batchAtOpen = process.env.LP_BATCH_AT_OPEN === "1",
 } = {}) {
   const useV7Server = Boolean(manifestV7);
   const useV6Server = ENABLE_BLIND_ORACLE_V6 || useV7Server;
-  const paidWatchtowers = new Set(bountyWatchtowers.map((k) => String(k).trim().toLowerCase()).filter(Boolean));
-  for (const k of paidWatchtowers) {
-    if (!/^[0-9a-f]{64}$/.test(k)) throw new Error(`LP_BOUNTY_WATCHTOWERS: ${k} is not a 64-hex key`);
-  }
-  /** The bounty terms for the user's watchtower: none when it is not on the list. */
-  const bountyTermsFor = (watchtowerPubHex, totalSats) => {
+  /** The bounty terms for the user's watchtower: none without one, or when `expiresAt` is unknown. */
+  const bountyTermsFor = (watchtowerPubHex, totalSats, { expiresAt, endsAt, openedAt }) => {
     const key = String(watchtowerPubHex || "").trim().toLowerCase();
-    return watchtowerBountyTerms(paidWatchtowers.has(key) ? key : null, totalSats);
+    return watchtowerBountyTerms(
+      /^[0-9a-f]{64}$/.test(key) ? key : null,
+      totalSats,
+      watchtowerStartAt({ expiresAt, endsAt, openedAt })
+    );
   };
   /** The same for a new contract, or null for a v7 one: the app must know v8 and a bounty be due. */
-  const newBountyTerms = (body, totalSats) => {
-    if (!(Number(body?.maxManifestVersion) >= 8)) return null;
-    const terms = bountyTermsFor(body.watchtowerPubHex, totalSats);
+  const newBountyTerms = (body, totalSats, times) => {
+    if (!manifestV8 || !(Number(body?.maxManifestVersion) >= 8)) return null;
+    const terms = bountyTermsFor(body.watchtowerPubHex, totalSats, times);
     return terms.watchtower_bounty_sats > 0 ? terms : null;
   };
   const useV5Server = ENABLE_OFFCHAIN_DISPUTE_V5 || useV6Server;
@@ -1285,7 +1288,7 @@ export async function createLpServer({
   }
 
   /** The dispute manifest and exit suite of a position's renewed coin: the terms do not change. */
-  function renewedPapers(pos, txid, watchtowerPubHex) {
+  function renewedPapers(pos, txid, watchtowerPubHex, coinExpiresAt = null) {
     const side = pos.side === "long" ? "long" : "short";
     const notional = Number(pos.notional ?? pos.notionalUsd);
     const contractScript = VtxoScript.decode(hex.decode(pos.contractTapTreeHex));
@@ -1349,10 +1352,14 @@ export async function createLpServer({
             oracleFeeSats: Number(pos.disputeManifest?.oracle_fee_sats ?? pos.oracleFeeSats ?? 0),
             oraclePayoutScripts: pos.disputeManifest?.oracle_payout_scripts || [],
             wipeoutThresholdBps: Number(pos.disputeManifest?.wipeout_threshold_bps ?? pos.wipeoutThresholdBps ?? DEFAULT_WIPEOUT_BPS),
-            // the version does not change; the bounty follows the watchtower of the new papers
+            // the version does not change; the bounty follows the watchtower and the new coin
             watchtowerBounty:
               Number(pos.disputeManifest?.manifest_version) >= 8
-                ? bountyTermsFor(watchtowerPubHex, pos.totalCollateralSats)
+                ? bountyTermsFor(watchtowerPubHex, pos.totalCollateralSats, {
+                    expiresAt: coinExpiresAt,
+                    endsAt: pos.disputeManifest.ends_at,
+                    openedAt: Number(pos.lastRolledAt || pos.openedAt),
+                  })
                 : null,
           }
         : {}),
@@ -1716,7 +1723,11 @@ export async function createLpServer({
           useV5,
           useV6,
           useV7,
-          watchtowerBounty: newBountyTerms(body, quote.totalCollateralSats),
+          watchtowerBounty: newBountyTerms(body, quote.totalCollateralSats, {
+            expiresAt: firstExpiry([userCoin, lpVtxo]),
+            endsAt,
+            openedAt,
+          }),
         });
       }
       const liveAnn =
@@ -1797,6 +1808,7 @@ export async function createLpServer({
         exitDelaySecs: Number(exitDelaySecs),
         arkTxB64: base64.encode(arkTx.toPSBT()),
         userCkB64: base64.encode(userCk.toPSBT()),
+        lpCkB64: lpCkUnsignedB64, // unsigned: it shows which coin of the LP the contract spends
         exitSuite,
         disputeManifest,
       };
@@ -2052,7 +2064,12 @@ export async function createLpServer({
           useV5,
           useV6,
           useV7,
-          watchtowerBounty: newBountyTerms(body, quote.totalCollateralSats),
+          // a stand-in, like the coin: the batch tells when it expires
+          watchtowerBounty: newBountyTerms(body, quote.totalCollateralSats, {
+            expiresAt: openedAt + BATCH_LIFE_SECS,
+            endsAt,
+            openedAt,
+          }),
         });
         const position = {
           positionId,
@@ -2184,9 +2201,9 @@ export async function createLpServer({
           intentId: intentId.promise,
           abort,
           outputs: o.outputs,
-          onCoin: async (outpoint) => {
+          onCoin: async (outpoint, _all, expiresAt) => {
             o.outpoint = outpoint;
-            o.papers = renewedPapers(o.position, outpoint.split(":")[0], o.watchtowerPubHex);
+            o.papers = renewedPapers(o.position, outpoint.split(":")[0], o.watchtowerPubHex, expiresAt);
             o.coin.resolve(o.papers);
           },
           onForfeit: (forfeits) => o.forfeit.resolve(forfeits),
@@ -2489,7 +2506,7 @@ export async function createLpServer({
           recover: s.recover,
           ...(s.outputs ? { outputs: s.outputs } : {}),
           extraInputs: s.extraInputs || [],
-          onCoin: async (outpoint, outpoints) => {
+          onCoin: async (outpoint, outpoints, expiresAt) => {
             if (s.payout) {
               // paid out: the LP's own coin tells later whether the batch happened
               s.outpoint = outpoints[1];
@@ -2512,7 +2529,7 @@ export async function createLpServer({
               return;
             }
             s.outpoint = outpoint;
-            s.papers = renewedPapers(pos, outpoint.split(":")[0], s.watchtowerPubHex);
+            s.papers = renewedPapers(pos, outpoint.split(":")[0], s.watchtowerPubHex, expiresAt);
             s.coin.resolve(s.papers);
             // nothing is signed away afterwards, so the tree is signed only with both signatures
             if (s.recover) await within(s.signed.promise, 25_000, "the user's signature");
@@ -2770,7 +2787,11 @@ export async function createLpServer({
                       )
                   : [],
               wipeoutThresholdBps: Number(pos.disputeManifest?.wipeout_threshold_bps ?? pos.wipeoutThresholdBps ?? activeWipeoutBps),
-              watchtowerBounty: newBountyTerms(body, Number(newTotal)),
+              watchtowerBounty: newBountyTerms(body, Number(newTotal), {
+                expiresAt: batchExpiresAt(rollCoin),
+                endsAt: rolledAt + termSecs,
+                openedAt: rolledAt,
+              }),
             }
           : {}),
       });

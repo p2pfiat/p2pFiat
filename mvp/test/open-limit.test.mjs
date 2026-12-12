@@ -18,6 +18,7 @@ const sweeper = randomEvenKey();
 const user = randomEvenKey();
 const lpKey = randomEvenKey();
 const watchtower = randomEvenKey();
+let userCoinExpires = null; // null: the indexer does not know the coin
 const INFO = {
   signerPubkey: `02${server.pubHex}`,
   forfeitPubkey: `02${sweeper.pubHex}`,
@@ -49,7 +50,7 @@ sdk.RestArkProvider.prototype.submitTx = async (tx, cks) => {
   return { arkTxid: parsed.id, finalArkTx: base64.encode(parsed.toPSBT()), signedCheckpointTxs: signed };
 };
 sdk.RestArkProvider.prototype.finalizeTx = async () => {};
-sdk.RestIndexerProvider.prototype.getVtxos = async () => ({ vtxos: [] });
+sdk.RestIndexerProvider.prototype.getVtxos = async ({ outpoints } = {}) => ({ vtxos: userCoinExpires ? (outpoints || []).map((o) => ({ ...o, expiresAt: userCoinExpires })) : [] });
 sdk.RestIndexerProvider.prototype.getVtxoChain = async () => ({ chain: [] });
 let price = 60_000;
 globalThis.fetch = async (u) => {
@@ -62,7 +63,7 @@ globalThis.fetch = async (u) => {
 let lp;
 test("start the LP", async () => {
   lp = await createLpServer({ enableHttp: false, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "lp-open-")), lpName: "t", lpKeyHex: lpKey.privHex, relays: [],
-    manifestV7: process.env.LP_V7 === "1", bountyWatchtowers: [watchtower.pubHex] });
+    manifestV7: process.env.LP_V7 === "1", manifestV8: true });
   const coin = (c) => ({ txid: c.repeat(64), vout: 0, value: 400_000, expiresAt: new Date(Date.now() + 6 * DAY * 1000) });
   lp.wallet.getVtxos = async () => [coin("a"), coin("b"), coin("c")];
 });
@@ -155,21 +156,29 @@ test("the maximum is the LP's, not only the offer's", async () => {
   assert.equal((await quote(100)).notional, 100);
 });
 
-test("v8 needs a v7 LP, an app that knows it and a watchtower on the LP's list", async () => {
-  const version = async (extra) => (await propose((await quote(20)).quoteId, extra)).disputeManifest;
+test("v8 needs a v7 LP, an app that knows it, a watchtower and the expiry of both coins", async () => {
+  let last;
+  const version = async (extra) => (last = await propose((await quote(20)).quoteId, extra)).disputeManifest;
+  const expires = Math.floor(Date.now() / 1000) + 5 * DAY; // before the LP's coin
+  userCoinExpires = new Date(expires * 1000);
   const known = { maxManifestVersion: 8, watchtowerPubHex: watchtower.pubHex };
   const base = process.env.LP_V7 === "1" ? 7 : 4;
   const m = await version(known);
   assert.equal(m.manifest_version, base === 7 ? 8 : 4);
   if (base === 7) {
-    const want = watchtowerBountyTerms(watchtower.pubHex, m.total_collateral_sats);
+    const want = watchtowerBountyTerms(watchtower.pubHex, m.total_collateral_sats, expires - 1.5 * DAY);
+    // which coin of the LP it spends is shown, and bound to the transaction
+    const lpCk = sdk.Transaction.fromPSBT(base64.decode(last.lpCkB64));
+    assert.equal(lpCk.id, hex.encode(sdk.Transaction.fromPSBT(base64.decode(last.arkTxB64)).getInput(1).txid));
+    assert.equal(lpCk.getInput(0).tapScriptSig, undefined);
     assert.ok(want.watchtower_bounty_sats >= 330);
     for (const k of Object.keys(want)) assert.equal(m[k], want[k], k);
   }
-  for (const extra of [{}, { ...known, maxManifestVersion: 7 }, { maxManifestVersion: 8 }, { ...known, watchtowerPubHex: randomEvenKey().pubHex }]) {
+  for (const extra of [{}, { ...known, maxManifestVersion: 7 }, { maxManifestVersion: 8 }]) {
     const older = await version(extra);
     assert.equal(older.manifest_version, base);
     assert.equal(older.watchtower_bounty_sats, undefined);
   }
-  await assert.rejects(createLpServer({ enableHttp: false, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "lp-bad-")), lpKeyHex: lpKey.privHex, relays: [], bountyWatchtowers: ["npub1x"] }), /64-hex/);
+  userCoinExpires = null;
+  assert.equal((await version(known)).manifest_version, base);
 });

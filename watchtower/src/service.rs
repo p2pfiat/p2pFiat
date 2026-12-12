@@ -382,6 +382,13 @@ impl WatchtowerService {
                     ArkVtxoState::OperatorUnreachable
                 };
 
+                // v8: the contract says from when it is paid. The median time, because the block of
+                // the coin must not be older than that, and no block is older than the median.
+                let agreed = match pkg.agreed_start() {
+                    Some(at) => Some(self.chain.tip_mediantime().await? >= at),
+                    None => None,
+                };
+
                 match operator_state {
                     ArkVtxoState::SpentOffchain => {
                         log::info!("{}: already settled offchain; skipping exit", pkg.id);
@@ -394,7 +401,10 @@ impl WatchtowerService {
                     }
                     ArkVtxoState::Unspent => {
                         let by_height = pkg.trigger_height != 0 && tip >= pkg.trigger_height;
-                        let due = by_height || self.expiry_is_near(contract, indexer_url, now).await?;
+                        let due = match agreed {
+                            Some(reached) => reached,
+                            None => by_height || self.expiry_is_near(contract, indexer_url, now).await?,
+                        };
                         if contract.operator_outage.is_some() || (!due && contract.state != WatchState::Watching) {
                             self.storage.update(&pkg.id, |c| {
                                 c.operator_outage = None;
@@ -406,6 +416,12 @@ impl WatchtowerService {
                             })?;
                         }
                         if !due {
+                            return Ok(());
+                        }
+                    }
+                    // an outage alone does not endanger the coin before its batch expires
+                    ArkVtxoState::OperatorUnreachable if agreed.is_some() => {
+                        if agreed == Some(false) {
                             return Ok(());
                         }
                     }

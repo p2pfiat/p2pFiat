@@ -16,7 +16,7 @@ import {
   computeDisputeManifestHash,
   MAX_MANIFEST_VERSION,
 } from "./dispute-manifest.js";
-import { bountyForCollateral } from "./watchtower-bounty.js";
+import { bountyForCollateral, watchtowerStartAt } from "./watchtower-bounty.js";
 
 /** A manifest or refund may be dated at most this far from the wallet's clock. */
 export const MAX_CLOCK_SKEW_SECS = 600;
@@ -154,14 +154,14 @@ const NUMS_KEY_HEX = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace
 
 /**
  * The v8 manifest fields that pay the watchtower `watchtowerPubHex` when it puts the coin of a
- * contract of `totalSats` onchain: the bounty of the refund, to the same output script, and the
- * wallet the watchtower pays its fees from. Without a watchtower, or for a pool too small for a
- * bounty, the fields say that there is none.
+ * contract of `totalSats` onchain at or after `startAt` (`watchtowerStartAt`): the bounty of the
+ * refund, to the same output script, and the wallet the watchtower pays its fees from. Without a
+ * watchtower or a start, or for a pool too small for a bounty, the fields say that there is none.
  */
-export function watchtowerBountyTerms(watchtowerPubHex, totalSats) {
-  const sats = watchtowerPubHex ? Number(bountyForCollateral(totalSats)) : 0;
+export function watchtowerBountyTerms(watchtowerPubHex, totalSats, startAt) {
+  const sats = watchtowerPubHex && startAt > 0 ? Number(bountyForCollateral(totalSats)) : 0;
   if (!sats) {
-    return { watchtower_bounty_sats: 0, watchtower_bounty_script_hex: "", watchtower_fee_script_hex: "" };
+    return { watchtower_bounty_sats: 0, watchtower_bounty_script_hex: "", watchtower_fee_script_hex: "", watchtower_start_at: 0 };
   }
   const leaf = btc.Script.encode([hex.decode(low(watchtowerPubHex)), "CHECKSIG"]);
   const bounty = btc.p2tr(hex.decode(NUMS_KEY_HEX), { script: leaf }, btc.TEST_NETWORK, true);
@@ -169,6 +169,7 @@ export function watchtowerBountyTerms(watchtowerPubHex, totalSats) {
     watchtower_bounty_sats: sats,
     watchtower_bounty_script_hex: hex.encode(bounty.script),
     watchtower_fee_script_hex: payoutScriptHex(watchtowerPubHex),
+    watchtower_start_at: Number(startAt),
   };
 }
 
@@ -327,11 +328,18 @@ export function checkManifest(m, expected) {
     }
   }
   if (version >= 8) {
-    // either no bounty at all, or exactly the one of the watchtower this wallet chose
+    // either no bounty at all, or exactly the one of the watchtower this wallet chose, from the time
+    // that follows from the expiry of the coin (`coinExpiresAt`, which the caller looked up)
     const line = (t) => [Number(t.watchtower_bounty_sats || 0), low(t.watchtower_bounty_script_hex), low(t.watchtower_fee_script_hex)].join("/");
-    const want = line(watchtowerBountyTerms(expected.watchtowerPubHex, m.total_collateral_sats));
-    if (line(m) !== want && line(m) !== line(watchtowerBountyTerms(null, 0))) {
-      refuse("watchtower bounty", line(m), want);
+    const startAt = watchtowerStartAt({ expiresAt: expected.coinExpiresAt, endsAt: m.ends_at, openedAt: m.opened_at });
+    const want = line(watchtowerBountyTerms(expected.watchtowerPubHex, m.total_collateral_sats, startAt));
+    if (line(m) !== line({})) {
+      if (line(m) !== want) refuse("watchtower bounty", line(m), want);
+      // the batch of a new coin has no exact expiry yet: both computed it from their own clock
+      const got = Number(m.watchtower_start_at);
+      if (!(Math.abs(got - startAt) <= MAX_CLOCK_SKEW_SECS)) refuse("watchtower start", got, startAt);
+    } else if (Number(m.watchtower_start_at || 0) !== 0) {
+      refuse("watchtower start", m.watchtower_start_at, 0);
     }
   }
   if (!manifestSigValid(m, m.lp_manifest_sig_hex, expected.lpPubHex)) {

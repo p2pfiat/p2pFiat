@@ -1354,3 +1354,49 @@ async fn a_party_that_settles_first_still_pays_the_bounty_when_it_is_in_the_tran
         assert_eq!(state() == WatchState::SpentOnchain, !paid);
     }
 }
+
+/// A v8 contract says from when it pays: not before, also when the operator is gone, and not later
+/// than that because of the watchtower's own settings.
+#[tokio::test(flavor = "current_thread")]
+async fn a_v8_contract_decides_when_the_coin_may_go_onchain() {
+    for operator in [ArkVtxoState::Unspent, ArkVtxoState::OperatorUnreachable] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = MockChain::new(100);
+        let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::new(operator), 0);
+        let now = chain.state.lock().unwrap().tip_time;
+        let start = now + 10 * HOUR;
+        let mut pkg = build_contract_fixture("agreed", spec, None, None, None, 160, 9);
+        pkg.batch_expires_at = Some(now + HOUR); // its own rule would say: now
+        pkg.trigger_height = 1;
+        svc.register_package(pkg, now).unwrap();
+        let x = "11".repeat(32);
+        let manifest = serde_json::from_value(serde_json::json!({
+            "contract_id": "agreed", "vtxo_outpoint": "", "currency": "USD", "side": "short",
+            "total_collateral_sats": 1, "notional_fiat": 1.0, "opened_at": now, "funding_rate_bps_per_day": 0.0,
+            "user_pubkey_hex": x, "lp_pubkey_hex": x, "vtxo_pk_script_hex": "", "user_payout_script_hex": "",
+            "lp_payout_script_hex": "", "user_manifest_sig_hex": "", "lp_manifest_sig_hex": "",
+            "dispute_script_hex": "", "manifest_version": 8, "watchtower_bounty_sats": 1_000, "watchtower_start_at": start,
+        }))
+        .unwrap();
+        svc.storage
+            .update("agreed", |c| {
+                c.package.dispute = Some(ark_watchtower::storage::DisputePackageSpec {
+                    script_hex: String::new(),
+                    control_block_hex: String::new(),
+                    csv_sequence: 0,
+                    oracle_quorum: serde_json::from_value(serde_json::json!({"threshold": 1, "oracles": []})).unwrap(),
+                    manifest: Some(manifest),
+                    leaves: vec![],
+                });
+            })
+            .unwrap();
+        let state = || svc.storage.get("agreed").unwrap().state;
+
+        chain.advance_time(10 * HOUR - 1);
+        svc.tick(&HashMap::new(), start + HOUR).await.unwrap(); // the chain's time counts, not its clock
+        assert_eq!(state(), WatchState::Watching);
+        chain.advance_time(1);
+        svc.tick(&HashMap::new(), start + HOUR).await.unwrap();
+        assert!(matches!(state(), WatchState::Unrolling { .. }), "{:?}", state());
+    }
+}

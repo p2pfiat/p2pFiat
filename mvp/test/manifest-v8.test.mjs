@@ -1,4 +1,5 @@
-// Manifest v8: a dispute onchain pays the watchtower when, and only when, it put the coin onchain.
+// Manifest v8: a dispute onchain pays the watchtower when, and only when, it put the coin onchain, and not before
+// the time both parties signed.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { hex } from "@scure/base";
@@ -14,11 +15,13 @@ import { boundTransactions } from "../src/dispute-record.mjs";
 import { checkManifest, payoutScriptHex, watchtowerBountyTerms } from "../web/src/contract-check.js";
 import { buildDisputeTx, computeDisputeSplit } from "../web/src/dispute-exit.js";
 import { computeDisputeManifestHash, disputeLeavesFromTapTree } from "../web/src/dispute-manifest.js";
-import { bountyForCollateral, watchtowerBountyDue } from "../web/src/watchtower-bounty.js";
+import { bountyForCollateral, firstExpiry, watchtowerBountyDue, watchtowerStartAt } from "../web/src/watchtower-bounty.js";
 
 const NOW = 1_795_000_000;
 const DAY = 86_400;
 const watchtower = randomEvenKey();
+const EXPIRES = NOW + 7 * DAY;
+const START = EXPIRES - 1.5 * DAY;
 
 /** A signed v8 contract; `pub` is the watchtower of its bounty terms (null: none). */
 function contract(pub = watchtower.pubHex) {
@@ -34,14 +37,14 @@ function contract(pub = watchtower.pubHex) {
     userArkScriptHex: ark(user), lpArkScriptHex: ark(lp), arkServerPubkeyHex: server.pubHex,
     openingFeeBps: 10, exitReserveSats: 5_000, oracleFeeSats: 500,
     oraclePayoutScripts: defaultOraclePayoutScripts(oracles.map((o) => o.pubHex), server.pubXOnly, 2048n),
-    watchtowerBounty: watchtowerBountyTerms(pub, 300_000),
+    watchtowerBounty: watchtowerBountyTerms(pub, 300_000, START),
   });
   const expected = {
     contractId: "pos-v8", outpoint: manifest.vtxo_outpoint, currency: "USD", side: "short", totalSats: 300_000, notional: 100,
     fundingBps: 3, userPubHex: user.pubHex, lpPubHex: lp.pubHex, pkScriptHex: manifest.vtxo_pk_script_hex,
     leafHashesHex: disputeClosure.leafHashesHex, nowSecs: NOW, termSecs: DAY, version: Number(manifest.manifest_version),
     userArkScriptHex: ark(user), lpArkScriptHex: ark(lp), arkServerPubkeyHex: server.pubHex,
-    watchtowerPubHex: watchtower.pubHex,
+    watchtowerPubHex: watchtower.pubHex, coinExpiresAt: EXPIRES,
   };
   const resign = (m) => ({ ...m, lp_manifest_sig_hex: hex.encode(schnorrSign(lp, computeDisputeManifestHash(m))) });
   const leaves = disputeLeavesFromTapTree({
@@ -62,18 +65,33 @@ test("the v8 hash matches the vector of nostracle and the watchtower", () => {
     early_exit_fee_bps: 0, opening_fee_bps: 10, fee_payer_role: "user", exit_reserve_sats: 6_667, oracle_fee_sats: 500,
     oracle_payout_scripts: [scripts("cc", "c"), scripts("aa", "a"), scripts("BB", "b")], wipeout_threshold_bps: 1_000,
     watchtower_bounty_sats: 3_333, watchtower_bounty_script_hex: `5120${"d1".repeat(32)}`, watchtower_fee_script_hex: `5120${"D2".repeat(32)}`,
+    watchtower_start_at: 1_795_300_000,
   };
-  assert.equal(hex.encode(computeDisputeManifestHash(m)), "45eeb4ac0a52fad5424cccdf1efbd2e7d56f4d02c6099d36cbb63c78abddf74b");
+  assert.equal(hex.encode(computeDisputeManifestHash(m)), "51764a797fd2beda54d098ce5668912749f7f5834722d6a87f1432424b6704a6");
 });
 
 test("the terms pay the same script and amount as the refund", () => {
-  const t = watchtowerBountyTerms(watchtower.pubHex, 300_000);
+  const t = watchtowerBountyTerms(watchtower.pubHex, 300_000, START);
   assert.equal(t.watchtower_bounty_sats, Number(bountyForCollateral(300_000)));
   assert.equal(t.watchtower_bounty_script_hex, buildWatchtowerBountyScript({ primary_pubkey: watchtower.pubHex }).pkScriptHex);
   assert.equal(t.watchtower_fee_script_hex, payoutScriptHex(watchtower.pubHex));
-  for (const none of [watchtowerBountyTerms(null, 300_000), watchtowerBountyTerms(watchtower.pubHex, 2_000)]) {
-    assert.deepEqual(none, { watchtower_bounty_sats: 0, watchtower_bounty_script_hex: "", watchtower_fee_script_hex: "" });
+  for (const none of [watchtowerBountyTerms(null, 300_000, START), watchtowerBountyTerms(watchtower.pubHex, 2_000, START), watchtowerBountyTerms(watchtower.pubHex, 300_000, 0)]) {
+    assert.deepEqual(none, { watchtower_bounty_sats: 0, watchtower_bounty_script_hex: "", watchtower_fee_script_hex: "", watchtower_start_at: 0 });
   }
+});
+
+test("the agreed time is late, but leaves the parties and the watchtower their time", () => {
+  const at = (expires, ends, opened = 0) => watchtowerStartAt({ expiresAt: expires * 3_600, endsAt: ends * 3_600, openedAt: opened * 3_600 }) / 3_600;
+  assert.equal(at(168, 24), 132, "36 h before the expiry");
+  assert.equal(at(168, 135), 137, "2 h after the term");
+  assert.equal(at(168, 144), 146, "at the latest 22 h before the expiry");
+  assert.equal(at(168, 150), 146);
+  assert.equal(at(148, 124, 100), 126);
+  assert.equal(at(120, 101, 100), 110, "an old coin keeps half of its time");
+  assert.equal(watchtowerStartAt({ expiresAt: null, endsAt: 5, openedAt: 1 }), 0);
+  const coin = (s) => ({ expiresAt: new Date(s * 1000) });
+  assert.equal(firstExpiry([coin(NOW + 9), coin(NOW + 5)]), NOW + 5);
+  assert.equal(firstExpiry([coin(NOW + 9), undefined]), null);
 });
 
 test("each party bears half of the bounty, and output 2 pays it on every leaf", () => {
@@ -115,9 +133,9 @@ test("exact payouts match nostracle (v8_payouts_match_p2pfiat)", () => {
 test("the bounty is due only when the watchtower paid the step that put the coin onchain", async () => {
   const { manifest } = contract();
   const coin = manifest.vtxo_outpoint.split(":")[0];
-  const chain = ({ payer = manifest.watchtower_fee_script_hex, childHeight = 100, spent = true, anchor = "51024e73" } = {}) => async (path) => {
+  const chain = ({ payer = manifest.watchtower_fee_script_hex, childHeight = 100, spent = true, anchor = "51024e73", time = START } = {}) => async (path) => {
     const out = {
-      [`/tx/${coin}`]: { vout: [{ scriptpubkey: "5120aa" }, { scriptpubkey: anchor }], status: { confirmed: true, block_height: 100 } },
+      [`/tx/${coin}`]: { vout: [{ scriptpubkey: "5120aa" }, { scriptpubkey: anchor }], status: { confirmed: true, block_height: 100, block_time: time } },
       [`/tx/${coin}/outspend/1`]: { spent, txid: "child" },
       "/tx/child": { vin: [{ prevout: { scriptpubkey: "51024e73" } }, { prevout: { scriptpubkey: payer } }], status: { confirmed: true, block_height: childHeight } },
     }[path];
@@ -128,6 +146,7 @@ test("the bounty is due only when the watchtower paid the step that put the coin
   assert.equal(await watchtowerBountyDue(manifest, chain({ payer: manifest.user_payout_script_hex })), false);
   assert.equal(await watchtowerBountyDue(manifest, chain({ childHeight: 101 })), false);
   assert.equal(await watchtowerBountyDue(manifest, chain({ spent: false })), false);
+  assert.equal(await watchtowerBountyDue(manifest, chain({ time: START - 1 })), false, "before the agreed time");
   assert.equal(await watchtowerBountyDue(manifest, chain({ anchor: "5120bb" })), false);
   const offline = async () => assert.fail("nothing to look up");
   assert.equal(await watchtowerBountyDue({ ...manifest, manifest_version: 7 }, offline), false);
@@ -145,11 +164,18 @@ test("the wallet signs only its own watchtower's bounty, or none", () => {
     { watchtower_bounty_sats: 4_000 },
     { watchtower_bounty_script_hex: c.manifest.lp_payout_script_hex },
     { watchtower_fee_script_hex: c.manifest.lp_payout_script_hex },
-    watchtowerBountyTerms(c.lp.pubHex, 300_000),
+    watchtowerBountyTerms(c.lp.pubHex, 300_000, START),
   ]) {
     assert.throws(() => checkManifest(c.resign({ ...c.manifest, ...change }), c.expected), /watchtower bounty/);
   }
   assert.throws(() => checkManifest(c.manifest, { ...c.expected, watchtowerPubHex: null }), /watchtower bounty/);
+  // the time follows from the expiry of the coin, as this wallet sees it
+  checkManifest(c.resign({ ...c.manifest, watchtower_start_at: START + 600 }), c.expected);
+  for (const at of [START - 601, START + 601, NOW, 0]) {
+    assert.throws(() => checkManifest(c.resign({ ...c.manifest, watchtower_start_at: at }), c.expected), /watchtower start/);
+  }
+  assert.throws(() => checkManifest(none.resign({ ...none.manifest, watchtower_start_at: 1 }), none.expected), /watchtower start/);
+  assert.throws(() => checkManifest(c.manifest, { ...c.expected, coinExpiresAt: null }), /watchtower bounty/);
   // a version this code does not know
   assert.throws(() => checkManifest(c.resign({ ...c.manifest, manifest_version: 9 }), { ...c.expected, version: 9 }), /wrong version/);
 });

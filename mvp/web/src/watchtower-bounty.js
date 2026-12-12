@@ -82,11 +82,39 @@ export function batchExpiresAt(coin) {
   return at !== null && at > 0 ? Math.floor(at) : null;
 }
 
+/** The watchtower puts a coin onchain this long before its batch expires... */
+export const WATCHTOWER_LEAD_SECS = 36 * 3_600;
+/** ...but leaves the parties this long after the term to settle or roll offchain... */
+const AFTER_TERM_SECS = 2 * 3_600;
+/** ...unless less than this would be left. */
+const LATEST_START_SECS = 22 * 3_600;
+
+/**
+ * From when a watchtower is paid for putting the coin of a v8 contract onchain, in unix seconds;
+ * 0 when the expiry of the coin's batch is unknown. Both parties compute and sign it, so a
+ * watchtower earns nothing by acting without need. A coin that was already old when the contract
+ * opened keeps half of the time it had left. The same rule as `exit_start` in the watchtower.
+ */
+export function watchtowerStartAt({ expiresAt, endsAt, openedAt }) {
+  const [expires, ends, opened] = [expiresAt, endsAt, openedAt].map((v) => Math.floor(Number(v || 0)));
+  if (!(expires > opened)) return 0;
+  const start = Math.max(expires - WATCHTOWER_LEAD_SECS, ends + AFTER_TERM_SECS);
+  const half = opened + Math.floor((expires - opened) / 2);
+  return Math.max(Math.min(start, expires - LATEST_START_SECS), half);
+}
+
+/** When a coin made offchain from `coins` expires: with the first of them; null when one is unknown. */
+export function firstExpiry(coins) {
+  const at = coins.map((c) => batchExpiresAt(c));
+  return at.length && at.every(Boolean) ? Math.min(...at) : null;
+}
+
 const P2A_SCRIPT_HEX = "51024e73";
 
 /**
  * Whether a dispute onchain must pay the watchtower of a v8 contract: yes when the watchtower's
- * wallet paid the fee of the transaction that put the coin onchain. The oracles apply the same rule
+ * wallet paid the fee of the transaction that put the coin onchain, and its block is not older than
+ * the contract's `watchtower_start_at`. The oracles apply the same rule
  * (nostracle `chain.rs`) and refuse a transaction that does otherwise. That transaction pays no fee
  * itself: the child that spends its anchor, in the same block, does.
  * `get(path)` reads JSON from an esplora server and throws when it cannot.
@@ -96,6 +124,7 @@ export async function watchtowerBountyDue(manifest, get) {
   const low = (v) => String(v ?? "").trim().toLowerCase();
   const txid = low(manifest.vtxo_outpoint).split(":")[0];
   const parent = await get(`/tx/${txid}`);
+  if (!(Number(parent.status?.block_time) >= Number(manifest.watchtower_start_at))) return false;
   const vout = parent.vout.findIndex((o) => low(o.scriptpubkey) === P2A_SCRIPT_HEX);
   if (vout < 0) return false;
   const spend = await get(`/tx/${txid}/outspend/${vout}`);

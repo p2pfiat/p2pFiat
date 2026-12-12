@@ -83,7 +83,7 @@ fn canonical_oracle_payout_scripts(m: &DisputeManifest) -> String {
 /// also over `ends_at`, v5..v7 over `user_ark_script_hex`, `lp_ark_script_hex`, and
 /// `ark_server_pubkey_hex`, v6..v7 over Blind Oracle params, and v7 over vesting opening fee,
 /// exit reserve, oracle fee & payout scripts, and wipe-out threshold. v8 is v7 plus the watchtower
-/// bounty, its output script and the watchtower's fee wallet.
+/// bounty, its output script, the watchtower's fee wallet and its earliest start.
 pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
     let (tag, dispute_field) = if matches!(m.manifest_version, 2..=8) {
         let mut hashes: Vec<String> = m
@@ -168,10 +168,11 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
     }
     if m.manifest_version >= 8 {
         canonical.push_str(&format!(
-            "|{}|{}|{}",
+            "|{}|{}|{}|{}",
             m.watchtower_bounty_sats,
             m.watchtower_bounty_script_hex.trim().to_lowercase(),
             m.watchtower_fee_script_hex.trim().to_lowercase(),
+            m.watchtower_start_at,
         ));
     }
     let tag_hash = sha256::Hash::hash(tag);
@@ -837,6 +838,7 @@ mod tests {
             watchtower_bounty_sats: 0,
             watchtower_bounty_script_hex: String::new(),
             watchtower_fee_script_hex: String::new(),
+            watchtower_start_at: 0,
         };
         let digest = compute_manifest_hash(&manifest);
         let msg = Message::from_digest(digest);
@@ -1044,6 +1046,7 @@ mod tests {
             watchtower_bounty_sats: 0,
             watchtower_bounty_script_hex: String::new(),
             watchtower_fee_script_hex: String::new(),
+            watchtower_start_at: 0,
         };
         let msg = Message::from_digest(compute_manifest_hash(&manifest));
         manifest.user_manifest_sig_hex = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &user_kp).serialize());
@@ -1326,6 +1329,7 @@ mod tests {
             watchtower_bounty_sats: 0,
             watchtower_bounty_script_hex: String::new(),
             watchtower_fee_script_hex: String::new(),
+            watchtower_start_at: 0,
         };
         let v3 = DisputeManifest { manifest_version: 3, ends_at: 1_795_086_400, ..m.clone() };
         let v4 = DisputeManifest { manifest_version: 4, ..v3.clone() };
@@ -1371,6 +1375,7 @@ mod tests {
             watchtower_bounty_sats: 0,
             watchtower_bounty_script_hex: String::new(),
             watchtower_fee_script_hex: String::new(),
+            watchtower_start_at: 0,
             ..v6.clone()
         };
         let v8 = DisputeManifest {
@@ -1378,6 +1383,7 @@ mod tests {
             watchtower_bounty_sats: 3_333,
             watchtower_bounty_script_hex: format!("5120{}", "d1".repeat(32)),
             watchtower_fee_script_hex: format!("5120{}", "D2".repeat(32)),
+            watchtower_start_at: 1_795_300_000,
             ..v7.clone()
         };
         assert_eq!(
@@ -1410,7 +1416,7 @@ mod tests {
         // v8 watchtower bounty, shared with nostracle and `mvp/test/manifest-v8.test.mjs`
         assert_eq!(
             hex::encode(compute_manifest_hash(&v8)),
-            "45eeb4ac0a52fad5424cccdf1efbd2e7d56f4d02c6099d36cbb63c78abddf74b"
+            "51764a797fd2beda54d098ce5668912749f7f5834722d6a87f1432424b6704a6"
         );
     }
 
