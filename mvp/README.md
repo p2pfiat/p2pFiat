@@ -37,6 +37,14 @@ node src/cli.mjs export-watchtower <positionId>
 node src/cli.mjs close <positionId>
 ```
 
+**Paying watchtowers (manifest v8).** With `MANIFEST_V7=1` and `MANIFEST_V8=1`, a new contract pays the
+user's watchtower when it put the coin onchain and a party settles with the Nostracles afterwards; user
+and LP each bear half. Nobody has to trust the watchtower: both sign from when it may act, 36 hours before
+the coin's batch expires on Arkade (later when the term ends later, up to 22 hours before), and the
+Nostracles refuse the bounty for a coin that went onchain earlier. The pre-signed refund, which always pays
+the watchtower, is not valid before that time either. Set `MANIFEST_V8` only when all
+Nostracles of the quorum know manifest v8.
+
 ## Tests
 
 ```bash

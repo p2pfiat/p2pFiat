@@ -469,7 +469,8 @@ export async function newTreeKey() {
  *  - `confirm`: this side tells Arkade the intent is ready (one side does);
  *  - `onCoin(outpoint)`: the new coin is known; may be async, the tree is signed meanwhile;
  *  - `onForfeit(tx, outpoint, extraForfeits)`: everything is checked; sign and hand over the forfeit(s);
- *  - `outputs`: as for `buildRenewIntent`; with more than one, `onCoin` gets all outpoints;
+ *  - `outputs`: as for `buildRenewIntent`; with more than one, `onCoin` gets all outpoints; its
+ *    third argument is when the new batch expires (unix seconds, to within a minute or so), or null;
  *  - `extraInputs`: optional LP fee coins included in the same intent;
  *  - `recover`: the old coin was swept. There is no forfeit, and `onCoin` must be done, manifest
  *    signatures included, before this side signs the tree.
@@ -513,6 +514,7 @@ export async function followBatch({
   let commitmentTxid;
   let outpoints = [];
   let coinReady;
+  let lifeSecs = null; // how long the batch lives, when it says so in seconds
 
   const handler = {
     onBatchStarted: async (event) => {
@@ -523,6 +525,7 @@ export async function followBatch({
         resolveBatchExpiryPolicy(network, { advertisedVtxoTreeExpiry: info.vtxoTreeExpiry })
       );
       if (confirm) await arkProvider.confirmRegistration(id);
+      lifeSecs = timelock.type === "seconds" ? Number(timelock.value) : null;
       sweepRoot = tapLeafHash(CSVMultisigTapscript.encode({ timelock, pubkeys: [sweepKey] }).script);
       batchId = event.id;
       return { skip: false };
@@ -544,7 +547,8 @@ export async function followBatch({
       commitmentTxid = commitmentTx.id;
       outpoints = found.map(({ leaf, vout }) => `${leaf.id}:${vout}`);
       if (!outpoints.every((o) => OUTPOINT.test(o)) || new Set(outpoints).size !== outpoints.length) throw new Error("bad batch leaf");
-      coinReady = Promise.resolve(onCoin?.(outpoints[0], outpoints));
+      const expiresAt = lifeSecs ? Math.floor(Date.now() / 1000) + lifeSecs : null;
+      coinReady = Promise.resolve(onCoin?.(outpoints[0], outpoints, expiresAt));
       coinReady.catch(() => {}); // thrown where it is awaited
       await treeKey.session.init(tree, sweepRoot, commitmentTx.getOutput(0).amount);
       await arkProvider.submitTreeNonces(batchId, treeKey.pubHex, await treeKey.session.getNonces());

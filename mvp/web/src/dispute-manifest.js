@@ -30,6 +30,9 @@ export const MANIFEST_TAG_V4 = "p2pfiat/dispute-manifest/v4";
 export const MANIFEST_TAG_V5 = "p2pfiat/dispute-manifest/v5";
 export const MANIFEST_TAG_V6 = "p2pfiat/dispute-manifest/v6";
 export const MANIFEST_TAG_V7 = "p2pfiat/dispute-manifest/v7";
+export const MANIFEST_TAG_V8 = "p2pfiat/dispute-manifest/v8";
+/** The newest manifest this code knows; a newer one cannot be checked and must not be signed. */
+export const MAX_MANIFEST_VERSION = 8;
 export const EXIT_CONSENT_TAG = "p2pfiat/exit-consent/v1";
 export const EXIT_REQUEST_TAG_V6 = "p2pfiat/exit-request/v6";
 export const DEFAULT_BLIND_SLOT_SECS = 600;
@@ -159,14 +162,16 @@ export function computeOpenCollateralSplit({
 }
 
 /**
- * Deterministic BIP-340 tagged hash of a Contract Manifest. `manifest_version: 2` to `7` commit
+ * Deterministic BIP-340 tagged hash of a Contract Manifest. `manifest_version: 2` to `8` commit
  * to `dispute_leaf_hashes_hex` (sorted, comma-joined) in place of `dispute_script_hex`, `>= 3`
- * also to `ends_at`, `>= 5` to Ark scripts/server key, `>= 6` to Blind Oracle parameters, and
- * `>= 7` to vesting opening fee, exit reserve, oracle fee & payout scripts, and wipe-out threshold.
+ * also to `ends_at`, `>= 5` to Ark scripts/server key, `>= 6` to Blind Oracle parameters,
+ * `>= 7` to vesting opening fee, exit reserve, oracle fee & payout scripts, and wipe-out threshold,
+ * and `8` to the watchtower bounty, its output script, the watchtower's fee wallet and from when it
+ * may put the coin onchain.
  */
 export function computeDisputeManifestHash(m) {
   const version = Number(m.manifest_version);
-  const multi = version >= 2 && version <= 7;
+  const multi = version >= 2 && version <= MAX_MANIFEST_VERSION;
   const disputeField = multi
     ? [...(m.dispute_leaf_hashes_hex || [])].map((h) => String(h).trim().toLowerCase()).sort().join(",")
     : String(m.dispute_script_hex).trim().toLowerCase();
@@ -208,6 +213,14 @@ export function computeDisputeManifestHash(m) {
           String(Number(m.wipeout_threshold_bps ?? DEFAULT_WIPEOUT_THRESHOLD_BPS)),
         ]
       : []),
+    ...(version >= 8
+      ? [
+          String(Number(m.watchtower_bounty_sats || 0)),
+          low(m.watchtower_bounty_script_hex),
+          low(m.watchtower_fee_script_hex),
+          String(Number(m.watchtower_start_at || 0)),
+        ]
+      : []),
   ].join("|");
   const tag =
     {
@@ -217,8 +230,20 @@ export function computeDisputeManifestHash(m) {
       5: MANIFEST_TAG_V5,
       6: MANIFEST_TAG_V6,
       7: MANIFEST_TAG_V7,
+      8: MANIFEST_TAG_V8,
     }[version] || MANIFEST_TAG_V1;
   return taggedHash(tag, enc.encode(canonical));
+}
+
+/** The v8 fields of a manifest, for the requests to the oracles; nothing for an older one. */
+export function manifestBountyFields(m) {
+  if (!(Number(m?.manifest_version) >= 8)) return {};
+  return {
+    watchtower_bounty_sats: Number(m.watchtower_bounty_sats || 0),
+    watchtower_bounty_script_hex: String(m.watchtower_bounty_script_hex || ""),
+    watchtower_fee_script_hex: String(m.watchtower_fee_script_hex || ""),
+    watchtower_start_at: Number(m.watchtower_start_at || 0),
+  };
 }
 
 /** What a requester signs in Blind Oracles v6 Phase 1 (`request_exit`) to lock a future price slot. */

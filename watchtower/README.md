@@ -30,7 +30,8 @@ bounty to a P2TR script with an unspendable BIP-341 NUMS internal key:
 5. **Profitability guard:** counts remaining unconfirmed unroll hops and refuses to unroll at a loss when estimated CPFP + sweep fees exceed the bounty minus `min_profit_sats`.
 6. **TRUC (v3) CPFP unrolling:** spends each virtual tx's 0-sat P2A anchor (`OP_1 <0x4e73>`) using a **confirmed** P2TR wallet UTXO via 1p1c package relay (`/txs/package`).
 7. **Exit finalization:** once the VTXO confirms and satisfies `exit_csv`, broadcasts in priority order: (a) matching kind-89 BIP-340 adaptor payout, (b) autonomous Leaf 2 `k-of-n` Nostracle dispute tx, or (c) pre-signed timelocked refund at `refund_height`.
-8. **Bounty sweep:** sweeps the bounty output immediately (`Primary`) or after `backup_csv` confirmations (`Backup`) and tracks net profit in `watchtower.json`.
+8. **Bounty of a party's settlement:** when another transaction spends the coin, checks that its output really is the bounty (the refund, or a manifest v8 dispute of a coin this watchtower put onchain) before it waits to sweep it.
+9. **Bounty sweep:** sweeps the bounty output immediately (`Primary`) or after `backup_csv` confirmations (`Backup`) and tracks net profit in `watchtower.json`.
 
 ## Usage
 

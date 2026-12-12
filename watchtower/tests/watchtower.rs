@@ -151,6 +151,14 @@ impl MockChain {
 }
 
 impl ChainClient for MockChain {
+    fn tx_output(&self, txid: &str, vout: u32) -> BoxFuture<'_, Option<(u64, String)>> {
+        let out = self.state.lock().unwrap().txs.get(txid).and_then(|tx| {
+            let o = tx.output.get(vout as usize)?;
+            Some((o.value.to_sat(), hex::encode(o.script_pubkey.as_bytes())))
+        });
+        Box::pin(async move { Ok(out) })
+    }
+
     fn tip_height(&self) -> BoxFuture<'_, u32> {
         let tip = self.state.lock().unwrap().tip;
         Box::pin(async move { Ok(tip) })
@@ -1299,4 +1307,96 @@ async fn an_expiring_coin_waits_for_lower_fees() {
     chain.set_fee_rate(None);
     svc.tick(&HashMap::new(), expires - 29 * HOUR).await.unwrap();
     assert!(matches!(svc.storage.get("dear").unwrap().state, WatchState::Unrolling { .. }));
+}
+
+/// A party settles with the oracles after the watchtower put the coin onchain. A v8 contract pays the
+/// bounty in output 2; in another transaction that output is somebody else's and is left alone.
+#[tokio::test(flavor = "current_thread")]
+async fn a_party_that_settles_first_still_pays_the_bounty_when_it_is_in_the_transaction() {
+    for (sats_less, own_script, paid) in [(0, true, true), (0, false, false), (1, true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = MockChain::new(100);
+        let (svc, spec) =
+            expiry_service(dir.path(), chain.clone(), MockArkIndexer::new(ArkVtxoState::Unspent), 36 * HOUR);
+        let t0 = 1_000_000;
+        let due = t0 + 132 * HOUR;
+        let mut pkg = build_contract_fixture("settled", spec.clone(), None, None, None, 160, 9);
+        pkg.batch_expires_at = Some(t0 + 168 * HOUR);
+        let coin: OutPoint = pkg.vtxo_outpoint.parse().unwrap();
+        svc.register_package(pkg, t0).unwrap();
+        let state = || svc.storage.get("settled").unwrap().state;
+        for _ in 0..4 {
+            svc.tick(&HashMap::new(), due).await.unwrap();
+            chain.mine_blocks(1);
+        }
+        assert!(matches!(state(), WatchState::VtxoConfirmed { .. }), "{:?}", state());
+
+        let other = ScriptBuf::from_bytes([vec![0x51, 0x20], vec![7; 32]].concat());
+        let bounty = BountyScript::compile(spec).unwrap().script_pubkey;
+        let out = |sats, script: &ScriptBuf| TxOut { value: Amount::from_sat(sats), script_pubkey: script.clone() };
+        let dispute = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn { previous_output: coin, ..Default::default() }],
+            output: vec![
+                out(20_000, &other),
+                out(20_000, &other),
+                out(BOUNTY_AMOUNT - sats_less, if own_script { &bounty } else { &other }),
+                out(500, &other),
+            ],
+        };
+        chain.broadcast_tx(&serialize_hex(&dispute)).await.unwrap();
+        chain.mine_blocks(1);
+        for _ in 0..2 {
+            svc.tick(&HashMap::new(), due + HOUR).await.unwrap();
+        }
+        assert_eq!(matches!(state(), WatchState::BountySwept { .. }), paid, "{:?}", state());
+        assert_eq!(state() == WatchState::SpentOnchain, !paid);
+    }
+}
+
+/// A v8 contract says from when it pays: not before, also when the operator is gone, and not later
+/// than that because of the watchtower's own settings.
+#[tokio::test(flavor = "current_thread")]
+async fn a_v8_contract_decides_when_the_coin_may_go_onchain() {
+    for operator in [ArkVtxoState::Unspent, ArkVtxoState::OperatorUnreachable] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = MockChain::new(100);
+        let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::new(operator), 0);
+        let now = chain.state.lock().unwrap().tip_time;
+        let start = now + 10 * HOUR;
+        let mut pkg = build_contract_fixture("agreed", spec, None, None, None, 160, 9);
+        pkg.batch_expires_at = Some(now + HOUR); // its own rule would say: now
+        pkg.trigger_height = 1;
+        svc.register_package(pkg, now).unwrap();
+        let x = "11".repeat(32);
+        let manifest = serde_json::from_value(serde_json::json!({
+            "contract_id": "agreed", "vtxo_outpoint": "", "currency": "USD", "side": "short",
+            "total_collateral_sats": 1, "notional_fiat": 1.0, "opened_at": now, "funding_rate_bps_per_day": 0.0,
+            "user_pubkey_hex": x, "lp_pubkey_hex": x, "vtxo_pk_script_hex": "", "user_payout_script_hex": "",
+            "lp_payout_script_hex": "", "user_manifest_sig_hex": "", "lp_manifest_sig_hex": "",
+            "dispute_script_hex": "", "manifest_version": 8, "watchtower_bounty_sats": 1_000, "watchtower_start_at": start,
+        }))
+        .unwrap();
+        svc.storage
+            .update("agreed", |c| {
+                c.package.dispute = Some(ark_watchtower::storage::DisputePackageSpec {
+                    script_hex: String::new(),
+                    control_block_hex: String::new(),
+                    csv_sequence: 0,
+                    oracle_quorum: serde_json::from_value(serde_json::json!({"threshold": 1, "oracles": []})).unwrap(),
+                    manifest: Some(manifest),
+                    leaves: vec![],
+                });
+            })
+            .unwrap();
+        let state = || svc.storage.get("agreed").unwrap().state;
+
+        chain.advance_time(10 * HOUR - 1);
+        svc.tick(&HashMap::new(), start + HOUR).await.unwrap(); // the chain's time counts, not its clock
+        assert_eq!(state(), WatchState::Watching);
+        chain.advance_time(1);
+        svc.tick(&HashMap::new(), start + HOUR).await.unwrap();
+        assert!(matches!(state(), WatchState::Unrolling { .. }), "{:?}", state());
+    }
 }

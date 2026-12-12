@@ -200,8 +200,10 @@ export function buildDisputeManifest({
   oracleFeeSats = 0,
   oraclePayoutScripts = null,
   wipeoutThresholdBps = DEFAULT_WIPEOUT_THRESHOLD_BPS,
+  watchtowerBounty = null, // `watchtowerBountyTerms(...)` makes a v7 manifest v8; the leaves are the same
 }) {
-  const version = endsAt ? disputeClosure.version : 2;
+  const leafVersion = endsAt ? disputeClosure.version : 2;
+  const version = leafVersion === 7 && watchtowerBounty ? 8 : leafVersion;
   const sortedOracles = [...(oraclePubkeysHex || disputeClosure.allOraclePubsHex || [])]
     .map((p) => String(p).trim().toLowerCase())
     .sort();
@@ -221,7 +223,8 @@ export function buildDisputeManifest({
     // v2: commit to every k-of-n subset leaf so any k online oracles can sign a
     // dispute (p2pfiat/p2pFiat#20). dispute_script_hex stays as the primary leaf.
     // v3 adds the end of the term, v4 adds party keys, v5 adds Ark offchain dispute leaves,
-    // v6 adds Blind Oracle slot parameters and quorum pubkeys, v7 adds vesting fee, exit reserve, and oracle fees.
+    // v6 adds Blind Oracle slot parameters and quorum pubkeys, v7 adds vesting fee, exit reserve, and oracle fees,
+    // v8 adds the watchtower bounty.
     manifest_version: version,
     ...(endsAt ? { ends_at: Number(endsAt) } : {}),
     ...(version >= 5
@@ -249,6 +252,7 @@ export function buildDisputeManifest({
           wipeout_threshold_bps: Number(wipeoutThresholdBps ?? DEFAULT_WIPEOUT_THRESHOLD_BPS),
         }
       : {}),
+    ...(version >= 8 ? watchtowerBounty : {}),
     dispute_script_hex: disputeClosure.scriptHex,
     dispute_leaf_hashes_hex: disputeClosure.leafHashesHex,
     user_payout_script_hex: payoutScriptHex(userPubHex),

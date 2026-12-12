@@ -169,8 +169,9 @@ import {
   saveFoundContracts,
   scanForContractCoins,
 } from "./position-scan.js";
-import { applyWatchtowerReply, batchExpiresAt, bountyForCollateral, positionBountySats, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
+import { applyWatchtowerReply, batchExpiresAt, bountyForCollateral, firstExpiry, positionBountySats, watchtowerBountyDue, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
+  MAX_MANIFEST_VERSION,
   computeBlindSlotPrice,
   computeDisputeManifestHash,
   DEFAULT_BLIND_SLOT_SECS,
@@ -3310,6 +3311,7 @@ export class BrowserP2pFiatWallet {
           quoteId: q.quoteId,
           userPubHex: this.userKey.pubHex,
           manifestVersion: 4,
+          maxManifestVersion: MAX_MANIFEST_VERSION,
           watchtowerPubHex: getWatchtowerPubkey() || undefined,
           userInput: {
             txid: userVtxo.txid,
@@ -3389,6 +3391,18 @@ export class BrowserP2pFiatWallet {
     // so P2P Makers also receive the complete 2-party signed manifest & refund tx.
     let preSignedManifest = null;
     if (disputeClosure) {
+      // v8: the watchtower's time follows from the expiry of both coins; the LP's is the input of
+      // the checkpoint that the contract spends
+      let coinExpiresAt = null;
+      if (manifestVer >= 8 && prop.lpCkB64) {
+        const lpCk = Transaction.fromPSBT(base64.decode(prop.lpCkB64));
+        if (lpCk.id !== hex.encode(arkTx.getInput(1).txid)) throw new Error("LP sent another checkpoint — refusing to sign");
+        const lpIn = lpCk.getInput(0);
+        coinExpiresAt = await this._expiryOf([
+          { txid: userVtxo.txid, vout: Number(userVtxo.vout) },
+          { txid: hex.encode(lpIn.txid), vout: Number(lpIn.index) },
+        ]);
+      }
       checkManifest(prop.disputeManifest, {
         contractId: prop.positionId,
         outpoint: `${arkTx.id}:0`,
@@ -3403,7 +3417,7 @@ export class BrowserP2pFiatWallet {
         leafHashesHex: disputeClosure.leafHashesHex,
         nowSecs: Math.floor(Date.now() / 1000),
         termSecs: Number(q.termSecs || 86_400),
-        ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, q.oracleQuorum),
+        ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, q.oracleQuorum, coinExpiresAt),
         ...(isV7 && q.manifestV7
           ? {
               openingFeeBps: Number(q.openingFeeBps || 0),
@@ -3423,7 +3437,7 @@ export class BrowserP2pFiatWallet {
     }
     const openAtSecs = Number(prop.openedAt || prop.disputeManifest?.opened_at || Math.floor(Date.now() / 1000));
     const openEndsAt = Number(prop.disputeManifest?.ends_at || openAtSecs + Number(q.termSecs || 86_400));
-    const openRefundLock = computeRefundLockTime({ endsAt: openEndsAt });
+    const openRefundLock = computeRefundLockTime({ endsAt: openEndsAt, watchtowerStartAt: prop.disputeManifest?.watchtower_start_at });
     this._checkExitSuite(prop.exitSuite, {
       txid: arkTx.id,
       totalSats: q.totalCollateralSats,
@@ -3634,6 +3648,7 @@ export class BrowserP2pFiatWallet {
       quoteId: q.quoteId,
       userPubHex: this.userKey.pubHex,
       manifestVersion: 4,
+      maxManifestVersion: MAX_MANIFEST_VERSION,
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
       userTreeKeyHex: treeKey.pubHex,
       userInput: userRecord,
@@ -3713,10 +3728,10 @@ export class BrowserP2pFiatWallet {
       confirm: true, // a wallet that is gone by now keeps its coin out of the batch
       abort,
       outputs: plan.outputs,
-      onCoin: async (outpoint) => {
+      onCoin: async (outpoint, _all, coinExpiresAt) => {
         const txid = outpoint.split(":")[0];
         const got = await this.callLp(t, "open/strict/coin", { openId: prop.openId, outpoint });
-        papers = this._checkStrictPapers(got, { prop, q, txid, cur, posSide, notional, lpPubHex, leafHashesHex, manifestVer });
+        papers = this._checkStrictPapers(got, { prop, q, txid, cur, posSide, notional, lpPubHex, leafHashesHex, manifestVer, coinExpiresAt });
         pendingPos = buildPendingPosition({
           prop: { ...prop, positionId: prop.positionId, disputeManifest: papers.disputeManifest, exitSuite: papers.exitSuite },
           quote: q,
@@ -3784,7 +3799,7 @@ export class BrowserP2pFiatWallet {
   }
 
   /** The LP's papers for a strictly opened coin, checked against the quote; signed by this wallet. */
-  _checkStrictPapers(got, { prop, q, txid, cur, posSide, notional, lpPubHex, leafHashesHex, manifestVer }) {
+  _checkStrictPapers(got, { prop, q, txid, cur, posSide, notional, lpPubHex, leafHashesHex, manifestVer, coinExpiresAt }) {
     if (got?.positionId !== prop.positionId) throw new Error("LP sent papers of another position — refusing to sign");
     const manifest = got.disputeManifest;
     // the version the contract was built for: an older one would skip the newer checks
@@ -3805,7 +3820,7 @@ export class BrowserP2pFiatWallet {
       leafHashesHex,
       nowSecs: Number(prop.openedAt),
       termSecs: Number(q.termSecs || 86_400),
-      ...this._manifestVersionExpected(lpPubHex, manifest, q.oracleQuorum),
+      ...this._manifestVersionExpected(lpPubHex, manifest, q.oracleQuorum, coinExpiresAt),
       ...(Number(manifest?.manifest_version) >= 7 && q.manifestV7
         ? {
             openingFeeBps: Number(q.openingFeeBps || 0),
@@ -3817,7 +3832,7 @@ export class BrowserP2pFiatWallet {
         : {}),
     });
     const endsAt = Number(manifest?.ends_at || Number(prop.openedAt) + Number(q.termSecs || 86_400));
-    const refundLock = computeRefundLockTime({ endsAt });
+    const refundLock = computeRefundLockTime({ endsAt, watchtowerStartAt: manifest?.watchtower_start_at });
     const suite = got.exitSuite;
     this._checkExitSuite(suite, {
       txid,
@@ -3895,7 +3910,8 @@ export class BrowserP2pFiatWallet {
     };
   }
 
-  _manifestVersionExpected(lpPubHex, manifest, quorum) {
+  /** `coinExpiresAt`: when the batch of the manifest's coin expires, as this wallet sees it. */
+  _manifestVersionExpected(lpPubHex, manifest, quorum, coinExpiresAt = null) {
     const ver = Number(manifest?.manifest_version || 4);
     if (ver < 5) return {};
     return {
@@ -3920,7 +3936,15 @@ export class BrowserP2pFiatWallet {
             wipeoutThresholdBps: Number(manifest?.wipeout_threshold_bps ?? 1000),
           }
         : {}),
+      ...(ver >= 8 ? { watchtowerPubHex: getWatchtowerPubkey() || null, coinExpiresAt } : {}),
     };
+  }
+
+  /** When a contract coin made offchain from `outpoints` expires; null when Arkade does not say. */
+  async _expiryOf(outpoints) {
+    const r = await this.indexerProvider.getVtxos({ outpoints }).catch(() => null);
+    const find = (o) => (r?.vtxos || []).find((v) => v.txid === o.txid && Number(v.vout) === Number(o.vout));
+    return firstExpiry(outpoints.map(find));
   }
 
   _buildContract(
@@ -4082,6 +4106,7 @@ export class BrowserP2pFiatWallet {
         positionId,
         termSecs,
         manifestVersion: 4,
+        maxManifestVersion: MAX_MANIFEST_VERSION,
         watchtowerPubHex: getWatchtowerPubkey() || undefined,
       }).then((r) => {
         proposedAt = Date.now();
@@ -4136,6 +4161,8 @@ export class BrowserP2pFiatWallet {
     const baseRate = rollRateBase(pos, auto);
     checkRollRate(baseRate, newRate);
     const carried = carriedAfterRoll(pos, split);
+    const coinExpiresAt =
+      rollManifestVer >= 8 ? await this._expiryOf([{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }]) : null;
     checkManifest(prop.disputeManifest, {
       contractId: positionId,
       outpoint: `${arkTx.id}:0`,
@@ -4151,10 +4178,10 @@ export class BrowserP2pFiatWallet {
       leafHashesHex: next.disputeClosure.leafHashesHex,
       nowSecs,
       termSecs,
-      ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, pos.oracleQuorum),
+      ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, pos.oracleQuorum, coinExpiresAt),
     });
     const rollEndsAt = Number(prop.disputeManifest?.ends_at || nowSecs + termSecs);
-    const rollRefundLock = computeRefundLockTime({ endsAt: rollEndsAt });
+    const rollRefundLock = computeRefundLockTime({ endsAt: rollEndsAt, watchtowerStartAt: prop.disputeManifest?.watchtower_start_at });
     this._checkExitSuite(prop.exitSuite, {
       txid: arkTx.id,
       totalSats: newTotalSats,
@@ -4524,9 +4551,9 @@ export class BrowserP2pFiatWallet {
       recover,
       ...(outputs ? { outputs } : {}),
       extraInputs,
-      onCoin: async (outpoint) => {
+      onCoin: async (outpoint, _all, coinExpiresAt) => {
         const papers = await this.callLp(target, "renew/coin", { renewId: prop.renewId, outpoint });
-        renewed = this._renewedCoin(pos, outpoint, papers, { leaves, lpPubHex });
+        renewed = this._renewedCoin(pos, outpoint, papers, { leaves, lpPubHex, coinExpiresAt });
         if (recover) await handOver(null); // before this wallet signs the batch tree
       },
       onForfeit: (tx, _outpoint, extraForfeits) => handOver(tx, extraForfeits),
@@ -4567,7 +4594,7 @@ export class BrowserP2pFiatWallet {
   }
 
   /** The fields of the renewed coin, after checking what the LP signed for it. */
-  _renewedCoin(pos, outpoint, papers, { leaves, lpPubHex }) {
+  _renewedCoin(pos, outpoint, papers, { leaves, lpPubHex, coinExpiresAt = null }) {
     const isLong = pos.side === "long";
     const txid = outpoint.split(":")[0];
     const notional = Number(pos.notional ?? pos.notionalUsd);
@@ -4588,7 +4615,7 @@ export class BrowserP2pFiatWallet {
       ...(Number(pos.disputeManifest?.manifest_version) >= 3
         ? { endsAt: Number(pos.disputeManifest.ends_at), version: Number(pos.disputeManifest.manifest_version) }
         : {}),
-      ...this._manifestVersionExpected(lpPubHex, pos.disputeManifest, pos.oracleQuorum),
+      ...this._manifestVersionExpected(lpPubHex, pos.disputeManifest, pos.oracleQuorum, coinExpiresAt),
     });
     const suite = papers.exitSuite;
     if (pos.exitSuite?.refund && !suite?.refund?.tx_hex) throw new Error("LP sent no refund transaction — refusing to sign");
@@ -4598,7 +4625,7 @@ export class BrowserP2pFiatWallet {
       Number(pos.disputeManifest?.manifest_version) >= 3 && pos.disputeManifest?.ends_at
         ? Number(pos.disputeManifest.ends_at)
         : renewOpenedAt + renewTermSecs;
-    const renewRefundLock = computeRefundLockTime({ endsAt: renewEndsAt });
+    const renewRefundLock = computeRefundLockTime({ endsAt: renewEndsAt, watchtowerStartAt: papers.disputeManifest?.watchtower_start_at });
     this._checkExitSuite(suite, {
       txid,
       totalSats: Number(pos.totalCollateralSats),
@@ -5566,6 +5593,12 @@ export class BrowserP2pFiatWallet {
       feeRateSatVb: pending ? null : await this.esploraProvider.getFeeRate().catch(() => 2),
       totalCollateralSats: manifest.total_collateral_sats,
     });
+    // v8: the watchtower is paid when it put the coin onchain; the oracles check the same
+    const payBounty = await watchtowerBountyDue(manifest, async (path) => {
+      const res = await fetch(`${this.esploraUrl || getEsploraUrl()}${path}`);
+      if (!res.ok) throw new Error(`Cannot check who put the coin onchain (HTTP ${res.status}); try again`);
+      return res.json();
+    });
     const buildL1ForLeaf = (leafObj = null) =>
       buildDisputeTx(manifest, {
         disputeTimestamp,
@@ -5574,6 +5607,7 @@ export class BrowserP2pFiatWallet {
         minerFeeSats,
         leaf: leafObj,
         forcingParty: this.userKey.pubHex,
+        payBounty,
         ...(isV6 ? { targetSlotEpoch: blindRes.targetSlotEpoch, slotAttestations: blindRes.slotAttestations } : {}),
       });
     const built = buildL1ForLeaf(null);

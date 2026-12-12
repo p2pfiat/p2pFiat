@@ -382,6 +382,13 @@ impl WatchtowerService {
                     ArkVtxoState::OperatorUnreachable
                 };
 
+                // v8: the contract says from when it is paid. The median time, because the block of
+                // the coin must not be older than that, and no block is older than the median.
+                let agreed = match pkg.agreed_start() {
+                    Some(at) => Some(self.chain.tip_mediantime().await? >= at),
+                    None => None,
+                };
+
                 match operator_state {
                     ArkVtxoState::SpentOffchain => {
                         log::info!("{}: already settled offchain; skipping exit", pkg.id);
@@ -394,7 +401,10 @@ impl WatchtowerService {
                     }
                     ArkVtxoState::Unspent => {
                         let by_height = pkg.trigger_height != 0 && tip >= pkg.trigger_height;
-                        let due = by_height || self.expiry_is_near(contract, indexer_url, now).await?;
+                        let due = match agreed {
+                            Some(reached) => reached,
+                            None => by_height || self.expiry_is_near(contract, indexer_url, now).await?,
+                        };
                         if contract.operator_outage.is_some() || (!due && contract.state != WatchState::Watching) {
                             self.storage.update(&pkg.id, |c| {
                                 c.operator_outage = None;
@@ -406,6 +416,12 @@ impl WatchtowerService {
                             })?;
                         }
                         if !due {
+                            return Ok(());
+                        }
+                    }
+                    // an outage alone does not endanger the coin before its batch expires
+                    ArkVtxoState::OperatorUnreachable if agreed.is_some() => {
+                        if agreed == Some(false) {
                             return Ok(());
                         }
                     }
@@ -550,7 +566,20 @@ impl WatchtowerService {
                 let vtxo_op = parse_outpoint(&pkg.vtxo_outpoint)?;
                 let outspend = self.chain.outspend(vtxo_txid, vtxo_op.vout).await?;
                 if outspend.spent {
+                    // A party settled it. Only some transactions pay the bounty: the refund, and a v8
+                    // dispute of a coin this watchtower put onchain. Others have another output there.
+                    let mut paid = None;
                     if let Some(exit_txid) = outspend.txid {
+                        let script = BountyScript::compile(pkg.bounty.clone())?.script_pubkey;
+                        let out = self.chain.tx_output(&exit_txid, pkg.bounty.vout).await?;
+                        if out.is_some_and(|(sats, s)| {
+                            sats == pkg.bounty.amount_sats
+                                && s.eq_ignore_ascii_case(&hex::encode(script.as_bytes()))
+                        }) {
+                            paid = Some(exit_txid);
+                        }
+                    }
+                    if let Some(exit_txid) = paid {
                         self.storage.update(&pkg.id, |c| {
                             c.state = WatchState::ExitBroadcast {
                                 exit_txid,
@@ -884,6 +913,9 @@ mod tests {
     }
 
     impl ChainClient for CountingFailChain {
+        fn tx_output(&self, _: &str, _: u32) -> BoxFuture<'_, Option<(u64, String)>> {
+            Box::pin(async { Ok(None) })
+        }
         fn tip_height(&self) -> BoxFuture<'_, u32> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(anyhow!("tip_height must not be called when idle")) })
@@ -968,6 +1000,9 @@ mod tests {
     }
 
     impl ChainClient for RefundPackageChain {
+        fn tx_output(&self, _: &str, _: u32) -> BoxFuture<'_, Option<(u64, String)>> {
+            Box::pin(async { Ok(None) })
+        }
         fn tip_height(&self) -> BoxFuture<'_, u32> {
             Box::pin(async { Ok(200) })
         }
