@@ -12,6 +12,7 @@ import {
   computeExitRequestHash,
   disputeLeafHashHex,
   manifestAccrued,
+  manifestBountyFields,
   planDisputeRound1,
   planDisputeRound2,
 } from "./dispute-manifest.js";
@@ -151,6 +152,7 @@ export function computeDisputeSplit(
     forcingParty = null,
     oracleCount = 0,
     nearArkExpiry = false,
+    bountySats = 0n,
   }
 ) {
   const price = Number(spot);
@@ -199,8 +201,9 @@ export function computeDisputeSplit(
   const k = oracleFeeEach > 0n ? BigInt(oracleCount || manifest.oracle_quorum_threshold || 2) : 0n;
   const totalOracleFees = oracleFeeEach * k;
   const totalExitFees = BigInt(minerFeeSats || 0n) + totalOracleFees;
-  if (total < DUST * 2n + totalExitFees) {
-    throw new Error("Insufficient collateral for exit miner + oracle fees above 2*dust");
+  const bounty = version >= 8 ? BigInt(bountySats || 0n) : 0n;
+  if (total < DUST * 2n + totalExitFees + bounty) {
+    throw new Error("Insufficient collateral for exit miner + oracle fees and bounty above 2*dust");
   }
 
   const clampBase = (fiat) => {
@@ -258,7 +261,11 @@ export function computeDisputeSplit(
 
   // Measure #8 + #2: Refuser pays exit fees on exempt exit; forcing party pays on voluntary early exit
   const feeBearer = exempt ? counterpartyRole : forcingRole;
-  const after = deductFeeWaterfall(totalExitFees, feeBearer, exitReserve, exitReserve, userBase, lpBase);
+  let after = deductFeeWaterfall(totalExitFees, feeBearer, exitReserve, exitReserve, userBase, lpBase);
+  // v8: the watchtower kept the coin of both, so each pays half (the odd sat is the user's)
+  const lpHalf = bounty / 2n;
+  after = deductFeeWaterfall(bounty - lpHalf, "user", after.userRes, after.lpRes, after.userBase, after.lpBase);
+  after = deductFeeWaterfall(lpHalf, "lp", after.userRes, after.lpRes, after.userBase, after.lpBase);
   return {
     total,
     userSats: after.userBase + after.userRes,
@@ -276,7 +283,7 @@ function baseDisputeParams(
   manifest,
   disputeTimestamp,
   minerFeeSats,
-  { targetSlotEpoch = null, slotAttestations = null, nearArkExpiry = false } = {}
+  { targetSlotEpoch = null, slotAttestations = null, nearArkExpiry = false, bountySats = 0n } = {}
 ) {
   const version = Number(manifest.manifest_version || 1);
   return {
@@ -289,7 +296,7 @@ function baseDisputeParams(
     opened_at: manifest.opened_at,
     dispute_timestamp: disputeTimestamp,
     funding_rate_bps_per_day: manifest.funding_rate_bps_per_day,
-    bounty_sats: 0,
+    bounty_sats: Number(bountySats),
     miner_fee_sats: Number(minerFeeSats),
     fee_paid_sats: 0,
     user_pubkey_hex: manifest.user_pubkey_hex,
@@ -333,10 +340,14 @@ function baseDisputeParams(
           ...(nearArkExpiry ? { near_ark_expiry: true } : {}),
         }
       : {}),
+    ...manifestBountyFields(manifest),
   };
 }
 
-/** The unsigned payout transaction of `manifest` at `spot`, and the `sign_dispute` parameters. */
+/**
+ * The unsigned payout transaction of `manifest` at `spot`, and the `sign_dispute` parameters.
+ * `payBounty`: the watchtower put the coin onchain (`watchtowerBountyDue`), so output 2 pays it.
+ */
 export function buildDisputeTx(
   manifest,
   {
@@ -351,9 +362,12 @@ export function buildDisputeTx(
     oraclePubsHex = null,
     forcingParty = null,
     nearArkExpiry = false,
+    payBounty = false,
   }
 ) {
   const total = BigInt(manifest.total_collateral_sats);
+  const bountySats =
+    payBounty && Number(manifest.manifest_version) >= 8 ? BigInt(manifest.watchtower_bounty_sats || 0) : 0n;
   const oraclePubs = oraclePubsHex || leaf?.pubkeysHex || null;
   const oracleOutputs = oraclePubs ? resolveOracleFeeOutputs(manifest, oraclePubs, "l1") : [];
   const totalOracleFees = oracleOutputs.reduce((s, o) => s + o.amount, 0n);
@@ -364,11 +378,11 @@ export function buildDisputeTx(
     if (candidate < 0n || candidate > MAX_DISPUTE_MINER_FEE_SATS) {
       throw new Error(`Dispute miner fee (${candidate} sats) outside [0, ${MAX_DISPUTE_MINER_FEE_SATS}]`);
     }
-    minerFeeSats = total > DUST * 2n + totalOracleFees + candidate ? candidate : 0n;
+    minerFeeSats = total > DUST * 2n + totalOracleFees + bountySats + candidate ? candidate : 0n;
   } else if (feeRateSatVb !== null && feeRateSatVb !== undefined) {
-    minerFeeSats = computeDisputeMinerFeeSats(feeRateSatVb, total - totalOracleFees);
+    minerFeeSats = computeDisputeMinerFeeSats(feeRateSatVb, total - totalOracleFees - bountySats);
   } else {
-    minerFeeSats = total > DUST * 2n + totalOracleFees + DISPUTE_MINER_FEE_SATS ? DISPUTE_MINER_FEE_SATS : 0n;
+    minerFeeSats = total > DUST * 2n + totalOracleFees + bountySats + DISPUTE_MINER_FEE_SATS ? DISPUTE_MINER_FEE_SATS : 0n;
   }
   const split = computeDisputeSplit(manifest, {
     disputeTimestamp,
@@ -377,6 +391,7 @@ export function buildDisputeTx(
     forcingParty: forcingParty || leaf?.partyPubHex || null,
     oracleCount: oracleOutputs.length,
     nearArkExpiry,
+    bountySats,
   });
   const { userSats, lpSats } = split;
 
@@ -385,6 +400,9 @@ export function buildDisputeTx(
   tx.addInput({ txid, index: Number(vout || 0), sequence: csvSequence });
   tx.addOutput({ script: hex.decode(manifest.user_payout_script_hex), amount: userSats });
   tx.addOutput({ script: hex.decode(manifest.lp_payout_script_hex), amount: lpSats });
+  if (bountySats > 0n) {
+    tx.addOutput({ script: hex.decode(low(manifest.watchtower_bounty_script_hex)), amount: bountySats });
+  }
   for (const out of oracleOutputs) {
     tx.addOutput({ script: hex.decode(out.scriptHex), amount: out.amount });
   }
@@ -394,6 +412,7 @@ export function buildDisputeTx(
       targetSlotEpoch,
       slotAttestations,
       nearArkExpiry,
+      bountySats,
     }),
     raw_tx_hex: hex.encode(tx.toBytes(true, false)),
   };
@@ -407,6 +426,7 @@ export function buildDisputeTx(
     userSats,
     lpSats,
     minerFeeSats,
+    bountySats,
     oracleOutputs,
     totalOracleFees,
     vestingRefundSats: split.vestingRefundSats,
@@ -1071,6 +1091,7 @@ export async function requestBlindExit({
           wipeout_threshold_bps: Number(manifest.wipeout_threshold_bps ?? DEFAULT_WIPEOUT_THRESHOLD_BPS),
         }
       : {}),
+    ...manifestBountyFields(manifest),
     requester_pubkey_hex: requester,
     target_slot_epoch: slot,
     exit_request_sig_hex: hex.encode(sig),

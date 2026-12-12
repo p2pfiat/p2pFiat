@@ -17,6 +17,7 @@ import { verifyFinalArkTx, verifyServerSignedCheckpoint } from "../web/src/ark-t
 import {
   computeBlindSlotPrice,
   disputeLeavesFromTapTree,
+  manifestBountyFields,
 } from "../web/src/dispute-manifest.js";
 import { fetchSlotAttestationProofs } from "./nostracle-client.mjs";
 import { fetchBlindExitRequests, parseBlindExitRequests } from "./dispute-record.mjs";
@@ -63,6 +64,7 @@ function buildForwardedExitParams(manifest, lockRec) {
           wipeout_threshold_bps: Number(manifest.wipeout_threshold_bps ?? 1000),
         }
       : {}),
+    ...manifestBountyFields(manifest),
     requester_pubkey_hex: lockRec.requester_pubkey_hex,
     target_slot_epoch: Number(lockRec.target_slot_epoch),
     exit_request_sig_hex: lockRec.exit_request_sig_hex,

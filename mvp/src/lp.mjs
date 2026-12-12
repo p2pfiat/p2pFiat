@@ -92,6 +92,7 @@ import {
   manifestNotional,
   manifestSigValid,
   refundSigValid,
+  watchtowerBountyTerms,
 } from "../web/src/contract-check.js";
 import {
   DEFAULT_WIPEOUT_THRESHOLD_BPS,
@@ -551,11 +552,29 @@ export async function createLpServer({
   exitReserveBps,
   oracleFeeSats,
   wipeoutThresholdBps,
+  // v8: the watchtowers (x-only keys) that are paid when they put a coin onchain and a party settles
+  // it. The LP bears half, and the key is the user's choice: list only watchtowers you trust.
+  bountyWatchtowers = String(process.env.LP_BOUNTY_WATCHTOWERS || "").split(","),
   // opt-in: Arkade charges 0.2% of a fresh coin, which the LP pays for every batch-at-open
   batchAtOpen = process.env.LP_BATCH_AT_OPEN === "1",
 } = {}) {
   const useV7Server = Boolean(manifestV7);
   const useV6Server = ENABLE_BLIND_ORACLE_V6 || useV7Server;
+  const paidWatchtowers = new Set(bountyWatchtowers.map((k) => String(k).trim().toLowerCase()).filter(Boolean));
+  for (const k of paidWatchtowers) {
+    if (!/^[0-9a-f]{64}$/.test(k)) throw new Error(`LP_BOUNTY_WATCHTOWERS: ${k} is not a 64-hex key`);
+  }
+  /** The bounty terms for the user's watchtower: none when it is not on the list. */
+  const bountyTermsFor = (watchtowerPubHex, totalSats) => {
+    const key = String(watchtowerPubHex || "").trim().toLowerCase();
+    return watchtowerBountyTerms(paidWatchtowers.has(key) ? key : null, totalSats);
+  };
+  /** The same for a new contract, or null for a v7 one: the app must know v8 and a bounty be due. */
+  const newBountyTerms = (body, totalSats) => {
+    if (!(Number(body?.maxManifestVersion) >= 8)) return null;
+    const terms = bountyTermsFor(body.watchtowerPubHex, totalSats);
+    return terms.watchtower_bounty_sats > 0 ? terms : null;
+  };
   const useV5Server = ENABLE_OFFCHAIN_DISPUTE_V5 || useV6Server;
   const activeOpeningFeeBps =
     openingFeeBps !== undefined
@@ -1219,7 +1238,7 @@ export async function createLpServer({
   }
 
   /** The dispute manifest of a new position's coin `txid`: the terms of its quote. */
-  function openManifestFor({ positionId, txid, quote, userPubHex, contractScript, disputeClosure, posQuorum, openedAt, endsAt, useV5, useV6, useV7 }) {
+  function openManifestFor({ positionId, txid, quote, userPubHex, contractScript, disputeClosure, posQuorum, openedAt, endsAt, useV5, useV6, useV7, watchtowerBounty = null }) {
     const cur = (quote.currency || "USD").toUpperCase();
     const userArkScript = buildDefaultArkScript(hex.decode(userPubHex), serverXOnly, exitDelaySecs);
     return buildDisputeManifest({
@@ -1259,6 +1278,7 @@ export async function createLpServer({
                       )
                     : [],
                 wipeoutThresholdBps: Number(quote.wipeoutThresholdBps ?? activeWipeoutBps),
+                watchtowerBounty,
               }
             : {}),
         });
@@ -1329,6 +1349,11 @@ export async function createLpServer({
             oracleFeeSats: Number(pos.disputeManifest?.oracle_fee_sats ?? pos.oracleFeeSats ?? 0),
             oraclePayoutScripts: pos.disputeManifest?.oracle_payout_scripts || [],
             wipeoutThresholdBps: Number(pos.disputeManifest?.wipeout_threshold_bps ?? pos.wipeoutThresholdBps ?? DEFAULT_WIPEOUT_BPS),
+            // the version does not change; the bounty follows the watchtower of the new papers
+            watchtowerBounty:
+              Number(pos.disputeManifest?.manifest_version) >= 8
+                ? bountyTermsFor(watchtowerPubHex, pos.totalCollateralSats)
+                : null,
           }
         : {}),
     });
@@ -1691,6 +1716,7 @@ export async function createLpServer({
           useV5,
           useV6,
           useV7,
+          watchtowerBounty: newBountyTerms(body, quote.totalCollateralSats),
         });
       }
       const liveAnn =
@@ -2026,6 +2052,7 @@ export async function createLpServer({
           useV5,
           useV6,
           useV7,
+          watchtowerBounty: newBountyTerms(body, quote.totalCollateralSats),
         });
         const position = {
           positionId,
@@ -2743,6 +2770,7 @@ export async function createLpServer({
                       )
                   : [],
               wipeoutThresholdBps: Number(pos.disputeManifest?.wipeout_threshold_bps ?? pos.wipeoutThresholdBps ?? activeWipeoutBps),
+              watchtowerBounty: newBountyTerms(body, Number(newTotal)),
             }
           : {}),
       });

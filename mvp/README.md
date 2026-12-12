@@ -37,6 +37,13 @@ node src/cli.mjs export-watchtower <positionId>
 node src/cli.mjs close <positionId>
 ```
 
+**Paying watchtowers (manifest v8).** With `MANIFEST_V7=1`, an LP can also set
+`LP_BOUNTY_WATCHTOWERS=<key>,<key>` (64-hex public keys). A new contract whose user chose one of these
+watchtowers then pays it the bounty when it put the coin onchain and a party settles with the
+Nostracles afterwards; user and LP each bear half. List only watchtowers you trust: one that puts coins
+onchain without need earns the bounty too. Empty (the default) keeps v7. Set it only when all Nostracles
+of the quorum run a version that knows manifest v8.
+
 ## Tests
 
 ```bash

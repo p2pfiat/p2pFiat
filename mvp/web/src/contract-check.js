@@ -14,7 +14,9 @@ import {
   MAX_WIPEOUT_THRESHOLD_BPS,
   MIN_ORACLE_FEE_SATS,
   computeDisputeManifestHash,
+  MAX_MANIFEST_VERSION,
 } from "./dispute-manifest.js";
+import { bountyForCollateral } from "./watchtower-bounty.js";
 
 /** A manifest or refund may be dated at most this far from the wallet's clock. */
 export const MAX_CLOCK_SKEW_SECS = 600;
@@ -147,6 +149,29 @@ export function payoutScriptHex(pubXOnly) {
   return hex.encode(btc.p2tr(pub, undefined, btc.TEST_NETWORK).script);
 }
 
+/** Unspendable BIP-341 internal key of the bounty output. */
+const NUMS_KEY_HEX = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
+
+/**
+ * The v8 manifest fields that pay the watchtower `watchtowerPubHex` when it puts the coin of a
+ * contract of `totalSats` onchain: the bounty of the refund, to the same output script, and the
+ * wallet the watchtower pays its fees from. Without a watchtower, or for a pool too small for a
+ * bounty, the fields say that there is none.
+ */
+export function watchtowerBountyTerms(watchtowerPubHex, totalSats) {
+  const sats = watchtowerPubHex ? Number(bountyForCollateral(totalSats)) : 0;
+  if (!sats) {
+    return { watchtower_bounty_sats: 0, watchtower_bounty_script_hex: "", watchtower_fee_script_hex: "" };
+  }
+  const leaf = btc.Script.encode([hex.decode(low(watchtowerPubHex)), "CHECKSIG"]);
+  const bounty = btc.p2tr(hex.decode(NUMS_KEY_HEX), { script: leaf }, btc.TEST_NETWORK, true);
+  return {
+    watchtower_bounty_sats: sats,
+    watchtower_bounty_script_hex: hex.encode(bounty.script),
+    watchtower_fee_script_hex: payoutScriptHex(watchtowerPubHex),
+  };
+}
+
 /** Notional of a manifest: what the position is worth in fiat, carried interest included. */
 export function manifestNotional(side, notional, carriedInterest = 0) {
   const v = side === "long" ? Number(notional) - Number(carriedInterest) : Number(notional) + Number(carriedInterest);
@@ -181,6 +206,7 @@ export function checkManifest(m, expected) {
   const hasEnd = expected.termSecs !== undefined || expected.endsAt !== undefined;
   const version = hasEnd ? Number(expected.version ?? 4) : 2;
   if (Number(m.manifest_version) !== version) refuse("version", m.manifest_version, version);
+  if (version > MAX_MANIFEST_VERSION) refuse("version", version, `at most ${MAX_MANIFEST_VERSION}; refresh the app`);
   if (hasEnd) {
     const end = expected.endsAt ?? Number(m.opened_at) + Number(expected.termSecs);
     if (!(Number(end) > 0) || Number(m.ends_at) !== Number(end)) refuse("end of term", m.ends_at, end);
@@ -298,6 +324,14 @@ export function checkManifest(m, expected) {
     }
     if (expected.wipeoutThresholdBps !== undefined && wipeoutBps !== Number(expected.wipeoutThresholdBps)) {
       refuse("wipeout threshold bps", wipeoutBps, expected.wipeoutThresholdBps);
+    }
+  }
+  if (version >= 8) {
+    // either no bounty at all, or exactly the one of the watchtower this wallet chose
+    const line = (t) => [Number(t.watchtower_bounty_sats || 0), low(t.watchtower_bounty_script_hex), low(t.watchtower_fee_script_hex)].join("/");
+    const want = line(watchtowerBountyTerms(expected.watchtowerPubHex, m.total_collateral_sats));
+    if (line(m) !== want && line(m) !== line(watchtowerBountyTerms(null, 0))) {
+      refuse("watchtower bounty", line(m), want);
     }
   }
   if (!manifestSigValid(m, m.lp_manifest_sig_hex, expected.lpPubHex)) {

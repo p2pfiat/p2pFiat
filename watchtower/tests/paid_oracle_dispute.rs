@@ -36,6 +36,9 @@ use tempfile::tempdir;
 
 struct DummyChain;
 impl ChainClient for DummyChain {
+    fn tx_output(&self, _: &str, _: u32) -> BoxFuture<'_, Option<(u64, String)>> {
+        Box::pin(async { Ok(None) })
+    }
     fn tip_height(&self) -> BoxFuture<'_, u32> { Box::pin(async { Ok(100) }) }
     fn tip_mediantime(&self) -> BoxFuture<'_, u64> { Box::pin(async { Ok(1_764_000_000) }) }
     fn get_utxos(&self, _address: &str) -> BoxFuture<'_, Vec<WalletUtxo>> { Box::pin(async { Ok(vec![]) }) }

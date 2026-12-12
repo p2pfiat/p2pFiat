@@ -25,7 +25,7 @@ import { hex, base64 } from "@scure/base";
 import { keyFromHex, randomEvenKey, schnorrSign, attachTapscriptSig, tapscriptSighash } from "../src/crypto.mjs";
 import { buildDlcContractScript, buildDisputeManifest, buildDefaultArkScript } from "../src/contract.mjs";
 import { createLpServer } from "../src/lp.mjs";
-import { manifestSigValid } from "../web/src/contract-check.js";
+import { watchtowerBountyTerms, manifestSigValid } from "../web/src/contract-check.js";
 import {
   MAX_BATCH_AT_OPEN_FEE_BPS,
   RENEW_RETRY_MS,
@@ -470,6 +470,7 @@ globalThis.fetch = async () => new Response("{}", { status: 503 });
 
 const user = randomEvenKey();
 const lpKey = randomEvenKey();
+const paidWatchtower = randomEvenKey();
 ark.parties = [user, lpKey];
 let lp;
 test("start the LP", async () => {
@@ -479,6 +480,7 @@ test("start the LP", async () => {
     lpName: "test",
     lpKeyHex: lpKey.privHex,
     relays: [],
+    bountyWatchtowers: [paidWatchtower.pubHex.toUpperCase(), " "],
     batchAtOpen: true, // opt-in (LP_BATCH_AT_OPEN=1): the batch-at-open tests need it
   });
 });
@@ -493,9 +495,13 @@ let n = 0;
 function openPosition(extra = {}, coin = {}) {
   const exitDelay = BigInt(INFO.unilateralExitDelay);
   const quorum = { threshold: 2, oracles: [1, 2, 3].map((i) => ({ pubkey: keyFromHex(String(i).repeat(64)).pubHex })) };
+  const v7 = Number(extra.disputeManifest?.manifest_version) >= 7;
   const { vtxoScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
     user.pubXOnly, lpKey.pubXOnly, server.pubXOnly, exitDelay, quorum,
-    { partyLeaves: Number(extra.disputeManifest?.manifest_version) === 4 }
+    {
+      partyLeaves: Number(extra.disputeManifest?.manifest_version) >= 4,
+      ...(v7 ? { offchainDisputeV5: true, blindOracleV6: true, manifestV7: true } : {}),
+    }
   );
   const vtxoTxid = String(++n).padStart(64, "0");
   const pos = {
@@ -1424,5 +1430,31 @@ test("next batch: the user pays the anchoring fee with a coin of its own", async
     assert.equal(low(ark.out(1).script), feeCoin.script);
   } finally {
     ark.info = INFO;
+  }
+});
+
+test("a v8 contract renews into v8, with a bounty only for a watchtower on the LP's list", async () => {
+  const other = randomEvenKey();
+  const before = W.getWatchtowerPubkey();
+  try {
+    for (const [pub, paid] of [[paidWatchtower.pubHex, true], [other.pubHex, false]]) {
+      W.setWatchtowerPubkey(pub);
+      const oracles = [1, 2, 3].map((i) => keyFromHex(String(i).repeat(64)).pubHex);
+      const pos = openPosition({
+        totalCollateralSats: 33_400,
+        disputeManifest: {
+          manifest_version: 8, ends_at: NOW - DAY, slot_interval_secs: 600, oracle_quorum_threshold: 2, oracle_pubkeys_hex: oracles,
+          early_exit_fee_bps: 0, opening_fee_bps: 10, fee_payer_role: "user", exit_reserve_sats: 660, oracle_fee_sats: 0, wipeout_threshold_bps: 1_000,
+        },
+      });
+      const m = (await renew(pos)).disputeManifest;
+      assert.equal(m.manifest_version, 8);
+      const want = watchtowerBountyTerms(paid ? pub : null, 33_400);
+      assert.equal(want.watchtower_bounty_sats > 0, paid);
+      for (const k of Object.keys(want)) assert.equal(m[k], want[k], k);
+      assert.ok(manifestSigValid(atLp(pos.positionId).disputeManifest, m.user_manifest_sig_hex, user.pubHex));
+    }
+  } finally {
+    W.setWatchtowerPubkey(before);
   }
 });

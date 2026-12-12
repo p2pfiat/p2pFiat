@@ -33,6 +33,8 @@ pub trait ChainClient: Send + Sync {
     fn get_utxos(&self, address: &str) -> BoxFuture<'_, Vec<WalletUtxo>>;
     fn tx_status(&self, txid: &str) -> BoxFuture<'_, Option<TxStatus>>;
     fn outspend(&self, txid: &str, vout: u32) -> BoxFuture<'_, OutspendStatus>;
+    /// Amount and script (hex) of an output of a transaction; None when there is no such output.
+    fn tx_output(&self, txid: &str, vout: u32) -> BoxFuture<'_, Option<(u64, String)>>;
     fn fee_rate_sat_vb(&self, target_blocks: u16) -> BoxFuture<'_, Option<f64>>;
     fn broadcast_tx(&self, tx_hex: &str) -> BoxFuture<'_, String>;
     fn broadcast_package(&self, parent_hex: &str, child_hex: &str) -> BoxFuture<'_, String>;
@@ -97,7 +99,27 @@ struct EsploraOutspend {
     txid: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct EsploraTx {
+    vout: Vec<EsploraTxOut>,
+}
+
+#[derive(Deserialize)]
+struct EsploraTxOut {
+    scriptpubkey: String,
+    value: u64,
+}
+
 impl ChainClient for EsploraClient {
+    fn tx_output(&self, txid: &str, vout: u32) -> BoxFuture<'_, Option<(u64, String)>> {
+        let url = format!("{}/tx/{txid}", self.base_url);
+        Box::pin(async move {
+            let resp = self.http.get(&url).timeout(Duration::from_secs(10)).send().await?;
+            let tx: EsploraTx = resp.error_for_status()?.json().await?;
+            Ok(tx.vout.into_iter().nth(vout as usize).map(|o| (o.value, o.scriptpubkey)))
+        })
+    }
+
     fn tip_height(&self) -> BoxFuture<'_, u32> {
         Box::pin(async move {
             let url = format!("{}/blocks/tip/height", self.base_url);

@@ -9,6 +9,7 @@ import { hex, base64 } from "@scure/base";
 import { attachTapscriptSig, randomEvenKey, schnorrSign, tapLeafHash, tapscriptSighash } from "../src/crypto.mjs";
 import { buildDefaultArkScript } from "../src/contract.mjs";
 import { createLpServer } from "../src/lp.mjs";
+import { watchtowerBountyTerms } from "../web/src/contract-check.js";
 import { checkOpenProposal, OPEN_TTL_MS, QUOTE_TTL_SECS } from "../src/proposals.mjs";
 
 const DAY = 86_400;
@@ -16,6 +17,7 @@ const server = randomEvenKey();
 const sweeper = randomEvenKey();
 const user = randomEvenKey();
 const lpKey = randomEvenKey();
+const watchtower = randomEvenKey();
 const INFO = {
   signerPubkey: `02${server.pubHex}`,
   forfeitPubkey: `02${sweeper.pubHex}`,
@@ -59,7 +61,8 @@ globalThis.fetch = async (u) => {
 
 let lp;
 test("start the LP", async () => {
-  lp = await createLpServer({ enableHttp: false, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "lp-open-")), lpName: "t", lpKeyHex: lpKey.privHex, relays: [] });
+  lp = await createLpServer({ enableHttp: false, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "lp-open-")), lpName: "t", lpKeyHex: lpKey.privHex, relays: [],
+    manifestV7: process.env.LP_V7 === "1", bountyWatchtowers: [watchtower.pubHex] });
   const coin = (c) => ({ txid: c.repeat(64), vout: 0, value: 400_000, expiresAt: new Date(Date.now() + 6 * DAY * 1000) });
   lp.wallet.getVtxos = async () => [coin("a"), coin("b"), coin("c")];
 });
@@ -70,10 +73,11 @@ test.after(() => {
 
 const script = buildDefaultArkScript(user.pubXOnly, server.pubXOnly, 2048n);
 const quote = (notional = 10) => lp.handleRpc("quote", { notional, currency: "USD", side: "short", termSecs: DAY });
-const propose = (quoteId) =>
+const propose = (quoteId, extra = {}) =>
   lp.handleRpc("open/propose", {
     quoteId, userPubHex: user.pubHex, manifestVersion: 4, userChangeScriptHex: hex.encode(script.pkScript),
     userInput: { txid: "d".repeat(64), vout: 0, value: 50_000, tapTreeHex: hex.encode(script.encode()), leafScriptHex: hex.encode(script.forfeit()[1].slice(0, -1)) },
+    ...extra,
   });
 function userSigns(p) {
   const leaf = script.forfeit()[1].slice(0, -1);
@@ -149,4 +153,23 @@ test("nothing is submitted before the user signed both transactions", async () =
 test("the maximum is the LP's, not only the offer's", async () => {
   await assert.rejects(quote(100.01), /at most 100 USD/);
   assert.equal((await quote(100)).notional, 100);
+});
+
+test("v8 needs a v7 LP, an app that knows it and a watchtower on the LP's list", async () => {
+  const version = async (extra) => (await propose((await quote(20)).quoteId, extra)).disputeManifest;
+  const known = { maxManifestVersion: 8, watchtowerPubHex: watchtower.pubHex };
+  const base = process.env.LP_V7 === "1" ? 7 : 4;
+  const m = await version(known);
+  assert.equal(m.manifest_version, base === 7 ? 8 : 4);
+  if (base === 7) {
+    const want = watchtowerBountyTerms(watchtower.pubHex, m.total_collateral_sats);
+    assert.ok(want.watchtower_bounty_sats >= 330);
+    for (const k of Object.keys(want)) assert.equal(m[k], want[k], k);
+  }
+  for (const extra of [{}, { ...known, maxManifestVersion: 7 }, { maxManifestVersion: 8 }, { ...known, watchtowerPubHex: randomEvenKey().pubHex }]) {
+    const older = await version(extra);
+    assert.equal(older.manifest_version, base);
+    assert.equal(older.watchtower_bounty_sats, undefined);
+  }
+  await assert.rejects(createLpServer({ enableHttp: false, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "lp-bad-")), lpKeyHex: lpKey.privHex, relays: [], bountyWatchtowers: ["npub1x"] }), /64-hex/);
 });

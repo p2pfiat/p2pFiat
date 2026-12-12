@@ -151,6 +151,14 @@ impl MockChain {
 }
 
 impl ChainClient for MockChain {
+    fn tx_output(&self, txid: &str, vout: u32) -> BoxFuture<'_, Option<(u64, String)>> {
+        let out = self.state.lock().unwrap().txs.get(txid).and_then(|tx| {
+            let o = tx.output.get(vout as usize)?;
+            Some((o.value.to_sat(), hex::encode(o.script_pubkey.as_bytes())))
+        });
+        Box::pin(async move { Ok(out) })
+    }
+
     fn tip_height(&self) -> BoxFuture<'_, u32> {
         let tip = self.state.lock().unwrap().tip;
         Box::pin(async move { Ok(tip) })
@@ -1299,4 +1307,50 @@ async fn an_expiring_coin_waits_for_lower_fees() {
     chain.set_fee_rate(None);
     svc.tick(&HashMap::new(), expires - 29 * HOUR).await.unwrap();
     assert!(matches!(svc.storage.get("dear").unwrap().state, WatchState::Unrolling { .. }));
+}
+
+/// A party settles with the oracles after the watchtower put the coin onchain. A v8 contract pays the
+/// bounty in output 2; in another transaction that output is somebody else's and is left alone.
+#[tokio::test(flavor = "current_thread")]
+async fn a_party_that_settles_first_still_pays_the_bounty_when_it_is_in_the_transaction() {
+    for (sats_less, own_script, paid) in [(0, true, true), (0, false, false), (1, true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = MockChain::new(100);
+        let (svc, spec) =
+            expiry_service(dir.path(), chain.clone(), MockArkIndexer::new(ArkVtxoState::Unspent), 36 * HOUR);
+        let t0 = 1_000_000;
+        let due = t0 + 132 * HOUR;
+        let mut pkg = build_contract_fixture("settled", spec.clone(), None, None, None, 160, 9);
+        pkg.batch_expires_at = Some(t0 + 168 * HOUR);
+        let coin: OutPoint = pkg.vtxo_outpoint.parse().unwrap();
+        svc.register_package(pkg, t0).unwrap();
+        let state = || svc.storage.get("settled").unwrap().state;
+        for _ in 0..4 {
+            svc.tick(&HashMap::new(), due).await.unwrap();
+            chain.mine_blocks(1);
+        }
+        assert!(matches!(state(), WatchState::VtxoConfirmed { .. }), "{:?}", state());
+
+        let other = ScriptBuf::from_bytes([vec![0x51, 0x20], vec![7; 32]].concat());
+        let bounty = BountyScript::compile(spec).unwrap().script_pubkey;
+        let out = |sats, script: &ScriptBuf| TxOut { value: Amount::from_sat(sats), script_pubkey: script.clone() };
+        let dispute = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn { previous_output: coin, ..Default::default() }],
+            output: vec![
+                out(20_000, &other),
+                out(20_000, &other),
+                out(BOUNTY_AMOUNT - sats_less, if own_script { &bounty } else { &other }),
+                out(500, &other),
+            ],
+        };
+        chain.broadcast_tx(&serialize_hex(&dispute)).await.unwrap();
+        chain.mine_blocks(1);
+        for _ in 0..2 {
+            svc.tick(&HashMap::new(), due + HOUR).await.unwrap();
+        }
+        assert_eq!(matches!(state(), WatchState::BountySwept { .. }), paid, "{:?}", state());
+        assert_eq!(state() == WatchState::SpentOnchain, !paid);
+    }
 }

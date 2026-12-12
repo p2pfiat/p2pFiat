@@ -82,6 +82,32 @@ export function batchExpiresAt(coin) {
   return at !== null && at > 0 ? Math.floor(at) : null;
 }
 
+const P2A_SCRIPT_HEX = "51024e73";
+
+/**
+ * Whether a dispute onchain must pay the watchtower of a v8 contract: yes when the watchtower's
+ * wallet paid the fee of the transaction that put the coin onchain. The oracles apply the same rule
+ * (nostracle `chain.rs`) and refuse a transaction that does otherwise. That transaction pays no fee
+ * itself: the child that spends its anchor, in the same block, does.
+ * `get(path)` reads JSON from an esplora server and throws when it cannot.
+ */
+export async function watchtowerBountyDue(manifest, get) {
+  if (!(Number(manifest?.manifest_version) >= 8) || !(Number(manifest.watchtower_bounty_sats) > 0)) return false;
+  const low = (v) => String(v ?? "").trim().toLowerCase();
+  const txid = low(manifest.vtxo_outpoint).split(":")[0];
+  const parent = await get(`/tx/${txid}`);
+  const vout = parent.vout.findIndex((o) => low(o.scriptpubkey) === P2A_SCRIPT_HEX);
+  if (vout < 0) return false;
+  const spend = await get(`/tx/${txid}/outspend/${vout}`);
+  if (!spend.spent) return false;
+  const child = await get(`/tx/${spend.txid}`);
+  return (
+    Boolean(parent.status?.confirmed && child.status?.confirmed) &&
+    Number(child.status.block_height) === Number(parent.status.block_height) &&
+    child.vin.some((i) => low(i.prevout?.scriptpubkey) === low(manifest.watchtower_fee_script_hex))
+  );
+}
+
 /** True when the watchtower accepts this position (its bounty meets the minimum). */
 export function watchtowerCanProtect(pos, minBountySats = WATCHTOWER_MIN_BOUNTY_SATS) {
   return positionBountySats(pos) >= minBountySats;

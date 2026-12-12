@@ -122,6 +122,15 @@ pub struct DisputeManifest {
     /// v7 Measure #3/#8: equity threshold (bps of base pool) below which counterparty exit is exempt (E7).
     #[serde(default = "default_wipeout_threshold_bps")]
     pub wipeout_threshold_bps: u16,
+    /// v8: what a party's dispute pays the watchtower that put the coin onchain (0: nothing).
+    #[serde(default)]
+    pub watchtower_bounty_sats: u64,
+    /// v8: the output script of that bounty.
+    #[serde(default)]
+    pub watchtower_bounty_script_hex: String,
+    /// v8: the wallet the watchtower must have paid the fee from.
+    #[serde(default)]
+    pub watchtower_fee_script_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

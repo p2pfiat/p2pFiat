@@ -31,6 +31,15 @@ export function parseDisputeRecords(events, outpoint, oracles) {
   return out;
 }
 
+/** What a signed transaction pays the watchtower: output 2 before v4; v4 to v7 pay none. */
+function bountyIn(manifest, tx) {
+  const version = Number(manifest.manifest_version || 1);
+  if (tx.outputsLength < 3 || (version >= 4 && version < 8)) return 0;
+  const out = tx.getOutput(2);
+  if (version >= 8 && hex.encode(out.script) !== String(manifest.watchtower_bounty_script_hex).toLowerCase()) return 0;
+  return Number(out.amount);
+}
+
 /**
  * The transactions the oracles are bound to, each as `{ built, request, partySig }` for
  * collectDisputeSigs: `request` answers with a published signature where there is one and asks the
@@ -65,7 +74,7 @@ export function boundTransactions(manifest, records, ask) {
             params: {
               ...params,
               raw_tx_hex: r.raw_tx_hex,
-              bounty_sats: Number(amounts[2] || 0n),
+              bounty_sats: bountyIn(manifest, tx),
               miner_fee_sats: Number(total - amounts.reduce((a, b) => a + b, 0n)),
             },
           },

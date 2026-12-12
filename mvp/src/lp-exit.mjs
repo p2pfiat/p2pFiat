@@ -15,6 +15,7 @@ import { manifestSigValid } from "../web/src/contract-check.js";
 import { nonCommitmentTxids } from "../web/src/l1-exit.js";
 import { finalizeRefundTx } from "../web/src/l1-close.js";
 import { userEquitySats } from "../web/src/settle-check.js";
+import { watchtowerBountyDue } from "../web/src/watchtower-bounty.js";
 import {
   accrualEnd,
   computeBlindSlotPrice,
@@ -577,12 +578,15 @@ export function createForcedExits({
       });
       setExit(id, { minerFeeSats });
     }
+    // v8: the watchtower is paid when it put the coin onchain; the oracles check the same
+    const payBounty = await watchtowerBountyDue(manifest, esplora);
     const built = buildDisputeTx(manifest, {
       disputeTimestamp,
       spot,
       csvSequence: Number(pos.disputeCsvSequence),
       minerFeeSats,
       forcingParty: lpPubHex,
+      payBounty,
       ...(targetSlotEpoch ? { targetSlotEpoch: Number(targetSlotEpoch), slotAttestations } : {}),
     });
     const quorum = pos.oracleQuorum;
@@ -618,6 +622,7 @@ export function createForcedExits({
                 minerFeeSats,
                 leaf: leafObj,
                 forcingParty: lpPubHex,
+                payBounty,
                 ...(targetSlotEpoch ? { targetSlotEpoch: Number(targetSlotEpoch), slotAttestations } : {}),
               }),
           }

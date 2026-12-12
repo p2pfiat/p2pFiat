@@ -169,8 +169,9 @@ import {
   saveFoundContracts,
   scanForContractCoins,
 } from "./position-scan.js";
-import { applyWatchtowerReply, batchExpiresAt, bountyForCollateral, positionBountySats, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
+import { applyWatchtowerReply, batchExpiresAt, bountyForCollateral, positionBountySats, watchtowerBountyDue, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
+  MAX_MANIFEST_VERSION,
   computeBlindSlotPrice,
   computeDisputeManifestHash,
   DEFAULT_BLIND_SLOT_SECS,
@@ -3310,6 +3311,7 @@ export class BrowserP2pFiatWallet {
           quoteId: q.quoteId,
           userPubHex: this.userKey.pubHex,
           manifestVersion: 4,
+          maxManifestVersion: MAX_MANIFEST_VERSION,
           watchtowerPubHex: getWatchtowerPubkey() || undefined,
           userInput: {
             txid: userVtxo.txid,
@@ -3634,6 +3636,7 @@ export class BrowserP2pFiatWallet {
       quoteId: q.quoteId,
       userPubHex: this.userKey.pubHex,
       manifestVersion: 4,
+      maxManifestVersion: MAX_MANIFEST_VERSION,
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
       userTreeKeyHex: treeKey.pubHex,
       userInput: userRecord,
@@ -3920,6 +3923,7 @@ export class BrowserP2pFiatWallet {
             wipeoutThresholdBps: Number(manifest?.wipeout_threshold_bps ?? 1000),
           }
         : {}),
+      ...(ver >= 8 ? { watchtowerPubHex: getWatchtowerPubkey() || null } : {}),
     };
   }
 
@@ -4082,6 +4086,7 @@ export class BrowserP2pFiatWallet {
         positionId,
         termSecs,
         manifestVersion: 4,
+        maxManifestVersion: MAX_MANIFEST_VERSION,
         watchtowerPubHex: getWatchtowerPubkey() || undefined,
       }).then((r) => {
         proposedAt = Date.now();
@@ -5566,6 +5571,12 @@ export class BrowserP2pFiatWallet {
       feeRateSatVb: pending ? null : await this.esploraProvider.getFeeRate().catch(() => 2),
       totalCollateralSats: manifest.total_collateral_sats,
     });
+    // v8: the watchtower is paid when it put the coin onchain; the oracles check the same
+    const payBounty = await watchtowerBountyDue(manifest, async (path) => {
+      const res = await fetch(`${this.esploraUrl || getEsploraUrl()}${path}`);
+      if (!res.ok) throw new Error(`Cannot check who put the coin onchain (HTTP ${res.status}); try again`);
+      return res.json();
+    });
     const buildL1ForLeaf = (leafObj = null) =>
       buildDisputeTx(manifest, {
         disputeTimestamp,
@@ -5574,6 +5585,7 @@ export class BrowserP2pFiatWallet {
         minerFeeSats,
         leaf: leafObj,
         forcingParty: this.userKey.pubHex,
+        payBounty,
         ...(isV6 ? { targetSlotEpoch: blindRes.targetSlotEpoch, slotAttestations: blindRes.slotAttestations } : {}),
       });
     const built = buildL1ForLeaf(null);
