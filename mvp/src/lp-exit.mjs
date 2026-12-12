@@ -37,8 +37,12 @@ import { boundTransactions, parseDisputeRecords } from "./dispute-record.mjs";
 const HOUR = 3_600;
 /** How long (chain time) the oracles must fail without a break before the LP falls back to the refund. */
 export const ORACLE_GIVE_UP_SECS = 24 * HOUR;
-/** Exit when the coin has less than this left: a long chain takes hours to put onchain. */
-export const EXIT_BEFORE_EXPIRY_SECS = 36 * HOUR;
+/**
+ * Exit when the coin has less than this left: a long chain takes hours to put onchain. The
+ * watchtower puts the coin onchain at 36 h (`expiry_lead_secs`), which ends every offchain exit,
+ * so the LP starts two hours before it.
+ */
+export const EXIT_BEFORE_EXPIRY_SECS = 38 * HOUR;
 /** The user's time to come back after the term, before the LP exits a position for its own sake. */
 export const EXIT_GRACE_SECS = 24 * HOUR;
 /** ...which it does with a fiat position when its own share has grown to this. */

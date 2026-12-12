@@ -325,6 +325,27 @@ impl WatchtowerService {
         Ok(confs >= pkg.exit_csv as u32)
     }
 
+    /// Whether the coin must go onchain now because its batch expires soon. Packages of older apps
+    /// lack the expiry: it is asked from the indexer once and kept.
+    async fn expiry_is_near(&self, contract: &WatchedContract, indexer_url: Option<&str>, now: u64) -> Result<bool> {
+        let lead = self.cfg.expiry_lead_secs;
+        if lead == 0 {
+            return Ok(false);
+        }
+        let mut pkg = contract.package.clone();
+        if pkg.batch_expires_at.is_none() {
+            let Some(url) = indexer_url else { return Ok(false) };
+            let Some(expiry) = self.indexer.batch_expiry(url, &pkg.vtxo_outpoint).await? else { return Ok(false) };
+            pkg.batch_expires_at = Some(expiry);
+            self.storage.update(&pkg.id, |c| c.package.batch_expires_at = Some(expiry))?;
+        }
+        let due = pkg.expiry_exit_at(contract.registered_at, lead).is_some_and(|at| now >= at);
+        if due && contract.state == WatchState::Watching {
+            log::warn!("{}: the coin's batch expires at {:?}; exiting onchain", pkg.id, pkg.batch_expires_at);
+        }
+        Ok(due)
+    }
+
     /// Whether the coin of a contract is onchain and its delay has passed.
     pub async fn ready_to_exit(&self, contract: &WatchedContract) -> Result<bool> {
         let WatchState::VtxoConfirmed { vtxo_txid } = &contract.state else { return Ok(false) };
@@ -372,15 +393,19 @@ impl WatchtowerService {
                         return Ok(());
                     }
                     ArkVtxoState::Unspent => {
-                        if contract.operator_outage.is_some() || contract.state != WatchState::Watching {
+                        let by_height = pkg.trigger_height != 0 && tip >= pkg.trigger_height;
+                        let due = by_height || self.expiry_is_near(contract, indexer_url, now).await?;
+                        if contract.operator_outage.is_some() || (!due && contract.state != WatchState::Watching) {
                             self.storage.update(&pkg.id, |c| {
                                 c.operator_outage = None;
-                                c.state = WatchState::Watching;
+                                if !due {
+                                    c.state = WatchState::Watching;
+                                }
                                 c.updated_at = now;
                                 c.last_error = None;
                             })?;
                         }
-                        if pkg.trigger_height == 0 || tip < pkg.trigger_height {
+                        if !due {
                             return Ok(());
                         }
                     }
@@ -919,6 +944,7 @@ mod tests {
             min_bounty_sats: 2_000,
             min_profit_sats: 500,
             operator_outage_secs: 0,
+            expiry_lead_secs: 0,
             tick_secs: 30,
             accept_nostr_packages: true,
         };
@@ -1103,6 +1129,7 @@ mod tests {
             }),
             dispute: None,
             trigger_height: 0,
+            batch_expires_at: None,
         };
         (pkg, vtxo_amount)
     }
@@ -1130,6 +1157,7 @@ mod tests {
             min_bounty_sats: 1_000,
             min_profit_sats: 100,
             operator_outage_secs: 0,
+            expiry_lead_secs: 0,
             tick_secs: 30,
             accept_nostr_packages: true,
         };

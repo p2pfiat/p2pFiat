@@ -52,6 +52,11 @@ pub trait ArkIndexerClient: Send + Sync {
         pk_script_hex: &str,
         outpoint: &str,
     ) -> BoxFuture<'_, ArkVtxoState>;
+
+    /// When the coin's batch expires (unix seconds), or None when the indexer does not say.
+    fn batch_expiry(&self, _indexer_url: &str, _outpoint: &str) -> BoxFuture<'_, Option<u64>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 pub struct EsploraClient {
@@ -280,6 +285,14 @@ struct ArkVtxoItem {
     outpoint: ArkOutpoint,
     #[serde(default, alias = "isSpent")]
     is_spent: bool,
+    #[serde(default, alias = "expiresAt")]
+    expires_at: Option<String>,
+}
+
+/// The expiry on the wire is a string: a unix time, or on some networks a block height. Only a
+/// time can be used here.
+fn parse_expiry(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|t| *t >= 1_000_000_000)
 }
 
 #[derive(Deserialize)]
@@ -316,6 +329,20 @@ impl ArkIndexerClient for HttpArkIndexer {
             Ok(ArkVtxoState::Unspent)
         })
     }
+
+    fn batch_expiry(&self, indexer_url: &str, outpoint: &str) -> BoxFuture<'_, Option<u64>> {
+        let url = format!("{}/v1/indexer/vtxos?outpoints={outpoint}", indexer_url.trim_end_matches('/'));
+        let target = outpoint.to_string();
+        Box::pin(async move {
+            let resp = self.http.get(&url).timeout(Duration::from_secs(5)).send().await?;
+            let body: ArkVtxosResp = resp.error_for_status()?.json().await?;
+            Ok(body
+                .vtxos
+                .iter()
+                .find(|v| format!("{}:{}", v.outpoint.txid, v.outpoint.vout) == target)
+                .and_then(|v| parse_expiry(v.expires_at.as_deref()?)))
+        })
+    }
 }
 
 pub fn parse_outpoint(s: &str) -> Result<OutPoint> {
@@ -325,4 +352,20 @@ pub fn parse_outpoint(s: &str) -> Result<OutPoint> {
     let txid = Txid::from_str(txid_s.trim()).context("invalid outpoint txid")?;
     let vout = vout_s.trim().parse::<u32>().context("invalid outpoint vout")?;
     Ok(OutPoint { txid, vout })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_expiry_the_indexer_sends() {
+        let body = r#"{"vtxos":[{"outpoint":{"txid":"aa","vout":0},"isSpent":false,"expiresAt":"1798000000"},
+            {"outpoint":{"txid":"bb","vout":1},"expiresAt":null},{"outpoint":{"txid":"cc","vout":1}}],"page":null}"#;
+        let r: ArkVtxosResp = serde_json::from_str(body).unwrap();
+        assert_eq!(r.vtxos[0].expires_at.as_deref().and_then(parse_expiry), Some(1_798_000_000));
+        assert!(r.vtxos[1].expires_at.is_none() && r.vtxos[2].expires_at.is_none());
+        assert_eq!(parse_expiry("3456789"), None, "a block height is no time");
+        assert_eq!(parse_expiry("0"), None);
+    }
 }

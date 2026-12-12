@@ -110,7 +110,8 @@ test("when the LP exits", () => {
   assert.match(decide(position({ endsAt: NOW + HOUR }), coin(2)).why, /term has not ended/);
   // expiry near: always
   assert.deepEqual(decide(at60k, coin(35)), { exit: true, why: "the coin expires in 35 h" });
-  assert.equal(decide(at60k, coin(37)).exit, false, "no reason: the LP holds half");
+  assert.equal(decide(at60k, coin(37)).exit, true, "before the watchtower, which starts at 36 h");
+  assert.equal(decide(at60k, coin(39)).exit, false, "no reason: the LP holds half");
   // after the grace period: when the LP is up, or on a long
   assert.equal(decide(at60k, coin(100), { spot: 70_000 }).exit, true);
   assert.equal(decide(at60k, coin(100), { spot: 70_000, at: NOW - HOUR }).exit, false, "still in the grace period");

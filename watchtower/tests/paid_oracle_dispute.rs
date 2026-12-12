@@ -114,6 +114,7 @@ fn dummy_package(wt_xonly: &str, oracle_hex: &str, event_id: &str) -> Watchtower
         dispute: None,
         bounty,
         trigger_height: 100,
+        batch_expires_at: None,
     }
 }
 
@@ -149,6 +150,7 @@ async fn paid_oracle_dispute_flow_over_nip17() {
         min_bounty_sats: 1_000,
         min_profit_sats: 100,
         operator_outage_secs: 0,
+        expiry_lead_secs: 36 * 3_600,
         tick_secs: 30,
         accept_nostr_packages: true,
     };

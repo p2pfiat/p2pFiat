@@ -27,6 +27,7 @@ sweep_fee_sats  = 400   # minimum / fallback bounty sweep fee
 min_bounty_sats = 2000  # refuse packages with smaller bounties
 min_profit_sats = 500   # refuse unrolls when estimated net profit < this
 operator_outage_secs = 3600   # exit only after the operator was unreachable for this long
+expiry_lead_secs = 129600     # exit 36 h before the coin's batch expires, also with the operator up (0 = off)
 tick_secs       = 120   # main loop period
 
 accept_nostr_packages = true

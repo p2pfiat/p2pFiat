@@ -241,11 +241,16 @@ impl ChainClient for MockChain {
 
 struct MockArkIndexer {
     state: Mutex<ArkVtxoState>,
+    expiry: Option<u64>,
 }
 
 impl MockArkIndexer {
     fn new(initial: ArkVtxoState) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new(initial) })
+        Arc::new(Self { state: Mutex::new(initial), expiry: None })
+    }
+
+    fn with_expiry(expiry: u64) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(ArkVtxoState::Unspent), expiry: Some(expiry) })
     }
 }
 
@@ -253,6 +258,11 @@ impl ArkIndexerClient for MockArkIndexer {
     fn check_vtxo(&self, _url: &str, _pk: &str, _op: &str) -> BoxFuture<'_, ArkVtxoState> {
         let s = *self.state.lock().unwrap();
         Box::pin(async move { Ok(s) })
+    }
+
+    fn batch_expiry(&self, _url: &str, _op: &str) -> BoxFuture<'_, Option<u64>> {
+        let e = self.expiry;
+        Box::pin(async move { Ok(e) })
     }
 }
 
@@ -482,6 +492,7 @@ fn build_contract_fixture(
         }),
         dispute: None,
         trigger_height: 0,
+        batch_expires_at: None,
     }
 }
 
@@ -498,6 +509,7 @@ fn wt_config(dir: &std::path::Path) -> Config {
         min_bounty_sats: 2_000,
         min_profit_sats: 500,
         operator_outage_secs: 0,
+        expiry_lead_secs: 36 * 3_600,
         tick_secs: 30,
         accept_nostr_packages: true,
     }
@@ -1196,4 +1208,95 @@ fn pending_dispute_survives_restart_and_old_files_still_load() {
     std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
     let st = WatchtowerStorage::open(&path).unwrap();
     assert_eq!(st.get("pending-1").unwrap().pending_dispute, None);
+}
+
+const HOUR: u64 = 3_600;
+
+fn expiry_service(
+    dir: &std::path::Path,
+    chain: Arc<MockChain>,
+    indexer: Arc<MockArkIndexer>,
+    lead: u64,
+) -> (WatchtowerService, BountySpec) {
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    chain.fund_wallet(&w1, 1_000_000, 9);
+    let spec = BountySpec {
+        amount_sats: BOUNTY_AMOUNT,
+        vout: 2,
+        primary_pubkey: w1.xonly_pubkey.to_string(),
+        backup_pubkeys: vec![],
+        backup_csv: BACKUP_CSV,
+    };
+    let cfg = Config { expiry_lead_secs: lead, ..wt_config(dir) };
+    let storage = WatchtowerStorage::open(dir.join("wt.json")).unwrap();
+    (WatchtowerService::new(cfg, w1, storage, chain, indexer), spec)
+}
+
+/// The whole safety net with the operator up: the coin goes onchain 36 h before its batch expires,
+/// and with nobody settling, the refund pays the watchtower.
+#[tokio::test(flavor = "current_thread")]
+async fn an_expiring_coin_is_refunded_although_the_operator_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(100);
+    let (svc, spec) =
+        expiry_service(dir.path(), chain.clone(), MockArkIndexer::new(ArkVtxoState::Unspent), 36 * HOUR);
+    let t0 = 1_000_000;
+    let expires = t0 + 168 * HOUR;
+    let mut pkg = build_contract_fixture("expiring", spec, None, None, None, 160, 9);
+    pkg.batch_expires_at = Some(expires);
+    svc.register_package(pkg, t0).unwrap();
+    let state = || svc.storage.get("expiring").unwrap().state;
+
+    svc.tick(&HashMap::new(), expires - 36 * HOUR - 1).await.unwrap();
+    assert_eq!(state(), WatchState::Watching);
+    let due = expires - 36 * HOUR;
+    for _ in 0..4 {
+        svc.tick(&HashMap::new(), due).await.unwrap();
+        chain.mine_blocks(1);
+    }
+    assert!(matches!(state(), WatchState::VtxoConfirmed { .. }), "{:?}", state());
+    chain.mine_blocks(60);
+    svc.tick(&HashMap::new(), due + HOUR).await.unwrap();
+    assert!(matches!(state(), WatchState::ExitBroadcast { is_refund: true, .. }));
+    chain.mine_blocks(1);
+    svc.tick(&HashMap::new(), due + 2 * HOUR).await.unwrap();
+    assert!(matches!(state(), WatchState::BountySwept { net_profit_sats: 2800, .. }));
+}
+
+/// Packages of older apps have no expiry: the indexer tells it, and it is kept.
+#[tokio::test(flavor = "current_thread")]
+async fn the_expiry_of_an_older_package_comes_from_the_indexer() {
+    let t0 = 1_000_000;
+    let expires = t0 + 168 * HOUR;
+    for (lead, starts) in [(36 * HOUR, true), (0, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = MockChain::new(100);
+        let (svc, spec) = expiry_service(dir.path(), chain, MockArkIndexer::with_expiry(expires), lead);
+        svc.register_package(build_contract_fixture("old", spec, None, None, None, 160, 9), t0).unwrap();
+        svc.tick(&HashMap::new(), t0 + 1).await.unwrap();
+        assert_eq!(svc.storage.get("old").unwrap().state, WatchState::Watching);
+        svc.tick(&HashMap::new(), expires - 36 * HOUR).await.unwrap();
+        let c = svc.storage.get("old").unwrap();
+        assert_eq!(matches!(c.state, WatchState::Unrolling { .. }), starts);
+        assert_eq!(c.package.batch_expires_at, starts.then_some(expires));
+    }
+}
+
+/// Too expensive to exit: the state stays `SkippedUnprofitable`, and the exit starts when fees fall.
+#[tokio::test(flavor = "current_thread")]
+async fn an_expiring_coin_waits_for_lower_fees() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(100);
+    chain.set_fee_rate(Some(20.0));
+    let t0 = 1_000_000;
+    let expires = t0 + 168 * HOUR;
+    let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::with_expiry(expires), 36 * HOUR);
+    svc.register_package(build_contract_fixture("dear", spec, None, None, None, 160, 9), t0).unwrap();
+    for i in 0..3 {
+        svc.tick(&HashMap::new(), expires - 30 * HOUR + i).await.unwrap();
+        assert!(matches!(svc.storage.get("dear").unwrap().state, WatchState::SkippedUnprofitable { .. }));
+    }
+    chain.set_fee_rate(None);
+    svc.tick(&HashMap::new(), expires - 29 * HOUR).await.unwrap();
+    assert!(matches!(svc.storage.get("dear").unwrap().state, WatchState::Unrolling { .. }));
 }
