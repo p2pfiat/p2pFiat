@@ -183,6 +183,76 @@ pub fn compute_manifest_hash(m: &DisputeManifest) -> [u8; 32] {
     sha256::Hash::hash(&preimage).to_byte_array()
 }
 
+/// v8: the bounty terms are complete, or say that there is none. The same rule as in nostracle.
+fn verify_v8_bounty_fields(m: &DisputeManifest) -> Result<()> {
+    let scripts = [
+        ("bounty", m.watchtower_bounty_script_hex.trim()),
+        ("fee", m.watchtower_fee_script_hex.trim()),
+    ];
+    if m.watchtower_bounty_sats == 0 {
+        ensure!(
+            scripts.iter().all(|(_, s)| s.is_empty()) && m.watchtower_start_at == 0,
+            "v8 manifest has watchtower terms without a bounty"
+        );
+        return Ok(());
+    }
+    let max = (m.total_collateral_sats / 100).clamp(1_000, 20_000);
+    ensure!(
+        (DUST_SATS..=max).contains(&m.watchtower_bounty_sats),
+        "v8 manifest watchtower_bounty_sats {} must be 0 or {DUST_SATS}..={max}",
+        m.watchtower_bounty_sats
+    );
+    ensure!(
+        m.watchtower_start_at > m.opened_at,
+        "v8 manifest watchtower_start_at {} is not after the opening",
+        m.watchtower_start_at
+    );
+    for (what, raw) in scripts {
+        let script = ScriptBuf::from_bytes(
+            hex::decode(raw).with_context(|| format!("invalid v8 watchtower {what} script hex"))?,
+        );
+        ensure!(script.is_p2tr(), "v8 manifest watchtower {what} script is not P2TR");
+    }
+    Ok(())
+}
+
+/// A v8 manifest decides when this watchtower may act and what it earns, so it must be the one of
+/// the coin in the package, and its bounty must be payable to this watchtower.
+pub fn check_v8_binding(
+    m: &DisputeManifest,
+    outpoint: &str,
+    bounty_sats: u64,
+    bounty_script: &ScriptBuf,
+    fee_script: &ScriptBuf,
+) -> Result<()> {
+    if m.manifest_version < 8 {
+        return Ok(());
+    }
+    ensure!(
+        m.vtxo_outpoint.trim().eq_ignore_ascii_case(outpoint.trim()),
+        "the manifest is for coin {}, the package for {outpoint}",
+        m.vtxo_outpoint
+    );
+    if m.watchtower_bounty_sats == 0 {
+        return Ok(());
+    }
+    ensure!(
+        m.watchtower_bounty_sats == bounty_sats,
+        "the manifest has a bounty of {} sats, the package of {bounty_sats}",
+        m.watchtower_bounty_sats
+    );
+    let is = |raw: &str, script: &ScriptBuf| raw.trim().eq_ignore_ascii_case(&hex::encode(script.as_bytes()));
+    ensure!(
+        is(&m.watchtower_bounty_script_hex, bounty_script),
+        "the manifest pays its bounty to another script than the package"
+    );
+    ensure!(
+        is(&m.watchtower_fee_script_hex, fee_script),
+        "the manifest names the fee wallet of another watchtower"
+    );
+    Ok(())
+}
+
 /// Cryptographically verify BOTH User and LP BIP-340 signatures on a `DisputeManifest`.
 pub fn verify_dispute_manifest(m: &DisputeManifest) -> Result<()> {
     ensure!(
@@ -264,6 +334,9 @@ pub fn verify_dispute_manifest(m: &DisputeManifest) -> Result<()> {
             m.wipeout_threshold_bps,
             MAX_WIPEOUT_THRESHOLD_BPS
         );
+    }
+    if m.manifest_version >= 8 {
+        verify_v8_bounty_fields(m)?;
     }
     let secp = Secp256k1::verification_only();
     let digest = compute_manifest_hash(m);

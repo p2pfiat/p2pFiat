@@ -1400,3 +1400,67 @@ async fn a_v8_contract_decides_when_the_coin_may_go_onchain() {
         assert!(matches!(state(), WatchState::Unrolling { .. }), "{:?}", state());
     }
 }
+
+/// The manifest of a v8 contract decides when the watchtower acts and what it earns: it is taken
+/// only for its own coin, and with a bounty that this watchtower would get.
+#[test]
+fn registers_only_a_v8_manifest_that_pays_this_watchtower() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(100);
+    let (svc, spec) = expiry_service(dir.path(), chain, MockArkIndexer::new(ArkVtxoState::Unspent), 0);
+    let secp = Secp256k1::new();
+    // the parties' keys of the fixture with seed 9
+    let [user, lp] = [19u8, 29].map(|b| Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[b; 32]).unwrap()));
+    let key = |k: &Keypair| k.x_only_public_key().0.to_string();
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    let hex_of = |s: &ScriptBuf| hex::encode(s.as_bytes());
+    let other = format!("5120{}", "77".repeat(32));
+    let pkg = build_contract_fixture("v8", spec.clone(), None, None, None, 160, 9);
+    let good = serde_json::json!({
+        "contract_id": "v8", "vtxo_outpoint": pkg.vtxo_outpoint, "currency": "USD", "side": "short",
+        "total_collateral_sats": 1_000_000, "notional_fiat": 1.0, "opened_at": 1_795_000_000u64,
+        "funding_rate_bps_per_day": 0.0, "user_pubkey_hex": key(&user), "lp_pubkey_hex": key(&lp),
+        "vtxo_pk_script_hex": pkg.vtxo_pk_script, "user_payout_script_hex": other, "lp_payout_script_hex": other,
+        "user_manifest_sig_hex": "", "lp_manifest_sig_hex": "", "dispute_script_hex": "", "manifest_version": 8,
+        "ends_at": 1_795_086_400u64, "user_ark_script_hex": other, "lp_ark_script_hex": other,
+        "ark_server_pubkey_hex": "88".repeat(32), "slot_interval_secs": 600, "oracle_quorum_threshold": 2,
+        "oracle_pubkeys_hex": ["aa".repeat(32), "bb".repeat(32)], "wipeout_threshold_bps": 1_000,
+        "watchtower_bounty_sats": BOUNTY_AMOUNT,
+        "watchtower_bounty_script_hex": hex_of(&BountyScript::compile(spec).unwrap().script_pubkey),
+        "watchtower_fee_script_hex": hex_of(&w1.script_pubkey), "watchtower_start_at": 1_795_400_000u64,
+    });
+    let register = |changes: serde_json::Value| {
+        let mut v = good.clone();
+        for (k, c) in changes.as_object().unwrap() {
+            v[k] = c.clone();
+        }
+        let mut m: ark_watchtower::storage::DisputeManifest = serde_json::from_value(v).unwrap();
+        let msg = Message::from_digest(ark_watchtower::dispute::compute_manifest_hash(&m));
+        m.user_manifest_sig_hex = secp.sign_schnorr_no_aux_rand(&msg, &user).to_string();
+        m.lp_manifest_sig_hex = secp.sign_schnorr_no_aux_rand(&msg, &lp).to_string();
+        let mut pkg = pkg.clone();
+        pkg.dispute = Some(ark_watchtower::storage::DisputePackageSpec {
+            script_hex: pkg.exit_script.clone(),
+            control_block_hex: pkg.exit_control_block.clone(),
+            csv_sequence: 0,
+            oracle_quorum: serde_json::from_value(serde_json::json!({"threshold": 1, "oracles": [{"pubkey": "aa".repeat(32)}]})).unwrap(),
+            manifest: Some(m),
+            leaves: vec![],
+        });
+        svc.register_package(pkg, 1_795_000_100).map(|_| ()).map_err(|e| format!("{e:#}"))
+    };
+    for (changes, why) in [
+        (serde_json::json!({"vtxo_outpoint": format!("{}:0", "99".repeat(32))}), "the manifest is for coin"),
+        (serde_json::json!({"watchtower_bounty_sats": BOUNTY_AMOUNT - 1}), "the manifest has a bounty of"),
+        (serde_json::json!({"watchtower_bounty_script_hex": other}), "to another script"),
+        (serde_json::json!({"watchtower_fee_script_hex": other}), "fee wallet of another watchtower"),
+        (serde_json::json!({"watchtower_fee_script_hex": "0014aa"}), "not P2TR"),
+        (serde_json::json!({"watchtower_bounty_sats": 10_001}), "must be 0 or"),
+        (serde_json::json!({"watchtower_start_at": 1_795_000_000u64}), "not after the opening"),
+        (serde_json::json!({"watchtower_bounty_sats": 0}), "terms without a bounty"),
+    ] {
+        let e = register(changes).unwrap_err();
+        assert!(e.contains(why), "{e} (expected: {why})");
+    }
+    register(serde_json::json!({})).unwrap();
+}

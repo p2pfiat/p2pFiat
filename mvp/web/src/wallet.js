@@ -135,6 +135,7 @@ import {
 import {
   checkManifest,
   checkOpenOutputs,
+  checkSpends,
   checkQuote,
   checkRefundTx,
   checkRollRate,
@@ -3373,6 +3374,15 @@ export class BrowserP2pFiatWallet {
       userScriptHex: hex.encode(this.userArkScript.pkScript),
     });
 
+    // v8 needs the LP's checkpoint: it shows which coin of the LP the contract spends
+    if (manifestVer >= 8 && !prop.lpCkB64) throw new Error("LP did not show which coin it uses — refusing to sign");
+    const openCoins = prop.lpCkB64
+      ? checkSpends(arkTx, [
+          { ck: userCk, txid: userVtxo.txid, vout: userVtxo.vout },
+          { ck: Transaction.fromPSBT(base64.decode(prop.lpCkB64)) },
+        ])
+      : null;
+
     const prevScripts = [arkTx.getInput(0).witnessUtxo.script, arkTx.getInput(1).witnessUtxo.script];
     const prevAmounts = [arkTx.getInput(0).witnessUtxo.amount, arkTx.getInput(1).witnessUtxo.amount];
     const arkHash = tapscriptSighash(arkTx, 0, prevScripts, prevAmounts, defaultLeafScript);
@@ -3391,18 +3401,9 @@ export class BrowserP2pFiatWallet {
     // so P2P Makers also receive the complete 2-party signed manifest & refund tx.
     let preSignedManifest = null;
     if (disputeClosure) {
-      // v8: the watchtower's time follows from the expiry of both coins; the LP's is the input of
-      // the checkpoint that the contract spends
-      let coinExpiresAt = null;
-      if (manifestVer >= 8 && prop.lpCkB64) {
-        const lpCk = Transaction.fromPSBT(base64.decode(prop.lpCkB64));
-        if (lpCk.id !== hex.encode(arkTx.getInput(1).txid)) throw new Error("LP sent another checkpoint — refusing to sign");
-        const lpIn = lpCk.getInput(0);
-        coinExpiresAt = await this._expiryOf([
-          { txid: userVtxo.txid, vout: Number(userVtxo.vout) },
-          { txid: hex.encode(lpIn.txid), vout: Number(lpIn.index) },
-        ]);
-      }
+      // v8: the watchtower's time follows from the expiry of both coins
+      const coinExpiresAt = manifestVer >= 8 ? await this._expiryOf(openCoins) : null;
+      if (manifestVer >= 8 && !coinExpiresAt) throw new Error("Arkade does not say when the coins expire; try again in a minute");
       checkManifest(prop.disputeManifest, {
         contractId: prop.positionId,
         outpoint: `${arkTx.id}:0`,
@@ -4116,6 +4117,7 @@ export class BrowserP2pFiatWallet {
     checkSpotDrift("roll", prop.rollSpotUsd, liveSpot, maxSpotDriftPct);
     const arkTx = Transaction.fromPSBT(base64.decode(prop.arkTxB64));
     const ck = Transaction.fromPSBT(base64.decode(prop.ckB64));
+    checkSpends(arkTx, [{ ck, txid: pos.vtxoTxid, vout: pos.vtxoVout || 0 }]);
     const settleScript = hex.decode(pos.settleScriptHex);
     const settleLeafHash = tapLeafHash(settleScript);
     const contractPkScript = hex.decode(pos.contractPkScriptHex);
@@ -4163,6 +4165,7 @@ export class BrowserP2pFiatWallet {
     const carried = carriedAfterRoll(pos, split);
     const coinExpiresAt =
       rollManifestVer >= 8 ? await this._expiryOf([{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }]) : null;
+    if (rollManifestVer >= 8 && !coinExpiresAt) throw new Error("Arkade does not say when the coin expires; try again in a minute");
     checkManifest(prop.disputeManifest, {
       contractId: positionId,
       outpoint: `${arkTx.id}:0`,
