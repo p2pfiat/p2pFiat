@@ -12,7 +12,7 @@ import {
   defaultOraclePayoutScripts,
 } from "../src/contract.mjs";
 import { boundTransactions } from "../src/dispute-record.mjs";
-import { checkManifest, payoutScriptHex, watchtowerBountyTerms } from "../web/src/contract-check.js";
+import { checkManifest, computeRefundLockTime, payoutScriptHex, watchtowerBountyTerms } from "../web/src/contract-check.js";
 import { buildDisputeTx, computeDisputeSplit } from "../web/src/dispute-exit.js";
 import { computeDisputeManifestHash, disputeLeavesFromTapTree } from "../web/src/dispute-manifest.js";
 import { bountyForCollateral, firstExpiry, watchtowerBountyDue, watchtowerStartAt } from "../web/src/watchtower-bounty.js";
@@ -92,6 +92,14 @@ test("the agreed time is late, but leaves the parties and the watchtower their t
   const coin = (s) => ({ expiresAt: new Date(s * 1000) });
   assert.equal(firstExpiry([coin(NOW + 9), coin(NOW + 5)]), NOW + 5);
   assert.equal(firstExpiry([coin(NOW + 9), undefined]), null);
+});
+
+test("the refund waits for the watchtower's start, and for the end of the term", () => {
+  const at = (watchtowerStartAt) => computeRefundLockTime({ endsAt: NOW + DAY, watchtowerStartAt });
+  assert.equal(at(undefined), NOW + 2 * DAY, "older contracts: a day after the term");
+  assert.equal(at(0), NOW + 2 * DAY);
+  assert.equal(at(START), START);
+  assert.equal(at(NOW + 1.5 * DAY), NOW + 2 * DAY);
 });
 
 test("each party bears half of the bounty, and output 2 pays it on every leaf", () => {

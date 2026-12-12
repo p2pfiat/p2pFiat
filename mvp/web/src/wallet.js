@@ -3437,7 +3437,7 @@ export class BrowserP2pFiatWallet {
     }
     const openAtSecs = Number(prop.openedAt || prop.disputeManifest?.opened_at || Math.floor(Date.now() / 1000));
     const openEndsAt = Number(prop.disputeManifest?.ends_at || openAtSecs + Number(q.termSecs || 86_400));
-    const openRefundLock = computeRefundLockTime({ endsAt: openEndsAt });
+    const openRefundLock = computeRefundLockTime({ endsAt: openEndsAt, watchtowerStartAt: prop.disputeManifest?.watchtower_start_at });
     this._checkExitSuite(prop.exitSuite, {
       txid: arkTx.id,
       totalSats: q.totalCollateralSats,
@@ -3832,7 +3832,7 @@ export class BrowserP2pFiatWallet {
         : {}),
     });
     const endsAt = Number(manifest?.ends_at || Number(prop.openedAt) + Number(q.termSecs || 86_400));
-    const refundLock = computeRefundLockTime({ endsAt });
+    const refundLock = computeRefundLockTime({ endsAt, watchtowerStartAt: manifest?.watchtower_start_at });
     const suite = got.exitSuite;
     this._checkExitSuite(suite, {
       txid,
@@ -4181,7 +4181,7 @@ export class BrowserP2pFiatWallet {
       ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, pos.oracleQuorum, coinExpiresAt),
     });
     const rollEndsAt = Number(prop.disputeManifest?.ends_at || nowSecs + termSecs);
-    const rollRefundLock = computeRefundLockTime({ endsAt: rollEndsAt });
+    const rollRefundLock = computeRefundLockTime({ endsAt: rollEndsAt, watchtowerStartAt: prop.disputeManifest?.watchtower_start_at });
     this._checkExitSuite(prop.exitSuite, {
       txid: arkTx.id,
       totalSats: newTotalSats,
@@ -4625,7 +4625,7 @@ export class BrowserP2pFiatWallet {
       Number(pos.disputeManifest?.manifest_version) >= 3 && pos.disputeManifest?.ends_at
         ? Number(pos.disputeManifest.ends_at)
         : renewOpenedAt + renewTermSecs;
-    const renewRefundLock = computeRefundLockTime({ endsAt: renewEndsAt });
+    const renewRefundLock = computeRefundLockTime({ endsAt: renewEndsAt, watchtowerStartAt: papers.disputeManifest?.watchtower_start_at });
     this._checkExitSuite(suite, {
       txid,
       totalSats: Number(pos.totalCollateralSats),

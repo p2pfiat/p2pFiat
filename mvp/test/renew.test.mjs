@@ -1445,7 +1445,10 @@ test("a v8 contract renews into v8; its watchtower may start near the end of the
           early_exit_fee_bps: 0, opening_fee_bps: 10, fee_payer_role: "user", exit_reserve_sats: 660, oracle_fee_sats: 0, wipeout_threshold_bps: 1_000,
         },
       });
-      const m = (await renew(pos)).disputeManifest;
+      const renewed = await renew(pos);
+      const m = renewed.disputeManifest;
+      const refund = btc.Transaction.fromRaw(hex.decode(renewed.exitSuite.refund.tx_hex), { allowUnknownOutputs: true });
+      assert.equal(refund.lockTime, pub ? m.watchtower_start_at : m.ends_at + DAY);
       assert.equal(m.manifest_version, 8);
       const want = watchtowerBountyTerms(pub || null, 33_400, pub ? m.watchtower_start_at : 0);
       assert.equal(want.watchtower_bounty_sats > 0, Boolean(pub));
@@ -1481,6 +1484,15 @@ test("the wallet opens a v8 contract, offchain and in a batch, only with the rig
       tamper = (_m, r) => r;
     }
   };
+  // the refund, which always pays the watchtower, is not valid before its start either
+  const refundAt = (p) => btc.Transaction.fromRaw(hex.decode(p.exitSuite.refund.tx_hex), { allowUnknownOutputs: true }).lockTime;
+  const refundWaits = (p) => assert.equal(refundAt(p), p.disputeManifest.watchtower_start_at);
+  const early = (method) => (m, r) => {
+    if (m !== method) return r;
+    const tx = hex.decode(r.exitSuite.refund.tx_hex);
+    new DataView(tx.buffer, tx.byteOffset).setUint32(tx.length - 4, Math.floor(Date.now() / 1000) + 2 * DAY, true);
+    return { ...r, exitSuite: { ...r.exitSuite, refund: { ...r.exitSuite.refund, tx_hex: hex.encode(tx) } } };
+  };
   const near = (m, at) => assert.ok(Math.abs(m.watchtower_start_at - at) < 60, `${m.watchtower_start_at} is not about ${at}`);
   const later = (method) => (m, r) =>
     m === method ? { ...r, disputeManifest: { ...r.disputeManifest, watchtower_start_at: r.disputeManifest.watchtower_start_at - 3 * DAY } } : r;
@@ -1493,9 +1505,11 @@ test("the wallet opens a v8 contract, offchain and in a batch, only with the rig
     assert.equal(fast.disputeManifest.manifest_version, 8);
     assert.deepEqual(fast.disputeManifest, atLp(fast.positionId).disputeManifest);
     near(fast.disputeManifest, now + 3.5 * DAY);
+    refundWaits(fast);
 
     lpCoin.isSpent = false;
     await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), later("open/propose")), /watchtower start/);
+    await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), early("open/propose")), /refund.*(lock|early|time)/i);
     const hidden = (m, r) => (m === "open/propose" ? { ...r, lpCkB64: undefined } : r);
     await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), hidden), /watchtower bounty/);
     const swapped = (m, r) => (m === "open/propose" ? { ...r, lpCkB64: r.userCkB64 } : r);
@@ -1507,10 +1521,12 @@ test("the wallet opens a v8 contract, offchain and in a batch, only with the rig
     const strict = await openStrict(quoted(), plainCoin(user, 30_000, { days: 3 }));
     assert.equal(strict.disputeManifest.manifest_version, 8);
     near(strict.disputeManifest, now + 604_672 - 1.5 * DAY);
+    refundWaits(strict);
     // a roll keeps the batch, and so the start, whatever the LP says
     await assert.rejects(roll(mine(strict.positionId), later("roll/propose")), /watchtower start/);
     const rolled = await roll(mine(strict.positionId));
     assert.equal(rolled.disputeManifest.manifest_version, 8);
+    refundWaits(rolled);
     near(rolled.disputeManifest, ark.coins.get(`${strict.vtxoTxid}:0`).expiresAt / 1000 - 1.5 * DAY);
     lpCoin = plainCoin(lpKey, 50_000, { days: 5 });
     await assert.rejects(openStrict(quoted(), plainCoin(user, 30_000, { days: 3 }), { change: later("open/strict/coin") }), /watchtower start/);

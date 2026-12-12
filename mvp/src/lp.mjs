@@ -1370,7 +1370,7 @@ export async function createLpServer({
       Number(pos.disputeManifest?.manifest_version) >= 3 && pos.disputeManifest?.ends_at
         ? Number(pos.disputeManifest.ends_at)
         : openedAt + renewTermSecs;
-    const refundLockTime = computeRefundLockTime({ endsAt });
+    const refundLockTime = computeRefundLockTime({ endsAt, watchtowerStartAt: disputeManifest.watchtower_start_at });
     const exitSuite = buildLpExitSuite({
       vtxoTxid: txid,
       vtxoVout: 0,
@@ -1706,7 +1706,6 @@ export async function createLpServer({
       const openTermSecs = Number(quote.termSecs || tiers[0].termSecs);
       const endsAt = openedAt + openTermSecs;
       const oracleEventId = `btc${cur.toLowerCase()}-${endsAt}`;
-      const refundLockTime = computeRefundLockTime({ endsAt });
       const useLeanDisputeMode = Boolean(disputeClosure);
       let disputeManifest = null;
       if (useLeanDisputeMode) {
@@ -1756,7 +1755,7 @@ export async function createLpServer({
             oracleEventId,
             announcement: liveAnn,
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
-            refundLockTime,
+            refundLockTime: computeRefundLockTime({ endsAt, watchtowerStartAt: disputeManifest?.watchtower_start_at }),
             carriedInterestUsd: 0,
             fundingRateBpsPerDay: quote.fundingRateBpsPerDay,
             termSecs: openTermSecs,
@@ -2798,7 +2797,10 @@ export async function createLpServer({
       const disputeSpec = buildDisputeSpec(newScript, disputeClosure, posQuorum);
       const primaryOracle = posQuorum?.oracles?.[0];
       const oracleEventId = `btc${cur.toLowerCase()}-${rolledAt + termSecs}`;
-      const refundLockTime = computeRefundLockTime({ endsAt: rolledAt + termSecs });
+      const refundLockTime = computeRefundLockTime({
+        endsAt: rolledAt + termSecs,
+        watchtowerStartAt: disputeManifest.watchtower_start_at,
+      });
       const exitSuite = primaryOracle
         ? buildLpExitSuite({
             vtxoTxid: arkTx.id,

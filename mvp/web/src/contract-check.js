@@ -30,15 +30,20 @@ const DUST = 350n;
 
 const low = (v) => String(v ?? "").trim().toLowerCase();
 
-/** Unix timestamp at which the pre-signed last-price refund becomes valid (after term end). */
+/**
+ * Unix timestamp at which the pre-signed last-price refund becomes valid: after the term, and for a
+ * v8 contract not before `watchtowerStartAt` of its manifest. The refund always pays the
+ * watchtower, so otherwise one that put the coin onchain too early would be paid by waiting.
+ */
 export function computeRefundLockTime({
   endsAt = 0,
   openedAt = 0,
   termSecs = 86_400,
   graceSecs = REFUND_GRACE_SECS,
+  watchtowerStartAt: startAt = 0,
 } = {}) {
   const end = Number(endsAt) > 0 ? Number(endsAt) : Number(openedAt || 0) + Number(termSecs || 86_400);
-  return Math.floor(end + Number(graceSecs || 0));
+  return Math.max(Math.floor(end + Number(graceSecs || 0)), Number(startAt || 0));
 }
 
 /**
