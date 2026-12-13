@@ -31,6 +31,7 @@ import {
 import * as btc from "@scure/btc-signer";
 import { hex, base64, bech32 } from "@scure/base";
 import { schnorr } from "@noble/curves/secp256k1.js";
+import { coinsToRelease, watchtowerReleaseMessage, withSpentCoin } from "./watchtower-release.js";
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
 
 import {
@@ -4345,6 +4346,7 @@ export class BrowserP2pFiatWallet {
       disputeCsvSequence: next.disputeClosure.csvSequence,
       exitDelaySecs: Number(this.exitDelaySecs),
       prevVtxoTxid: pos.vtxoTxid,
+      spentCoins: withSpentCoin(pos, arkTx.id, nowSecs),
       vtxoTxid: arkTx.id,
       vtxoVout: 0,
       openSpotUsd: Number(prop.rollSpotUsd),
@@ -4668,7 +4670,8 @@ export class BrowserP2pFiatWallet {
   _applyRenewedCoin(positionId, coin) {
     const map = loadPositions();
     const { pendingRenew, pendingDispute, lastDisputeTxHex, disputeBroadcastTxid, ...kept } = map[positionId];
-    map[positionId] = { ...kept, ...coin };
+    const spentCoins = withSpentCoin(kept, coin.vtxoTxid, Math.floor(Date.now() / 1000));
+    map[positionId] = { ...kept, ...coin, spentCoins };
     savePositions(map);
     return map[positionId];
   }
@@ -5331,6 +5334,36 @@ export class BrowserP2pFiatWallet {
       trigger_height: 0,
       ...(expiresAt ? { batch_expires_at: expiresAt } : {}),
     };
+  }
+
+  /**
+   * Tell the watchtower that the coins of positions closed offchain are spent. It believes the
+   * operator's "spent" only with a proof; for a close, this release signed by the user is it.
+   * Without it the watchtower keeps watching the old coin and takes it onchain before its batch
+   * expires. Returns how many releases were sent.
+   */
+  async releaseClosedCoins(nowSecs = Math.floor(Date.now() / 1000), watchtowerPubHex = getWatchtowerPubkey()) {
+    if (!watchtowerPubHex) return 0;
+    const map = loadPositions();
+    const due = coinsToRelease(map, this.userKey.pubHex, nowSecs);
+    if (due.length === 0) return 0;
+    const peer = this.getNip17Peer();
+    if (peer.sockets.size === 0 && (await peer.connect()) === 0) return 0;
+    let sent = 0;
+    for (const d of due) {
+      const msg = watchtowerReleaseMessage(d.outpoint, nowSecs, this.userKey.privHex);
+      try {
+        await peer.sendWrapped(watchtowerPubHex, JSON.stringify(msg));
+        const p = map[d.positionId];
+        map[d.positionId] =
+          d.kind === "close"
+            ? { ...p, watchtowerReleasedAt: nowSecs }
+            : { ...p, spentCoins: p.spentCoins.map((c) => (c.outpoint === d.outpoint ? { ...c, releasedAt: nowSecs } : c)) };
+        sent += 1;
+      } catch {}
+    }
+    if (sent > 0) savePositions(map);
+    return sent;
   }
 
   /**

@@ -50,6 +50,24 @@ pub enum WatchtowerRequest {
     RequestFaucet {
         address: String,
     },
+    /// The user says that this coin was spent offchain, for example by a cooperative close. Signed
+    /// by the user's contract key over [`release_digest`].
+    ReleaseCoin {
+        vtxo_outpoint: String,
+        released_at: u64,
+        sig: String,
+    },
+}
+
+/// What the user signs to release the watch on a coin that was spent offchain:
+/// `sha256("p2pfiat/watchtower-release/v1:" || outpoint || ":" || released_at)`.
+pub fn release_digest(vtxo_outpoint: &str, released_at: u64) -> [u8; 32] {
+    use kormir::bitcoin::hashes::{sha256, Hash};
+    let msg = format!(
+        "p2pfiat/watchtower-release/v1:{}:{released_at}",
+        vtxo_outpoint.trim().to_lowercase()
+    );
+    sha256::Hash::hash(msg.as_bytes()).to_byte_array()
 }
 
 /// Replies sent by a watchtower over NIP-17 private messages.
@@ -337,6 +355,95 @@ impl WatchtowerService {
             .collect()
     }
 
+    /// The user's signed release of a coin that was spent offchain. Returns how many watched
+    /// contracts hold that coin.
+    pub fn release_coin(&self, vtxo_outpoint: &str, released_at: u64, sig_hex: &str, now: u64) -> Result<usize> {
+        use kormir::bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+        ensure!(released_at <= now + 600, "release dated in the future");
+        let sig = Signature::from_slice(&hex::decode(sig_hex.trim()).context("release sig hex")?)
+            .context("release sig")?;
+        let msg = Message::from_digest(release_digest(vtxo_outpoint, released_at));
+        let secp = Secp256k1::verification_only();
+        let target = vtxo_outpoint.trim().to_lowercase();
+        let mut n = 0;
+        for c in self.storage.list() {
+            if c.package.vtxo_outpoint.trim().to_lowercase() != target {
+                continue;
+            }
+            let user = parse_xonly(&c.package.user_pubkey)?;
+            secp.verify_schnorr(&sig, &msg, &user)
+                .context("the release is not signed by the contract's user")?;
+            self.storage.update(&c.package.id, |w| {
+                w.released_at = Some(released_at);
+                w.updated_at = now;
+            })?;
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Coins the operator calls spent without proof, with the oracles that may prove it.
+    pub fn unproven_spends(&self) -> Vec<(String, Vec<String>)> {
+        self.storage
+            .list()
+            .iter()
+            .filter(|c| c.spent_unproven_since.is_some())
+            .filter_map(|c| {
+                let d = c.package.dispute.as_ref()?;
+                let oracles = d.oracle_quorum.oracles.iter().map(|o| o.pubkey.to_lowercase()).collect();
+                Some((c.package.vtxo_outpoint.trim().to_lowercase(), oracles))
+            })
+            .collect()
+    }
+
+    /// An oracle of the contract published a finished offchain exit of this coin.
+    pub fn note_exit_record(&self, vtxo_outpoint: &str, oracle_pubkey: &str, now: u64) {
+        let target = vtxo_outpoint.trim().to_lowercase();
+        let oracle = oracle_pubkey.trim().to_lowercase();
+        for c in self.storage.list() {
+            let in_quorum = c.package.dispute.as_ref().is_some_and(|d| {
+                d.oracle_quorum.oracles.iter().any(|o| o.pubkey.to_lowercase() == oracle)
+            });
+            if c.package.vtxo_outpoint.trim().to_lowercase() != target || !in_quorum || c.exit_records.contains(&oracle) {
+                continue;
+            }
+            let _ = self.storage.update(&c.package.id, |w| {
+                w.exit_records.push(oracle.clone());
+                w.updated_at = now;
+            });
+        }
+    }
+
+    /// What proves that the coin was spent offchain, next to the operator's word. The operator
+    /// alone can say anything, and a coin it calls spent is no longer watched.
+    pub fn spend_proof(&self, contract: &WatchedContract) -> Option<&'static str> {
+        if contract.released_at.is_some() {
+            return Some("the user released it");
+        }
+        let dispute = contract.package.dispute.as_ref();
+        if let Some(d) = dispute {
+            if d.oracle_quorum.threshold >= 1 && contract.exit_records.len() >= d.oracle_quorum.threshold {
+                return Some("its oracles published the exit");
+            }
+        }
+        // A roll: the same contract on a newer coin, signed again by the user and the LP
+        let old = dispute.and_then(|d| d.manifest.as_ref())?;
+        let old_coin = contract.package.vtxo_outpoint.trim().to_lowercase();
+        let rolled = self.storage.list().iter().any(|c| {
+            let coin = c.package.vtxo_outpoint.trim().to_lowercase();
+            c.package.dispute.as_ref().and_then(|d| d.manifest.as_ref()).is_some_and(|m| {
+                coin != old_coin
+                    && m.vtxo_outpoint.trim().to_lowercase() == coin
+                    && m.contract_id == old.contract_id
+                    && m.user_pubkey_hex.eq_ignore_ascii_case(&old.user_pubkey_hex)
+                    && m.lp_pubkey_hex.eq_ignore_ascii_case(&old.lp_pubkey_hex)
+                    && m.opened_at >= old.opened_at
+                    && verify_dispute_manifest(m).is_ok()
+            })
+        });
+        rolled.then_some("the user signed the contract on a newer coin")
+    }
+
     pub fn note_oracle_seen(&self, pubkey: &str, at: u64) {
         let mut seen = self.oracle_seen.lock().unwrap();
         let last = seen.entry(pubkey.to_lowercase()).or_default();
@@ -461,16 +568,45 @@ impl WatchtowerService {
                     None => None,
                 };
 
-                match operator_state {
-                    ArkVtxoState::SpentOffchain => {
-                        log::info!("{}: already settled offchain; skipping exit", pkg.id);
-                        self.storage.update(&pkg.id, |c| {
-                            c.state = WatchState::SettledOffchain;
-                            c.updated_at = now;
-                            c.last_error = None;
-                        })?;
-                        return Ok(());
+                // The operator's word that the coin is spent counts only with a proof. Without
+                // one the coin stays watched, and goes onchain before its batch expires.
+                let operator_state = match operator_state {
+                    ArkVtxoState::SpentOffchain => match self.spend_proof(contract) {
+                        Some(why) => {
+                            log::info!("{}: settled offchain ({why}); skipping exit", pkg.id);
+                            self.storage.update(&pkg.id, |c| {
+                                c.state = WatchState::SettledOffchain;
+                                c.spent_unproven_since = None;
+                                c.updated_at = now;
+                                c.last_error = None;
+                            })?;
+                            return Ok(());
+                        }
+                        None => {
+                            if contract.spent_unproven_since.is_none() {
+                                log::warn!(
+                                    "{}: the operator says the coin is spent, but nothing proves it; still watching",
+                                    pkg.id
+                                );
+                                self.storage.update(&pkg.id, |c| {
+                                    c.spent_unproven_since = Some(now);
+                                    c.updated_at = now;
+                                })?;
+                            }
+                            ArkVtxoState::Unspent
+                        }
+                    },
+                    other => {
+                        if other == ArkVtxoState::Unspent && contract.spent_unproven_since.is_some() {
+                            self.storage.update(&pkg.id, |c| c.spent_unproven_since = None)?;
+                        }
+                        other
                     }
+                };
+
+                match operator_state {
+                    // handled above
+                    ArkVtxoState::SpentOffchain => return Ok(()),
                     ArkVtxoState::Unspent => {
                         let by_height = pkg.trigger_height != 0 && tip >= pkg.trigger_height;
                         let due = match agreed {

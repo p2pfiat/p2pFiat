@@ -301,6 +301,16 @@ pub struct WatchedContract {
     /// Since when too few of the contract's oracles work, while its coin is onchain.
     #[serde(default)]
     pub oracles_gone_since: Option<u64>,
+    /// When the user signed that this coin was spent offchain (`ReleaseCoin`).
+    #[serde(default)]
+    pub released_at: Option<u64>,
+    /// The contract's oracles that published a finished offchain exit of this coin (kind 8881).
+    #[serde(default)]
+    pub exit_records: Vec<String>,
+    /// Since when the operator says the coin is spent while nothing proves it. The coin is then
+    /// watched as if it were unspent.
+    #[serde(default)]
+    pub spent_unproven_since: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -410,6 +420,9 @@ impl WatchtowerStorage {
                 pending_dispute: None,
                 operator_outage: None,
                 oracles_gone_since: None,
+                released_at: None,
+                exit_records: Vec::new(),
+                spent_unproven_since: None,
             },
         );
         self.persist(&st)?;

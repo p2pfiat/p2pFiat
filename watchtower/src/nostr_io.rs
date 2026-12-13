@@ -288,6 +288,14 @@ pub async fn handle_incoming_gift_wrap(
                 .await;
             return Ok(false);
         }
+        WatchtowerRequest::ReleaseCoin { vtxo_outpoint, released_at, sig } => {
+            match wt.release_coin(&vtxo_outpoint, released_at, &sig, now) {
+                Ok(n) if n > 0 => log::info!("the user released {vtxo_outpoint}: spent offchain"),
+                Ok(_) => {}
+                Err(e) => log::warn!("release of {vtxo_outpoint} refused: {e:#}"),
+            }
+            return Ok(false);
+        }
         WatchtowerRequest::RegisterPackage { package } => Some(package),
         WatchtowerRequest::RegisterPackageChunk {
             package_id,
@@ -1015,6 +1023,53 @@ pub async fn note_working_oracles(client: &Client, wt: &WatchtowerService, last:
             }
         }
     }
+}
+
+/// Kind of the Nostracles' public dispute signature records.
+pub const KIND_DISPUTE_SIGNATURE: u16 = 8881;
+/// How often the watchtower looks for records that prove an offchain spend.
+pub const EXIT_RECORD_LOOK_EVERY_SECS: u64 = 600;
+
+/// For coins the operator calls spent without proof, look for the contract's oracles' records of a
+/// finished offchain exit (kind 8881 with the checkpoint signature). The client checks every
+/// event's signature, and the record must name its own author, so a relay cannot invent one.
+pub async fn note_exit_records(client: &Client, wt: &WatchtowerService, last: &mut u64, now: u64) {
+    let coins = wt.unproven_spends();
+    if coins.is_empty() || now < *last + EXIT_RECORD_LOOK_EVERY_SECS {
+        return;
+    }
+    *last = now;
+    for (outpoint, oracles) in coins {
+        let authors: Vec<PublicKey> = oracles.iter().filter_map(|o| PublicKey::from_hex(o).ok()).collect();
+        if authors.is_empty() {
+            continue;
+        }
+        let filter = Filter::new()
+            .authors(authors.clone())
+            .kind(Kind::Custom(KIND_DISPUTE_SIGNATURE))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::X), outpoint.clone())
+            .limit(50);
+        let Ok(events) = client.fetch_events(filter, Duration::from_secs(10)).await else { continue };
+        for ev in events.iter().filter(|e| authors.contains(&e.pubkey) && e.verify().is_ok()) {
+            if let Some(oracle) = finished_exit_record(&ev.content, &outpoint, &ev.pubkey.to_hex()) {
+                wt.note_exit_record(&outpoint, &oracle, now);
+            }
+        }
+    }
+}
+
+/// The oracle of a kind-8881 record that finished an offchain exit of `outpoint`: an Ark record
+/// with the checkpoint signature, which the oracle gives only after the server signed the exit.
+pub fn finished_exit_record(content: &str, outpoint: &str, author_hex: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(content).ok()?;
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_lowercase();
+    let author = author_hex.trim().to_lowercase();
+    let finished = s("dispute_mode") == "ark" && s("ck_signature_hex").len() == 128;
+    (s("type") == "p2pfiat-dispute-signature"
+        && s("vtxo_outpoint") == outpoint.trim().to_lowercase()
+        && s("oracle_pubkey_hex") == author
+        && finished)
+        .then_some(author)
 }
 
 /// For any watched contract in `VtxoConfirmed` with a Leaf 2 `dispute` package & signed manifest,
