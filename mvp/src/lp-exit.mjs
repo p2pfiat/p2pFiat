@@ -12,6 +12,7 @@ import * as btc from "@scure/btc-signer";
 import { base64, hex } from "@scure/base";
 import { secsLeft } from "../web/src/vtxo-refresh.js";
 import { manifestSigValid, refundDelaySecs } from "../web/src/contract-check.js";
+import { oraclesAnswering } from "../web/src/nostracle-client.js";
 import { nonCommitmentTxids } from "../web/src/l1-exit.js";
 import { finalizeRefundTx } from "../web/src/l1-close.js";
 import { userEquitySats } from "../web/src/settle-check.js";
@@ -56,6 +57,11 @@ export const EXIT_MAX_COST = 0.5;
  * user time to settle.
  */
 export const SETTLE_BEFORE_REFUND_SECS = 18 * HOUR;
+/**
+ * A coin somebody else put onchain is settled this long after it confirmed. A fixed moment: an LP
+ * that could choose one within the refund's long wait would choose the price.
+ */
+export const SETTLE_ONCHAIN_AFTER_SECS = 24 * HOUR;
 /** Rough size of one step: a tree or checkpoint transaction and the child that pays its fee. */
 export const EXIT_STEP_VBYTES = 350;
 /** An exit is stopped when no step reached the chain for this long. */
@@ -253,6 +259,7 @@ export function createForcedExits({
   relays = [],
   getSpot,
   records = async () => [],
+  liveOracles = (oraclePubsHex) => oraclesAnswering({ oraclePubsHex, relays }),
   lpPubHex = "",
   signAsLp = null,
   log = console,
@@ -473,6 +480,12 @@ export function createForcedExits({
         pos.positionId,
         `${reason}; last-price refund only after ${Math.max(refundHeight + 1, giveUpAt)} if the oracles keep failing`
       );
+      return true;
+    }
+    // the refund is for when too few oracles are left; not being able to look counts as that
+    const up = await Promise.resolve(liveOracles((pos.oracleQuorum?.oracles || []).map((o) => o.pubkey))).catch(() => []);
+    if (up.length >= Number(pos.oracleQuorum?.threshold || 2)) {
+      say(pos.positionId, `${reason}; no refund, because ${up.length} oracles still sign prices`);
       return true;
     }
     let finalized;
@@ -784,8 +797,9 @@ export function createForcedExits({
   }
 
   /**
-   * Someone else put this coin onchain and nobody settled it: settle it at the oracle price before
-   * the refund opens. That is never before 6 h after the term, so every contract version allows it.
+   * Someone else put this coin onchain and nobody settled it: settle it at the oracle price a day
+   * later, and before the refund opens (in older contracts that is sooner). Never before 6 h after
+   * the term, so every contract version allows it.
    */
   async function settleBeforeRefund(pos) {
     const ref = pos.exitSuite?.refund;
@@ -795,10 +809,10 @@ export function createForcedExits({
     const st = await esplora(`/tx/${pos.vtxoTxid}/status`).catch(() => null);
     if (!st?.confirmed) return;
     const opens = Math.max(Number(ref.refund_height), Number(st.block_time) + refundDelaySecs(ref.tx_hex));
-    if (nowSecs() < opens - SETTLE_BEFORE_REFUND_SECS) return;
+    if (nowSecs() < Math.min(Number(st.block_time) + SETTLE_ONCHAIN_AFTER_SECS, opens - SETTLE_BEFORE_REFUND_SECS)) return;
     if (await closeIfSpent(pos)) return;
     patch(pos.positionId, { forcedExit: { stage: "waiting", auto: true, at: nowSecs(), onchainAt: Number(st.block_time) } });
-    say(pos.positionId, "is onchain and its refund opens soon; settling it at the oracle price");
+    say(pos.positionId, "is onchain and nobody settled it; settling it at the oracle price");
   }
 
   const active = (p) => p.status === "open" && ["unrolling", "waiting", "signed"].includes(p.forcedExit?.stage);
@@ -936,5 +950,5 @@ export function createForcedExits({
   };
   const fees = async () => ({ feeAddress: bumper.address, feeSats: await bumper.getBalance().catch(() => null) });
 
-  return { tick, commands, isExiting: (pos) => active(pos) };
+  return { tick, commands, whenIdle, isExiting: (pos) => active(pos) };
 }

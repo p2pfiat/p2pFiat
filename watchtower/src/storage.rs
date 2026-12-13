@@ -298,6 +298,9 @@ pub struct WatchedContract {
     /// The operator does not answer.
     #[serde(default)]
     pub operator_outage: Option<OperatorOutage>,
+    /// Since when too few of the contract's oracles work, while its coin is onchain.
+    #[serde(default)]
+    pub oracles_gone_since: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -406,6 +409,7 @@ impl WatchtowerStorage {
                 last_error: None,
                 pending_dispute: None,
                 operator_outage: None,
+                oracles_gone_since: None,
             },
         );
         self.persist(&st)?;

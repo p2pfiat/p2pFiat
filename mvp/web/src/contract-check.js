@@ -24,10 +24,17 @@ export const MAX_CLOCK_SKEW_SECS = 600;
 export const REFUND_GRACE_SECS = 24 * 3600;
 /**
  * The refund pays the price of the last roll, so whoever that price suits would like to send it. It
- * waits this much longer onchain than the dispute leaves: either party then has a day to settle at
- * a fresh oracle price first, and the refund is left for when nobody does.
+ * is only meant for when fewer oracles are left than the contract needs, which Bitcoin cannot check.
+ * So it waits this much longer onchain than the dispute leaves, and either party can settle at a
+ * fresh oracle price first. A coin that is onchain no longer expires, so waiting is safe.
+ *
+ * A live test can shorten it, with the same value for the LP (REFUND_EXTRA_DELAY_SECS) and the app's
+ * build (VITE_REFUND_EXTRA_DELAY_SECS): the app signs no refund with another delay than its own.
  */
-export const REFUND_EXTRA_DELAY_SECS = 24 * 3600;
+export const REFUND_EXTRA_DELAY_SECS = (() => {
+  const set = Number(import.meta.env?.VITE_REFUND_EXTRA_DELAY_SECS || globalThis.process?.env?.REFUND_EXTRA_DELAY_SECS || 0);
+  return set >= 512 && set <= 90 * 86_400 ? Math.floor(set) : 60 * 86_400;
+})();
 /** Default Bitcoin L1 miner fee (250 vB @ 2 sat/vB) reserved in pre-signed Leaf 1 refund txs. */
 export const DEFAULT_REFUND_MINER_FEE_SATS = 500n;
 /** Hard upper bound on refund miner fee so a malicious counterparty cannot fee-burn the pool. */
@@ -36,7 +43,7 @@ const DUST = 350n;
 
 const low = (v) => String(v ?? "").trim().toLowerCase();
 
-/** Input sequence of the refund: the contract's exit delay plus a day, in BIP68 units of 512 s. */
+/** Input sequence of the refund: the contract's exit delay plus the extra wait, in BIP68 units of 512 s. */
 export function refundSequence(exitDelaySecs) {
   return (1 << 22) | (Math.floor(Number(exitDelaySecs) / 512) + Math.ceil(REFUND_EXTRA_DELAY_SECS / 512));
 }

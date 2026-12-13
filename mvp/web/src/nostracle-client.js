@@ -573,6 +573,32 @@ export function verifySlotAttestationProof({
 /** Attestations for a slot are looked for in this window after it (a Nostracle may attest late). */
 export const SLOT_ATTESTATION_WINDOW_SECS = 6 * 3600;
 
+/**
+ * Which of these oracles still work: those that signed a price in the last `withinSecs`. A relay can
+ * hide an oracle, but not invent one: the signature and its time are checked.
+ */
+export async function oraclesAnswering({ oraclePubsHex, relays, withinSecs = ORACLE_SEEN_SECS, timeoutMs = 5_000, nowSecs = Math.floor(Date.now() / 1000), query = queryRelays }) {
+  const pubs = [...new Set((oraclePubsHex || []).map((p) => String(p).trim().toLowerCase()).filter(Boolean))];
+  if (!pubs.length || !relays?.length) return [];
+  const since = nowSecs - withinSecs;
+  const signed = await Promise.all(
+    pubs.map(async (pub) => {
+      const events = await query(withLegacyReadRelays(relays), { kinds: [KIND_ORACLE_ATTESTATION], authors: [pub], since, limit: 3 }, timeoutMs);
+      return events.some((ev) => {
+        try {
+          if (ev.kind !== KIND_ORACLE_ATTESTATION || String(ev.pubkey).toLowerCase() !== pub) return false;
+          if (!(ev.created_at >= since && ev.created_at <= nowSecs + 600)) return false;
+          verifyNostrEventSig(ev);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    })
+  );
+  return pubs.filter((_, i) => signed[i]);
+}
+
 /** Run one REQ on every relay; resolve with the events seen (deduplicated by id) at EOSE or timeout. */
 function queryRelays(relayUrls, filter, timeoutMs) {
   const byId = new Map();

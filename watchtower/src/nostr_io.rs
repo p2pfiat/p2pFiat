@@ -201,6 +201,9 @@ pub fn with_app_relays(configured: &[String]) -> Vec<String> {
     all
 }
 
+/// How often the watchtower looks whether oracles still work.
+const ORACLE_LOOK_EVERY_SECS: u64 = 1_200;
+
 /// Only a message this fresh gets an answer, and each one once.
 const ANSWER_WITHIN_SECS: u64 = 1_800;
 
@@ -988,6 +991,30 @@ pub async fn request_dispute_signatures(
     }
 
     Ok(sigs_by_pubkey)
+}
+
+/// Look which oracles of the contracts that wait onchain still sign prices (kind 89). The client
+/// checks the signature of every event, so a relay can hide an oracle but not invent one.
+pub async fn note_working_oracles(client: &Client, wt: &WatchtowerService, last: &mut u64, now: u64) {
+    let oracles = wt.oracles_to_watch();
+    if oracles.is_empty() || now < *last + ORACLE_LOOK_EVERY_SECS {
+        return;
+    }
+    *last = now;
+    for pubkey in oracles {
+        let Ok(pk) = PublicKey::from_hex(&pubkey) else { continue };
+        let filter = Filter::new()
+            .author(pk)
+            .kind(Kind::Custom(KIND_ATTESTATION))
+            .since(Timestamp::from(now.saturating_sub(crate::service::ORACLE_SEEN_SECS)))
+            .limit(3);
+        let Ok(events) = client.fetch_events(filter, Duration::from_secs(10)).await else { continue };
+        for at in events.iter().filter(|e| e.pubkey == pk && e.verify().is_ok()).map(|e| e.created_at.as_secs()) {
+            if at <= now + 600 {
+                wt.note_oracle_seen(&pubkey, at);
+            }
+        }
+    }
 }
 
 /// For any watched contract in `VtxoConfirmed` with a Leaf 2 `dispute` package & signed manifest,
