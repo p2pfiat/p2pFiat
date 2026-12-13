@@ -1294,9 +1294,9 @@ async fn the_expiry_of_an_older_package_comes_from_the_indexer() {
 /// `max_loss_sats`: an exit may cost that much more than its bounty, and not a sat more.
 #[tokio::test(flavor = "current_thread")]
 async fn an_allowed_loss_covers_a_coin_the_bounty_does_not_pay_for() {
-    // one step: the fee of the child and the sweep
-    let loss = 300;
-    let cpfp_fee_sats = BOUNTY_AMOUNT + loss - SWEEP_FEE;
+    // the coin of the fixture takes three steps
+    let cpfp_fee_sats = 1_650;
+    let loss = 3 * cpfp_fee_sats + SWEEP_FEE - BOUNTY_AMOUNT;
     for (max_loss_sats, starts) in [(0, false), (loss - 1, false), (loss, true)] {
         let dir = tempfile::tempdir().unwrap();
         let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
@@ -1317,10 +1317,13 @@ async fn an_allowed_loss_covers_a_coin_the_bounty_does_not_pay_for() {
             MockArkIndexer::new(ArkVtxoState::OperatorUnreachable),
         );
         svc.register_package(build_contract_fixture("loss", spec, None, None, None, 180, 2), 1000).unwrap();
-        svc.tick(&HashMap::new(), 1001).await.unwrap();
+        for i in 0..5 {
+            svc.tick(&HashMap::new(), 1001 + i).await.unwrap();
+            chain.mine_blocks(1);
+        }
         let c = svc.storage.get("loss").unwrap();
-        assert_eq!(matches!(c.state, WatchState::Unrolling { .. }), starts, "max loss {max_loss_sats}");
-        assert_eq!(c.cpfp_txs_sent > 0, starts);
+        assert_eq!(matches!(c.state, WatchState::VtxoConfirmed { .. }), starts, "max loss {max_loss_sats}: {:?}", c.state);
+        assert_eq!(c.cpfp_fees_spent, if starts { 3 * cpfp_fee_sats } else { 0 });
     }
 }
 
