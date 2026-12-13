@@ -23,6 +23,8 @@ import {
   computeRefundMinerFeeSats,
   computeRefundSplit,
   payoutScriptHex,
+  refundDelaySecs,
+  refundSequence,
   refundSigValid,
 } from "../web/src/contract-check.js";
 import {
@@ -607,6 +609,7 @@ test("refund miner fee caps, legacy 0-sat acceptance, T8 dynamic dispute fees & 
   // L1 refund UI policy checks CSV + refund_height against chain tip median time
   const pos = {
     onchain: true,
+    exitDelaySecs: Number(EXIT_DELAY),
     disputeScriptHex: disputeClosure.scriptHex,
     exitScriptHex: hex.encode(exitClosure.script),
     contractPkScriptHex: hex.encode(vtxoScript.pkScript),
@@ -646,7 +649,42 @@ test("refund miner fee caps, legacy 0-sat acceptance, T8 dynamic dispute fees & 
     exitDelaySecs: Number(EXIT_DELAY),
   });
   assert.equal(
-    evaluatePositionExitPolicy({ pos, csvReady: csvDoneAfterRefund.ready, tipMedianTime: csvDoneAfterRefund.tipMedianTime }).canBroadcastL1Refund,
+    evaluatePositionExitPolicy({ pos, csvReady: csvDoneAfterRefund.ready, csvUnlockAt: csvDoneAfterRefund.unlockAt, tipMedianTime: csvDoneAfterRefund.tipMedianTime }).canBroadcastL1Refund,
     true
   );
+  // The coin went onchain only now: the other exits open first, the refund a day later
+  const at = refundLockTime + 5 * DAY;
+  const policyAfter = (secs) => {
+    const c = csvMaturityStatus({ confirmed: true, blockTime: at, tipMedianTime: at + secs, exitDelaySecs: Number(EXIT_DELAY) });
+    return evaluatePositionExitPolicy({ pos, csvReady: c.ready, csvUnlockAt: c.unlockAt, tipMedianTime: c.tipMedianTime });
+  };
+  const early = policyAfter(Number(EXIT_DELAY) + 700);
+  assert.equal(early.requiresCsvWait, false, "force exit is open");
+  assert.equal(early.canBroadcastL1Refund, false);
+  assert.match(early.refundBlockReason, /a day longer/);
+  assert.equal(policyAfter(Number(EXIT_DELAY) + DAY + 1_200).canBroadcastL1Refund, true);
+});
+
+test("the wallet signs only a refund that waits a day longer than the other exits", () => {
+  assert.equal(refundSequence(2048), (1 << 22) | (4 + 169));
+  const build = (sequence, version = 2) => {
+    const tx = new btc.Transaction({ version, lockTime: NOW });
+    tx.addInput({ txid: TXID, index: 0, sequence });
+    tx.addOutput({ script: hex.decode(payoutScriptHex(user.pubXOnly)), amount: 49_500n });
+    tx.addOutput({ script: hex.decode(payoutScriptHex(lpKey.pubXOnly)), amount: 49_500n });
+    tx.addOutput({ script: hex.decode(payoutScriptHex(thief.pubXOnly)), amount: 1_000n });
+    return hex.encode(tx.toBytes(true, false));
+  };
+  const check = (txHex) =>
+    checkRefundTx(txHex, {
+      outpoint: `${TXID}:0`, totalSats: 100_000, maxBountySats: 1_000n, userPubHex: user.pubHex, lpPubHex: lpKey.pubHex,
+      minLockTime: NOW, exitDelaySecs: 2048n,
+    });
+  check(build(refundSequence(2048)));
+  assert.equal(refundDelaySecs(build(refundSequence(2048))), 173 * 512);
+  for (const none of [0xfffffffe, 173, refundSequence(2048) + 2 ** 31]) assert.equal(refundDelaySecs(build(none)), 0, "no time lock");
+  for (const bad of [(1 << 22) | 4, (1 << 22) | 172, (1 << 22) | 60_000, 173, refundSequence(2048) + 2 ** 31]) {
+    assert.throws(() => check(build(bad)), /agreed time onchain/, String(bad));
+  }
+  assert.throws(() => check(build(refundSequence(2048), 1)), /agreed time onchain/, "version 1 has no relative locks");
 });

@@ -140,6 +140,8 @@ import {
   checkSpends,
   checkQuote,
   checkRefundTx,
+  refundDelaySecs,
+  refundSequence,
   checkRollRate,
   computeRefundLockTime,
   computeRefundSplit,
@@ -1980,7 +1982,6 @@ export class BrowserP2pFiatWallet {
         const bountyScript = buildWatchtowerBountyScript(bountySpec, this.btcNet || btc.TEST_NETWORK);
         const [exitCtrlObj] = contractScript.findLeaf(hex.encode(exitClosure.script));
         const exitCtrlHex = hex.encode(btc.TaprootControlBlock.encode(exitCtrlObj));
-        const csvSequence = (1 << 22) | Number(BigInt(this.exitDelaySecs) / 512n);
         const p2pTermSecs = Number(quote.termSecs || 86_400);
         const refundLockTime = computeRefundLockTime({ endsAt: openedAt + p2pTermSecs });
         const { userSats: refundUserAmt, lpSats: refundLpAmt } = computeRefundSplit({
@@ -1994,7 +1995,7 @@ export class BrowserP2pFiatWallet {
           termSecs: p2pTermSecs,
         });
         const refundTx = new btc.Transaction({ version: 2, lockTime: refundLockTime });
-        refundTx.addInput({ txid: arkTx.id, index: 0, sequence: csvSequence });
+        refundTx.addInput({ txid: arkTx.id, index: 0, sequence: refundSequence(this.exitDelaySecs) });
         refundTx.addOutput({ script: hex.decode(userPayoutScriptHex), amount: refundUserAmt });
         refundTx.addOutput({ script: hex.decode(lpPayoutScriptHex), amount: refundLpAmt });
         if (bountyAmt > 0n) {
@@ -4057,6 +4058,7 @@ export class BrowserP2pFiatWallet {
       maxBountySats: bountyForCollateral(totalSats),
       userPubHex: this.userKey.pubHex,
       lpPubHex,
+      exitDelaySecs: this.exitDelaySecs,
       minLockTime: minLockTime ?? defaultMinLock,
       ...(maxLockTime != null ? { maxLockTime } : {}),
       ...(exitReserveSats ? { exitReserveSats } : {}),
@@ -6301,12 +6303,12 @@ export class BrowserP2pFiatWallet {
       return r.json();
     };
     const vout = Number(pos.vtxoVout || 0);
-    const csv = await this.getCsvStatus(pos.vtxoTxid, Number(pos.exitDelaySecs || this.exitDelaySecs || 512));
+    const csv = await this.getCsvStatus(pos.vtxoTxid, refundDelaySecs(ref.tx_hex));
     if (!csv.ready) {
       throw new Error(
         csv.stage === "unconfirmed"
           ? "Position VTXO is not confirmed on L1 yet"
-          : `CSV timelock not elapsed yet (~${Math.ceil((csv.remainingSecs || 0) / 60)} min remaining)`
+          : `Refund delay not elapsed yet (~${Math.ceil((csv.remainingSecs || 0) / 60)} min remaining)`
       );
     }
     const tipHash = (await (await fetch(`${esploraUrl}/blocks/tip/hash`)).text()).trim();

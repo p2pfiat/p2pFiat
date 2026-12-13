@@ -158,20 +158,20 @@ test("evaluatePositionExitPolicy strictly separates Ark exit vs DLC Force Exit &
   assert.equal(s4.arkOnlineWarning, false);
   assert.equal(s4.canCoopCloseOnArk, false);
 
-  // 5. L1 Position: Cooperative L1 close enabled when CSV ready; Force Exit DLC gated on LP offline/refusal.
+  // 5. L1 Position: Cooperative L1 close enabled when CSV ready; Force Exit DLC not gated on the LP.
   const s5Wait = evaluatePositionExitPolicy({ pos: posOnL1, arkOnline: false, lpState: "online", csvReady: false });
   assert.equal(s5Wait.isL1Position, true);
   assert.equal(s5Wait.canExitArk, false);
   assert.equal(s5Wait.canRollOrRenew, false);
   assert.equal(s5Wait.canCoopCloseOnL1, true);
   assert.equal(s5Wait.requiresCsvWait, true);
-  assert.equal(s5Wait.canForceExitDlc, false);
+  assert.equal(s5Wait.canForceExitDlc, true, "the button itself waits for the delay");
   assert.equal(s5Wait.phase2Note, false);
 
   const s5ReadyOnline = evaluatePositionExitPolicy({ pos: posOnL1, arkOnline: false, lpState: "online", csvReady: true });
   assert.equal(s5ReadyOnline.canCoopCloseOnL1, true);
   assert.equal(s5ReadyOnline.requiresCsvWait, false);
-  assert.equal(s5ReadyOnline.canForceExitDlc, false);
+  assert.equal(s5ReadyOnline.canForceExitDlc, true, "an LP that stalls cannot hold it back");
 
   const s5ReadyOffline = evaluatePositionExitPolicy({ pos: posOnL1, arkOnline: false, lpState: "offline", csvReady: true });
   assert.equal(s5ReadyOffline.canForceExitDlc, true);

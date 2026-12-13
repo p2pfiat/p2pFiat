@@ -319,6 +319,19 @@ impl WatchtowerService {
         Ok(())
     }
 
+    /// The refund's own delay after the coin confirmed has passed. It is a day longer than the
+    /// contract's, so that a party can settle at an oracle price first.
+    async fn refund_delay_passed(&self, refund: &Transaction, vtxo_txid: &str) -> Result<bool> {
+        let Some(sequence) = refund.input.first().map(|i| i.sequence) else { return Ok(false) };
+        if !sequence.is_time_locked() {
+            return Ok(true); // counted in blocks, or not at all: the network decides
+        }
+        let delay = u64::from(sequence.to_consensus_u32() & 0xffff) * 512;
+        let Some(st) = self.chain.tx_status(vtxo_txid).await? else { return Ok(false) };
+        let Some(vtxo_time) = st.block_time else { return Ok(false) };
+        Ok(self.chain.tip_mediantime().await? >= vtxo_time.saturating_add(delay))
+    }
+
     /// The contract's delay after its coin confirmed has passed. The oracles sign only then.
     async fn exit_delay_passed(&self, pkg: &WatchtowerPackage, vtxo_txid: &str, tip: u32) -> Result<bool> {
         let Some(st) = self.chain.tx_status(vtxo_txid).await? else { return Ok(false) };
@@ -691,8 +704,8 @@ impl WatchtowerService {
                         } else {
                             tip >= refund.refund_height
                         };
-                        if due {
-                            let unsigned = decode_tx_hex(&refund.tx_hex)?;
+                        let unsigned = decode_tx_hex(&refund.tx_hex)?;
+                        if due && self.refund_delay_passed(&unsigned, vtxo_txid).await? {
                             let u_sig = parse_schnorr_sig(&refund.user_sig)?;
                             let l_sig = parse_schnorr_sig(&refund.lp_sig)?;
                             let tx = finalize_exit_tx(
@@ -1001,11 +1014,15 @@ mod tests {
 
     struct RefundPackageChain {
         packages_sent: Mutex<Vec<(String, String)>>,
+        coin_time: u64,
     }
 
     impl RefundPackageChain {
         fn new() -> Arc<Self> {
-            Arc::new(Self { packages_sent: Mutex::new(Vec::new()) })
+            Self::with_coin_at(1_700_000_000)
+        }
+        fn with_coin_at(coin_time: u64) -> Arc<Self> {
+            Arc::new(Self { packages_sent: Mutex::new(Vec::new()), coin_time })
         }
     }
 
@@ -1023,11 +1040,12 @@ mod tests {
             Box::pin(async { Ok(vec![]) })
         }
         fn tx_status(&self, _: &str) -> BoxFuture<'_, Option<TxStatus>> {
-            Box::pin(async {
+            let coin_time = self.coin_time;
+            Box::pin(async move {
                 Ok(Some(TxStatus {
                     confirmed: true,
                     block_height: Some(100),
-                    block_time: Some(1_700_000_000),
+                    block_time: Some(coin_time),
                 }))
             })
         }
@@ -1177,6 +1195,54 @@ mod tests {
             batch_expires_at: None,
         };
         (pkg, vtxo_amount)
+    }
+
+    /// The exit delay (512 s) is over in both cases; the refund's own, a day longer, only in one.
+    #[tokio::test]
+    async fn a_refund_waits_for_its_own_longer_delay() {
+        const TIP: u64 = 1_800_000_000; // of the mock chain
+        for (age, sent) in [(88_575, 0), (88_576, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let wallet = WatchtowerWallet::from_secret(SecretKey::from_slice(&[7u8; 32]).unwrap(), Network::Regtest);
+            let cfg = Config {
+                wallet_key_file: dir.path().join("wt.key"),
+                db_file: dir.path().join("wt.json"),
+                network: "regtest".into(),
+                esplora_url: "http://localhost:3000".into(),
+                ark_indexer_url: None,
+                relays: vec![],
+                cpfp_fee_sats: 600,
+                sweep_fee_sats: 400,
+                min_bounty_sats: 1_000,
+                min_profit_sats: 100,
+                max_loss_sats: 0,
+                operator_outage_secs: 0,
+                expiry_lead_secs: 0,
+                tick_secs: 30,
+                accept_nostr_packages: true,
+            };
+            let (mut pkg, _) = dummy_contract_and_refund(wallet.xonly_pubkey.to_string(), vec![]);
+            let vtxo_txid = pkg.vtxo_outpoint.split(':').next().unwrap().to_string();
+            let storage = WatchtowerStorage::open(&cfg.db_file).unwrap();
+            storage.insert(pkg.clone(), 1_700_000_000).unwrap();
+            // 4 + 169 units of 512 s, as the LP and the wallet build it. The signatures are of the
+            // shorter one; nothing here checks them.
+            let refund = pkg.refund.as_mut().unwrap();
+            let mut tx = decode_tx_hex(&refund.tx_hex).unwrap();
+            tx.input[0].sequence = kormir::bitcoin::Sequence::from_consensus((1 << 22) | 173);
+            refund.tx_hex = serialize_hex(&tx);
+            storage
+                .update("pos-refund-pkg", |c| {
+                    c.package = pkg.clone();
+                    c.state = WatchState::VtxoConfirmed { vtxo_txid: vtxo_txid.clone() };
+                })
+                .unwrap();
+            let chain = RefundPackageChain::with_coin_at(TIP - age);
+            let svc = WatchtowerService::new(cfg, wallet, storage, chain.clone(), Arc::new(DummyIndexer));
+            assert_eq!(svc.refund_delay_passed(&tx, &vtxo_txid).await.unwrap(), sent == 1);
+            svc.tick(&HashMap::new(), TIP + 100).await.unwrap();
+            assert_eq!(svc.storage.get("pos-refund-pkg").unwrap().last_error.is_some(), sent == 1, "tries only when due");
+        }
     }
 
     #[tokio::test]

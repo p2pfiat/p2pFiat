@@ -49,6 +49,7 @@ import {
   computeRefundMinerFeeSats,
   computeRefundSplit,
   payoutScriptHex,
+  refundSequence,
 } from "../web/src/contract-check.js";
 
 /**
@@ -363,13 +364,13 @@ export function buildOnchainExitTx({
   bountyPkScript,
   bountyAmtSats,
   lockTime = 0,
+  sequence = (1 << 22) | Number(BigInt(exitDelaySecs) / 512n),
 }) {
-  const csvSequence = (1 << 22) | Number(BigInt(exitDelaySecs) / 512n);
   const uDest = btc.p2tr(userPubXOnly, undefined, btc.TEST_NETWORK).script;
   const lDest = btc.p2tr(lpPubXOnly, undefined, btc.TEST_NETWORK).script;
 
   const exitTx = new btc.Transaction({ version: 2, lockTime });
-  exitTx.addInput({ txid: vtxoTxid, index: vtxoVout, sequence: csvSequence });
+  exitTx.addInput({ txid: vtxoTxid, index: vtxoVout, sequence });
   exitTx.addOutput({ script: uDest, amount: BigInt(userAmtSats) });
   exitTx.addOutput({ script: lDest, amount: BigInt(lpAmtSats) });
   exitTx.addOutput({ script: bountyPkScript, amount: BigInt(bountyAmtSats) });
@@ -536,6 +537,7 @@ export function buildLpExitSuite({
       bountyPkScript,
       bountyAmtSats: bountyAmt,
       lockTime: refundLockTime,
+      sequence: refundSequence(exitDelaySecs),
     });
     exitCtrlHex = refBuilt.exitCtrlHex;
     refund = {

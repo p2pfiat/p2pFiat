@@ -22,6 +22,12 @@ import { bountyForCollateral, watchtowerStartAt } from "./watchtower-bounty.js";
 export const MAX_CLOCK_SKEW_SECS = 600;
 /** Default delay after `endsAt` before the pre-signed last-price refund unlocks (24 hours). */
 export const REFUND_GRACE_SECS = 24 * 3600;
+/**
+ * The refund pays the price of the last roll, so whoever that price suits would like to send it. It
+ * waits this much longer onchain than the dispute leaves: either party then has a day to settle at
+ * a fresh oracle price first, and the refund is left for when nobody does.
+ */
+export const REFUND_EXTRA_DELAY_SECS = 24 * 3600;
 /** Default Bitcoin L1 miner fee (250 vB @ 2 sat/vB) reserved in pre-signed Leaf 1 refund txs. */
 export const DEFAULT_REFUND_MINER_FEE_SATS = 500n;
 /** Hard upper bound on refund miner fee so a malicious counterparty cannot fee-burn the pool. */
@@ -29,6 +35,23 @@ export const MAX_REFUND_MINER_FEE_SATS = 5_000n;
 const DUST = 350n;
 
 const low = (v) => String(v ?? "").trim().toLowerCase();
+
+/** Input sequence of the refund: the contract's exit delay plus a day, in BIP68 units of 512 s. */
+export function refundSequence(exitDelaySecs) {
+  return (1 << 22) | (Math.floor(Number(exitDelaySecs) / 512) + Math.ceil(REFUND_EXTRA_DELAY_SECS / 512));
+}
+
+/** Seconds a refund waits after its coin confirmed, read from the signed transaction; 0 without a time lock. */
+export function refundDelaySecs(txHex) {
+  const tx = btc.Transaction.fromRaw(hex.decode(low(txHex)), {
+    allowUnknownInputs: true,
+    allowUnknownOutputs: true,
+    disableScriptCheck: true,
+  });
+  const sequence = Number(tx.getInput(0).sequence) >>> 0;
+  const timeLocked = sequence < 2 ** 31 && Boolean(sequence & (1 << 22));
+  return timeLocked ? (sequence & 0xffff) * 512 : 0;
+}
 
 /**
  * Unix timestamp at which the pre-signed last-price refund becomes valid: after the term, and for a
@@ -377,6 +400,9 @@ export function checkRefundTx(txHex, expected) {
   if (`${hex.encode(input.txid)}:${input.index}` !== low(expected.outpoint)) refuse("spends another coin");
   // a final sequence would switch the lock time off
   if (Number(input.sequence) >= 0xfffffffe) refuse("is not time-locked");
+  if (expected.exitDelaySecs != null && (tx.version !== 2 || Number(input.sequence) !== refundSequence(expected.exitDelaySecs))) {
+    refuse("does not wait the agreed time onchain");
+  }
   if (Number(tx.lockTime) < Number(expected.minLockTime)) refuse("can be used too early");
   if (expected.maxLockTime != null && Number(tx.lockTime) > Number(expected.maxLockTime)) {
     refuse("is locked too far in the future");

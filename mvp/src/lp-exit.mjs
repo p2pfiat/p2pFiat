@@ -11,7 +11,7 @@ import { Transaction, Unroll, VtxoScript } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
 import { base64, hex } from "@scure/base";
 import { secsLeft } from "../web/src/vtxo-refresh.js";
-import { manifestSigValid } from "../web/src/contract-check.js";
+import { manifestSigValid, refundDelaySecs } from "../web/src/contract-check.js";
 import { nonCommitmentTxids } from "../web/src/l1-exit.js";
 import { finalizeRefundTx } from "../web/src/l1-close.js";
 import { userEquitySats } from "../web/src/settle-check.js";
@@ -50,6 +50,12 @@ export const EXIT_GRACE_SECS = 24 * HOUR;
 export const EXIT_SHARE = 0.55;
 /** The exit may cost at most this part of the LP's share, unless the operator accepts more. */
 export const EXIT_MAX_COST = 0.5;
+/**
+ * The LP settles a coin that someone put onchain this long before its refund opens. The refund pays
+ * an old price and the user can send it, so the LP must be first; before this moment it leaves the
+ * user time to settle.
+ */
+export const SETTLE_BEFORE_REFUND_SECS = 18 * HOUR;
 /** Rough size of one step: a tree or checkpoint transaction and the child that pays its fee. */
 export const EXIT_STEP_VBYTES = 350;
 /** An exit is stopped when no step reached the chain for this long. */
@@ -453,15 +459,15 @@ export function createForcedExits({
    * pays at the open or last-roll price, so one failed attempt (a relay timeout, an oracle that
    * restarts) must not settle the contract at a stale price.
    */
-  async function tryRefundFallback(pos, tipMediantime, reason) {
+  async function tryRefundFallback(pos, tipMediantime, coinTime, reason) {
     const ref = pos.exitSuite?.refund;
-    if (!ref?.tx_hex || !ref.user_sig || !ref.lp_sig) return false;
+    if (!ref?.tx_hex || !ref.user_sig || !ref.lp_sig || !(coinTime > 0)) return false;
     const tipTime = Number(tipMediantime);
     const since = Number(pos.forcedExit?.oraclesFailingSince || 0);
     const failingSince = since > 0 ? since : tipTime;
     if (!(since > 0)) setExit(pos.positionId, { oraclesFailingSince: failingSince });
     const giveUpAt = failingSince + ORACLE_GIVE_UP_SECS;
-    const refundHeight = Number(ref.refund_height || 0);
+    const refundHeight = Math.max(Number(ref.refund_height || 0), coinTime + refundDelaySecs(ref.tx_hex) + CSV_MARGIN_SECS);
     if (!(tipTime > refundHeight) || tipTime < giveUpAt) {
       say(
         pos.positionId,
@@ -493,6 +499,68 @@ export function createForcedExits({
     return true;
   }
 
+  /** The slot `locks` agree on: at least `threshold` oracles, locked for the same party. */
+  function agreedSlot(locks, threshold) {
+    const byRequester = new Map();
+    for (const { lock } of locks) {
+      const requester = String(lock.requester_pubkey_hex || lpPubHex).toLowerCase();
+      byRequester.set(requester, (byRequester.get(requester) || 0) + 1);
+    }
+    const [requester, count] = [...byRequester].sort((a, b) => b[1] - a[1])[0] || [];
+    return count >= threshold ? requester : null;
+  }
+
+  /**
+   * Phase 1 of a blind exit: { slot, requester }, or { errors, healthy } when too few oracles locked
+   * one. A coin can be locked already, for the user or by this LP before a restart. An oracle then
+   * names that slot, and gives the lock when asked for that same slot. `healthy`: enough oracles
+   * answered, so they are not gone.
+   */
+  async function lockSlot(manifest, oracles, threshold) {
+    const ask = (targetSlotEpoch) =>
+      requestBlindExit({ manifest, requesterPubHex: lpPubHex, signExitRequest: signAsLp, targetSlotEpoch, disputeMode: "l1", oracles, request: requestExit });
+    const slot = nextBlindSlotEpoch(nowSecs(), manifest.slot_interval_secs || DEFAULT_BLIND_SLOT_SECS);
+    const first = await ask(slot);
+    let requester = agreedSlot(first.locks, threshold);
+    if (requester) return { slot, requester };
+    const taken = first.errors.map((e) => Number(/already locked to exit slot (\d+)/.exec(e)?.[1])).filter(Boolean);
+    for (const other of new Set(taken)) {
+      requester = agreedSlot((await ask(other)).locks, threshold);
+      if (requester) return { slot: other, requester };
+    }
+    return { errors: first.errors, locked: first.locks.length, healthy: first.locks.length + taken.length >= threshold };
+  }
+
+  /**
+   * An oracle that signed a payout of this coin signs no other one. When the user started one and
+   * left, its miner fee and its choice of slot prices must be used again: { minerFeeSats, spot,
+   * proofs }, or null when nothing was signed yet.
+   */
+  async function boundPayout(pos, fetched, threshold, options) {
+    const manifest = pos.disputeManifest;
+    const outpoint = `${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`;
+    const oracles = pos.oracleQuorum.oracles;
+    const events = await records(outpoint, oracles.map((o) => o.pubkey.toLowerCase())).catch(() => []);
+    const signed = boundTransactions(manifest, parseDisputeRecords(events, outpoint, oracles), requestSig);
+    const prices = [...fetched.pricesByOracle.values()];
+    for (const { built } of signed) {
+      const minerFeeSats = built.params.miner_fee_sats;
+      for (let mask = 2 ** prices.length - 1; mask > 0; mask--) {
+        const chosen = prices.map((_, i) => i).filter((i) => mask & (1 << i));
+        if (chosen.length < threshold) continue;
+        try {
+          const spot = computeBlindSlotPrice(chosen.map((i) => prices[i]));
+          const mine = buildDisputeTx(manifest, { ...options, spot, minerFeeSats });
+          if (mine.userSats !== built.userSats || mine.lpSats !== built.lpSats) continue;
+          return { minerFeeSats, spot, proofs: chosen.map((i) => fetched.proofs[i]) };
+        } catch {
+          // these prices do not agree with each other
+        }
+      }
+    }
+    return null;
+  }
+
   async function sign(pos) {
     const id = pos.positionId;
     if (await closeIfSpent(pos)) return;
@@ -500,6 +568,7 @@ export function createForcedExits({
     if (!st?.confirmed) return;
     const tip = await esplora(`/block/${await esplora("/blocks/tip/hash")}`);
     const tipMediantime = Number(tip.mediantime);
+    const refundInstead = (why) => tryRefundFallback(pos, tipMediantime, Number(st.block_time), why);
     if (tipMediantime < Number(st.block_time) + Number(pos.exitDelaySecs) + CSV_MARGIN_SECS) return;
 
     // the first attempt's time, price and fee are kept: an oracle that signed is bound to that tx
@@ -510,26 +579,21 @@ export function createForcedExits({
     if (Number(manifest?.manifest_version) >= 6) {
       if (!targetSlotEpoch) {
         if (typeof requestExit !== "function" || typeof signAsLp !== "function") {
-          if (await tryRefundFallback(pos, tipMediantime, "blind exit hooks unavailable")) return;
+          if (await refundInstead("blind exit hooks unavailable")) return;
           return say(id, "blind oracle v6 exit requires requestExit and signAsLp hooks");
         }
-        const nextSlot = nextBlindSlotEpoch(nowSecs(), manifest.slot_interval_secs || DEFAULT_BLIND_SLOT_SECS);
-        const phase1 = await requestBlindExit({
-          manifest,
-          requesterPubHex: lpPubHex,
-          signExitRequest: signAsLp,
-          targetSlotEpoch: nextSlot,
-          disputeMode: "l1",
-          oracles: pos.oracleQuorum.oracles,
-          request: requestExit,
-        });
-        if (phase1.locks.length < Number(pos.oracleQuorum?.threshold || 2)) {
-          const msg = `blind exit request locked only ${phase1.locks.length} oracles (${phase1.errors.join("; ")})`;
-          if (await tryRefundFallback(pos, tipMediantime, msg)) return;
+        const locked = await lockSlot(manifest, pos.oracleQuorum.oracles, Number(pos.oracleQuorum?.threshold || 2));
+        if (!locked.slot) {
+          const msg = `blind exit request locked only ${locked.locked} oracles (${locked.errors.join("; ")})`;
+          // oracles that answer are not gone: no refund at an old price for that
+          if (!locked.healthy && (await refundInstead(msg))) return;
           return say(id, msg);
         }
-        setExit(id, { targetSlotEpoch: nextSlot });
-        return say(id, `blind exit slot ${nextSlot} requested; waiting for slot attestation`);
+        setExit(id, { targetSlotEpoch: locked.slot, slotRequester: locked.requester });
+        return say(
+          id,
+          `blind exit slot ${locked.slot} ${locked.requester === lpPubHex.toLowerCase() ? "requested" : "was requested by the user"}; waiting for slot attestation`
+        );
       }
       if (nowSecs() < Number(targetSlotEpoch)) {
         return; // wait for future slot epoch to mature
@@ -545,19 +609,40 @@ export function createForcedExits({
         });
       } catch (err) {
         const msg = `failed fetching slot attestations (${err?.message || err})`;
-        if (await tryRefundFallback(pos, tipMediantime, msg)) return;
+        if (await refundInstead(msg)) return;
         return say(id, msg);
       }
       if ((fetched?.pricesByOracle?.size || 0) < needOracles || (fetched?.proofs?.length || 0) < needOracles) {
         const msg = `slot ${targetSlotEpoch} has only ${fetched?.pricesByOracle?.size || 0}/${needOracles} oracle attestations`;
-        if (await tryRefundFallback(pos, tipMediantime, msg)) return;
+        // a slot that got no price never will: the oracles let it be replaced one interval later
+        if (nowSecs() >= Number(targetSlotEpoch) + Number(manifest.slot_interval_secs || DEFAULT_BLIND_SLOT_SECS)) {
+          setExit(id, { targetSlotEpoch: null, slotRequester: null });
+        }
+        if (await refundInstead(msg)) return;
         return say(id, msg);
       }
       slotAttestations = fetched.proofs;
-      spot = computeBlindSlotPrice([...fetched.pricesByOracle.values()]);
       disputeTimestamp = Number(targetSlotEpoch);
-      if (pos.forcedExit.spot !== spot || pos.forcedExit.disputeTimestamp !== disputeTimestamp) {
-        setExit(id, { disputeTimestamp, spot });
+      const bound = await boundPayout(pos, fetched, needOracles, {
+        disputeTimestamp,
+        csvSequence: Number(pos.disputeCsvSequence),
+        forcingParty: pos.forcedExit.slotRequester || lpPubHex,
+        payBounty: await watchtowerBountyDue(manifest, esplora),
+      });
+      if (bound) {
+        spot = bound.spot;
+        slotAttestations = bound.proofs;
+        minerFeeSats = bound.minerFeeSats;
+      } else {
+        try {
+          spot = computeBlindSlotPrice([...fetched.pricesByOracle.values()]);
+        } catch (err) {
+          if (await refundInstead(err.message)) return;
+          return say(id, err.message);
+        }
+      }
+      if (pos.forcedExit.spot !== spot || pos.forcedExit.disputeTimestamp !== disputeTimestamp || (bound && pos.forcedExit.minerFeeSats !== minerFeeSats)) {
+        setExit(id, { disputeTimestamp, spot, ...(bound ? { minerFeeSats } : {}) });
       }
     } else if (!disputeTimestamp) {
       spot = await getSpot(String(manifest.currency).toUpperCase());
@@ -580,12 +665,14 @@ export function createForcedExits({
     }
     // v8: the watchtower is paid when it put the coin onchain; the oracles check the same
     const payBounty = await watchtowerBountyDue(manifest, esplora);
+    // the fees follow from who requested the slot, which may be the user
+    const forcingParty = pos.forcedExit.slotRequester || lpPubHex;
     const built = buildDisputeTx(manifest, {
       disputeTimestamp,
       spot,
       csvSequence: Number(pos.disputeCsvSequence),
       minerFeeSats,
-      forcingParty: lpPubHex,
+      forcingParty,
       payBounty,
       ...(targetSlotEpoch ? { targetSlotEpoch: Number(targetSlotEpoch), slotAttestations } : {}),
     });
@@ -621,7 +708,7 @@ export function createForcedExits({
                 csvSequence: Number(pos.disputeCsvSequence),
                 minerFeeSats,
                 leaf: leafObj,
-                forcingParty: lpPubHex,
+                forcingParty,
                 payBounty,
                 ...(targetSlotEpoch ? { targetSlotEpoch: Number(targetSlotEpoch), slotAttestations } : {}),
               }),
@@ -636,7 +723,7 @@ export function createForcedExits({
       if (res.lockedElsewhere && (await finishTheirs(pos, ask))) return;
       if (!res.lockedElsewhere) {
         const msg = `no oracle signed (${res.errors.join("; ")})`;
-        if (await tryRefundFallback(pos, tipMediantime, msg)) return;
+        if (await refundInstead(msg)) return;
       }
       return say(
         id,
@@ -652,7 +739,7 @@ export function createForcedExits({
       txHex = finalizeDisputeTx(chosenBuilt, res.leaf, res.sigsByOracle);
     } catch (err) {
       const msg = `waiting for more oracles: ${err.message} (${res.errors.join("; ")})`;
-      if (await tryRefundFallback(pos, tipMediantime, msg)) return;
+      if (await refundInstead(msg)) return;
       return say(id, msg);
     }
     setExit(id, { stage: "signed", txHex });
@@ -696,6 +783,24 @@ export function createForcedExits({
     }
   }
 
+  /**
+   * Someone else put this coin onchain and nobody settled it: settle it at the oracle price before
+   * the refund opens. That is never before 6 h after the term, so every contract version allows it.
+   */
+  async function settleBeforeRefund(pos) {
+    const ref = pos.exitSuite?.refund;
+    if (!ref?.tx_hex || !ref.user_sig || !ref.lp_sig || !pos.disputeManifest) return;
+    if (pos.forcedExit?.stage === "requested") return; // that exit finds the coin onchain by itself
+    if (nowSecs() < Number(ref.refund_height) - SETTLE_BEFORE_REFUND_SECS) return;
+    const st = await esplora(`/tx/${pos.vtxoTxid}/status`).catch(() => null);
+    if (!st?.confirmed) return;
+    const opens = Math.max(Number(ref.refund_height), Number(st.block_time) + refundDelaySecs(ref.tx_hex));
+    if (nowSecs() < opens - SETTLE_BEFORE_REFUND_SECS) return;
+    if (await closeIfSpent(pos)) return;
+    patch(pos.positionId, { forcedExit: { stage: "waiting", auto: true, at: nowSecs(), onchainAt: Number(st.block_time) } });
+    say(pos.positionId, "is onchain and its refund opens soon; settling it at the oracle price");
+  }
+
   const active = (p) => p.status === "open" && ["unrolling", "waiting", "signed"].includes(p.forcedExit?.stage);
   let busy = false;
 
@@ -707,7 +812,7 @@ export function createForcedExits({
       const open = Object.values(store.read().positions || {}).filter((p) => p.status === "open");
       let running = false;
       for (const pos of open.filter(active)) {
-        running = true;
+        if (!pos.forcedExit.auto) running = true; // an automatic one has its coin onchain: no fees to share
         try {
           if (pos.forcedExit.stage === "unrolling") await unroll(pos);
           else if (pos.forcedExit.stage === "waiting") await sign(pos);
@@ -715,6 +820,9 @@ export function createForcedExits({
         } catch (err) {
           say(pos.positionId, `${pos.forcedExit.stage}: ${err?.message || err}`);
         }
+      }
+      for (const pos of open.filter((p) => !active(p))) {
+        await settleBeforeRefund(pos).catch((err) => say(pos.positionId, `onchain check failed: ${err?.message || err}`));
       }
       if (running) return; // one at a time: they share the coins that pay the fees
       for (const pos of open.filter((p) => p.forcedExit?.stage === "requested")) {
