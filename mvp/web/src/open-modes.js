@@ -104,6 +104,20 @@ export function strictOpenFees(info, userCoin, lpCoin, lpCollateralSats) {
 }
 
 /**
+ * What an instant open returns to each side, in sats (BigInt). A leftover below dust cannot be an
+ * output of its own and stays behind in the anchor output, where Arkade accepts less than dust in
+ * total ("invalid anchor output amount"). Two small leftovers that are too much together go to the
+ * user as one output: the LP would have lost its part anyway.
+ */
+export function openChange(userChange, lpChange) {
+  const dust = BigInt(DUST_SATS);
+  const user = BigInt(userChange);
+  const lp = BigInt(lpChange);
+  if (user < dust && lp < dust && user + lp >= dust) return { user: user + lp, lp: 0n };
+  return { user: user < dust ? 0n : user, lp: lp < dust ? 0n : lp };
+}
+
+/**
  * The outputs of a strict open: the contract first, then the user's change, then the LP's change.
  * A change below dust goes to the fee. Throws when the user's coin does not cover its collateral
  * and its fee. Both sides compute this, so the user can check what the LP proposes.

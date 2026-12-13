@@ -72,6 +72,7 @@ import {
 import { batchEventText, cleanupPlan } from "./coin-cleanup.js";
 import {
   combineAmount,
+  finalizeOrFound,
   isRetryableOpenError,
   notEnoughText,
   OPEN_COIN_POLL_MS,
@@ -111,6 +112,7 @@ import {
   pickStrictUserCoin,
   normalizeOpenMode,
   openModeRefusal,
+  openChange,
   pickAnchorFeeCoin,
   planUserPaidAnchor,
   strictOpenNeed,
@@ -1899,17 +1901,12 @@ export class BrowserP2pFiatWallet {
         tapTree: this.userArkScript.encode(),
       };
 
-      const DUST = 330n;
       const outputs = [{ script: contractScript.pkScript, amount: BigInt(quote.totalCollateralSats) }];
       const takerChange = BigInt(takerArkInput.value) - BigInt(quote.userCollateralSats);
       if (takerChange < 0n) throw new Error("Taker input smaller than collateral");
-      if (takerChange >= DUST) {
-        outputs.push({ script: hex.decode(params.userChangeScriptHex), amount: takerChange });
-      }
-      const makerChange = BigInt(makerArkInput.value) - BigInt(quote.lpCollateralSats);
-      if (makerChange >= DUST) {
-        outputs.push({ script: this.userArkScript.pkScript, amount: makerChange });
-      }
+      const change = openChange(takerChange, BigInt(makerArkInput.value) - BigInt(quote.lpCollateralSats));
+      if (change.user > 0n) outputs.push({ script: hex.decode(params.userChangeScriptHex), amount: change.user });
+      if (change.lp > 0n) outputs.push({ script: this.userArkScript.pkScript, amount: change.lp });
 
       const checkpointTapscript = CSVMultisigTapscript.decode(hex.decode(this.info.checkpointTapscript));
       const { arkTx, checkpoints } = buildOffchainTx([takerArkInput, makerArkInput], outputs, checkpointTapscript);
@@ -3493,29 +3490,24 @@ export class BrowserP2pFiatWallet {
 
     let pos;
     try {
-      pos = await this.callLp(t, "open/finalize", {
-        positionId: prop.positionId,
-        signedArkTxB64: base64.encode(arkTx.toPSBT()),
-        signedUserCkB64: base64.encode(userCk.toPSBT()),
-        userManifestSigHex: preSignedManifest?.user_manifest_sig_hex || undefined,
-        userRefundSigHex: preSignedRefundSigHex || undefined,
+      // Trustless: the contract is open once its coin (output 0) is live on Arkade, also when the
+      // LP's reply never arrives. A known but unfinalized tx (submitted, never finalized) has no
+      // outputs and does not count.
+      const done = await finalizeOrFound({
+        send: () =>
+          this.callLp(t, "open/finalize", {
+            positionId: prop.positionId,
+            signedArkTxB64: base64.encode(arkTx.toPSBT()),
+            signedUserCkB64: base64.encode(userCk.toPSBT()),
+            userManifestSigHex: preSignedManifest?.user_manifest_sig_hex || undefined,
+            userRefundSigHex: preSignedRefundSigHex || undefined,
+          }),
+        exists: () => this._outpointExists(arkTx.id, 0),
+        onWait: () => status("The LP's answer is not in yet; looking on Arkade whether the contract is open…"),
       });
+      pos = done.found ? reconcilePendingPosition(pendingPos, { vtxoExistsOnArkade: true }).position : done.reply;
     } catch (finErr) {
-      // 1. Trustless check: is the contract coin (output 0) live on Arkade? A known but
-      //    unfinalized tx (submitted, never finalized) has no outputs and does not count.
-      //    When the LP reports "503 finalize pending", wait briefly for its background retry.
-      const finMsg = String(finErr?.message || "");
-      const delays = /finalize pending|503/i.test(finMsg) ? [0, 1500, 2500, 4000] : [0];
-      for (const waitMs of delays) {
-        if (waitMs) await new Promise((r) => setTimeout(r, waitMs));
-        try {
-          if (await this._outpointExists(arkTx.id, 0)) {
-            pos = reconcilePendingPosition(pendingPos, { vtxoExistsOnArkade: true }).position;
-            break;
-          }
-        } catch {}
-      }
-      // 2. Fallback: ask LP if it recorded the finalized position.
+      // Fallback: ask LP if it recorded the finalized position.
       if (!pos) {
         try {
           const check = await this.callLp(t, "positions", {

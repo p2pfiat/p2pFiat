@@ -82,7 +82,7 @@ import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
 import { buildOverview } from "./lp-overview.mjs";
 import { chooseCoin, chooseStrictCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
-import { OPEN_MODES, planStrictOpen, planUserPaidAnchor } from "../web/src/open-modes.js";
+import { OPEN_MODES, openChange, planStrictOpen, planUserPaidAnchor } from "../web/src/open-modes.js";
 import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
@@ -1677,13 +1677,9 @@ export async function createLpServer({
       ];
       const userChange = BigInt(userArkInput.value) - BigInt(quote.userCollateralSats);
       if (userChange < 0n) throw new RpcError(400, "userInput smaller than userCollateralSats");
-      if (userChange >= DUST) {
-        outputs.push({ script: hex.decode(body.userChangeScriptHex), amount: userChange });
-      }
-      const lpChange = BigInt(lpArkInput.value) - BigInt(quote.lpCollateralSats);
-      if (lpChange >= DUST) {
-        outputs.push({ script: lpArkScript.pkScript, amount: lpChange });
-      }
+      const change = openChange(userChange, BigInt(lpArkInput.value) - BigInt(quote.lpCollateralSats));
+      if (change.user > 0n) outputs.push({ script: hex.decode(body.userChangeScriptHex), amount: change.user });
+      if (change.lp > 0n) outputs.push({ script: lpArkScript.pkScript, amount: change.lp });
 
       const { arkTx, checkpoints } = buildOffchainTx([userArkInput, lpArkInput], outputs, checkpointTapscript);
       const [userCk, lpCk] = checkpoints;
