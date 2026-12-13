@@ -140,6 +140,7 @@ async fn main() -> Result<()> {
                         }
                     }
                     if svc.has_active_contracts() {
+                        nostr_io::note_working_oracles(client, &svc, &mut 0, t).await;
                         let mut feed = nostr_io::OracleFeedCache::default();
                         match nostr_io::fetch_external_attestations(client, &svc, &mut feed, t).await {
                             Ok(map) => attestations = map,
@@ -176,6 +177,7 @@ async fn main() -> Result<()> {
             let mut seen_wraps: HashSet<EventId> = HashSet::new();
             let mut chunk_buf: nostr_io::ChunkBuf = HashMap::new();
             let mut feed = nostr_io::OracleFeedCache::default();
+            let mut oracle_look = 0;
             let mut tick_interval = tokio::time::interval(tick);
             tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -228,6 +230,7 @@ async fn main() -> Result<()> {
                         let mut attestations = HashMap::new();
                         let mut dispute_txs = HashMap::new();
                         if let Some(client) = &nostr {
+                            nostr_io::note_working_oracles(client, &svc, &mut oracle_look, t).await;
                             match nostr_io::fetch_external_attestations(client, &svc, &mut feed, t).await {
                                 Ok(map) => attestations = map,
                                 Err(e) => log::warn!("fetch oracle attestations: {e:#}"),

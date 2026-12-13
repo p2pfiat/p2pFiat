@@ -165,7 +165,7 @@ export function evaluatePositionExitPolicy({
           : !refundUnlocked
             ? "Refund timelock not reached yet (unlocks 24h after term end)."
             : refundWaits
-              ? "The refund waits a day longer than the other exits, so that either side can settle at a fresh oracle price first."
+              ? `The refund waits ${waitText(extraWait)} longer than the other exits, so that either side can settle at a fresh oracle price first.`
               : null,
       requiresArkExitFirst: false,
       requiresCsvWait,
@@ -413,6 +413,11 @@ export function toVirtualTxRepository(store) {
 function arkInfoCacheKey(scope = "") {
   const s = String(scope || "").trim();
   return s ? `${LS_ARK_INFO_CACHE}__${s}` : LS_ARK_INFO_CACHE;
+}
+
+function waitText(secs) {
+  const days = Math.round(secs / 86_400);
+  return days >= 2 ? `${days} days` : secs >= 72_000 ? "a day" : `${Math.round(secs / 60)} minutes`;
 }
 
 export function saveCachedArkInfo(storage, info, scope = "") {

@@ -77,6 +77,7 @@ import { startIrohServer } from "./iroh-lp.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { checkOpenProposal, checkUserOpenSigs, createProposals, OPEN_TTL_MS, QUOTE_TTL_SECS } from "./proposals.mjs";
 import { createForcedExits, fetchUnrollCacheEntry } from "./lp-exit.mjs";
+import { exitOnlyUntilArkade, saveArkInfo } from "./lp-exit-only.mjs";
 import { createBlindExitWatcher } from "./lp-blind-watch.mjs";
 import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
@@ -173,6 +174,7 @@ const DEFAULT_WIPEOUT_BPS = Math.min(
   Math.max(0, Math.round(Number(process.env.LP_WIPEOUT_THRESHOLD_BPS ?? DEFAULT_WIPEOUT_THRESHOLD_BPS)))
 );
 const DUST = 350n;
+const DEFAULT_DATA_DIR = path.resolve(import.meta.dirname, "../data");
 
 async function esploraFetch(url, body) {
   const r = await fetch(`${ESPLORA_URL}${url}`, {
@@ -528,7 +530,7 @@ export function throttleRepeatedLog(log, { match, intervalMs = 30 * 60_000, now 
 export async function createLpServer({
   port = 3456,
   enableHttp = true,
-  dataDir = path.resolve(import.meta.dirname, "../data"),
+  dataDir = DEFAULT_DATA_DIR,
   lpKeyHex,
   lpName = process.env.LP_NAME || "p2pFiat-LP",
   pairs = ["BTC-USD", "BTC-EUR"],
@@ -642,6 +644,7 @@ export async function createLpServer({
   const indexerProvider = new RestIndexerProvider(ARK_URL);
   const onchainProvider = new EsploraProvider(ESPLORA_URL);
   const info = await arkProvider.getInfo();
+  saveArkInfo(dataDir, ARK_URL, info);
   const serverXOnly = toXOnly(hex.decode(info.signerPubkey));
   const deprecatedServerPubkeys = deprecatedServerXOnlyKeys(info);
   const exitDelaySecs = BigInt(info.unilateralExitDelay);
@@ -3811,6 +3814,20 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
       : DEFAULT_RELAYS;
 
   const publishStatusNotes = process.env.LP_STATUS_NOTES !== "0" && process.env.LP_STATUS_NOTES !== "false";
+  await exitOnlyUntilArkade({
+    dataDir: dataDir || DEFAULT_DATA_DIR,
+    arkUrl: ARK_URL,
+    arkProvider: new RestArkProvider(ARK_URL),
+    indexerProvider: new RestIndexerProvider(ARK_URL),
+    onchainProvider: new EsploraProvider(ESPLORA_URL),
+    esplora: esploraFetch,
+    getSpot: async (cur) => {
+      const spot = await fetchBtcSpot(cur);
+      if (!hasPrice(spot)) throw new Error(`no reliable BTC/${cur} price right now`);
+      return spot.price;
+    },
+    relays,
+  });
   const lp = await createLpServer({
     port,
     enableHttp,

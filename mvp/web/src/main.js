@@ -2558,7 +2558,7 @@ function renderPositions() {
                           <span class="pill ${policy.refundUnlocked ? "ok" : "muted-pill"}">${policy.refundUnlockAt ? fmtTxWhen(policy.refundUnlockAt * 1000) : "Post-term"}</span>
                         </div>
                         <div class="muted" style="margin-bottom:4px">
-                          Pre-signed fallback at the open/last-roll price when both LP and oracles are unavailable. Unlocks 24h after the term ends, and a day after the other onchain exits. If the price moved against you, use Force Exit before then: the LP can send this refund too.
+                          The last way out, at the price of your last roll, for when the Nostracles of this contract are gone. It needs no LP, Arkade, Nostracle or watchtower, only Bitcoin. It opens well after the other onchain exits (14 days in new contracts), at the date shown. Use Force Exit before then for a fair price: the LP can send this refund too.
                         </div>
                         <div class="action-row" style="margin-top:6px">
                           <button class="btn small secondary" data-refund-l1="${p.positionId}" ${policy.canBroadcastL1Refund ? "" : "disabled"}>⏱ Broadcast L1 Refund</button>
@@ -3034,7 +3034,7 @@ function renderPositions() {
     btn.onclick = async () => {
       const id = btn.getAttribute("data-refund-l1");
       if (walletBusyGuard()) return;
-      if (!window.confirm("Broadcast the pre-signed post-term last-price refund directly to Bitcoin L1?\n\nUse this fallback only when both the LP and Nostracles are unavailable.")) {
+      if (!window.confirm("Send the pre-signed refund at the price of your last roll to Bitcoin?\n\nIt is the last way out, for when the Nostracles are gone. The app checks that first.")) {
         return;
       }
       btn.disabled = true;
@@ -3042,8 +3042,20 @@ function renderPositions() {
       btn.textContent = "Broadcasting…";
       try {
         const res = await walletTx.run(`Broadcasting L1 refund ${id}`, () =>
-          appWallet.broadcastL1Refund(id)
+          appWallet.broadcastL1Refund(id).catch((e) => {
+            if (!e?.oraclesAnswer) throw e;
+            const anyway = window.confirm(
+              `${e.oraclesAnswer} Nostracles of this contract still work, and ${e.oraclesNeeded} are enough. Force Exit settles at today's price.\n\nThis refund pays the old price of your last roll instead, and cannot be undone. Only go on if Force Exit keeps failing.\n\nSend the refund anyway?`
+            );
+            if (!anyway) return null;
+            return appWallet.broadcastL1Refund(id, { evenIfOraclesAnswer: true });
+          })
         );
+        if (!res) {
+          btn.disabled = false;
+          btn.textContent = origLabel;
+          return;
+        }
         showToast(
           `⏱ L1 refund broadcast for ${id}: ${String(res.txid || "").slice(0, 14)}…`,
           8000

@@ -51,7 +51,7 @@ import {
 } from "./nip17.js";
 import { irohDirectFor } from "./iroh-transport.js";
 import { BACKUP_RELAYS } from "./relay-pool.js";
-import { computeKormirOutcomePoint, fetchSlotAttestationProofs } from "./nostracle-client.js";
+import { computeKormirOutcomePoint, fetchSlotAttestationProofs, oraclesAnswering } from "./nostracle-client.js";
 import {
   mergeRecoveredLpPositions,
   buildPendingPosition,
@@ -6287,8 +6287,11 @@ export class BrowserP2pFiatWallet {
   /**
    * Finalize and broadcast the pre-signed post-term last-price refund tx directly to Bitcoin L1 once
    * the position is onchain, Leaf 1 CSV has elapsed, and `tip.mediantime > refund.refund_height`.
+   * It is for when the contract's oracles are gone: while enough of them still sign prices this
+   * throws `{ oraclesAnswer, oraclesNeeded }`, unless the user wants it anyway. Nothing that cannot
+   * be reached (relays, Arkade, the LP) ever blocks it.
    */
-  async broadcastL1Refund(positionId) {
+  async broadcastL1Refund(positionId, { evenIfOraclesAnswer = false } = {}) {
     const map = loadPositions();
     const pos = map[positionId];
     if (!pos) throw new Error("Unknown position");
@@ -6316,6 +6319,17 @@ export class BrowserP2pFiatWallet {
     const tipMediantime = Number(tipBlock?.mediantime || Math.floor(Date.now() / 1000));
     if (!(tipMediantime > Number(ref.refund_height || 0))) {
       throw new Error(`Refund timelock not reached yet (unlocks after ${ref.refund_height})`);
+    }
+    const needed = Number(pos.oracleQuorum?.threshold || 0);
+    if (!evenIfOraclesAnswer && needed > 0) {
+      const up = await oraclesAnswering({
+        oraclePubsHex: (pos.oracleQuorum.oracles || []).map((o) => o.pubkey),
+        relays: getNostrRelays(),
+      }).catch(() => []);
+      if (up.length >= needed) {
+        const err = new Error(`${up.length} Nostracles of this contract still work: use Force Exit for a fair price`);
+        throw Object.assign(err, { oraclesAnswer: up.length, oraclesNeeded: needed });
+      }
     }
     const finalized = finalizeRefundTx({
       refund: ref,

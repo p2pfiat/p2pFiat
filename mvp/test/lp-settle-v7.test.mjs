@@ -42,14 +42,21 @@ function world({ oracleFeeSats = 500 } = {}) {
     exitDelaySecs: DELAY, userPubXOnly: user.pubXOnly, lpKey: lp, oraclePubHex: oracles[0].pubHex, oracleEventId: "x",
     refundLockTime: endsAt + DAY, termSecs: DAY, includeAdaptorPayouts: false, exitReserveSats: 3_000,
   });
-  exitSuite.refund.user_sig = "aa".repeat(64);
   const pos = {
     positionId: "pos-7", status: "open", side: "short", currency: "USD", notional: 100, openedAt: endsAt - DAY, termSecs: DAY, totalCollateralSats: total,
     vtxoTxid: TXID, vtxoVout: 0, oracleQuorum: quorum, userPubHex: user.pubHex, lpPubHex: lp.pubHex, disputeManifest: manifest,
     contractPkScriptHex: hex.encode(vtxoScript.pkScript), contractTapTreeHex: hex.encode(vtxoScript.encode()), exitScriptHex: hex.encode(exitClosure.script),
     disputeCsvSequence: disputeClosure.csvSequence, exitDelaySecs: Number(DELAY), exitSuite,
   };
-  const w = { now: NOW, user, lp, oracles, quorum, manifest, log: [], sent: [], offline: [], unpriced: new Set(), slots: new Map(), payouts: new Map(), events: [], data: { positions: { "pos-7": pos } } };
+  /** The user signs the refund, with `sequence` as its wait when given (contracts of before: a day). */
+  const signRefund = (sequence) => {
+    const tx = btc.Transaction.fromRaw(hex.decode(exitSuite.refund.tx_hex), { allowUnknownOutputs: true, allowUnknownInputs: true });
+    if (sequence) tx.updateInput(0, { sequence }, true);
+    const sighash = tx.preimageWitnessV1(0, [vtxoScript.pkScript], 0, [BigInt(total)], -1, exitClosure.script, 0xc0);
+    Object.assign(exitSuite.refund, { tx_hex: hex.encode(tx.toBytes(true, false)), user_sig: hex.encode(schnorrSign(user, sighash)), lp_sig: hex.encode(schnorrSign(lp, sighash)) });
+  };
+  signRefund();
+  const w = { signRefund, now: NOW, user, lp, oracles, quorum, manifest, log: [], sent: [], offline: [], unpriced: new Set(), slots: new Map(), payouts: new Map(), events: [], data: { positions: { "pos-7": pos } } };
   const prices = new Map(oracles.map((o, i) => [o.pubHex, 75_000 + i * 100]));
   const alive = (pub) => {
     if (w.offline.includes(pub)) throw new Error("NIP-17 RPC timeout");
@@ -101,6 +108,7 @@ function world({ oracleFeeSats = 500 } = {}) {
       store: { read: () => structuredClone(w.data), update: (f) => f(w.data) },
       lpPubHex: lp.pubHex, signAsLp: (h) => schnorrSign(lp, h), nowSecs: () => w.now, log: { log: (t) => w.log.push(t) },
       indexerProvider: {}, onchainProvider: { getFeeRate: async () => 1 }, bumper: { address: "x", getBalance: async () => 0 },
+      liveOracles: async () => w.live || [],
       requestSig: w.requestSig, requestExit: w.requestExit, fetchSlotProofs: w.slotProofs, records: async () => w.events, getSpot: async () => 1,
       esplora: async (url, body) => {
         if (url === "/tx") {
@@ -119,8 +127,8 @@ function world({ oracleFeeSats = 500 } = {}) {
   };
   w.start();
   w.pos = () => w.data.positions["pos-7"];
-  w.run = async (secs) => {
-    for (const end = w.now + secs; w.now < end; w.now += 180) await w.exits.tick();
+  w.run = async (secs, step = 180) => {
+    for (const end = w.now + secs; w.now < end; w.now += step) await w.exits.tick();
   };
   /** The user asks for a slot, and leaves. */
   w.userLocks = async (which = oracles) => {
@@ -128,7 +136,7 @@ function world({ oracleFeeSats = 500 } = {}) {
     await requestBlindExit({ manifest, requesterPubHex: user.pubHex, signExitRequest: (h) => schnorrSign(user, h), targetSlotEpoch: slot, disputeMode: "l1", oracles: which.map((o) => ({ pubkey: o.pubHex })), request: w.requestExit });
     return slot;
   };
-  const refundOpens = NOW + 173 * 512;
+  const refundOpens = NOW + 2367 * 512;
   w.settledInTime = () => {
     assert.equal(w.pos().status, "closed", w.log.join("\n"));
     assert.ok(!w.pos().forcedExit.isRefund, "not the refund");
@@ -137,9 +145,18 @@ function world({ oracleFeeSats = 500 } = {}) {
   return w;
 }
 
+const A_DAY_LONGER = (1 << 22) | 173;
+
+test("a refund of before opens after a day: the LP settles before that", async () => {
+  const w = world();
+  w.signRefund(A_DAY_LONGER);
+  await w.run(8 * HOUR);
+  w.settledInTime();
+});
+
 test("v7: the LP requests a slot itself and settles at its price", async () => {
   const w = world();
-  await w.run(6 * HOUR);
+  await w.run(24 * HOUR);
   assert.equal(w.pos().forcedExit, undefined);
   await w.run(2 * HOUR);
   w.settledInTime();
@@ -149,7 +166,7 @@ test("v7: the LP requests a slot itself and settles at its price", async () => {
 test("v7: the user locked a slot and left: the LP settles that slot", async () => {
   const w = world();
   const slot = await w.userLocks();
-  await w.run(8 * HOUR);
+  await w.run(26 * HOUR);
   w.settledInTime();
   assert.equal(w.pos().forcedExit.disputeTimestamp, slot);
   assert.equal(w.pos().forcedExit.slotRequester, w.user.pubHex);
@@ -158,14 +175,14 @@ test("v7: the user locked a slot and left: the LP settles that slot", async () =
 test("v7: one oracle locked for the user, two free: the LP gets its own slot", async () => {
   const w = world();
   await w.userLocks([w.oracles[0]]);
-  await w.run(8 * HOUR);
+  await w.run(26 * HOUR);
   w.settledInTime();
   assert.equal(w.pos().forcedExit.slotRequester, w.lp.pubHex);
 });
 
 test("v7: an LP that restarts after locking a slot goes on with that slot", async () => {
   const w = world();
-  for (w.now = NOW + 7 * HOUR; w.slots.size === 0; w.now += 60) await w.exits.tick();
+  for (w.now = NOW + 25 * HOUR; w.slots.size === 0; w.now += 60) await w.exits.tick();
   w.pos().forcedExit = undefined; // it stopped before it could store the slot
   w.start();
   await w.run(HOUR);
@@ -187,7 +204,7 @@ test("v7: one oracle signed the user's payout, with another fee and other prices
   });
   assert.equal(w.payouts.size, 1);
   w.offline = [];
-  w.now = NOW + 6 * HOUR;
+  w.now = NOW + 24 * HOUR;
   await w.run(2 * HOUR);
   w.settledInTime();
   assert.equal(w.pos().forcedExit.minerFeeSats, 1_234);
@@ -197,7 +214,7 @@ test("v7: one oracle signed the user's payout, with another fee and other prices
 test("v7: a slot that got no price is replaced", async () => {
   const w = world();
   w.unpriced.add(await w.userLocks());
-  await w.run(9 * HOUR);
+  await w.run(27 * HOUR);
   w.settledInTime();
 });
 
@@ -212,8 +229,37 @@ test("v7: oracles that answer but refuse do not lead to the refund; oracles that
   assert.equal(w.pos().forcedExit.oraclesFailingSince, undefined);
   const gone = world();
   gone.offline = gone.oracles.map((o) => o.pubHex);
-  await gone.run(26 * HOUR);
+  await gone.run(28 * HOUR);
   assert.ok(gone.pos().forcedExit.oraclesFailingSince > 0, "it counts from here");
+});
+
+test("v7: the oracles are gone: the LP sends the refund, after its two weeks and not before", async () => {
+  const w = world();
+  w.offline = w.oracles.map((o) => o.pubHex);
+  await w.run(14 * DAY, 6 * HOUR);
+  assert.equal(w.sent.length, 0);
+  await w.run(4 * HOUR, HOUR);
+  assert.equal(w.pos().forcedExit.isRefund, true, w.log.join("\n"));
+  assert.equal(w.sent.length, 1);
+});
+
+test("v7: oracles that sign prices but do not answer the LP hold up the refund", async () => {
+  const w = world();
+  w.offline = w.oracles.map((o) => o.pubHex);
+  w.live = w.oracles.slice(0, 2).map((o) => o.pubHex);
+  w.signRefund(A_DAY_LONGER);
+  await w.run(5 * DAY, HOUR);
+  assert.equal(w.sent.length, 0);
+  assert.match(w.log.join("\n"), /no refund, because 2 oracles still sign prices/);
+  const one = world();
+  one.offline = one.oracles.map((o) => o.pubHex);
+  one.live = one.offline.slice(1, 2);
+  one.signRefund(A_DAY_LONGER);
+  await one.run(5 * DAY, HOUR);
+  assert.equal(one.pos().forcedExit.isRefund, true, "one oracle is not enough for an exit");
+  w.live = [];
+  await w.run(HOUR, HOUR);
+  assert.equal(w.pos().forcedExit.isRefund, true, "once they are gone too");
 });
 
 test("the offchain watcher asks no oracle to sign for a coin that is onchain", async () => {

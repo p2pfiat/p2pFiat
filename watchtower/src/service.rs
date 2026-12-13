@@ -23,6 +23,11 @@ const SWEEP_TX_VBYTES: f64 = 140.0;
 /// An nLockTime below this is a block height, from here on a unix time.
 const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 
+/// Nostracles sign a price every hour, so one that did not for this long does not work.
+pub const ORACLE_SEEN_SECS: u64 = 3 * 3_600;
+/// The refund goes only after too few oracles worked for this long.
+pub const ORACLES_GONE_SECS: u64 = 24 * 3_600;
+
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
@@ -95,6 +100,8 @@ pub struct WatchtowerService {
     indexer: Arc<dyn ArkIndexerClient>,
     /// Messages that got their answer: relays hand them out again at every look.
     pub answered: Mutex<HashSet<String>>,
+    /// When each oracle last signed a price, as seen on the relays.
+    oracle_seen: Mutex<HashMap<String, u64>>,
 }
 
 impl WatchtowerService {
@@ -105,7 +112,7 @@ impl WatchtowerService {
         chain: Arc<dyn ChainClient>,
         indexer: Arc<dyn ArkIndexerClient>,
     ) -> Self {
-        Self { cfg, wallet, storage, chain, indexer, answered: Mutex::default() }
+        Self { cfg, wallet, storage, chain, indexer, answered: Mutex::default(), oracle_seen: Mutex::default() }
     }
 
     pub fn register_package(&self, pkg: WatchtowerPackage, now: u64) -> Result<WatchtowerRole> {
@@ -319,8 +326,53 @@ impl WatchtowerService {
         Ok(())
     }
 
-    /// The refund's own delay after the coin confirmed has passed. It is a day longer than the
-    /// contract's, so that a party can settle at an oracle price first.
+    /// Oracles of contracts that wait onchain with a refund: those are asked for signs of life.
+    pub fn oracles_to_watch(&self) -> HashSet<String> {
+        self.storage
+            .list()
+            .iter()
+            .filter(|c| matches!(c.state, WatchState::VtxoConfirmed { .. }) && c.package.refund.is_some())
+            .filter_map(|c| c.package.dispute.as_ref())
+            .flat_map(|d| d.oracle_quorum.oracles.iter().map(|o| o.pubkey.to_lowercase()))
+            .collect()
+    }
+
+    pub fn note_oracle_seen(&self, pubkey: &str, at: u64) {
+        let mut seen = self.oracle_seen.lock().unwrap();
+        let last = seen.entry(pubkey.to_lowercase()).or_default();
+        *last = (*last).max(at);
+    }
+
+    /// The refund pays an old price, so it is only for when too few oracles of the contract are
+    /// left: none of them signed a price for hours, and that for a day on end. The coin does not
+    /// expire onchain, so waiting costs nothing. Seeing nothing at all counts as gone.
+    fn oracles_are_gone(&self, contract: &WatchedContract, now: u64) -> Result<bool> {
+        let Some(quorum) = contract.package.dispute.as_ref().map(|d| &d.oracle_quorum) else { return Ok(true) };
+        if quorum.threshold == 0 || quorum.oracles.len() < quorum.threshold {
+            return Ok(true);
+        }
+        let id = &contract.package.id;
+        let working = {
+            let seen = self.oracle_seen.lock().unwrap();
+            let pubkeys: HashSet<String> = quorum.oracles.iter().map(|o| o.pubkey.to_lowercase()).collect();
+            pubkeys.iter().filter(|p| seen.get(*p).is_some_and(|at| at + ORACLE_SEEN_SECS >= now)).count()
+        };
+        if working >= quorum.threshold {
+            if contract.oracles_gone_since.is_some() {
+                self.storage.update(id, |c| c.oracles_gone_since = None)?;
+            }
+            return Ok(false);
+        }
+        let Some(since) = contract.oracles_gone_since else {
+            log::warn!("{id}: only {working} of the {} oracles it needs work", quorum.threshold);
+            self.storage.update(id, |c| c.oracles_gone_since = Some(now))?;
+            return Ok(false);
+        };
+        Ok(now.saturating_sub(since) >= ORACLES_GONE_SECS)
+    }
+
+    /// The refund's own delay after the coin confirmed has passed. It is longer than the contract's,
+    /// so that a party can settle at an oracle price first.
     async fn refund_delay_passed(&self, refund: &Transaction, vtxo_txid: &str) -> Result<bool> {
         let Some(sequence) = refund.input.first().map(|i| i.sequence) else { return Ok(false) };
         if !sequence.is_time_locked() {
@@ -696,8 +748,8 @@ impl WatchtowerService {
                     }
                 }
 
-                // Fallback to timelocked onchain refund if no attestation or dispute tx arrived by refund_height.
-                if finalized.is_none() {
+                // Fallback to the timelocked onchain refund, once the contract's oracles are gone.
+                if finalized.is_none() && pkg.refund.is_some() && self.oracles_are_gone(contract, now)? {
                     if let Some(refund) = &pkg.refund {
                         let due = if refund.refund_height >= LOCKTIME_THRESHOLD {
                             self.chain.tip_mediantime().await? > u64::from(refund.refund_height)
@@ -1197,7 +1249,74 @@ mod tests {
         (pkg, vtxo_amount)
     }
 
-    /// The exit delay (512 s) is over in both cases; the refund's own, a day longer, only in one.
+    /// The refund pays an old price: it waits while enough oracles work, and for a day after that.
+    #[tokio::test]
+    async fn a_refund_waits_while_the_contracts_oracles_work() {
+        const T: u64 = 1_800_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = WatchtowerWallet::from_secret(SecretKey::from_slice(&[7u8; 32]).unwrap(), Network::Regtest);
+        let cfg = Config {
+            wallet_key_file: dir.path().join("wt.key"),
+            db_file: dir.path().join("wt.json"),
+            network: "regtest".into(),
+            esplora_url: "http://localhost:3000".into(),
+            ark_indexer_url: None,
+            relays: vec![],
+            cpfp_fee_sats: 600,
+            sweep_fee_sats: 400,
+            min_bounty_sats: 1_000,
+            min_profit_sats: 100,
+            max_loss_sats: 0,
+            operator_outage_secs: 0,
+            expiry_lead_secs: 0,
+            tick_secs: 30,
+            accept_nostr_packages: true,
+        };
+        let (mut pkg, _) = dummy_contract_and_refund(wallet.xonly_pubkey.to_string(), vec![]);
+        let id = pkg.id.clone();
+        let storage = WatchtowerStorage::open(&cfg.db_file).unwrap();
+        let vtxo_txid = pkg.vtxo_outpoint.split(':').next().unwrap().to_string();
+        let svc = WatchtowerService::new(cfg, wallet, storage, RefundPackageChain::with_coin_at(T), Arc::new(DummyIndexer));
+        svc.storage.insert(pkg.clone(), T).unwrap();
+        let gone = |now| svc.oracles_are_gone(&svc.storage.get(&id).unwrap(), now).unwrap();
+        assert!(gone(T), "no oracles in the contract: only the time counts");
+
+        pkg.dispute = Some(
+            serde_json::from_value(serde_json::json!({
+                "script_hex": "", "control_block_hex": "", "csv_sequence": 1,
+                "oracle_quorum": { "threshold": 2, "oracles": [
+                    { "name": "a", "pubkey": "AA" }, { "name": "b", "pubkey": "bb" }, { "name": "c", "pubkey": "cc" } ] }
+            }))
+            .unwrap(),
+        );
+        svc.storage
+            .update(&id, |c| {
+                c.package = pkg.clone();
+                c.state = WatchState::VtxoConfirmed { vtxo_txid: vtxo_txid.clone() };
+            })
+            .unwrap();
+        assert_eq!(svc.oracles_to_watch().len(), 3);
+        svc.note_oracle_seen("aa", T);
+        svc.note_oracle_seen("cc", T);
+        assert!(!gone(T + ORACLE_SEEN_SECS));
+        assert_eq!(svc.storage.get(&id).unwrap().oracles_gone_since, None);
+
+        // one left: the day starts
+        svc.note_oracle_seen("aa", T + 20_000);
+        assert!(!gone(T + 20_000));
+        assert!(!gone(T + 20_000 + ORACLES_GONE_SECS - 1));
+        // the second comes back: it starts over
+        let back = T + 20_000 + ORACLES_GONE_SECS;
+        svc.note_oracle_seen("aa", back);
+        svc.note_oracle_seen("bb", back);
+        assert!(!gone(back));
+        // nobody is seen any more, or the relays are away
+        let silent = back + ORACLE_SEEN_SECS + 1;
+        assert!(!gone(silent));
+        assert!(gone(silent + ORACLES_GONE_SECS));
+    }
+
+    /// The exit delay (512 s) is over in both cases; the refund's own, longer, only in one.
     #[tokio::test]
     async fn a_refund_waits_for_its_own_longer_delay() {
         const TIP: u64 = 1_800_000_000; // of the mock chain
