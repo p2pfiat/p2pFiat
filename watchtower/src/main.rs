@@ -120,8 +120,10 @@ async fn main() -> Result<()> {
                 svc.wallet.xonly_pubkey,
                 svc.wallet.address
             );
+            let relays = if relays.is_empty() { relays } else { nostr_io::with_app_relays(&relays) };
+            let svc = std::sync::Arc::new(svc);
+            let mut alerting: Option<tokio::task::JoinHandle<()>> = None;
             let nostr = if !relays.is_empty() {
-                let relays = nostr_io::with_app_relays(&relays);
                 Some(nostr_io::connect_client(svc.wallet.nostr_keys(), &relays).await?)
             } else {
                 None
@@ -225,6 +227,13 @@ async fn main() -> Result<()> {
                             continue;
                         }
                         let t = now();
+                        // next to the rest: slow relays must not hold up an exit
+                        if nostr.is_some() && alerting.as_ref().is_none_or(|h| h.is_finished()) {
+                            let (svc, relays) = (svc.clone(), relays.clone());
+                            alerting = Some(tokio::spawn(async move {
+                                nostr_io::send_due_alerts(&svc, &relays, &ark_watchtower::alerts::DISCOVERY_RELAYS, t).await;
+                            }));
+                        }
                         let mut attestations = HashMap::new();
                         let mut dispute_txs = HashMap::new();
                         if let Some(client) = &nostr {

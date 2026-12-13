@@ -990,6 +990,24 @@ pub async fn request_dispute_signatures(
     Ok(sigs_by_pubkey)
 }
 
+/// Send the warnings that are due. One that no relay took is tried again later.
+pub async fn send_due_alerts(wt: &WatchtowerService, relays: &[String], discovery: &[&str], now: u64) -> usize {
+    let mut sent = 0;
+    for a in wt.due_alerts(now).await {
+        match crate::alerts::send_alert(wt.wallet.nostr_keys(), relays, discovery, &a.to, &a.text).await {
+            Ok(()) => {
+                sent += 1;
+                log::info!("{}: {:?} message sent to the user", a.contract_id, a.kind);
+                if let Err(e) = wt.alert_sent(&a, now) {
+                    log::warn!("{}: {e:#}", a.contract_id);
+                }
+            }
+            Err(e) => log::warn!("{}: {:?} message not sent: {e:#}", a.contract_id, a.kind),
+        }
+    }
+    sent
+}
+
 /// For any watched contract in `VtxoConfirmed` with a Leaf 2 `dispute` package & signed manifest,
 /// fetch live spot, build the bounty-paying dispute tx, collect `k-of-n` Nostracle signatures
 /// over NIP-17 RPC, and return the finalized consensus-ready transactions keyed by `package.id`.

@@ -154,6 +154,7 @@ import {
   splitRecentActivityRows,
   stampPrices,
 } from "./activity.js";
+import { getAlertAddress, setAlertAddress } from "./watchtower-alert.js";
 import { positionBountySats, tooDeepForWatchtower, watchtowerCanProtect, watchtowerConfirmed, watchtowerRefusal, watchtowerSyncDue, WATCHTOWER_MAX_STEPS, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   fetchNostrProfile,
@@ -2507,7 +2508,7 @@ function renderPositions() {
         ? watchtowerConfirmed(p, configuredWt)
           ? isOpen && !p.onchain && tooDeepForWatchtower(contractCoins[p.vtxoTxid])
             ? notProtectedYetHtml(p)
-            : `<span class="accent-green">🛡 Protected by Watchtower</span>`
+            : `<span class="accent-green">🛡 Protected by Watchtower</span>${isOpen && !getAlertAddress()?.pubkey ? ` <button class="link-btn" data-setup-alert="1" title="A message on Nostr when this position goes onchain and needs you">Warn me on Nostr</button>` : ""}`
           : !watchtowerCanProtect(p)
           ? `<span class="muted" title="The watchtower bounty of this position (${positionBountySats(p).toLocaleString()} sats) is below the watchtower minimum of ${WATCHTOWER_MIN_BOUNTY_SATS.toLocaleString()} sats. Nostracle dispute protection still applies.">⚠ Too small for watchtower protection</span>`
           : watchtowerRefusal(p, configuredWt)
@@ -3331,6 +3332,15 @@ function renderPositions() {
       $("settings-panel").classList.remove("hidden");
       $("wt-pubkey-input").focus();
       $("settings-panel").scrollIntoView({ behavior: "smooth" });
+    };
+  });
+
+  container.querySelectorAll("[data-setup-alert]").forEach((btn) => {
+    btn.onclick = () => {
+      $("settings-panel").classList.remove("hidden");
+      for (let d = $("wt-alert-input").closest("details"); d; d = d.parentElement.closest("details")) d.open = true;
+      $("wt-alert-input").scrollIntoView({ behavior: "smooth", block: "center" });
+      $("wt-alert-input").focus();
     };
   });
 
@@ -5616,7 +5626,7 @@ async function autoSyncWatchtower() {
     (p) =>
       p.status === "open" &&
       watchtowerCanProtect(p) &&
-      watchtowerSyncDue(p, wtPub)
+      watchtowerSyncDue(p, wtPub, Date.now(), getAlertAddress()?.at || 0)
   );
   appWallet.onWatchtowerReply = () => renderPositions();
   if (pending.length === 0) return;
@@ -6053,6 +6063,8 @@ async function boot() {
   if ($("nearby-auto-geo")) $("nearby-auto-geo").checked = isNearbyAutoLocationEnabled();
   syncNearbyModeRow();
   $("wt-pubkey-input").value = getWatchtowerPubkey();
+  const alertPub = getAlertAddress()?.pubkey;
+  $("wt-alert-input").value = alertPub ? pubkeyHexToNpub(alertPub) : "";
   const initialArkCfg = getArkServerConfig();
   // offers of another network (Mutinynet LPs on a mainnet wallet, say) cannot be traded here
   orderBook.setNetwork(initialArkCfg.network);
@@ -9010,6 +9022,19 @@ async function boot() {
       showToast(saved ? "Watchtower pubkey saved" : "Watchtower pubkey cleared");
     } catch (e) {
       reportCaught(e, "#save-wt-btn");
+      showToast(e.message, 4000);
+    }
+  };
+
+  $("save-wt-alert-btn").onclick = () => {
+    try {
+      const saved = setAlertAddress($("wt-alert-input").value);
+      $("wt-alert-input").value = saved ? pubkeyHexToNpub(saved) : "";
+      showToast(saved ? "Saved. The watchtower sends a first message to this account once it has a position of yours" : "Warnings on Nostr are off", 5000);
+      renderPositions();
+      autoSyncWatchtower();
+    } catch (e) {
+      reportCaught(e, "#save-wt-alert-btn");
       showToast(e.message, 4000);
     }
   };

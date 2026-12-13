@@ -501,6 +501,7 @@ fn build_contract_fixture(
         dispute: None,
         trigger_height: 0,
         batch_expires_at: None,
+        alert: None,
     }
 }
 
@@ -1500,4 +1501,118 @@ fn registers_only_a_v8_manifest_that_pays_this_watchtower() {
         assert!(e.contains(why), "{e} (expected: {why})");
     }
     register(serde_json::json!({})).unwrap();
+}
+
+/// The user hears of a coin onchain, whoever put it there, and again before the refund opens.
+#[tokio::test(flavor = "current_thread")]
+async fn the_user_is_warned_when_the_coin_is_onchain() {
+    use ark_watchtower::alerts::{AlertKind, AlertSpec};
+    use kormir::bitcoin::secp256k1::Message;
+
+    let relay = MockRelay::run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    let spec = BountySpec {
+        amount_sats: BOUNTY_AMOUNT,
+        vout: 2,
+        primary_pubkey: w1.xonly_pubkey.to_string(),
+        backup_pubkeys: vec![],
+        backup_csv: BACKUP_CSV,
+    };
+    let chain = MockChain::new(100);
+    let t0 = 1_700_000_000u64; // the mock chain starts here
+    let refund_time = t0 + 30 * 3_600;
+    let mut pkg = build_contract_fixture("pos-alert", spec, None, Some("btcusd-missed".into()), None, refund_time as u32, 6);
+    let reader = Keys::generate();
+    let user = Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[16u8; 32]).unwrap());
+    let sign = |pubkey: String, created_at: u64| {
+        let msg = Message::from_digest(AlertSpec::digest(&pkg.vtxo_outpoint, &pubkey, created_at));
+        AlertSpec { sig: Secp256k1::new().sign_schnorr_no_aux_rand(&msg, &user).to_string(), pubkey, created_at }
+    };
+    let (first, off, older) = (sign(reader.public_key().to_hex(), 10), sign(String::new(), 20), sign("ab".repeat(32), 9));
+    let forged = AlertSpec { created_at: 99, ..older.clone() };
+
+    let svc = WatchtowerService::new(
+        wt_config(dir.path()),
+        w1.clone(),
+        WatchtowerStorage::open(dir.path().join("wt.json")).unwrap(),
+        chain.clone(),
+        MockArkIndexer::new(ArkVtxoState::Unspent),
+    );
+    let alert_of = || svc.storage.get("pos-alert").unwrap().package.alert;
+    // without an address first, as an older app sends it: the address follows later
+    assert!(svc.register_new_package(pkg.clone(), t0).unwrap().1);
+    assert!(svc.due_alerts(t0).await.is_empty());
+    for (alert, want) in [(&first, &first), (&older, &first), (&forged, &first)] {
+        pkg.alert = Some(alert.clone());
+        assert!(!svc.register_new_package(pkg.clone(), t0).unwrap().1);
+        assert_eq!(alert_of().as_ref(), Some(want));
+    }
+
+    // offchain: only the message that shows it works, once
+    let due = svc.due_alerts(t0).await;
+    assert_eq!(due.iter().map(|d| d.kind).collect::<Vec<_>>(), [AlertKind::Welcome]);
+    svc.alert_sent(&due[0], t0).unwrap();
+    assert!(svc.due_alerts(t0 + 300).await.is_empty());
+
+    // somebody else puts the coin onchain
+    for raw in &pkg.unroll_txs {
+        chain.broadcast_tx(raw).await.unwrap();
+    }
+    assert!(svc.due_alerts(t0 + 600).await.is_empty(), "not confirmed yet");
+    chain.mine_blocks(1);
+    let relays = [url.clone()];
+    // no relay takes it: tried again later, not at once
+    assert_eq!(nostr_io::send_due_alerts(&svc, &["ws://127.0.0.1:1".to_string()], &[], t0 + 900).await, 0);
+    assert_eq!(nostr_io::send_due_alerts(&svc, &relays, &[], t0 + 901).await, 0);
+    assert_eq!(nostr_io::send_due_alerts(&svc, &relays, &[], t0 + 1_200).await, 1);
+    assert!(svc.due_alerts(t0 + 1_500).await.is_empty(), "once");
+
+    let reader_client = nostr_io::connect_client(reader.clone(), &relays).await.unwrap();
+    let wraps = reader_client
+        .fetch_events(Filter::new().kind(Kind::GiftWrap).pubkey(reader.public_key()), Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(wraps.len(), 1);
+    let gift = UnwrappedGift::from_gift_wrap(&reader, wraps.first().unwrap()).await.unwrap();
+    assert_eq!(gift.sender, w1.nostr_keys().public_key());
+    assert!(gift.rumor.content.contains("position pos-alert is now on Bitcoin"), "{}", gift.rumor.content);
+
+    // six hours before the refund opens
+    assert!(svc.due_alerts(refund_time - 6 * 3_600 - 1).await.is_empty());
+    let due = svc.due_alerts(refund_time - 5 * 3_600).await;
+    assert_eq!(due.iter().map(|d| d.kind).collect::<Vec<_>>(), [AlertKind::Reminder]);
+
+    // switched off by the user
+    pkg.alert = Some(off);
+    svc.register_new_package(pkg.clone(), t0).unwrap();
+    assert!(svc.due_alerts(refund_time - 4 * 3_600).await.is_empty());
+
+    // settled meanwhile: nothing to warn about
+    svc.storage.update("pos-alert", |c| c.package.alert = Some(first)).unwrap();
+    let refund = pkg.refund.as_ref().unwrap().tx_hex.clone();
+    chain.broadcast_tx(&refund).await.unwrap();
+    assert!(svc.due_alerts(refund_time - 3 * 3_600).await.is_empty());
+}
+
+/// A coin that is not the contract's gives no message: those would be free to send to anybody.
+#[tokio::test(flavor = "current_thread")]
+async fn no_warning_about_a_coin_of_someone_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    let spec = BountySpec { amount_sats: BOUNTY_AMOUNT, vout: 2, primary_pubkey: w1.xonly_pubkey.to_string(), backup_pubkeys: vec![], backup_csv: BACKUP_CSV };
+    let chain = MockChain::new(100);
+    let mut pkg = build_contract_fixture("pos-x", spec, None, Some("e".into()), None, 700, 6);
+    for raw in &pkg.unroll_txs {
+        chain.broadcast_tx(raw).await.unwrap();
+    }
+    chain.mine_blocks(1);
+    pkg.alert = Some(ark_watchtower::alerts::AlertSpec { pubkey: Keys::generate().public_key().to_hex(), created_at: 1, sig: String::new() });
+    pkg.vtxo_outpoint = format!("{}:1", pkg.vtxo_outpoint.split(':').next().unwrap()); // the anchor
+    let storage = WatchtowerStorage::open(dir.path().join("wt.json")).unwrap();
+    storage.insert(pkg, 1).unwrap();
+    let svc = WatchtowerService::new(wt_config(dir.path()), w1, storage, chain, MockArkIndexer::new(ArkVtxoState::Unspent));
+    let due = svc.due_alerts(1_700_000_000).await;
+    assert!(due.iter().all(|d| d.kind == ark_watchtower::alerts::AlertKind::Welcome), "{due:?}");
 }
