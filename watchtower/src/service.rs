@@ -463,16 +463,16 @@ impl WatchtowerService {
 
                 // 3. Profitability guard.
                 let (hops, _cpfp_fee, _sweep_fee, est_cost) = self.estimate_cost(pkg).await?;
-                if est_cost.saturating_add(self.cfg.min_profit_sats) > pkg.bounty.amount_sats {
+                let budget = self.cfg.exit_budget_sats(pkg.bounty.amount_sats);
+                if est_cost > budget {
                     let skipped = WatchState::SkippedUnprofitable {
                         estimated_cost_sats: est_cost,
                         bounty_sats: pkg.bounty.amount_sats,
                     };
                     if contract.state == WatchState::Watching {
                         log::warn!(
-                            "{}: unprofitable now ({hops} hops, est cost {est_cost} + min profit {} > {} bounty); will look again",
+                            "{}: unprofitable now ({hops} hops, est cost {est_cost} > {budget} to spend for a bounty of {}); will look again",
                             pkg.id,
-                            self.cfg.min_profit_sats,
                             pkg.bounty.amount_sats
                         );
                     }
@@ -534,7 +534,9 @@ impl WatchtowerService {
                 };
 
                 let (_rem, cpfp_fee, _sweep_fee, est_remaining) = self.estimate_cost(pkg).await?;
-                if contract.cpfp_fees_spent.saturating_add(est_remaining) > pkg.bounty.amount_sats {
+                // once started, the profit may shrink to nothing, but no more than the allowed loss
+                let most = pkg.bounty.amount_sats.saturating_add(self.cfg.max_loss_sats);
+                if contract.cpfp_fees_spent.saturating_add(est_remaining) > most {
                     log::warn!("{}: fee spike mid-unroll, pausing", pkg.id);
                     return Ok(());
                 }
@@ -982,6 +984,7 @@ mod tests {
             sweep_fee_sats: 400,
             min_bounty_sats: 2_000,
             min_profit_sats: 500,
+            max_loss_sats: 0,
             operator_outage_secs: 0,
             expiry_lead_secs: 0,
             tick_secs: 30,
@@ -1198,6 +1201,7 @@ mod tests {
             sweep_fee_sats: 400,
             min_bounty_sats: 1_000,
             min_profit_sats: 100,
+            max_loss_sats: 0,
             operator_outage_secs: 0,
             expiry_lead_secs: 0,
             tick_secs: 30,

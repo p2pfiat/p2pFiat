@@ -516,6 +516,7 @@ fn wt_config(dir: &std::path::Path) -> Config {
         sweep_fee_sats: SWEEP_FEE,
         min_bounty_sats: 2_000,
         min_profit_sats: 500,
+        max_loss_sats: 0,
         operator_outage_secs: 0,
         expiry_lead_secs: 36 * 3_600,
         tick_secs: 30,
@@ -1287,6 +1288,42 @@ async fn the_expiry_of_an_older_package_comes_from_the_indexer() {
         let c = svc.storage.get("old").unwrap();
         assert_eq!(matches!(c.state, WatchState::Unrolling { .. }), starts);
         assert_eq!(c.package.batch_expires_at, starts.then_some(expires));
+    }
+}
+
+/// `max_loss_sats`: an exit may cost that much more than its bounty, and not a sat more.
+#[tokio::test(flavor = "current_thread")]
+async fn an_allowed_loss_covers_a_coin_the_bounty_does_not_pay_for() {
+    // the coin of the fixture takes three steps
+    let cpfp_fee_sats = 1_650;
+    let loss = 3 * cpfp_fee_sats + SWEEP_FEE - BOUNTY_AMOUNT;
+    for (max_loss_sats, starts) in [(0, false), (loss - 1, false), (loss, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+        let chain = MockChain::new(100);
+        chain.fund_wallet(&w1, 1_000_000, 2);
+        let spec = BountySpec {
+            amount_sats: BOUNTY_AMOUNT,
+            vout: 2,
+            primary_pubkey: w1.xonly_pubkey.to_string(),
+            backup_pubkeys: vec![],
+            backup_csv: BACKUP_CSV,
+        };
+        let svc = WatchtowerService::new(
+            Config { max_loss_sats, cpfp_fee_sats, ..wt_config(dir.path()) },
+            w1.clone(),
+            WatchtowerStorage::open(dir.path().join("wt.json")).unwrap(),
+            chain.clone(),
+            MockArkIndexer::new(ArkVtxoState::OperatorUnreachable),
+        );
+        svc.register_package(build_contract_fixture("loss", spec, None, None, None, 180, 2), 1000).unwrap();
+        for i in 0..5 {
+            svc.tick(&HashMap::new(), 1001 + i).await.unwrap();
+            chain.mine_blocks(1);
+        }
+        let c = svc.storage.get("loss").unwrap();
+        assert_eq!(matches!(c.state, WatchState::VtxoConfirmed { .. }), starts, "max loss {max_loss_sats}: {:?}", c.state);
+        assert_eq!(c.cpfp_fees_spent, if starts { 3 * cpfp_fee_sats } else { 0 });
     }
 }
 

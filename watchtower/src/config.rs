@@ -35,6 +35,11 @@ pub struct Config {
     /// Minimum expected net profit required before starting an unroll (sats).
     #[serde(default = "d_min_profit")]
     pub min_profit_sats: u64,
+    /// How much more than its bounty an exit may cost (sats per coin). Above 0, `min_profit_sats`
+    /// no longer applies. For an operator who protects their own or their users' positions: anyone
+    /// whose package is accepted can make the watchtower lose this much.
+    #[serde(default)]
+    pub max_loss_sats: u64,
     /// Exit only when the operator has been unreachable for this long: an exit costs fees and
     /// cannot be undone.
     #[serde(default = "d_operator_outage")]
@@ -86,6 +91,15 @@ fn d_true() -> bool {
 }
 
 impl Config {
+    /// The most a watchtower may spend to bring in a bounty, its sweep included.
+    pub fn exit_budget_sats(&self, bounty_sats: u64) -> u64 {
+        if self.max_loss_sats > 0 {
+            bounty_sats.saturating_add(self.max_loss_sats)
+        } else {
+            bounty_sats.saturating_sub(self.min_profit_sats)
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let s = std::fs::read_to_string(path).with_context(|| format!("read {path:?}"))?;
         let cfg: Config = toml::from_str(&s).with_context(|| format!("parse {path:?}"))?;
