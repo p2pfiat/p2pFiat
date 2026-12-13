@@ -8847,9 +8847,10 @@ async function boot() {
       showToast(
         e?.spotMismatch
           ? `Cancelled: price differs by ${e.spotMismatch.diffPct.toFixed(2)}% (> ${e.spotMismatch.limitPct}% warning threshold) — adjust in Settings.`
-          : `Open failed: ${e.message}`,
-        6500
+          : `${e?.openOutcomeUnknown ? "⏳ Not confirmed yet" : "Open failed"}: ${e.message}`,
+        e?.openOutcomeUnknown ? 12_000 : 6500
       );
+      if (e?.openOutcomeUnknown) refresh().catch(() => {}); // shows it once Arkade has it
     } finally {
       pendingDeltas.remove(pendingId);
       renderPendingDeltas();

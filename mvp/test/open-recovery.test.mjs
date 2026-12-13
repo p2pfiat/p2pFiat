@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   combineAmount,
+  finalizeOrFound,
   isRetryableOpenError,
   notEnoughText,
   planOpenCoin,
@@ -49,4 +50,51 @@ test("not enough at all says what is needed and what there is", () => {
   const plan = planOpenCoin([coin("a", 1000), coin("b", 500)], 4220);
   assert.equal(plan.action, "short");
   assert.match(notEnoughText(plan), /needs 4,220 sats, you have 1,500 sats/);
+});
+
+test("an open whose LP reply is lost is found on Arkade, without waiting for the timeout", async () => {
+  let looks = 0;
+  const r = await finalizeOrFound({
+    send: () => new Promise(() => {}),
+    exists: async () => {
+      if (++looks === 1) throw new Error("Load failed"); // offline for a moment
+      return looks >= 3;
+    },
+    pollMs: 1,
+  });
+  assert.deepEqual(r, { found: true });
+});
+
+test("the LP's reply wins when it comes first", async () => {
+  const r = await finalizeOrFound({ send: async () => ({ status: "open" }), exists: async () => assert.fail("not needed"), pollMs: 50 });
+  assert.deepEqual(r, { reply: { status: "open" } });
+});
+
+test("after a timeout the app keeps looking, and then says that the contract may still open", async () => {
+  const send = async () => {
+    throw new Error("NIP-17 RPC timeout for open/finalize");
+  };
+  let looks = 0;
+  assert.deepEqual(await finalizeOrFound({ send, exists: async () => ++looks >= 4, pollMs: 1, graceMs: 1000 }), { found: true });
+  await assert.rejects(
+    finalizeOrFound({ send, exists: async () => false, pollMs: 1, graceMs: 10 }),
+    (e) => e.openOutcomeUnknown === true && /may still open.*timeout for open\/finalize/.test(e.message)
+  );
+});
+
+test("a refusal by Arkade is thrown as it is, after one look", async () => {
+  let looks = 0;
+  const refused = new Error("MALFORMED_ARK_TX (13): invalid anchor output amount: got 340, expected max 329");
+  await assert.rejects(
+    finalizeOrFound({
+      send: async () => {
+        throw refused;
+      },
+      exists: async () => (looks++, false),
+      pollMs: 1,
+      graceMs: 1000,
+    }),
+    (e) => e === refused
+  );
+  assert.equal(looks, 1);
 });

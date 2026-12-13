@@ -12,6 +12,7 @@ import {
   pickAnchorFeeCoin,
   pickStrictUserCoin,
   taprootScriptHex,
+  openChange,
   planStrictOpen,
   planUserPaidAnchor,
   setOpenMode,
@@ -141,4 +142,17 @@ test("a strict open spends the user's coin that costs the least fee", () => {
   // the coin covers the LP's share of the fee too, whatever coin the LP picks
   assert.equal(pickStrictUserCoin(INFO, [fresh(11_150)], 11_111, 11_111, NOW), null);
   assert.equal(pickStrictUserCoin(INFO, [{ ...old(50_000), isSpent: true }], 11_111, 11_111, NOW), null);
+});
+
+test("an instant open never leaves 330 sats or more in the anchor", () => {
+  for (const u of [0, 1, 165, 329, 330, 340, 349, 350, 5000])
+    for (const l of [0, 1, 165, 329, 330, 340, 349, 350, 5000]) {
+      const c = openChange(BigInt(u), BigInt(l));
+      const left = BigInt(u + l) - c.user - c.lp;
+      assert.ok(left >= 0n && left < 330n, `${u}/${l} leaves ${left}`);
+      for (const out of [c.user, c.lp]) assert.ok(out === 0n || out >= 330n);
+      if (u >= 330) assert.equal(c.user, BigInt(u)); // the wallet checks this exact amount
+    }
+  assert.deepEqual(openChange(0n, 340n), { user: 0n, lp: 340n });
+  assert.deepEqual(openChange(170n, 170n), { user: 340n, lp: 0n });
 });

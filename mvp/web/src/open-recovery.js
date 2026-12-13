@@ -28,6 +28,57 @@ export function isRetryableOpenError(err) {
   );
 }
 
+/** While the LP's reply to `open/finalize` is out, how often to look for the contract on Arkade. */
+export const FINALIZE_POLL_MS = 3_000;
+/** How long to keep looking after the LP did not answer, or said that Arkade is not done yet. */
+export const FINALIZE_GRACE_MS = 20_000;
+
+/** True when an error of `open/finalize` does not tell whether the contract was opened. */
+export function isOpenOutcomeUnknown(err) {
+  return (
+    Boolean(err?.code) ||
+    /timeout|timed out|finalize pending|\b50[234]\b|relay|failed to fetch|load failed|network/i.test(String(err?.message || err || ""))
+  );
+}
+
+/**
+ * Send the signed open and find out how it ended. The LP's reply can get lost while the contract is
+ * open, so Arkade is asked too: `{ reply }` when the LP answered first, `{ found: true }` when the
+ * contract coin was seen first. `exists()` says whether that coin is live; it may throw (offline).
+ * A refusal is thrown after one last look. When the outcome stays unknown, the thrown error has
+ * `openOutcomeUnknown` and says that the contract may still open.
+ */
+export async function finalizeOrFound({ send, exists, onWait = () => {}, pollMs = FINALIZE_POLL_MS, graceMs = FINALIZE_GRACE_MS }) {
+  const look = async () => Boolean(await Promise.resolve().then(exists).catch(() => false));
+  let answer = null;
+  const replied = Promise.resolve()
+    .then(send)
+    .then(
+      (reply) => (answer = { reply }),
+      (error) => (answer = { error })
+    );
+  const pause = () => new Promise((r) => setTimeout(r, pollMs));
+  while (!answer) {
+    await Promise.race([replied, pause()]);
+    if (answer) break;
+    onWait();
+    if (await look()) return { found: true };
+  }
+  if (!answer.error) return { reply: answer.reply };
+  if (await look()) return { found: true };
+  if (!isOpenOutcomeUnknown(answer.error)) throw answer.error;
+  for (const until = Date.now() + graceMs; Date.now() < until; ) {
+    await pause();
+    if (await look()) return { found: true };
+  }
+  const err = new Error(
+    `The LP did not confirm the contract in time, but it may still open. The app keeps checking; wait a few minutes before you lock again (${answer.error?.message || answer.error})`
+  );
+  if (answer.error?.code) err.code = answer.error.code;
+  err.openOutcomeUnknown = true;
+  throw err;
+}
+
 /**
  * What to do to get one coin of at least `need` sats for an open.
  * `coins`: the wallet's live coins; `isReserved(coin)`: in use by another transaction in progress.
