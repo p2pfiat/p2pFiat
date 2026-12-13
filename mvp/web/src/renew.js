@@ -19,6 +19,7 @@
 //
 // A swept coin whose contract Arkade cannot handle any more (the old dispute format) is paid out
 // instead: one coin for the user and one for the LP, at the price of that moment (`outputs`).
+import { WATCHTOWER_MAX_STEPS } from "./watchtower-bounty.js";
 import {
   Batch,
   CSVMultisigTapscript,
@@ -60,7 +61,7 @@ const OUTPOINT = /^[0-9a-f]{64}:[0-9]+$/;
 const low = (v) => String(v ?? "").toLowerCase();
 
 /** Renew a contract as soon as it is free when its exit takes more steps than this. */
-export const RENEW_STEPS = 4;
+export const RENEW_STEPS = WATCHTOWER_MAX_STEPS;
 /** Safety cap on LP-sponsored batch-at-open Arkade intent fees (0.30%, above 0.20% default). */
 export const MAX_BATCH_AT_OPEN_FEE_BPS = 30;
 const DUST_SATS = 330;

@@ -103,7 +103,7 @@ import {
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
 import { assertPreparedRollStillValid } from "./roll-flow.js";
-import { chainHops, FREE_REFRESH_SECS, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
+import { chainHops, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
 import {
@@ -1367,8 +1367,8 @@ export class BrowserP2pFiatWallet {
 
   /**
    * The contract coins of open positions on Arkade: { vtxoTxid: { expiresAt, swept, steps } }, where
-   * `steps` is how many transactions an exit takes. Asked only for coins that can be renewed for
-   * free, and once per coin: a coin's chain never changes.
+   * `steps` is how many transactions an exit takes (0: not known yet). Asked once per coin: a
+   * coin's chain never changes.
    */
   async contractCoins() {
     if (this.arkOnline === false) return {};
@@ -1392,13 +1392,10 @@ export class BrowserP2pFiatWallet {
       }
     }
     this._contractSteps ??= new Map();
-    const free = Object.entries(out).filter(([, c]) => {
-      const left = secsLeft(c.coin);
-      return !c.swept && left !== null && left > 0 && left < FREE_REFRESH_SECS;
-    });
-    for (let i = 0; i < free.length; i += 4) {
+    const live = Object.entries(out).filter(([, c]) => !c.swept && secsLeft(c.coin) > 0);
+    for (let i = 0; i < live.length; i += 4) {
       await Promise.all(
-        free.slice(i, i + 4).map(async ([txid, c]) => {
+        live.slice(i, i + 4).map(async ([txid, c]) => {
           if (!this._contractSteps.has(txid)) {
             const steps = await chainHops(this.indexerProvider, [{ ...c.coin, isPreconfirmed: true }]);
             if (steps > 0) this._contractSteps.set(txid, steps); // 0: no answer, ask again next time

@@ -50,7 +50,8 @@ test("when a contract coin is renewed", () => {
   assert.equal(renewDue(undefined, 99, NOW), false);
   // a long exit: as soon as it is free, not before
   assert.equal(renewDue(at(5.9), 5, NOW), true);
-  assert.equal(renewDue(at(5.9), 4, NOW), false);
+  assert.equal(renewDue(at(5.9), 4, NOW), true);
+  assert.equal(renewDue(at(5.9), 3, NOW), false, "the watchtower can do three steps");
   assert.equal(renewDue(at(6.1), 99, NOW), false);
   assert.equal(renewDue(at(5.9), undefined, NOW), false);
   const coin = { value: 5000, expiresAt: at(2) };
@@ -868,7 +869,7 @@ test("an LP that cannot recover, or sees the coin otherwise, is not used", async
   unchanged(live);
 });
 
-test("the contract coins: expiry, swept, and exit steps only where renewing is free, asked once", async () => {
+test("the contract coins: expiry, swept, and the exit steps of every live coin, asked once", async () => {
   mem.set("p2pfiat_user_positions", "{}");
   const deep = openPosition({}, { expiresAt: new Date(Date.now() + 5.5 * DAY * 1000) });
   const fresh = openPosition({}, { expiresAt: new Date(Date.now() + 6.9 * DAY * 1000) });
@@ -882,8 +883,8 @@ test("the contract coins: expiry, swept, and exit steps only where renewing is f
   };
   const first = await wallet.contractCoins();
   assert.equal(first[deep.vtxoTxid].steps, 5);
-  assert.deepEqual([first[fresh.vtxoTxid].steps, first[swept.vtxoTxid].swept, first[silent.vtxoTxid].steps], [0, true, 0]);
-  assert.deepEqual(asked.sort(), [deep.vtxoTxid, silent.vtxoTxid].sort());
+  assert.deepEqual([first[fresh.vtxoTxid].steps, first[swept.vtxoTxid].swept, first[silent.vtxoTxid].steps], [5, true, 0]);
+  assert.deepEqual(asked.sort(), [deep.vtxoTxid, fresh.vtxoTxid, silent.vtxoTxid].sort());
   await wallet.contractCoins();
   assert.equal(asked.filter((t) => t === deep.vtxoTxid).length, 1);
   assert.equal(asked.filter((t) => t === silent.vtxoTxid).length, 2, "no answer is asked again");

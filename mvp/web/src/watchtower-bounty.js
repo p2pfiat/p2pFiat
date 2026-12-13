@@ -12,6 +12,18 @@ import { secsLeft } from "./vtxo-refresh.js";
 
 export const WATCHTOWER_MIN_BOUNTY_SATS = 1_000;
 
+/**
+ * The most transactions an exit of a contract coin may take for the watchtower to do it. At 1 sat/vB
+ * a step costs about 400 sats, so the usual bounty and the loss our watchtower accepts
+ * (`max_loss_sats = 600`) cover three. A coin from a batch takes one to three.
+ */
+export const WATCHTOWER_MAX_STEPS = 3;
+
+/** True when an exit of this coin (see `contractCoins`) takes too many steps for the watchtower. */
+export function tooDeepForWatchtower(coin) {
+  return Number(coin?.steps || 0) > WATCHTOWER_MAX_STEPS;
+}
+
 /** Bounty sats reserved for a contract of `totalCollateralSats` (0 when it is too small). */
 export function bountyForCollateral(totalCollateralSats) {
   const total = BigInt(totalCollateralSats || 0);
