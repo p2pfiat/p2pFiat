@@ -2528,6 +2528,7 @@ function renderPositions() {
             closeRefused: closeRefusedMap.has(p.positionId),
             legacy,
             csvReady: Boolean(csvSt?.ready),
+            exitDelaySecs: Number(appWallet?.exitDelaySecs || 0) || null,
             csvUnlockAt: csvSt?.unlockAt || null,
             tipMedianTime: csvSt?.tipMedianTime || null,
           })

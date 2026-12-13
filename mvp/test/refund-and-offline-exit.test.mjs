@@ -682,6 +682,7 @@ test("the wallet signs only a refund that waits a day longer than the other exit
     });
   check(build(refundSequence(2048)));
   assert.equal(refundDelaySecs(build(refundSequence(2048))), 173 * 512);
+  for (const none of [0xfffffffe, 173, refundSequence(2048) + 2 ** 31]) assert.equal(refundDelaySecs(build(none)), 0, "no time lock");
   for (const bad of [(1 << 22) | 4, (1 << 22) | 172, (1 << 22) | 60_000, 173, refundSequence(2048) + 2 ** 31]) {
     assert.throws(() => check(build(bad)), /agreed time onchain/, String(bad));
   }

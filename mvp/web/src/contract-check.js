@@ -41,14 +41,16 @@ export function refundSequence(exitDelaySecs) {
   return (1 << 22) | (Math.floor(Number(exitDelaySecs) / 512) + Math.ceil(REFUND_EXTRA_DELAY_SECS / 512));
 }
 
-/** Seconds a refund waits after its coin confirmed, read from the signed transaction itself. */
+/** Seconds a refund waits after its coin confirmed, read from the signed transaction; 0 without a time lock. */
 export function refundDelaySecs(txHex) {
   const tx = btc.Transaction.fromRaw(hex.decode(low(txHex)), {
     allowUnknownInputs: true,
     allowUnknownOutputs: true,
     disableScriptCheck: true,
   });
-  return (Number(tx.getInput(0).sequence) & 0xffff) * 512;
+  const sequence = Number(tx.getInput(0).sequence) >>> 0;
+  const timeLocked = sequence < 2 ** 31 && Boolean(sequence & (1 << 22));
+  return timeLocked ? (sequence & 0xffff) * 512 : 0;
 }
 
 /**

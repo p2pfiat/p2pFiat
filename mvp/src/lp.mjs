@@ -3587,7 +3587,7 @@ export async function createLpServer({
   }, 5_000);
   bootFinalizeTimer.unref?.();
 
-  // Forced exits, only when the operator asks for one (see lp-exit.mjs and lp-admin.mjs).
+  // Forced exits: when the operator asks for one, or someone else put a coin onchain (see lp-exit.mjs and lp-admin.mjs).
   const exitIdentity = SingleKey.fromHex(lpKey.privHex);
   const forcedExits = createForcedExits({
     store,
@@ -3621,6 +3621,11 @@ export async function createLpServer({
     serverXOnly,
     deprecatedServerPubkeys,
     checkpointTapscript,
+    isOnchain: (pos) =>
+      esploraFetch(`/tx/${pos.vtxoTxid}`).then(Boolean, (err) => {
+        if (/not found|404/i.test(err.message)) return false;
+        throw err; // unknown: ask again later rather than have the wrong payout signed
+      }),
     requestExit: (pub, params) => {
       if (!nip17Peer) throw new Error("no Nostr relays");
       return nip17Peer.request(pub, "request_exit", params, DISPUTE_RPC_TIMEOUT_MS);

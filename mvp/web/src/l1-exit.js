@@ -109,6 +109,7 @@ export function evaluatePositionExitPolicy({
   closeRefused = false,
   legacy = false,
   csvReady = false,
+  exitDelaySecs = null,
   csvUnlockAt = null,
   tipMedianTime = null,
 }) {
@@ -131,10 +132,16 @@ export function evaluatePositionExitPolicy({
     const requiresCsvWait = !csvReady;
     const canCoopCloseOnL1 = !legacy && Boolean(pos?.exitScriptHex) && Boolean(pos?.contractPkScriptHex);
     // the refund waits longer onchain than the dispute leaves; older refunds do not
-    const extraWait = hasSignedRefund ? Math.max(0, refundDelaySecs(ref.tx_hex) - Number(pos.exitDelaySecs || 512)) : 0;
+    let extraWait = 0;
+    let refundReadable = true;
+    try {
+      if (hasSignedRefund) extraWait = Math.max(0, refundDelaySecs(ref.tx_hex) - Number(pos.exitDelaySecs || exitDelaySecs || 512));
+    } catch {
+      refundReadable = false; // a damaged record must not break the list of positions
+    }
     const refundOpensAt = csvUnlockAt ? Math.max(refundUnlockAt, Number(csvUnlockAt) + extraWait) : null;
     const refundWaits = extraWait >= 512 && !(refundOpensAt && chainNow >= refundOpensAt);
-    const canBroadcastL1Refund = hasSignedRefund && !requiresCsvWait && refundUnlocked && !refundWaits;
+    const canBroadcastL1Refund = hasSignedRefund && refundReadable && !requiresCsvWait && refundUnlocked && !refundWaits;
     return {
       isL1Position,
       canExitArk,
@@ -142,7 +149,8 @@ export function evaluatePositionExitPolicy({
       canCoopCloseOnArk,
       canCoopCloseOnL1,
       canRollOrRenew,
-      canForceExitDlc: hasDispute && lpAllowsForce,
+      // onchain the refund's clock runs: the user must not have to wait for the LP to refuse a close
+      canForceExitDlc: hasDispute,
       canForceExitDlcOnArk: false,
       hasSignedRefund,
       refundUnlockAt: refundOpensAt || refundUnlockAt,
@@ -150,6 +158,8 @@ export function evaluatePositionExitPolicy({
       canBroadcastL1Refund,
       refundBlockReason: !hasSignedRefund
         ? "No co-signed refund transaction stored for this position."
+        : !refundReadable
+          ? "The stored refund transaction cannot be read."
         : requiresCsvWait
           ? "Waiting for L1 exit delay (CSV) before the refund can broadcast."
           : !refundUnlocked
@@ -165,7 +175,7 @@ export function evaluatePositionExitPolicy({
         : requiresCsvWait
           ? "Waiting for L1 exit delay (CSV) before the L1 close tx can confirm."
           : !lpAllowsForce
-            ? "LP is online — use Close on L1 at Spot first (no Nostracles needed). Force Exit unlocks automatically if Close fails or LP goes offline."
+            ? "LP is online — Close on L1 at Spot is cheaper and faster. Use Force Exit if the LP stalls."
             : null,
     };
   }

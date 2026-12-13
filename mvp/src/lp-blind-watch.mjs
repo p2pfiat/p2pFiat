@@ -104,6 +104,8 @@ export function createBlindExitWatcher({
   requestExit = null,
   requestDisputeSig,
   fetchSlotProofs = fetchSlotAttestationProofs,
+  /** Whether the contract coin is onchain: lp-exit.mjs settles it there, not this watcher. */
+  isOnchain = async () => false,
   nowSecs = () => Math.floor(Date.now() / 1000),
   log = console,
 }) {
@@ -133,9 +135,16 @@ export function createBlindExitWatcher({
     const parsed = parseBlindExitRequests(events, outpoint, oracles, manifest);
     if (parsed.length === 0) return pos.blindExitLock || null;
 
+    // An oracle has one lock per coin: a later record replaces its earlier one
+    const latest = new Map();
+    for (const r of parsed) {
+      const prev = latest.get(r.oracle_pubkey_hex);
+      if (!prev || Number(r.locked_at || 0) >= Number(prev.locked_at || 0)) latest.set(r.oracle_pubkey_hex, r);
+    }
+
     // Pick the slot with the most locks (or highest slot if tied)
     const bySlot = new Map();
-    for (const r of parsed) {
+    for (const r of latest.values()) {
       const key = `${r.target_slot_epoch}:${r.requester_pubkey_hex}`;
       if (!bySlot.has(key)) bySlot.set(key, []);
       bySlot.get(key).push(r);
@@ -213,6 +222,9 @@ export function createBlindExitWatcher({
 
     // 2. Auto-settle Phase 2 offchain on Ark once slot matures
     if (now >= lock.targetSlotEpoch && lock.lockedOracles.length >= threshold && arkProvider && checkpointTapscript) {
+      // An oracle signs one payout per coin. An offchain one for a coin that is onchain is useless,
+      // and would keep the real payout from being signed.
+      if (lock.disputeMode === "l1" || (await isOnchain(pos))) return { status: "onchain", lock };
       const oraclePubsHex = manifest.oracle_pubkeys_hex?.length
         ? manifest.oracle_pubkeys_hex
         : oracles.map((o) => o.pubkey);
@@ -243,7 +255,8 @@ export function createBlindExitWatcher({
         signParty: (h) => schnorrSign(lpKey, h),
         targetSlotEpoch: lock.targetSlotEpoch,
         slotAttestations: fetched.proofs,
-        forcingParty: lpKey.pubHex,
+        // the oracles split the fees by who requested the slot
+        forcingParty: lock.requesterPubHex,
       });
       if (collected.oracleSigsByPub.size < threshold) {
         return { status: "waiting_sigs", lock, errors: collected.errors };
