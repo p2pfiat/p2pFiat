@@ -6,7 +6,7 @@ import { hex } from "@scure/base";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { Unroll } from "@arkade-os/sdk";
 import { keyFromHex, randomEvenKey, schnorrSign } from "../src/crypto.mjs";
-import { buildDlcContractScript, buildDisputeManifest } from "../src/contract.mjs";
+import { buildDlcContractScript, buildDisputeManifest, buildLpExitSuite } from "../src/contract.mjs";
 import { createForcedExits, exitDecision, findPosition, findSignedManifest, settledAmounts, termEnd } from "../src/lp-exit.mjs";
 import { accrualEnd, computeDisputeManifestHash, disputeLeavesFromTapTree, exitConsentHash, manifestAccrued } from "../web/src/dispute-manifest.js";
 import { checkManifest, payoutScriptHex } from "../web/src/contract-check.js";
@@ -26,7 +26,7 @@ const quorum = { threshold: 2, oracles: oracleKeys.map((k, i) => ({ name: `O${i 
 /** Run by lp-exit-v4.test.mjs for contracts whose dispute leaves hold a party's key. */
 const V4 = process.env.CONTRACT === "v4";
 const VERSION = V4 ? 4 : 3;
-const { vtxoScript, disputeClosure } = buildDlcContractScript(user.pubXOnly, lpKey.pubXOnly, server.pubXOnly, 2048n, quorum, { partyLeaves: V4 });
+const { vtxoScript, exitClosure, disputeClosure } = buildDlcContractScript(user.pubXOnly, lpKey.pubXOnly, server.pubXOnly, 2048n, quorum, { partyLeaves: V4 });
 const txid = "ab".repeat(32);
 
 function manifestOf({ side = "short", openedAt = NOW - 2 * DAY, endsAt = NOW - DAY, fundingBps = side === "long" ? -3 : 3, total = 40_000, notional = 12 } = {}) {
@@ -270,6 +270,43 @@ test("nothing is exited unless the operator asks", async () => {
   await w.run(60);
   assert.equal(w.pos().forcedExit, undefined);
   assert.deepEqual(w.log, []);
+});
+
+/** A position with a signed refund, whose coin somebody put onchain at NOW. */
+function onchainPosition({ endsAt = NOW - DAY } = {}) {
+  const exitSuite = buildLpExitSuite({
+    vtxoTxid: txid, totalCollateralSats: 40_000, notionalUsd: 12, openSpotUsd: 60_000, contractScript: vtxoScript, exitClosure,
+    exitDelaySecs: 2048n, userPubXOnly: user.pubXOnly, lpKey, oraclePubHex: oracleKeys[0].pubHex, oracleEventId: "x",
+    refundLockTime: endsAt + DAY, termSecs: DAY, includeAdaptorPayouts: false,
+  });
+  exitSuite.refund.user_sig = "aa".repeat(64);
+  return position({ endsAt, openedAt: endsAt - DAY, pos: { exitSuite, exitScriptHex: hex.encode(exitClosure.script) } });
+}
+
+test("a coin somebody put onchain: the LP settles it at the oracle price before the refund opens", async () => {
+  const w = world({ ask: false, pos: onchainPosition(), spot: 75_000 });
+  await w.run(6 * 60);
+  assert.equal(w.pos().forcedExit, undefined, "first the user's time to settle it");
+  await w.run(90);
+  assert.equal(w.pos().status, "closed");
+  assert.equal(w.pos().forcedExit.auto, true);
+  assert.equal(w.pos().closeSpotUsd, 75_000, "at the price of now, not of the last roll");
+  assert.ok(w.now < NOW + 173 * 512, "before the refund could be sent");
+});
+
+test("a coin onchain during the term is left alone until after the term", async () => {
+  const w = world({ ask: false, pos: onchainPosition({ endsAt: NOW + 2 * DAY }) });
+  await w.run(2 * 24 * 60 + 5 * 60);
+  assert.equal(w.pos().forcedExit, undefined);
+  await w.run(120);
+  assert.equal(w.pos().status, "closed");
+});
+
+test("the oracles stay away: the LP sends the refund, but not before its own delay", async () => {
+  const w = world({ ask: false, pos: onchainPosition(), offline: oracleKeys.map((k) => k.pubHex) });
+  await w.run(24 * 60);
+  assert.equal(w.sent.length, 0);
+  assert.equal(w.pos().forcedExit.stage, "waiting");
 });
 
 test("asking for an exit: the plan, the request, and no other reason needed", async () => {

@@ -11,7 +11,7 @@ import { Transaction, Unroll, VtxoScript } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
 import { base64, hex } from "@scure/base";
 import { secsLeft } from "../web/src/vtxo-refresh.js";
-import { manifestSigValid } from "../web/src/contract-check.js";
+import { manifestSigValid, refundDelaySecs } from "../web/src/contract-check.js";
 import { nonCommitmentTxids } from "../web/src/l1-exit.js";
 import { finalizeRefundTx } from "../web/src/l1-close.js";
 import { userEquitySats } from "../web/src/settle-check.js";
@@ -50,6 +50,12 @@ export const EXIT_GRACE_SECS = 24 * HOUR;
 export const EXIT_SHARE = 0.55;
 /** The exit may cost at most this part of the LP's share, unless the operator accepts more. */
 export const EXIT_MAX_COST = 0.5;
+/**
+ * The LP settles a coin that someone put onchain this long before its refund opens. The refund pays
+ * an old price and the user can send it, so the LP must be first; before this moment it leaves the
+ * user time to settle.
+ */
+export const SETTLE_BEFORE_REFUND_SECS = 18 * HOUR;
 /** Rough size of one step: a tree or checkpoint transaction and the child that pays its fee. */
 export const EXIT_STEP_VBYTES = 350;
 /** An exit is stopped when no step reached the chain for this long. */
@@ -461,7 +467,8 @@ export function createForcedExits({
     const failingSince = since > 0 ? since : tipTime;
     if (!(since > 0)) setExit(pos.positionId, { oraclesFailingSince: failingSince });
     const giveUpAt = failingSince + ORACLE_GIVE_UP_SECS;
-    const refundHeight = Number(ref.refund_height || 0);
+    const coinTime = Number((await esplora(`/tx/${pos.vtxoTxid}/status`))?.block_time || 0);
+    const refundHeight = Math.max(Number(ref.refund_height || 0), coinTime + refundDelaySecs(ref.tx_hex) + CSV_MARGIN_SECS);
     if (!(tipTime > refundHeight) || tipTime < giveUpAt) {
       say(
         pos.positionId,
@@ -696,6 +703,24 @@ export function createForcedExits({
     }
   }
 
+  /**
+   * Someone else put this coin onchain and nobody settled it: settle it at the oracle price before
+   * the refund opens. That is never before 6 h after the term, so every contract version allows it.
+   */
+  async function settleBeforeRefund(pos) {
+    const ref = pos.exitSuite?.refund;
+    if (!ref?.tx_hex || !ref.user_sig || !ref.lp_sig || !pos.disputeManifest) return;
+    if (pos.forcedExit?.stage === "requested") return; // that exit finds the coin onchain by itself
+    if (nowSecs() < Number(ref.refund_height) - SETTLE_BEFORE_REFUND_SECS) return;
+    const st = await esplora(`/tx/${pos.vtxoTxid}/status`).catch(() => null);
+    if (!st?.confirmed) return;
+    const opens = Math.max(Number(ref.refund_height), Number(st.block_time) + refundDelaySecs(ref.tx_hex));
+    if (nowSecs() < opens - SETTLE_BEFORE_REFUND_SECS) return;
+    if (await closeIfSpent(pos)) return;
+    patch(pos.positionId, { forcedExit: { stage: "waiting", auto: true, at: nowSecs(), onchainAt: Number(st.block_time) } });
+    say(pos.positionId, "is onchain and its refund opens soon; settling it at the oracle price");
+  }
+
   const active = (p) => p.status === "open" && ["unrolling", "waiting", "signed"].includes(p.forcedExit?.stage);
   let busy = false;
 
@@ -707,7 +732,7 @@ export function createForcedExits({
       const open = Object.values(store.read().positions || {}).filter((p) => p.status === "open");
       let running = false;
       for (const pos of open.filter(active)) {
-        running = true;
+        if (!pos.forcedExit.auto) running = true; // an automatic one has its coin onchain: no fees to share
         try {
           if (pos.forcedExit.stage === "unrolling") await unroll(pos);
           else if (pos.forcedExit.stage === "waiting") await sign(pos);
@@ -715,6 +740,9 @@ export function createForcedExits({
         } catch (err) {
           say(pos.positionId, `${pos.forcedExit.stage}: ${err?.message || err}`);
         }
+      }
+      for (const pos of open.filter((p) => !active(p))) {
+        await settleBeforeRefund(pos).catch((err) => say(pos.positionId, `onchain check failed: ${err?.message || err}`));
       }
       if (running) return; // one at a time: they share the coins that pay the fees
       for (const pos of open.filter((p) => p.forcedExit?.stage === "requested")) {

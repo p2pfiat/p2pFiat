@@ -2528,6 +2528,7 @@ function renderPositions() {
             closeRefused: closeRefusedMap.has(p.positionId),
             legacy,
             csvReady: Boolean(csvSt?.ready),
+            csvUnlockAt: csvSt?.unlockAt || null,
             tipMedianTime: csvSt?.tipMedianTime || null,
           })
         : null;
@@ -2556,7 +2557,7 @@ function renderPositions() {
                           <span class="pill ${policy.refundUnlocked ? "ok" : "muted-pill"}">${policy.refundUnlockAt ? fmtTxWhen(policy.refundUnlockAt * 1000) : "Post-term"}</span>
                         </div>
                         <div class="muted" style="margin-bottom:4px">
-                          Pre-signed fallback at the open/last-roll price when both LP and oracles are unavailable (unlocks 24h after term end).
+                          Pre-signed fallback at the open/last-roll price when both LP and oracles are unavailable. Unlocks 24h after the term ends, and a day after the other onchain exits. If the price moved against you, use Force Exit before then: the LP can send this refund too.
                         </div>
                         <div class="action-row" style="margin-top:6px">
                           <button class="btn small secondary" data-refund-l1="${p.positionId}" ${policy.canBroadcastL1Refund ? "" : "disabled"}>⏱ Broadcast L1 Refund</button>
