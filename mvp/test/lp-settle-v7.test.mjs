@@ -136,7 +136,7 @@ function world({ oracleFeeSats = 500 } = {}) {
     await requestBlindExit({ manifest, requesterPubHex: user.pubHex, signExitRequest: (h) => schnorrSign(user, h), targetSlotEpoch: slot, disputeMode: "l1", oracles: which.map((o) => ({ pubkey: o.pubHex })), request: w.requestExit });
     return slot;
   };
-  const refundOpens = NOW + 2367 * 512;
+  const refundOpens = NOW + 10129 * 512;
   w.settledInTime = () => {
     assert.equal(w.pos().status, "closed", w.log.join("\n"));
     assert.ok(!w.pos().forcedExit.isRefund, "not the refund");
@@ -233,10 +233,10 @@ test("v7: oracles that answer but refuse do not lead to the refund; oracles that
   assert.ok(gone.pos().forcedExit.oraclesFailingSince > 0, "it counts from here");
 });
 
-test("v7: the oracles are gone: the LP sends the refund, after its two weeks and not before", async () => {
+test("v7: the oracles are gone: the LP sends the refund, after its 60 days and not before", async () => {
   const w = world();
   w.offline = w.oracles.map((o) => o.pubHex);
-  await w.run(14 * DAY, 6 * HOUR);
+  await w.run(60 * DAY, DAY);
   assert.equal(w.sent.length, 0);
   await w.run(4 * HOUR, HOUR);
   assert.equal(w.pos().forcedExit.isRefund, true, w.log.join("\n"));

@@ -407,7 +407,7 @@ test("LP forced exit unrolls via local unrollCache when Arkade indexer is offlin
         return broadcastTxid;
       }
       if (path === `/tx/${TXID}/status`) {
-        return onchainConfirmed ? { confirmed: true, block_time: openedAt - 14 * DAY } : { confirmed: false };
+        return onchainConfirmed ? { confirmed: true, block_time: openedAt - 60 * DAY } : { confirmed: false };
       }
       if (path === `/tx/${TXID}/outspend/0`) {
         return broadcastTxid
@@ -645,14 +645,14 @@ test("refund miner fee caps, legacy 0-sat acceptance, T8 dynamic dispute fees & 
   const csvDoneAfterRefund = csvMaturityStatus({
     confirmed: true,
     blockTime: NOW,
-    tipMedianTime: NOW + 15 * DAY, // past the lock time and the refund's own two weeks
+    tipMedianTime: NOW + 61 * DAY, // past the lock time and the refund's own 60 days
     exitDelaySecs: Number(EXIT_DELAY),
   });
   assert.equal(
     evaluatePositionExitPolicy({ pos, csvReady: csvDoneAfterRefund.ready, csvUnlockAt: csvDoneAfterRefund.unlockAt, tipMedianTime: csvDoneAfterRefund.tipMedianTime }).canBroadcastL1Refund,
     true
   );
-  // The coin went onchain only now: the other exits open first, the refund two weeks later
+  // The coin went onchain only now: the other exits open first, the refund 60 days later
   const at = refundLockTime + 5 * DAY;
   const policyAfter = (secs) => {
     const c = csvMaturityStatus({ confirmed: true, blockTime: at, tipMedianTime: at + secs, exitDelaySecs: Number(EXIT_DELAY) });
@@ -661,13 +661,13 @@ test("refund miner fee caps, legacy 0-sat acceptance, T8 dynamic dispute fees & 
   const early = policyAfter(Number(EXIT_DELAY) + 700);
   assert.equal(early.requiresCsvWait, false, "force exit is open");
   assert.equal(early.canBroadcastL1Refund, false);
-  assert.match(early.refundBlockReason, /14 days longer/);
-  assert.equal(policyAfter(Number(EXIT_DELAY) + 13 * DAY).canBroadcastL1Refund, false);
-  assert.equal(policyAfter(Number(EXIT_DELAY) + 14 * DAY + 1_200).canBroadcastL1Refund, true);
+  assert.match(early.refundBlockReason, /60 days longer/);
+  assert.equal(policyAfter(Number(EXIT_DELAY) + 59 * DAY).canBroadcastL1Refund, false);
+  assert.equal(policyAfter(Number(EXIT_DELAY) + 60 * DAY + 1_200).canBroadcastL1Refund, true);
 });
 
-test("the wallet signs only a refund that waits two weeks longer than the other exits", () => {
-  assert.equal(refundSequence(2048), (1 << 22) | (4 + 2363));
+test("the wallet signs only a refund that waits 60 days longer than the other exits", () => {
+  assert.equal(refundSequence(2048), (1 << 22) | (4 + 10125));
   const build = (sequence, version = 2) => {
     const tx = new btc.Transaction({ version, lockTime: NOW });
     tx.addInput({ txid: TXID, index: 0, sequence });
@@ -682,9 +682,9 @@ test("the wallet signs only a refund that waits two weeks longer than the other 
       minLockTime: NOW, exitDelaySecs: 2048n,
     });
   check(build(refundSequence(2048)));
-  assert.equal(refundDelaySecs(build(refundSequence(2048))), 2367 * 512);
+  assert.equal(refundDelaySecs(build(refundSequence(2048))), 10129 * 512);
   for (const none of [0xfffffffe, 173, refundSequence(2048) + 2 ** 31]) assert.equal(refundDelaySecs(build(none)), 0, "no time lock");
-  for (const bad of [(1 << 22) | 4, (1 << 22) | 173, (1 << 22) | 2366, (1 << 22) | 60_000, 173, refundSequence(2048) + 2 ** 31]) {
+  for (const bad of [(1 << 22) | 4, (1 << 22) | 173, (1 << 22) | 10128, (1 << 22) | 60_000, 173, refundSequence(2048) + 2 ** 31]) {
     assert.throws(() => check(build(bad)), /agreed time onchain/, String(bad));
   }
   assert.throws(() => check(build(refundSequence(2048), 1)), /agreed time onchain/, "version 1 has no relative locks");

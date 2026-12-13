@@ -2558,7 +2558,7 @@ function renderPositions() {
                           <span class="pill ${policy.refundUnlocked ? "ok" : "muted-pill"}">${policy.refundUnlockAt ? fmtTxWhen(policy.refundUnlockAt * 1000) : "Post-term"}</span>
                         </div>
                         <div class="muted" style="margin-bottom:4px">
-                          The last way out, at the price of your last roll, for when the Nostracles of this contract are gone. It needs no LP, Arkade, Nostracle or watchtower, only Bitcoin. It opens well after the other onchain exits (14 days in new contracts), at the date shown. Use Force Exit before then for a fair price: the LP can send this refund too.
+                          The last way out, at the price of your last roll, for when the Nostracles of this contract are gone. It needs no LP, Arkade, Nostracle or watchtower, only Bitcoin. It opens well after the other onchain exits (60 days in new contracts), at the date shown. Use Force Exit before then for a fair price: the LP can send this refund too.
                         </div>
                         <div class="action-row" style="margin-top:6px">
                           <button class="btn small secondary" data-refund-l1="${p.positionId}" ${policy.canBroadcastL1Refund ? "" : "disabled"}>⏱ Broadcast L1 Refund</button>

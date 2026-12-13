@@ -33,7 +33,7 @@ export const REFUND_GRACE_SECS = 24 * 3600;
  */
 export const REFUND_EXTRA_DELAY_SECS = (() => {
   const set = Number(import.meta.env?.VITE_REFUND_EXTRA_DELAY_SECS || globalThis.process?.env?.REFUND_EXTRA_DELAY_SECS || 0);
-  return set >= 512 && set <= 60 * 86_400 ? Math.floor(set) : 14 * 86_400;
+  return set >= 512 && set <= 90 * 86_400 ? Math.floor(set) : 60 * 86_400;
 })();
 /** Default Bitcoin L1 miner fee (250 vB @ 2 sat/vB) reserved in pre-signed Leaf 1 refund txs. */
 export const DEFAULT_REFUND_MINER_FEE_SATS = 500n;

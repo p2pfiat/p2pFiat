@@ -291,7 +291,7 @@ test("a coin somebody put onchain: the LP settles it at the oracle price a day l
   assert.equal(w.pos().status, "closed");
   assert.equal(w.pos().forcedExit.auto, true);
   assert.equal(w.pos().closeSpotUsd, 75_000, "at the price of now, not of the last roll");
-  assert.ok(w.now < NOW + 2367 * 512, "before the refund could be sent");
+  assert.ok(w.now < NOW + 10129 * 512, "before the refund could be sent");
 });
 
 test("a coin onchain during the term is left alone until after the term", async () => {
