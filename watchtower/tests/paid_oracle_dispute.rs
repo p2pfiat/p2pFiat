@@ -118,6 +118,7 @@ fn dummy_package(wt_xonly: &str, oracle_hex: &str, event_id: &str) -> Watchtower
         bounty,
         trigger_height: 100,
         batch_expires_at: None,
+        alert: None,
     }
 }
 

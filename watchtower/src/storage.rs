@@ -4,7 +4,9 @@
 use crate::bounty::BountySpec;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::alerts::AlertSpec;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -220,6 +222,9 @@ pub struct WatchtowerPackage {
     /// Apps before 2026-12 do not send it; the watchtower then asks the indexer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_expires_at: Option<u64>,
+    /// Where the user wants to be warned when the coin is onchain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<AlertSpec>,
 }
 
 /// The parties' time after the term to settle or roll offchain before the watchtower steps in.
@@ -298,6 +303,11 @@ pub struct WatchedContract {
     /// The operator does not answer.
     #[serde(default)]
     pub operator_outage: Option<OperatorOutage>,
+    /// When the user was warned that the coin is onchain, and reminded of it.
+    #[serde(default)]
+    pub alerted_at: Option<u64>,
+    #[serde(default)]
+    pub reminded_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -342,6 +352,9 @@ struct StoreState {
     /// One-time Mutinynet/testnet faucet claims keyed by requester Nostr pubkey hex -> txid.
     #[serde(default)]
     faucet_claims: BTreeMap<String, String>,
+    /// Nostr accounts that got the first message.
+    #[serde(default)]
+    alert_welcomed: BTreeSet<String>,
 }
 
 pub struct WatchtowerStorage {
@@ -406,10 +419,40 @@ impl WatchtowerStorage {
                 last_error: None,
                 pending_dispute: None,
                 operator_outage: None,
+                alerted_at: None,
+                reminded_at: None,
             },
         );
         self.persist(&st)?;
         Ok(true)
+    }
+
+    /// Follow a changed warning address of a coin that is known already. Only a newer one, signed
+    /// by the user of the stored package.
+    pub fn refresh_alert(&self, outpoint: &str, alert: &AlertSpec) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        let mut changed = false;
+        for c in st.contracts.values_mut().filter(|c| c.package.vtxo_outpoint == outpoint) {
+            let newer = c.package.alert.as_ref().is_none_or(|old| alert.created_at > old.created_at);
+            if newer && alert.verify(outpoint, &c.package.user_pubkey).is_ok() {
+                c.package.alert = Some(alert.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist(&st)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_welcomed(&self, pubkey: &str) -> bool {
+        self.state.lock().unwrap().alert_welcomed.contains(pubkey)
+    }
+
+    pub fn set_welcomed(&self, pubkey: &str) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        st.alert_welcomed.insert(pubkey.to_string());
+        self.persist(&st)
     }
 
     pub fn get(&self, id: &str) -> Option<WatchedContract> {

@@ -174,6 +174,7 @@ import {
   saveFoundContracts,
   scanForContractCoins,
 } from "./position-scan.js";
+import { getAlertAddress, signedAlert } from "./watchtower-alert.js";
 import { applyWatchtowerReply, batchExpiresAt, bountyForCollateral, firstExpiry, positionBountySats, watchtowerBountyDue, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   MAX_MANIFEST_VERSION,
@@ -5289,6 +5290,8 @@ export class BrowserP2pFiatWallet {
     const expiresAt = batchExpiresAt(coins?.vtxos?.[0]);
 
     const suite = pos.exitSuite || {};
+    const alertTo = getAlertAddress();
+    const canSign = String(pos.userPubHex || "").toLowerCase() === this.userKey.pubHex.toLowerCase();
     return {
       id: positionId,
       vtxo_outpoint: `${pos.vtxoTxid}:${pos.vtxoVout}`,
@@ -5330,6 +5333,9 @@ export class BrowserP2pFiatWallet {
           : null,
       trigger_height: 0,
       ...(expiresAt ? { batch_expires_at: expiresAt } : {}),
+      ...(alertTo && canSign
+        ? { alert: signedAlert(`${pos.vtxoTxid}:${pos.vtxoVout}`, alertTo, (m) => schnorrSign(this.userKey, m)) }
+        : {}),
     };
   }
 
@@ -5344,6 +5350,7 @@ export class BrowserP2pFiatWallet {
       );
     }
     const pkg = await this.exportWatchtowerPackage(positionId);
+    const alertAt = getAlertAddress()?.at || 0;
     const targetPub = watchtowerPubHex || pkg.bounty?.primary_pubkey;
     if (!targetPub) {
       throw new Error("Configure a Watchtower 64-hex pubkey in Settings first");
@@ -5407,7 +5414,7 @@ export class BrowserP2pFiatWallet {
       const map = loadPositions();
       const pos = map[positionId];
       if (!pos || `${pos.vtxoTxid}:${pos.vtxoVout}` !== pkg.vtxo_outpoint) return;
-      pos.watchtower = watchtowerSent(pos, targetPub);
+      pos.watchtower = watchtowerSent(pos, targetPub, Date.now(), alertAt);
       savePositions(map);
     };
     markSent(); // before sending: the answer may be quick

@@ -52,18 +52,34 @@ export function watchtowerRefusal(pos, watchtowerPubHex) {
   return same && w.state === "rejected" ? w.reason || "no reason given" : null;
 }
 
-/** What to store after sending the package. */
-export function watchtowerSent(pos, watchtowerPubHex, now = Date.now()) {
+/**
+ * What to store after sending the package. `alertAt`: when the address for warnings in it was set
+ * (0 without one).
+ */
+export function watchtowerSent(pos, watchtowerPubHex, now = Date.now(), alertAt = 0) {
   const w = pos?.watchtower;
   const pubkey = String(watchtowerPubHex).toLowerCase();
   const again = w?.outpoint === outpointOf(pos) && w.pubkey === pubkey;
-  return { outpoint: outpointOf(pos), pubkey, state: again && w.state === "registered" ? "registered" : "sent", at: now, tries: again ? (w.tries || 0) + 1 : 1 };
+  const sameAlert = (w?.alertAt || 0) === alertAt;
+  return {
+    outpoint: outpointOf(pos),
+    pubkey,
+    state: again && w.state === "registered" ? "registered" : "sent",
+    at: now,
+    tries: again && sameAlert ? (w.tries || 0) + 1 : 1,
+    ...(alertAt ? { alertAt } : {}),
+    // the watchtower has the coin, but not yet this address
+    ...(again && w.state === "registered" && (!sameAlert || w.alertPending) ? { alertPending: true } : {}),
+  };
 }
 
 /** Send (again)? Right away for a new coin; then after 10 minutes, 20, 40, ... up to 6 hours. */
-export function watchtowerSyncDue(pos, watchtowerPubHex, now = Date.now()) {
-  if (watchtowerConfirmed(pos, watchtowerPubHex)) return false;
+export function watchtowerSyncDue(pos, watchtowerPubHex, now = Date.now(), alertAt = 0) {
   const w = pos?.watchtower;
+  if (watchtowerConfirmed(pos, watchtowerPubHex)) {
+    if ((w.alertAt || 0) !== alertAt) return true;
+    if (!w.alertPending) return false;
+  }
   if (!w || w.outpoint !== outpointOf(pos) || w.pubkey !== String(watchtowerPubHex).toLowerCase()) return true;
   const wait = w.state === "rejected" ? 6 * 3_600_000 : Math.min(600_000 * 2 ** Math.max(0, (w.tries || 1) - 1), 6 * 3_600_000);
   return now - Number(w.at || 0) >= wait;
@@ -78,7 +94,11 @@ export function applyWatchtowerReply(positions, msg, sender) {
   const pos = positions[msg.package_id];
   const w = pos?.watchtower;
   if (!w || w.pubkey !== String(sender).toLowerCase() || w.outpoint !== outpointOf(pos) || msg.vtxo_outpoint !== w.outpoint) return null;
-  if (w.state === "registered") return null; // an old refusal cannot undo it
+  if (w.state === "registered") {
+    if (!w.alertPending || msg.type !== "registered") return null; // an old refusal cannot undo it
+    const { alertPending, ...rest } = w;
+    return { ...pos, watchtower: rest };
+  }
   return {
     ...pos,
     watchtower: { ...w, state: msg.type, ...(msg.type === "rejected" ? { reason: String(msg.reason || "").slice(0, 200) } : {}) },

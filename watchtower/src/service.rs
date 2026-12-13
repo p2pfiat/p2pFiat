@@ -1,5 +1,6 @@
 //! Core keyless watchtower state machine (p2pFiat Experiment 13).
 
+use crate::alerts::{self, alert_text, AlertKind, DueAlert};
 use crate::adaptor::{attestation_outcome_string, finalize_exit_tx, sum_attestation_scalars, AdaptorSig};
 use crate::bounty::{parse_xonly, BountyScript, WatchtowerRole};
 use crate::client::{parse_outpoint, ArkIndexerClient, ArkVtxoState, ChainClient};
@@ -9,6 +10,8 @@ use crate::storage::{OperatorOutage, WatchState, WatchedContract, WatchtowerPack
 use crate::wallet::WatchtowerWallet;
 use anyhow::{anyhow, ensure, Context, Result};
 use kormir::bitcoin::consensus::encode::{deserialize, serialize_hex};
+use kormir::bitcoin::key::XOnlyPublicKey;
+use kormir::bitcoin::secp256k1::Secp256k1;
 use kormir::bitcoin::taproot::ControlBlock;
 use kormir::bitcoin::{OutPoint, ScriptBuf, Transaction};
 use kormir::OracleAttestation;
@@ -95,6 +98,8 @@ pub struct WatchtowerService {
     indexer: Arc<dyn ArkIndexerClient>,
     /// Messages that got their answer: relays hand them out again at every look.
     pub answered: Mutex<HashSet<String>>,
+    /// When each contract was last looked at for a warning.
+    alert_checks: Mutex<HashMap<String, u64>>,
 }
 
 impl WatchtowerService {
@@ -105,7 +110,7 @@ impl WatchtowerService {
         chain: Arc<dyn ChainClient>,
         indexer: Arc<dyn ArkIndexerClient>,
     ) -> Self {
-        Self { cfg, wallet, storage, chain, indexer, answered: Mutex::default() }
+        Self { cfg, wallet, storage, chain, indexer, answered: Mutex::default(), alert_checks: Mutex::default() }
     }
 
     pub fn register_package(&self, pkg: WatchtowerPackage, now: u64) -> Result<WatchtowerRole> {
@@ -113,7 +118,7 @@ impl WatchtowerService {
     }
 
     /// The watchtower's role, and whether the package is new.
-    pub fn register_new_package(&self, pkg: WatchtowerPackage, now: u64) -> Result<(WatchtowerRole, bool)> {
+    pub fn register_new_package(&self, mut pkg: WatchtowerPackage, now: u64) -> Result<(WatchtowerRole, bool)> {
         ensure!(!pkg.id.trim().is_empty(), "package id must not be empty");
         ensure!(!pkg.id.contains('@'), "package id must not contain '@'");
         ensure!(!pkg.unroll_txs.is_empty(), "unroll_txs must not be empty");
@@ -124,6 +129,11 @@ impl WatchtowerService {
         parse_outpoint(&pkg.vtxo_outpoint)?;
         parse_xonly(&pkg.user_pubkey)?;
         parse_xonly(&pkg.lp_pubkey)?;
+        // a bad warning address is no reason to leave the coin unwatched
+        if let Some(Err(e)) = pkg.alert.as_ref().map(|a| a.verify(&pkg.vtxo_outpoint, &pkg.user_pubkey)) {
+            log::warn!("{}: alert address ignored: {e:#}", pkg.id);
+            pkg.alert = None;
+        }
         hex::decode(&pkg.vtxo_pk_script).context("invalid vtxo_pk_script hex")?;
         hex::decode(&pkg.exit_script).context("invalid exit_script hex")?;
         let ctrl_bytes = hex::decode(&pkg.exit_control_block).context("invalid exit_control_block hex")?;
@@ -196,7 +206,12 @@ impl WatchtowerService {
             }
         }
 
+        let alert = pkg.alert.clone();
+        let outpoint = pkg.vtxo_outpoint.clone();
         let new = self.storage.insert(pkg, now)?;
+        if let (false, Some(a)) = (new, &alert) {
+            self.storage.refresh_alert(&outpoint, a)?;
+        }
         Ok((role, new))
     }
 
@@ -317,6 +332,92 @@ impl WatchtowerService {
             }
         }
         Ok(())
+    }
+
+    /// Warnings to send now: to a new account, when a coin is onchain, and again before its refund
+    /// opens. Whoever put the coin there, so this looks at the chain, not at the contract's state.
+    pub async fn due_alerts(&self, now: u64) -> Vec<DueAlert> {
+        let mut due = Vec::new();
+        let mut welcome = Vec::new();
+        for c in self.storage.list() {
+            let Some(to) = c.package.alert.as_ref().map(|a| a.pubkey.clone()).filter(|p| !p.is_empty()) else { continue };
+            let over = matches!(
+                c.state,
+                WatchState::SettledOffchain | WatchState::SpentOnchain | WatchState::ExitBroadcast { .. } | WatchState::BountySwept { .. }
+            );
+            if over {
+                continue;
+            }
+            let id = c.package.id.clone();
+            {
+                let mut checks = self.alert_checks.lock().unwrap();
+                if checks.get(&id).is_some_and(|at| now < at + alerts::ALERT_EVERY_SECS) {
+                    continue;
+                }
+                checks.insert(id.clone(), now);
+            }
+            if welcome.len() < 3 && !self.storage.is_welcomed(&to) && !welcome.iter().any(|w: &DueAlert| w.to == to) {
+                welcome.push(DueAlert { contract_id: id.clone(), to: to.clone(), kind: AlertKind::Welcome, text: alert_text(AlertKind::Welcome, &id, None, now) });
+            }
+            match self.onchain_alert(&c, now).await {
+                Ok(Some((kind, text))) => due.push(DueAlert { contract_id: id, to, kind, text }),
+                Ok(None) => {}
+                Err(e) => log::debug!("{id}: cannot check for a warning: {e:#}"),
+            }
+        }
+        due.append(&mut welcome); // last: they can wait
+        due
+    }
+
+    async fn onchain_alert(&self, c: &WatchedContract, now: u64) -> Result<Option<(AlertKind, String)>> {
+        let pkg = &c.package;
+        if c.alerted_at.is_some() && (c.reminded_at.is_some() || pkg.refund.is_none()) {
+            return Ok(None);
+        }
+        let op = parse_outpoint(&pkg.vtxo_outpoint)?;
+        let Some(st) = self.chain.tx_status(&op.txid.to_string()).await?.filter(|s| s.confirmed) else { return Ok(None) };
+        if self.chain.outspend(&op.txid.to_string(), op.vout).await?.spent {
+            return Ok(None);
+        }
+        // The coin must be the contract's own, or anyone could have messages sent about any coin
+        let script = ScriptBuf::from_bytes(hex::decode(&pkg.vtxo_pk_script)?);
+        let onchain = self.chain.tx_output(&op.txid.to_string(), op.vout).await?;
+        let ours = script.is_p2tr()
+            && onchain.is_some_and(|(_, s)| s.eq_ignore_ascii_case(&pkg.vtxo_pk_script))
+            && ControlBlock::decode(&hex::decode(&pkg.exit_control_block)?)?.verify_taproot_commitment(
+                &Secp256k1::verification_only(),
+                XOnlyPublicKey::from_slice(&script.as_bytes()[2..34])?,
+                &ScriptBuf::from_bytes(hex::decode(&pkg.exit_script)?),
+            );
+        ensure!(ours, "the onchain coin is not of this contract");
+        let refund_opens = match (&pkg.refund, st.block_time) {
+            (Some(r), Some(coin_time)) if r.refund_height >= LOCKTIME_THRESHOLD => {
+                let sequence = decode_tx_hex(&r.tx_hex)?.input.first().map_or(0, |i| i.sequence.to_consensus_u32());
+                Some(u64::from(r.refund_height).max(coin_time + u64::from(sequence & 0xffff) * 512))
+            }
+            _ => None,
+        };
+        let kind = if c.alerted_at.is_none() {
+            AlertKind::Onchain
+        } else {
+            let Some(at) = refund_opens else { return Ok(None) };
+            let remind = at.saturating_sub(alerts::REMIND_BEFORE_SECS);
+            // not right after the first one
+            if now < remind || c.alerted_at.is_some_and(|a| a + 3_600 > now) {
+                return Ok(None);
+            }
+            AlertKind::Reminder
+        };
+        Ok(Some((kind, alert_text(kind, &pkg.id, refund_opens, now))))
+    }
+
+    /// The message was delivered: do not send it again.
+    pub fn alert_sent(&self, alert: &DueAlert, now: u64) -> Result<()> {
+        match alert.kind {
+            AlertKind::Welcome => self.storage.set_welcomed(&alert.to),
+            AlertKind::Onchain => self.storage.update(&alert.contract_id, |c| c.alerted_at = Some(now)).map(|_| ()),
+            AlertKind::Reminder => self.storage.update(&alert.contract_id, |c| c.reminded_at = Some(now)).map(|_| ()),
+        }
     }
 
     /// The refund's own delay after the coin confirmed has passed. It is a day longer than the
@@ -1193,6 +1294,7 @@ mod tests {
             dispute: None,
             trigger_height: 0,
             batch_expires_at: None,
+        alert: None,
         };
         (pkg, vtxo_amount)
     }

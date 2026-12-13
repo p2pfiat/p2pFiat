@@ -843,6 +843,17 @@
             </div>
 
             <div class="field">
+              <label for="wt-alert-input">Warn me on Nostr when a position goes onchain</label>
+              <div class="copy-row">
+                <input id="wt-alert-input" type="text" placeholder="npub1… (empty = off)" autocomplete="off" spellcheck="false" />
+                <button id="save-wt-alert-btn" class="btn small" type="button">Save</button>
+              </div>
+              <div class="muted" style="font-size:0.73rem;margin-top:4px;line-height:1.35">
+                The watchtower sends a private message to this account, so use one you read in another Nostr app. About a day after the other exits open, the LP can settle an onchain position at the old price; the message tells you until when you can prevent that. The watchtower learns that your positions belong to this account.
+              </div>
+            </div>
+
+            <div class="field">
               <label for="price-neg-pct">Price Warning Threshold (%)</label>
               <div class="copy-row">
                 <input id="price-neg-pct" type="number" min="0" max="2" step="0.05" value="0.5" placeholder="0.5" />
