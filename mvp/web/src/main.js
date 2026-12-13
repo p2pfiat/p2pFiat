@@ -154,7 +154,7 @@ import {
   splitRecentActivityRows,
   stampPrices,
 } from "./activity.js";
-import { positionBountySats, watchtowerCanProtect, watchtowerConfirmed, watchtowerRefusal, watchtowerSyncDue, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
+import { positionBountySats, tooDeepForWatchtower, watchtowerCanProtect, watchtowerConfirmed, watchtowerRefusal, watchtowerSyncDue, WATCHTOWER_MAX_STEPS, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   fetchNostrProfile,
   publishNostrProfile,
@@ -2505,7 +2505,9 @@ function renderPositions() {
       const rollHint = isOpen ? getRollReason(p, nowSecs) : null;
       const wtStatusHtml = configuredWt
         ? watchtowerConfirmed(p, configuredWt)
-          ? `<span class="accent-green">🛡 Protected by Watchtower</span>`
+          ? isOpen && !p.onchain && tooDeepForWatchtower(contractCoins[p.vtxoTxid])
+            ? notProtectedYetHtml(p)
+            : `<span class="accent-green">🛡 Protected by Watchtower</span>`
           : !watchtowerCanProtect(p)
           ? `<span class="muted" title="The watchtower bounty of this position (${positionBountySats(p).toLocaleString()} sats) is below the watchtower minimum of ${WATCHTOWER_MIN_BOUNTY_SATS.toLocaleString()} sats. Nostracle dispute protection still applies.">⚠ Too small for watchtower protection</span>`
           : watchtowerRefusal(p, configuredWt)
@@ -4842,11 +4844,30 @@ function lpTakesUserPaidAnchor(p) {
   return false;
 }
 
+/**
+ * True when the app may pay to anchor the contract coin of `p` for its watchtower: there is one that
+ * takes this position, and Spending holds more than the Arkade fee (0.2% of the coins it takes).
+ */
+function payToProtect(p) {
+  return Boolean(getWatchtowerPubkey()) && watchtowerCanProtect(p) && lastAvailSats > Math.ceil(Number(p.totalCollateralSats) * 0.0025);
+}
+
+/** The watchtower has this position, but an exit of its coin takes more steps than it can pay for. */
+function notProtectedYetHtml(p) {
+  const coin = contractCoins[p.vtxoTxid];
+  const soon = Boolean(anchorPlanFor(p)) || renewDue(coin.expiresAt, coin.steps);
+  return (
+    `<span class="accent-red" title="An exit of this coin takes ${coin.steps} Bitcoin transactions; the watchtower can pay for about ${WATCHTOWER_MAX_STEPS}. A coin from a fresh Arkade batch takes one to three.">⏳ Not protected yet (${coin.steps} exit steps)</span> ` +
+    `<span class="muted">${soon ? "The app puts the coin in an Arkade batch; keep it open while the LP is online." : "The app puts the coin in an Arkade batch once that is free, within about a day. Open the app again then."}</span>`
+  );
+}
+
 /** When and how the contract coin of `p` is anchored in a batch now (see open-modes.js), or null. */
 function anchorPlanFor(p) {
   return anchorNow(p, contractCoins[p.vtxoTxid], {
     lpSponsors: lpSponsorsBatchAtOpen(p),
     lpUserPaid: lpTakesUserPaidAnchor(p),
+    protect: payToProtect(p),
   });
 }
 

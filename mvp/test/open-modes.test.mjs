@@ -125,6 +125,18 @@ test("when a preconfirmed contract coin is anchored, and who pays", () => {
   // a rolled coin is not a fresh open: anchored only once it is free
   assert.equal(anchorNow({ openMode: "next-batch", rollCount: 1 }, pre(6.9), { lpUserPaid: true }, NOW), null);
   assert.equal(anchorNow(pos, { expiresAt: at(6.9) }, { lpUserPaid: true }, NOW), null);
+  // too deep for the watchtower: at once, also after a roll, when the user can pay and the LP takes it
+  const deep = (days, steps = 4) => ({ ...pre(days), steps });
+  const paid = { allowPaid: true, userPays: true, reason: "batch-at-open" };
+  const can = { lpUserPaid: true, protect: true };
+  assert.deepEqual(anchorNow({ openMode: "fast" }, deep(6.9), can, NOW), paid);
+  assert.deepEqual(anchorNow({ openMode: "fast", rollCount: 2 }, deep(6.9), can, NOW), paid);
+  assert.equal(anchorNow({ openMode: "fast" }, deep(6.9, 3), can, NOW), null, "the watchtower can do three steps");
+  assert.equal(anchorNow({ openMode: "fast" }, deep(6.9, 0), can, NOW), null, "not known yet");
+  assert.equal(anchorNow({ openMode: "fast" }, deep(6.9), { ...can, protect: false }, NOW), null);
+  assert.equal(anchorNow({ openMode: "fast" }, deep(6.9), { ...can, lpUserPaid: false }, NOW), null);
+  assert.equal(anchorNow({ openMode: "fast" }, deep(-0.1), can, NOW), null);
+  assert.equal(anchorNow({ openMode: "fast" }, deep(5.9), can, NOW).allowPaid, false, "free when it can be");
 });
 
 test("change goes only to a taproot script", () => {

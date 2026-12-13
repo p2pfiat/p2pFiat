@@ -7,12 +7,14 @@
 //  - strict:     the user's and the LP's coin go into one batch intent; the contract is born in
 //                the batch, so Bitcoin makes the open all-or-nothing. Waits for the next batch.
 //  - next-batch: an instant open, anchored in the next batch right after.
-//  - fast:       an instant open, anchored as soon as that is free (at most about a day later).
+//  - fast:       an instant open, anchored as soon as that is free (at most about a day later), or
+//                at once when its exit takes too many steps for the watchtower.
 // Arkade charges 0.2% for every input coin with more than about 6 days left; outputs are free.
 
 import { batchAtOpenDue, estimateRenewIntentFeeSats, extraCoinInput, leafHasPubkey } from "./renew.js";
 import { hex } from "@scure/base";
 import { FREE_REFRESH_SECS, secsLeft } from "./vtxo-refresh.js";
+import { tooDeepForWatchtower } from "./watchtower-bounty.js";
 
 export const OPEN_MODES = ["strict", "next-batch", "fast"];
 export const DEFAULT_OPEN_MODE = "fast";
@@ -31,9 +33,9 @@ export const OPEN_MODE_TEXT = {
       "Opens at once, then anchors the contract in the next batch. Until then, about a minute, the LP and Arkade could collude against you. Costs 0.2% of the contract while its coin is fresh.",
   },
   fast: {
-    label: "Fast (free)",
+    label: "Fast",
     detail:
-      "Opens at once and anchors the contract as soon as that is free, at most about a day later. Until then the LP and Arkade could collude against you.",
+      "Opens at once and anchors the contract as soon as that is free, at most about a day later. Until then the LP and Arkade could collude against you. If the coin is too deep for your watchtower to protect, the app anchors it in the next batch, for 0.2% of the contract.",
   },
 };
 
@@ -270,14 +272,18 @@ export function fastAnchorDue(coin, nowSecs = Date.now() / 1000) {
  *  - next-batch: the coin of a fresh open, at once; the LP pays when it sponsors that, else the
  *    user pays with a coin of its own (when the LP takes one: `lpUserPaid`);
  *  - any other still-preconfirmed coin: as soon as anchoring it is free (fast);
+ *  - one that the watchtower cannot protect until then, because its exit takes too many steps: at
+ *    once, paid by the user (`protect`: there is a watchtower for it and the user can pay);
  *  - an LP that sponsors batch-at-open anchors a fresh open at once, as before.
  * Returns null, or { allowPaid, userPays, reason }.
  */
-export function anchorNow(pos, coin, { lpSponsors = false, lpUserPaid = false } = {}, nowSecs = Date.now() / 1000) {
+export function anchorNow(pos, coin, { lpSponsors = false, lpUserPaid = false, protect = false } = {}, nowSecs = Date.now() / 1000) {
   if (!coin?.isPreconfirmed) return null;
   const fresh = batchAtOpenDue(pos, coin, { lpSponsors: true });
   if (fresh && lpSponsors) return { allowPaid: true, userPays: false, reason: "batch-at-open" };
   if (fresh && pos?.openMode === "next-batch" && lpUserPaid) return { allowPaid: true, userPays: true, reason: "batch-at-open" };
   if (fastAnchorDue(coin, nowSecs)) return { allowPaid: false, userPays: false, reason: "batch-at-open" };
+  const alive = (secsLeft(coin, nowSecs) ?? 0) > 0;
+  if (alive && protect && lpUserPaid && tooDeepForWatchtower(coin)) return { allowPaid: true, userPays: true, reason: "batch-at-open" };
   return null;
 }
