@@ -556,7 +556,7 @@ fn bounty_script_primary_backup_and_attacker() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn stale_exit_guard_skips_settled_contract() {
+async fn the_operators_word_alone_does_not_end_the_watch() {
     let dir = tempfile::tempdir().unwrap();
     let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
     let chain = MockChain::new(100);
@@ -578,13 +578,164 @@ async fn stale_exit_guard_skips_settled_contract() {
         chain.clone(),
         indexer,
     );
+    let coin = pkg.vtxo_outpoint.clone();
     svc.register_package(pkg, 1000).unwrap();
     svc.tick(&HashMap::new(), 1001).await.unwrap();
 
     let rec = svc.storage.get("settled-1").unwrap();
+    assert_eq!(rec.state, WatchState::Watching, "nothing proves the spend");
+    assert_eq!(rec.spent_unproven_since, Some(1001));
+    assert_eq!(rec.cpfp_fees_spent, 0);
+
+    // a release signed by the LP, or by the user for another coin, proves nothing
+    let secp = Secp256k1::new();
+    let sign = |seed: u8, coin: &str, at: u64| {
+        let kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[seed; 32]).unwrap());
+        let msg = Message::from_digest(ark_watchtower::service::release_digest(coin, at));
+        secp.sign_schnorr_no_aux_rand(&msg, &kp).to_string()
+    };
+    assert!(svc.release_coin(&coin, 1002, &sign(21, &coin, 1002), 1002).is_err(), "the LP's key");
+    assert!(svc.release_coin(&coin, 1002, &sign(11, "aa:0", 1002), 1002).is_err(), "another coin");
+    assert!(svc.release_coin(&coin, 9_000, &sign(11, &coin, 9_000), 1002).is_err(), "dated later");
+    svc.tick(&HashMap::new(), 1003).await.unwrap();
+    assert_eq!(svc.storage.get("settled-1").unwrap().state, WatchState::Watching);
+
+    // the user's own release: the coin was spent offchain
+    assert_eq!(svc.release_coin(&coin, 1004, &sign(11, &coin, 1004), 1004).unwrap(), 1);
+    svc.tick(&HashMap::new(), 1005).await.unwrap();
+    let rec = svc.storage.get("settled-1").unwrap();
     assert_eq!(rec.state, WatchState::SettledOffchain);
+    assert_eq!(rec.spent_unproven_since, None);
     assert_eq!(rec.cpfp_fees_spent, 0);
     assert_eq!(chain.wallet_balance(&w1), 1_000_000);
+}
+
+/// The attack: a colluding operator calls the coin spent once. Without proof the watchtower still
+/// takes the coin onchain when it is due.
+#[tokio::test(flavor = "current_thread")]
+async fn a_coin_the_operator_falsely_calls_spent_still_goes_onchain() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(100);
+    let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::new(ArkVtxoState::SpentOffchain), 0);
+    let mut pkg = build_contract_fixture("lied", spec, None, None, None, 160, 9);
+    pkg.trigger_height = 1;
+    svc.register_package(pkg, 1000).unwrap();
+    svc.tick(&HashMap::new(), 1001).await.unwrap();
+    let rec = svc.storage.get("lied").unwrap();
+    assert!(matches!(rec.state, WatchState::Unrolling { .. }), "{:?}", rec.state);
+}
+
+/// Two kinds of proof without the user online: the same contract signed on a newer coin (a roll),
+/// and the published records of the contract's oracles that finished an offchain exit.
+#[tokio::test(flavor = "current_thread")]
+async fn a_roll_or_the_oracles_records_prove_an_offchain_spend() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(100);
+    let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::new(ArkVtxoState::SpentOffchain), 0);
+    let secp = Secp256k1::new();
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    let hex_of = |s: &ScriptBuf| hex::encode(s.as_bytes());
+    let other = format!("5120{}", "77".repeat(32));
+    let (oracle_a, oracle_b) = ("aa".repeat(32), "bb".repeat(32));
+    // a signed manifest for `pkg`; `user_seed` signs as the user
+    let attach = |pkg: &mut WatchtowerPackage, opened_at: u64, user_seed: u8| {
+        let [user, lp] = [user_seed, 29u8].map(|b| Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[b; 32]).unwrap()));
+        let v = serde_json::json!({
+            "contract_id": "pos-9", "vtxo_outpoint": pkg.vtxo_outpoint, "currency": "USD", "side": "short",
+            "total_collateral_sats": 1_000_000, "notional_fiat": 1.0, "opened_at": opened_at,
+            "funding_rate_bps_per_day": 0.0, "user_pubkey_hex": user.x_only_public_key().0.to_string(),
+            "lp_pubkey_hex": lp.x_only_public_key().0.to_string(),
+            "vtxo_pk_script_hex": pkg.vtxo_pk_script, "user_payout_script_hex": other, "lp_payout_script_hex": other,
+            "user_manifest_sig_hex": "", "lp_manifest_sig_hex": "", "dispute_script_hex": "", "manifest_version": 8,
+            "ends_at": opened_at + 86_400, "user_ark_script_hex": other, "lp_ark_script_hex": other,
+            "ark_server_pubkey_hex": "88".repeat(32), "slot_interval_secs": 600, "oracle_quorum_threshold": 2,
+            "oracle_pubkeys_hex": [oracle_a, oracle_b], "wipeout_threshold_bps": 1_000,
+            "watchtower_bounty_sats": BOUNTY_AMOUNT,
+            "watchtower_bounty_script_hex": hex_of(&BountyScript::compile(spec.clone()).unwrap().script_pubkey),
+            "watchtower_fee_script_hex": hex_of(&w1.script_pubkey), "watchtower_start_at": opened_at + 400_000,
+        });
+        let mut m: ark_watchtower::storage::DisputeManifest = serde_json::from_value(v).unwrap();
+        let msg = Message::from_digest(ark_watchtower::dispute::compute_manifest_hash(&m));
+        m.user_manifest_sig_hex = secp.sign_schnorr_no_aux_rand(&msg, &user).to_string();
+        m.lp_manifest_sig_hex = secp.sign_schnorr_no_aux_rand(&msg, &lp).to_string();
+        pkg.dispute = Some(ark_watchtower::storage::DisputePackageSpec {
+            script_hex: pkg.exit_script.clone(),
+            control_block_hex: pkg.exit_control_block.clone(),
+            csv_sequence: 0,
+            oracle_quorum: serde_json::from_value(serde_json::json!({
+                "threshold": 2, "oracles": [{"pubkey": oracle_a}, {"pubkey": oracle_b}]
+            }))
+            .unwrap(),
+            manifest: Some(m),
+            leaves: vec![],
+        });
+    };
+    let state = |id: &str| svc.storage.get(id).unwrap().state;
+
+    // the old coin, and a newer coin of the same contract signed by somebody else: no proof
+    let mut old = build_contract_fixture("pos-9", spec.clone(), None, None, None, 160, 9);
+    attach(&mut old, 1_795_000_000, 19);
+    let mut fake = build_contract_fixture("pos-9", spec.clone(), None, None, None, 160, 8);
+    attach(&mut fake, 1_795_086_400, 55);
+    svc.register_package(old.clone(), 1000).unwrap();
+    svc.register_package(fake, 1000).unwrap();
+    svc.tick(&HashMap::new(), 1001).await.unwrap();
+    assert_eq!(state("pos-9"), WatchState::Watching);
+
+    // the user's own roll: proof
+    let mut rolled = build_contract_fixture("pos-9", spec.clone(), None, None, None, 160, 7);
+    attach(&mut rolled, 1_795_086_400, 19);
+    svc.register_package(rolled, 1100).unwrap();
+    svc.tick(&HashMap::new(), 1101).await.unwrap();
+    assert_eq!(state("pos-9"), WatchState::SettledOffchain);
+
+    // another contract with the same oracles: a record of one oracle is not enough, two are
+    let mut other_pos = build_contract_fixture("pos-x", spec.clone(), None, None, None, 160, 6);
+    attach(&mut other_pos, 1_795_000_000, 16);
+    let coin = other_pos.vtxo_outpoint.clone();
+    svc.register_package(other_pos, 1200).unwrap();
+    svc.tick(&HashMap::new(), 1201).await.unwrap();
+    assert_eq!(state("pos-x"), WatchState::Watching);
+    let wanted = svc.unproven_spends();
+    assert!(wanted.iter().any(|(c, o)| *c == coin.to_lowercase() && o.contains(&oracle_a)));
+    svc.note_exit_record(&coin, &"cc".repeat(32), 1202); // not one of its oracles
+    svc.note_exit_record(&coin, &oracle_a, 1202);
+    svc.note_exit_record(&coin, &oracle_a, 1203); // counted once
+    svc.tick(&HashMap::new(), 1204).await.unwrap();
+    assert_eq!(state("pos-x"), WatchState::Watching);
+    svc.note_exit_record(&coin, &oracle_b, 1205);
+    svc.tick(&HashMap::new(), 1206).await.unwrap();
+    assert_eq!(state("pos-x"), WatchState::SettledOffchain);
+}
+
+/// Only an oracle's own record of a finished offchain exit (with the checkpoint signature) counts.
+#[test]
+fn only_a_finished_offchain_exit_record_counts() {
+    let a = "aa".repeat(32);
+    let coin = format!("{}:0", "12".repeat(32));
+    let rec = |mode: &str, ck: &str, oracle: &str, op: &str| {
+        serde_json::json!({
+            "type": "p2pfiat-dispute-signature", "vtxo_outpoint": op, "oracle_pubkey_hex": oracle,
+            "dispute_mode": mode, "ck_signature_hex": ck,
+        })
+        .to_string()
+    };
+    let sig = "ab".repeat(64);
+    assert_eq!(nostr_io::finished_exit_record(&rec("ark", &sig, &a, &coin), &coin, &a), Some(a.clone()));
+    assert_eq!(nostr_io::finished_exit_record(&rec("ark", "", &a, &coin), &coin, &a), None, "stage 1 only");
+    assert_eq!(nostr_io::finished_exit_record(&rec("", &sig, &a, &coin), &coin, &a), None, "not offchain");
+    assert_eq!(nostr_io::finished_exit_record(&rec("ark", &sig, &"bb".repeat(32), &coin), &coin, &a), None, "another author");
+    assert_eq!(nostr_io::finished_exit_record(&rec("ark", &sig, &a, "99:0"), &coin, &a), None, "another coin");
+}
+
+/// The app signs the same digest; `mvp/test/watchtower-release.test.mjs` checks this vector too.
+#[test]
+fn the_release_digest_matches_the_app() {
+    let coin = format!("{}:0", "12".repeat(32));
+    assert_eq!(
+        hex::encode(ark_watchtower::service::release_digest(&coin, 1_795_000_000)),
+        "da5e5cd15efd9c122b89f8fcc17782b6f1d120287893e38b9071b1e37098b3d4"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -658,7 +809,9 @@ async fn a_rolled_position_is_watched_again() {
     assert_ne!(first.vtxo_outpoint, rolled.vtxo_outpoint);
     assert!(svc.register_new_package(first.clone(), 1000).unwrap().1);
     svc.tick(&HashMap::new(), 1001).await.unwrap();
-    assert_eq!(svc.storage.get("pos-1").unwrap().state, WatchState::SettledOffchain);
+    // no manifest signs the roll here, so the operator's word proves nothing
+    assert_eq!(svc.storage.get("pos-1").unwrap().state, WatchState::Watching);
+    assert!(svc.storage.get("pos-1").unwrap().spent_unproven_since.is_some());
 
     assert!(svc.register_new_package(rolled.clone(), 2000).unwrap().1, "the new coin is taken");
     let key = format!("pos-1@{}", &rolled.vtxo_outpoint[..16]);
@@ -675,7 +828,7 @@ async fn a_rolled_position_is_watched_again() {
     assert_eq!(svc.storage.get("pos-1").unwrap().package, first, "never replaced");
     // the new entry lives its own life
     svc.tick(&HashMap::new(), 3001).await.unwrap();
-    assert_eq!(svc.storage.get(&key).unwrap().state, WatchState::SettledOffchain);
+    assert_eq!(svc.storage.get(&key).unwrap().spent_unproven_since, Some(3001));
     // nobody can send the name of such an entry
     let mut named = first;
     named.id = key;
