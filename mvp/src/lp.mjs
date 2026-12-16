@@ -108,6 +108,7 @@ import {
   computeOpenCollateralSplit,
 } from "../web/src/dispute-manifest.js";
 import { accruedFiat, userEquitySats } from "../web/src/settle-check.js";
+import { STALE_FINISH_AFTER_MS, normalizeStaleFinishBps, staleFinishRefusal } from "../web/src/stale-finish.js";
 import {
   MAX_BATCH_AT_OPEN_FEE_BPS,
   RENEW_INTENT_SECS,
@@ -536,6 +537,8 @@ export async function createLpServer({
   pairs = ["BTC-USD", "BTC-EUR"],
   spreadBps = Number(process.env.LP_SPREAD_BPS || 1),
   fundingRateBpsPerDay = Number(process.env.LP_FUNDING_BPS || 3),
+  // How much a late finish of a close or roll may cost the LP (see stale-finish.js); 0 = never
+  staleFinishMaxLossBps = process.env.LP_STALE_FINISH_MAX_LOSS_BPS,
   termSecs: defaultTermSecs = Number(process.env.LP_TERM_SECS || 86_400),
   offerTiers = null,
   oracleQuorum = parseNostracleQuorumEnv(),
@@ -761,15 +764,13 @@ export async function createLpServer({
   //
   // Deleting the LP's half does not unlock the coin: the submitted tx stays pending on Arkade and
   // nobody can finish it. So the half is kept while the tx may still be pending, and the user's
-  // app can finish it later (a lost reply, a phone put away). Within CHECKPOINT_TTL_MS it is
+  // app can finish it later (a lost reply, a phone put away). Within STALE_FINISH_AFTER_MS it is
   // finished as agreed. After that a close or roll, whose amounts were priced at step 1, is only
-  // finished while the price is within STALE_CHECKPOINT_MAX_MOVE_BPS of that price, so a late
-  // finish is no free option on the price; otherwise the coin stays for the onchain exit.
-  const CHECKPOINT_TTL_MS = 10 * 60_000;
+  // finished while the price move since costs the LP at most staleFinishMaxLossBps (the user's
+  // app applies its own limit for the user's side), so a late finish is no free option on the
+  // price; otherwise the coin stays for the onchain exit.
   const CHECKPOINT_KEEP_MS = 7 * 86_400_000;
-  const STALE_CHECKPOINT_MAX_MOVE_BPS = 100;
-  const stalePriceMoveBps = (agreed, now) =>
-    Number(agreed) > 0 && Number(now) > 0 ? (Math.abs(Number(now) - Number(agreed)) / Number(agreed)) * 10_000 : Infinity;
+  const STALE_FINISH_MAX_LOSS_BPS = normalizeStaleFinishBps(staleFinishMaxLossBps);
   const readPendingCheckpoints = () => store.read().pendingCheckpoints || {};
   function dropExpiredCheckpoints(now = Date.now()) {
     const expired = Object.entries(readPendingCheckpoints())
@@ -805,16 +806,18 @@ export async function createLpServer({
         throw new RpcError(409, `the position is ${pos?.status || "unknown"}; this ${what} can no longer be finished`);
       }
     }
-    if (age > CHECKPOINT_TTL_MS && cp.priceGuard) {
-      const { currency, spotUsd } = cp.priceGuard;
+    if (age > STALE_FINISH_AFTER_MS && cp.priceGuard) {
+      const { currency, spotUsd, userSide } = cp.priceGuard;
       const spot = await requireSpot(currency);
-      const moveBps = stalePriceMoveBps(spotUsd, spot.price);
-      if (moveBps > STALE_CHECKPOINT_MAX_MOVE_BPS) {
-        throw new RpcError(
-          409,
-          `the price moved ${(moveBps / 100).toFixed(2)}% since this ${what} was priced; it can no longer be finished`
-        );
-      }
+      const refusal = staleFinishRefusal({
+        party: "lp",
+        userSide,
+        agreedSpot: spotUsd,
+        nowSpot: spot.price,
+        maxLossBps: STALE_FINISH_MAX_LOSS_BPS,
+        what,
+      });
+      if (refusal) throw new RpcError(409, refusal);
     }
     return cp;
   }
@@ -2964,7 +2967,11 @@ export async function createLpServer({
       return submitVerifiedSingleCk({
         cpKey,
         what: "roll",
-        priceGuard: { currency: (pend.pos.currency || "USD").toUpperCase(), spotUsd: Number(pend.rollSpotUsd) },
+        priceGuard: {
+          currency: (pend.pos.currency || "USD").toUpperCase(),
+          userSide: pend.pos.side === "long" ? "long" : "short",
+          spotUsd: Number(pend.rollSpotUsd),
+        },
         signedArkTx,
         localArkTxB64: pend.arkTxB64,
         ckUnsignedB64: pend.ckUnsignedB64,
@@ -3119,7 +3126,11 @@ export async function createLpServer({
       return submitVerifiedSingleCk({
         cpKey,
         what: "close",
-        priceGuard: { currency: (pend.pos.currency || "USD").toUpperCase(), spotUsd: Number(pend.closeSpotUsd) },
+        priceGuard: {
+          currency: (pend.pos.currency || "USD").toUpperCase(),
+          userSide: pend.pos.side === "long" ? "long" : "short",
+          spotUsd: Number(pend.closeSpotUsd),
+        },
         signedArkTx,
         localArkTxB64: pend.arkTxB64,
         ckUnsignedB64: pend.ckUnsignedB64,

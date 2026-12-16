@@ -111,6 +111,11 @@ import {
 } from "./nostracle-client.js";
 import { isP2pPosition, sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { closeProgress, isPositionGoneError, positionsToResume } from "./close-recovery.js";
+import {
+  STALE_FINISH_AFTER_MS,
+  loadStaleFinishMaxLossBps,
+  saveStaleFinishMaxLossBps,
+} from "./stale-finish.js";
 import { inHowLong } from "./coin-cleanup.js";
 import { nostrProfileUrl } from "./nostr-links.js";
 import { closeAtSpotVerdict, LP_CHECK_TTL_MS, LP_RETRY_MS, lpSpotFromHealth, nextFailingSince } from "./position-lp-check.js";
@@ -5256,7 +5261,12 @@ async function resumeHalfDoneSteps(nowMs) {
     if (nowMs - last < CHECKPOINT_RESUME_RETRY_MS) continue;
     checkpointResumeLastAttempt.set(p.positionId, nowMs);
     try {
-      const r = await appWallet.resumeCheckpointInFlight(p.positionId);
+      // Late (past the normal step 2) it is signed only against an independent price
+      let nowSpot = null;
+      if (nowMs - Number(p.checkpointInFlight.startedAt || 0) * 1000 > STALE_FINISH_AFTER_MS) {
+        nowSpot = (await fetchGuardSpot((p.currency || "USD").toUpperCase(), p)).spot;
+      }
+      const r = await appWallet.resumeCheckpointInFlight(p.positionId, { nowSpot });
       checkpointResumeLastAttempt.delete(p.positionId);
       if (r === "final" || r === "finished") {
         const what = p.checkpointInFlight.kind === "roll" ? "roll" : "close";
@@ -5264,7 +5274,12 @@ async function resumeHalfDoneSteps(nowMs) {
         await refresh();
       }
     } catch (err) {
-      reportCaught(err, "resumeHalfDoneSteps");
+      // a price limit doing its job is no bug
+      if (err?.code === "STALE_FINISH_REFUSED" || /against the LP since this/.test(String(err?.message || ""))) {
+        console.warn(`[resume] ${p.positionId}: ${err.message}`);
+      } else {
+        reportCaught(err, "resumeHalfDoneSteps");
+      }
     }
   }
 }
@@ -9062,6 +9077,16 @@ async function boot() {
       showToast(e.message, 4000);
     }
   };
+
+  if ($("stale-finish-pct")) {
+    $("stale-finish-pct").value = String(loadStaleFinishMaxLossBps() / 100);
+    $("save-stale-finish-btn")?.addEventListener("click", () => {
+      const pct = Number($("stale-finish-pct").value);
+      const bps = saveStaleFinishMaxLossBps(Number.isFinite(pct) ? pct * 100 : undefined);
+      $("stale-finish-pct").value = String(bps / 100);
+      showToast(`Late-finish limit saved: ${(bps / 100).toFixed(2)}%`);
+    });
+  }
 
   if ($("price-neg-pct")) {
     const syncPriceNegUi = () => {

@@ -101,9 +101,10 @@ export function closeProgress(show, { everyMs = 10_000, now = Date.now, setInter
  * checkpoint signature) never reached the LP: the contract coin is then locked in a pending tx.
  * Saved on the position before step 1 is sent, this record lets the wallet finish it later.
  * `signedArkTxB64`: the ark tx with this wallet's signature; `ckB64`: the unsigned checkpoint;
+ * `agreedSpot`: the price the close or roll was priced at (checked before a late finish);
  * `rolled`: for a roll, the position record to keep once it is final.
  */
-export function checkpointInFlightRecord({ kind, method, target, arkTxid, signedArkTxB64, ckB64, partyKeys, step1Extras = {}, rolled = null, nowSecs }) {
+export function checkpointInFlightRecord({ kind, method, target, arkTxid, signedArkTxB64, ckB64, partyKeys, agreedSpot, step1Extras = {}, rolled = null, nowSecs }) {
   if (kind !== "roll" && kind !== "close") throw new Error(`unknown two-step kind ${kind}`);
   const rec = {
     kind,
@@ -113,6 +114,7 @@ export function checkpointInFlightRecord({ kind, method, target, arkTxid, signed
     signedArkTxB64: String(signedArkTxB64),
     ckB64: String(ckB64),
     partyKeys: (partyKeys || []).map((k) => String(k).toLowerCase()),
+    agreedSpot: Number(agreedSpot) || 0,
     step1Extras,
     startedAt: Number(nowSecs),
   };

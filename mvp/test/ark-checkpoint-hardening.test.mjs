@@ -726,8 +726,9 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
       /lacks valid Arkade server signature/i
     );
 
-    // 7. A late step 2 of a close is refused while the price moved more than 1% since step 1
-    //    (no free option on the price), and finished once it is back within 1%.
+    // 7. A late step 2 of a close (short user) is refused while the price rose more than the LP's
+    //    limit (0.5% by default) since step 1: that costs the LP. A fall costs only the user, whose
+    //    wallet decides that for itself, so the LP finishes it.
     const pos3 = await openPosition("9".repeat(64));
     const cp3 = await lp.handleRpc("close/propose", { positionId: pos3.positionId });
     const closeArk3 = sdk.Transaction.fromPSBT(base64.decode(cp3.arkTxB64));
@@ -749,9 +750,9 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
     const fin3Before = mode.finalizeCalls;
     mode.spot = "63000";
     Date.now = () => realDateNow() + 20 * 60_000;
-    await assert.rejects(finish3, /price moved 5\.00%/);
+    await assert.rejects(finish3, /price moved 5\.00% against the LP/);
     assert.equal(mode.finalizeCalls, fin3Before);
-    mode.spot = "60300";
+    mode.spot = "57000";
     Date.now = () => realDateNow() + 40 * 60_000;
     const closed3 = await finish3();
     Date.now = realDateNow;

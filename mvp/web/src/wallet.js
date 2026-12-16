@@ -72,6 +72,7 @@ import {
   pendingCloseRecord,
 } from "./close-recovery.js";
 import { batchEventText, cleanupPlan } from "./coin-cleanup.js";
+import { STALE_FINISH_AFTER_MS, loadStaleFinishMaxLossBps, staleFinishRefusal } from "./stale-finish.js";
 import {
   combineAmount,
   finalizeOrFound,
@@ -3089,8 +3090,10 @@ export class BrowserP2pFiatWallet {
    * Finish a roll or close left half done (see checkpointInFlightRecord) with what this wallet
    * saved before sending it, and apply the result. Returns "final" (it had gone through),
    * "finished", "cleared" (step 1 never reached Arkade; the record is dropped) or null.
+   * Later than STALE_FINISH_AFTER_MS after step 1 it is signed only while the price move since,
+   * checked against `nowSpot` (an independent price), costs the user at most `maxLossBps`.
    */
-  async resumeCheckpointInFlight(positionId) {
+  async resumeCheckpointInFlight(positionId, { nowSpot = null, maxLossBps = loadStaleFinishMaxLossBps(), nowMs = Date.now() } = {}) {
     const pos = loadPositions()[positionId];
     const fl = pos?.checkpointInFlight;
     if (!fl?.arkTxid || pos.status !== "open") return null;
@@ -3115,6 +3118,21 @@ export class BrowserP2pFiatWallet {
     if (!(await this._contractCoinSpent(pos))) {
       this._setCheckpointInFlight(positionId, null);
       return "cleared";
+    }
+    if (nowMs - Number(fl.startedAt || 0) * 1000 > STALE_FINISH_AFTER_MS) {
+      const refusal = staleFinishRefusal({
+        party: "user",
+        userSide: pos.side === "long" ? "long" : "short",
+        agreedSpot: fl.agreedSpot,
+        nowSpot,
+        maxLossBps,
+        what: fl.kind,
+      });
+      if (refusal) {
+        const e = new Error(`Not finishing the half-done ${fl.kind}: ${refusal}`);
+        e.code = "STALE_FINISH_REFUSED";
+        throw e;
+      }
     }
     const arkTx = Transaction.fromPSBT(base64.decode(fl.signedArkTxB64));
     const ck = Transaction.fromPSBT(base64.decode(fl.ckB64));
@@ -4515,6 +4533,7 @@ export class BrowserP2pFiatWallet {
           signedArkTxB64: base64.encode(arkTx.toPSBT()),
           ckB64: base64.encode(ck.toPSBT()),
           partyKeys,
+          agreedSpot: Number(prop.rollSpotUsd),
           step1Extras,
           rolled,
           nowSecs: Math.floor(Date.now() / 1000),
@@ -5204,6 +5223,7 @@ export class BrowserP2pFiatWallet {
           signedArkTxB64: base64.encode(arkTx.toPSBT()),
           ckB64: base64.encode(ck.toPSBT()),
           partyKeys,
+          agreedSpot: Number(prop.closeSpotUsd),
           nowSecs: Math.floor(Date.now() / 1000),
         })
       );

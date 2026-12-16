@@ -1050,9 +1050,19 @@ test("a roll left half done is finished later from what the wallet saved", async
     assert.ok(ark.coins.get(`${pos.vtxoTxid}:0`).isSpent, "the contract coin is locked");
     assert.equal(atLp(pos.positionId).vtxoTxid, pos.vtxoTxid);
 
-    // later, with the LP reachable again
+    // later, with the LP reachable again. Past the normal step 2 the wallet checks the price:
+    // this short user loses when it fell, by more than its limit here, so it does not sign
     sent = [];
-    assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId), "finished");
+    const late = Date.now() + 20 * 60_000;
+    await assert.rejects(
+      wallet.resumeCheckpointInFlight(pos.positionId, { nowSpot: 59_000, nowMs: late }),
+      (e) => e.code === "STALE_FINISH_REFUSED" && /1\.67% against you/.test(e.message)
+    );
+    await assert.rejects(wallet.resumeCheckpointInFlight(pos.positionId, { nowSpot: null, nowMs: late }), /no usable price/);
+    assert.deepEqual(sent, [], "nothing is sent when it refuses");
+    assert.ok(mine(pos.positionId).checkpointInFlight, "the record stays for a later try");
+    // a rise costs this user nothing: it finishes
+    assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId, { nowSpot: 61_000, nowMs: late }), "finished");
     assert.deepEqual(sent, ["roll/finalize", "roll/finalize"]);
     const done = mine(pos.positionId);
     assert.equal(done.vtxoTxid, half.checkpointInFlight.arkTxid);

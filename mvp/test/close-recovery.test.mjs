@@ -165,3 +165,47 @@ test("a closed position keeps no half-done record", () => {
   assert.equal(closed.checkpointInFlight, undefined);
   assert.equal(closed.lpPayoutSats, 40);
 });
+
+test("each party refuses a late finish only for a price move that costs itself more than its limit", async () => {
+  const {
+    DEFAULT_STALE_FINISH_MAX_LOSS_BPS,
+    normalizeStaleFinishBps,
+    staleFinishLossBps,
+    staleFinishRefusal,
+    loadStaleFinishMaxLossBps,
+    saveStaleFinishMaxLossBps,
+  } = await import("../web/src/stale-finish.js");
+  // short user = stable side: a rise costs the LP, a fall costs the user
+  assert.equal(Math.round(staleFinishLossBps("lp", "short", 100, 101)), 100);
+  assert.equal(staleFinishLossBps("user", "short", 100, 101), 0);
+  assert.equal(Math.round(staleFinishLossBps("user", "short", 100, 99)), 100);
+  assert.equal(staleFinishLossBps("lp", "short", 100, 99), 0);
+  // long user: the other way round
+  assert.equal(Math.round(staleFinishLossBps("user", "long", 100, 101)), 100);
+  assert.equal(Math.round(staleFinishLossBps("lp", "long", 100, 99)), 100);
+  assert.equal(staleFinishLossBps("lp", "long", 100, 101), 0);
+  assert.equal(staleFinishLossBps("user", "short", 0, 100), Infinity, "no agreed price");
+
+  assert.equal(staleFinishRefusal({ party: "lp", userSide: "short", agreedSpot: 100, nowSpot: 100.5, maxLossBps: 50 }), null);
+  assert.match(
+    staleFinishRefusal({ party: "lp", userSide: "short", agreedSpot: 100, nowSpot: 100.6, maxLossBps: 50, what: "close" }),
+    /0\.60% against the LP since this close was priced \(limit 0\.50%\)/
+  );
+  assert.ok(staleFinishRefusal({ party: "user", userSide: "short", agreedSpot: 100, nowSpot: 99.99, maxLossBps: 0 }), "0 never finishes at a loss");
+  assert.equal(staleFinishRefusal({ party: "user", userSide: "short", agreedSpot: 100, nowSpot: 100, maxLossBps: 0 }), null);
+
+  assert.equal(DEFAULT_STALE_FINISH_MAX_LOSS_BPS, 50);
+  assert.equal(normalizeStaleFinishBps(undefined), 50);
+  assert.equal(normalizeStaleFinishBps(""), 50);
+  assert.equal(normalizeStaleFinishBps("abc"), 50);
+  assert.equal(normalizeStaleFinishBps("0"), 0);
+  assert.equal(normalizeStaleFinishBps(-5), 0);
+  assert.equal(normalizeStaleFinishBps(999), 200);
+  assert.equal(normalizeStaleFinishBps(24.6), 25);
+
+  const mem = new Map();
+  const store = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)) };
+  assert.equal(loadStaleFinishMaxLossBps(store), 50);
+  assert.equal(saveStaleFinishMaxLossBps(25, store), 25);
+  assert.equal(loadStaleFinishMaxLossBps(store), 25);
+});
