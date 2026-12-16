@@ -781,20 +781,13 @@ export async function createLpServer({
       for (const k of expired) delete d.pendingCheckpoints?.[k];
     });
   }
-  async function takePendingCheckpoint(cpKey, arkTxid, what) {
+  /** Throws when the LP would not finish this half-done step now; asked before both steps. */
+  async function assertCheckpointFinishable(cpKey, cp, what) {
     const now = Date.now();
-    const cp = readPendingCheckpoints()[cpKey];
-    if (!cp) {
-      dropExpiredCheckpoints(now);
-      throw new RpcError(404, `unknown or expired ${what} checkpoint`);
-    }
     const age = now - Number(cp.createdAt || 0);
     if (age > CHECKPOINT_KEEP_MS) {
       dropExpiredCheckpoints(now);
       throw new RpcError(410, `${what} checkpoint expired; please retry`);
-    }
-    if (String(arkTxid || "").toLowerCase() !== cp.arkTxid) {
-      throw new RpcError(400, `${what} checkpoint arkTxid does not match`);
     }
     const positionId = cp.finalizeSpec?.positionId;
     if (positionId) {
@@ -819,13 +812,25 @@ export async function createLpServer({
       });
       if (refusal) throw new RpcError(409, refusal);
     }
+  }
+  async function takePendingCheckpoint(cpKey, arkTxid, what) {
+    const cp = readPendingCheckpoints()[cpKey];
+    if (!cp) {
+      dropExpiredCheckpoints();
+      throw new RpcError(404, `unknown or expired ${what} checkpoint`);
+    }
+    if (String(arkTxid || "").toLowerCase() !== cp.arkTxid) {
+      throw new RpcError(400, `${what} checkpoint arkTxid does not match`);
+    }
+    await assertCheckpointFinishable(cpKey, cp, what);
     return cp;
   }
   /**
    * Step 1 again for a tx this LP already submitted (the user's app lost the reply): the same
    * reply, from what the LP stored, without submitting anything. Null when there is none.
+   * Refused when step 2 would be: the user must not sign a checkpoint the LP will not finish.
    */
-  function replayStepOne(cpKey, signedArkTx, what) {
+  async function replayStepOne(cpKey, signedArkTx, what) {
     const cp = readPendingCheckpoints()[cpKey];
     if (!cp || cp.arkTxid !== String(signedArkTx.id).toLowerCase()) return null;
     try {
@@ -833,6 +838,7 @@ export async function createLpServer({
     } catch {
       throw new RpcError(400, `the user's ${what} signature is missing or invalid`);
     }
+    await assertCheckpointFinishable(cpKey, cp, what);
     return {
       step: "checkpoint",
       arkTxid: cp.arkTxid,
@@ -2943,7 +2949,7 @@ export async function createLpServer({
         return finishTwoStepCheckpoint(cpKey, body, "roll");
       }
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
-      const replay = body.twoStep ? replayStepOne(cpKey, signedArkTx, "roll") : null;
+      const replay = body.twoStep ? await replayStepOne(cpKey, signedArkTx, "roll") : null;
       if (replay) return replay;
       const pend = pendingRoll.take(body.positionId, {
         position: store.read().positions[body.positionId],
@@ -3110,7 +3116,7 @@ export async function createLpServer({
         return finishTwoStepCheckpoint(cpKey, body, "close");
       }
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
-      const replay = body.twoStep ? replayStepOne(cpKey, signedArkTx, "close") : null;
+      const replay = body.twoStep ? await replayStepOne(cpKey, signedArkTx, "close") : null;
       if (replay) return replay;
       const pend = pendingClose.take(body.positionId, {
         position: store.read().positions[body.positionId],
@@ -3458,7 +3464,7 @@ export async function createLpServer({
         return finishTwoStepCheckpoint(cpKey, body, "refund");
       }
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
-      const replay = body.twoStep ? replayStepOne(cpKey, signedArkTx, "refund") : null;
+      const replay = body.twoStep ? await replayStepOne(cpKey, signedArkTx, "refund") : null;
       if (replay) return replay;
       const pend = pendingRefund.get(contractTxid);
       if (!pend) throw new RpcError(404, "unknown pending refund");
@@ -3476,7 +3482,9 @@ export async function createLpServer({
       if (!hasLpSig) {
         attachTapscriptSig(signedArkTx, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpArkSig);
       }
-      const res = await submitVerifiedSingleCk({
+      // Taken before the submit, so a retry that arrives meanwhile cannot submit it again
+      pendingRefund.delete(contractTxid);
+      return submitVerifiedSingleCk({
         cpKey,
         what: "refund",
         signedArkTx,
@@ -3493,9 +3501,11 @@ export async function createLpServer({
           patch: {},
         },
         refund: { contractTxid, userShare: pend.userShare, lpShare: pend.lpShare },
+      }).catch((err) => {
+        // it failed: the same proposal may be tried again, unless a newer one took its place
+        if (!pendingRefund.has(contractTxid)) pendingRefund.set(contractTxid, pend);
+        throw err;
       });
-      pendingRefund.delete(contractTxid);
-      return res;
     }
 
     throw new RpcError(404, `unknown method: ${method}`);

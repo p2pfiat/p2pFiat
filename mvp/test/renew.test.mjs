@@ -1050,6 +1050,13 @@ test("a roll left half done is finished later from what the wallet saved", async
     assert.ok(ark.coins.get(`${pos.vtxoTxid}:0`).isSpent, "the contract coin is locked");
     assert.equal(atLp(pos.positionId).vtxoTxid, pos.vtxoTxid);
 
+    // a new roll or close meanwhile is refused and leaves the saved record as it was
+    await assert.rejects(roll(half), (e) => e.code === "CHECKPOINT_IN_FLIGHT");
+    assert.deepEqual(sent, [], "the LP is not asked for a new roll");
+    await assert.rejects(wallet.closePosition(pos.positionId), (e) => e.code === "CHECKPOINT_IN_FLIGHT");
+    assert.deepEqual(sent, [], "nor for a close");
+    assert.deepEqual(mine(pos.positionId).checkpointInFlight, half.checkpointInFlight);
+
     // later, with the LP reachable again. Past the normal step 2 the wallet checks the price:
     // this short user loses when it fell, by more than its limit here, so it does not sign
     sent = [];

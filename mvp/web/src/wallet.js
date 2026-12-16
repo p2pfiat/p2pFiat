@@ -2982,12 +2982,13 @@ export class BrowserP2pFiatWallet {
     settleLeafHash,
     partyKeys,
     delaysMs = this.checkpointStepRetryMs || CHECKPOINT_STEP_RETRY_MS,
+    step1DelaysMs = delaysMs,
   }) {
     const isFinal = () => this._outpointExists(arkTx.id, 0).catch(() => false);
     const step1Params = { ...idParams, signedArkTxB64: base64.encode(arkTx.toPSBT()), ...step1Extras, twoStep: true };
     let step1 = null;
     let firstErr = null;
-    for (const waitMs of [0, ...delaysMs]) {
+    for (const waitMs of [0, ...step1DelaysMs]) {
       if (waitMs) {
         await new Promise((r) => setTimeout(r, waitMs));
         if (await isFinal()) return { reply: null };
@@ -3052,6 +3053,27 @@ export class BrowserP2pFiatWallet {
   }
 
   /**
+   * No new roll or close while an earlier one is half done: the contract coin is locked, so the
+   * new one cannot go through, and saving it would overwrite the only record that can finish the
+   * earlier one. A record whose coin is still free is dropped.
+   */
+  async _assertNoHalfDoneStep(positionId) {
+    const pos = loadPositions()[positionId];
+    const fl = pos?.checkpointInFlight;
+    if (!fl?.arkTxid) return;
+    if (!(await this._contractCoinSpent(pos).catch(() => true))) {
+      this._setCheckpointInFlight(positionId, null);
+      return;
+    }
+    const e = new Error(
+      `An earlier ${fl.kind} of this position reached Arkade but is not finished yet. ` +
+        `The app keeps trying to finish it; until then the position cannot be rolled or closed again.`
+    );
+    e.code = "CHECKPOINT_IN_FLIGHT";
+    throw e;
+  }
+
+  /**
    * After a two-step commit failed: when the contract coin is still free, step 1 never reached
    * Arkade and the saved record goes; when it is locked, the record stays so that
    * resumeCheckpointInFlight can finish it, and the user is told so.
@@ -3092,6 +3114,11 @@ export class BrowserP2pFiatWallet {
    * "finished", "cleared" (step 1 never reached Arkade; the record is dropped) or null.
    * Later than STALE_FINISH_AFTER_MS after step 1 it is signed only while the price move since,
    * checked against `nowSpot` (an independent price), costs the user at most `maxLossBps`.
+   *
+   * That limit holds at the moment of signing. Once the LP has the signed checkpoint, a dishonest
+   * LP can hold it back and finalize later, at a price that has moved against the user; this is so
+   * for every two-step close or roll, also an on-time one. An honest LP refuses step 1 whenever it
+   * would refuse step 2, so this wallet then signs nothing.
    */
   async resumeCheckpointInFlight(positionId, { nowSpot = null, maxLossBps = loadStaleFinishMaxLossBps(), nowMs = Date.now() } = {}) {
     const pos = loadPositions()[positionId];
@@ -3103,7 +3130,8 @@ export class BrowserP2pFiatWallet {
       const cur = m[positionId];
       if (!cur) return null;
       m[positionId] = closedPositionFrom(cur, {
-        ...(cur.pendingClose || {}),
+        closeSpotUsd: fl.agreedSpot,
+        ...(cur.pendingClose?.closeTxid === fl.arkTxid ? cur.pendingClose : {}),
         closeTxid: fl.arkTxid,
         userPayoutSats: Number(Transaction.fromPSBT(base64.decode(fl.signedArkTxB64)).getOutput(0).amount),
         closedAt: Math.floor(Date.now() / 1000),
@@ -3155,6 +3183,7 @@ export class BrowserP2pFiatWallet {
       ckHash,
       settleLeafHash: tapLeafHash(settleScript),
       partyKeys: fl.partyKeys,
+      step1DelaysMs: [], // the caller tries again later; do not hold up other transactions
     });
     if (!(await this._outpointExists(fl.arkTxid, 0).catch(() => false))) {
       throw new Error("The LP finished the step, but the transaction is not visible on Arkade yet; trying again later");
@@ -4274,6 +4303,7 @@ export class BrowserP2pFiatWallet {
       relays: Array.isArray(relays) ? relays : [],
     };
 
+    await this._assertNoHalfDoneStep(positionId);
     // Fetch independent spot and the LP's roll proposal in parallel before locking the queue
     const termSecs = Number(pos.termSecs || 86_400);
     let proposedAt = 0;
@@ -4408,6 +4438,7 @@ export class BrowserP2pFiatWallet {
     const map = loadPositions();
     const pos = map[prepared.positionId];
     assertPreparedRollStillValid(prepared, pos);
+    await this._assertNoHalfDoneStep(prepared.positionId);
 
     const {
       positionId,
@@ -5095,6 +5126,7 @@ export class BrowserP2pFiatWallet {
       const done = await this.confirmClosedPosition(positionId).catch(() => null);
       if (done) return done;
     }
+    await this._assertNoHalfDoneStep(positionId);
 
     status("Asking the LP for its close price…");
     const proposeOnce = () => this.callLp(target, "close/propose", { positionId });

@@ -5259,14 +5259,19 @@ async function resumeHalfDoneSteps(nowMs) {
   for (const p of positionsToResume(loadPositions(), Math.floor(nowMs / 1000))) {
     const last = checkpointResumeLastAttempt.get(p.positionId) || 0;
     if (nowMs - last < CHECKPOINT_RESUME_RETRY_MS) continue;
+    if (walletTx.busy()) return; // the user started something: next check
     checkpointResumeLastAttempt.set(p.positionId, nowMs);
     try {
-      // Late (past the normal step 2) it is signed only against an independent price
-      let nowSpot = null;
-      if (nowMs - Number(p.checkpointInFlight.startedAt || 0) * 1000 > STALE_FINISH_AFTER_MS) {
-        nowSpot = (await fetchGuardSpot((p.currency || "USD").toUpperCase(), p)).spot;
-      }
-      const r = await appWallet.resumeCheckpointInFlight(p.positionId, { nowSpot });
+      const r = await walletTx.run(`Finishing ${p.positionId}`, async () => {
+        // Late (past the normal step 2) it is signed only against an independent price. One clock
+        // reading decides both whether to fetch that price and whether the wallet asks for it.
+        const at = Date.now();
+        let nowSpot = null;
+        if (at - Number(p.checkpointInFlight.startedAt || 0) * 1000 > STALE_FINISH_AFTER_MS) {
+          nowSpot = (await fetchGuardSpot((p.currency || "USD").toUpperCase(), p)).spot;
+        }
+        return appWallet.resumeCheckpointInFlight(p.positionId, { nowSpot, nowMs: at });
+      });
       checkpointResumeLastAttempt.delete(p.positionId);
       if (r === "final" || r === "finished") {
         const what = p.checkpointInFlight.kind === "roll" ? "roll" : "close";

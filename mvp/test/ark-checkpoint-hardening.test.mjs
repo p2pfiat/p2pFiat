@@ -398,6 +398,8 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
   sdk.RestArkProvider.prototype.submitTx = async (tx, cks) => {
     mode.submitCalls++;
     const parsed = sdk.Transaction.fromPSBT(base64.decode(tx));
+    if (mode.submitGate) await mode.submitGate;
+    if (mode.submitFail) throw new Error("Arkade unreachable");
     const prev = Array.from({ length: parsed.inputsLength }, (_, i) => parsed.getInput(i).witnessUtxo);
     const prevScripts = prev.map((w) => w.script);
     const prevAmounts = prev.map((w) => w.amount);
@@ -689,11 +691,28 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
     const refCk = sdk.Transaction.fromPSBT(base64.decode(refProp.ckB64));
     const refSettle = hex.decode(refProp.settleScriptHex);
     signPsbtWithKey(refArk, user, 0, [refCk.getOutput(0).script], [refCk.getOutput(0).amount], refSettle);
-    const refStep1 = await lp.handleRpc("refund/finalize", {
-      contractTxid: create.arkTx.id,
-      signedArkTxB64: base64.encode(refArk.toPSBT()),
-      twoStep: true,
-    });
+    const refundStep1 = () =>
+      lp.handleRpc("refund/finalize", {
+        contractTxid: create.arkTx.id,
+        signedArkTxB64: base64.encode(refArk.toPSBT()),
+        twoStep: true,
+      });
+    // a failed submit leaves the proposal for another try
+    mode.submitFail = true;
+    await assert.rejects(refundStep1, /Arkade unreachable/);
+    mode.submitFail = false;
+    // a retry while the first submit is still running does not submit a second time
+    const refSubmits = mode.submitCalls;
+    let openGate;
+    mode.submitGate = new Promise((r) => (openGate = r));
+    const firstTry = refundStep1();
+    await assert.rejects(refundStep1, /unknown pending refund/);
+    openGate();
+    mode.submitGate = null;
+    const refStep1 = await firstTry;
+    assert.equal(mode.submitCalls, refSubmits + 1);
+    assert.equal((await refundStep1()).replayed, true);
+    assert.equal(mode.submitCalls, refSubmits + 1);
     assert.equal(refStep1.step, "checkpoint");
     verifyFinalArkTx({
       finalArkTxB64: refStep1.finalArkTxB64,
@@ -751,13 +770,45 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
     mode.spot = "63000";
     Date.now = () => realDateNow() + 20 * 60_000;
     await assert.rejects(finish3, /price moved 5\.00% against the LP/);
+    // step 1 again is refused too, so the user's wallet never signs what the LP will not finish
+    const replay3 = () =>
+      lp.handleRpc("close/finalize", {
+        positionId: pos3.positionId,
+        signedArkTxB64: base64.encode(closeArk3.toPSBT()),
+        twoStep: true,
+      });
+    await assert.rejects(replay3, /price moved 5\.00% against the LP/);
     assert.equal(mode.finalizeCalls, fin3Before);
     mode.spot = "57000";
     Date.now = () => realDateNow() + 40 * 60_000;
+    assert.equal((await replay3()).replayed, true);
     const closed3 = await finish3();
     Date.now = realDateNow;
     assert.equal(closed3.status, "closed");
     assert.equal(mode.finalizeCalls, fin3Before + 1);
+
+    // 8. Nor is step 1 answered again after the 7 days, or for a position no longer open
+    for (const [change, refusal] of [
+      [{ days: 8 }, /close checkpoint expired/],
+      [{ status: "disputed" }, /the position is disputed/],
+    ]) {
+      const p = await openPosition((change.days ? "7" : "8").repeat(64));
+      const prop = await lp.handleRpc("close/propose", { positionId: p.positionId });
+      const tx = sdk.Transaction.fromPSBT(base64.decode(prop.arkTxB64));
+      const ck = sdk.Transaction.fromPSBT(base64.decode(prop.ckB64));
+      signPsbtWithKey(tx, user, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], hex.decode(p.settleScriptHex));
+      const step1 = () =>
+        lp.handleRpc("close/finalize", {
+          positionId: p.positionId,
+          signedArkTxB64: base64.encode(tx.toPSBT()),
+          twoStep: true,
+        });
+      assert.equal((await step1()).step, "checkpoint");
+      if (change.status) lp.store.update((d) => void (d.positions[p.positionId].status = change.status));
+      if (change.days) Date.now = () => realDateNow() + change.days * 86_400_000;
+      await assert.rejects(step1, refusal);
+      Date.now = realDateNow;
+    }
   } finally {
     Date.now = realDateNow;
     await lp?.close?.().catch?.(() => {});
