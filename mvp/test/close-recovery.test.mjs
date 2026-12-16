@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  CHECKPOINT_RESUME_AFTER_SECS,
+  checkpointInFlightRecord,
   closedPositionFrom,
   closePayoutFromCoin,
   closeProgress,
   isLpNoPriceError,
   isPositionGoneError,
   pendingCloseRecord,
+  positionsToResume,
 } from "../web/src/close-recovery.js";
 import { closeAtSpotVerdict, lpSpotFromHealth, LP_SPOT_MAX_AGE_MS } from "../web/src/position-lp-check.js";
 import { createWarmCache } from "../web/src/lp-health-cache.js";
@@ -124,4 +127,85 @@ test("the LP's price cache says how old its price is, and a close may use it up 
   assert.equal((await cache.refreshFresh(120_000)).price, 92_000, "a close: still usable");
   t = 121_000;
   assert.equal(await cache.refreshFresh(120_000), null);
+});
+
+test("a half-done roll or close is saved with what is needed to finish it, and resumed only when left behind", () => {
+  const rec = checkpointInFlightRecord({
+    kind: "roll",
+    method: "roll/finalize",
+    target: { url: "", pubkey: "ab", preferNip17: true, relays: ["wss://r"] },
+    arkTxid: "AA".repeat(32),
+    signedArkTxB64: "c2lnbmVk",
+    ckB64: "Y2s=",
+    partyKeys: ["CC", "dd"],
+    rolled: { positionId: "p", vtxoTxid: "aa".repeat(32), checkpointInFlight: { kind: "roll" } },
+    nowSecs: 1000,
+  });
+  assert.equal(rec.arkTxid, "aa".repeat(32));
+  assert.deepEqual(rec.partyKeys, ["cc", "dd"]);
+  assert.equal(rec.rolled.checkpointInFlight, undefined, "no record inside the record");
+  assert.throws(() => checkpointInFlightRecord({ kind: "open", arkTxid: "a", nowSecs: 0 }), /unknown two-step kind/);
+
+  const at = 1000 + CHECKPOINT_RESUME_AFTER_SECS;
+  const positions = {
+    a: { positionId: "a", status: "open", checkpointInFlight: rec },
+    b: { positionId: "b", status: "open", checkpointInFlight: { ...rec, startedAt: at - 5 } },
+    c: { positionId: "c", status: "closed", checkpointInFlight: rec },
+    d: { positionId: "d", status: "open" },
+  };
+  assert.deepEqual(positionsToResume(positions, at).map((p) => p.positionId), ["a"]);
+  assert.deepEqual(positionsToResume(positions, at - 1).map((p) => p.positionId), []);
+});
+
+test("a closed position keeps no half-done record", () => {
+  const closed = closedPositionFrom(
+    { positionId: "p", totalCollateralSats: 100, pendingClose: {}, checkpointInFlight: { kind: "close" } },
+    { closeTxid: "t", userPayoutSats: 60, closeSpotUsd: 1, closedAt: 2 }
+  );
+  assert.equal(closed.checkpointInFlight, undefined);
+  assert.equal(closed.lpPayoutSats, 40);
+});
+
+test("each party refuses a late finish only for a price move that costs itself more than its limit", async () => {
+  const {
+    DEFAULT_STALE_FINISH_MAX_LOSS_BPS,
+    normalizeStaleFinishBps,
+    staleFinishLossBps,
+    staleFinishRefusal,
+    loadStaleFinishMaxLossBps,
+    saveStaleFinishMaxLossBps,
+  } = await import("../web/src/stale-finish.js");
+  // short user = stable side: a rise costs the LP, a fall costs the user
+  assert.equal(Math.round(staleFinishLossBps("lp", "short", 100, 101)), 100);
+  assert.equal(staleFinishLossBps("user", "short", 100, 101), 0);
+  assert.equal(Math.round(staleFinishLossBps("user", "short", 100, 99)), 100);
+  assert.equal(staleFinishLossBps("lp", "short", 100, 99), 0);
+  // long user: the other way round
+  assert.equal(Math.round(staleFinishLossBps("user", "long", 100, 101)), 100);
+  assert.equal(Math.round(staleFinishLossBps("lp", "long", 100, 99)), 100);
+  assert.equal(staleFinishLossBps("lp", "long", 100, 101), 0);
+  assert.equal(staleFinishLossBps("user", "short", 0, 100), Infinity, "no agreed price");
+
+  assert.equal(staleFinishRefusal({ party: "lp", userSide: "short", agreedSpot: 100, nowSpot: 100.5, maxLossBps: 50 }), null);
+  assert.match(
+    staleFinishRefusal({ party: "lp", userSide: "short", agreedSpot: 100, nowSpot: 100.6, maxLossBps: 50, what: "close" }),
+    /0\.60% against the LP since this close was priced \(limit 0\.50%\)/
+  );
+  assert.ok(staleFinishRefusal({ party: "user", userSide: "short", agreedSpot: 100, nowSpot: 99.99, maxLossBps: 0 }), "0 never finishes at a loss");
+  assert.equal(staleFinishRefusal({ party: "user", userSide: "short", agreedSpot: 100, nowSpot: 100, maxLossBps: 0 }), null);
+
+  assert.equal(DEFAULT_STALE_FINISH_MAX_LOSS_BPS, 50);
+  assert.equal(normalizeStaleFinishBps(undefined), 50);
+  assert.equal(normalizeStaleFinishBps(""), 50);
+  assert.equal(normalizeStaleFinishBps("abc"), 50);
+  assert.equal(normalizeStaleFinishBps("0"), 0);
+  assert.equal(normalizeStaleFinishBps(-5), 0);
+  assert.equal(normalizeStaleFinishBps(999), 200);
+  assert.equal(normalizeStaleFinishBps(24.6), 25);
+
+  const mem = new Map();
+  const store = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)) };
+  assert.equal(loadStaleFinishMaxLossBps(store), 50);
+  assert.equal(saveStaleFinishMaxLossBps(25, store), 25);
+  assert.equal(loadStaleFinishMaxLossBps(store), 25);
 });

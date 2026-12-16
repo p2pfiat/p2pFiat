@@ -385,7 +385,7 @@ test("verifyFinalArkTx & verifyServerSignedCheckpoint reject all adversarial tam
 });
 
 test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover server sig check", async () => {
-  const mode = { maliciousArk: false, finalizeCalls: 0, virtualTxs: new Map() };
+  const mode = { maliciousArk: false, finalizeCalls: 0, submitCalls: 0, spot: "60000", virtualTxs: new Map() };
   const origGetInfo = sdk.RestArkProvider.prototype.getInfo;
   const origSubmitTx = sdk.RestArkProvider.prototype.submitTx;
   const origFinalizeTx = sdk.RestArkProvider.prototype.finalizeTx;
@@ -396,7 +396,10 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
 
   sdk.RestArkProvider.prototype.getInfo = async () => INFO;
   sdk.RestArkProvider.prototype.submitTx = async (tx, cks) => {
+    mode.submitCalls++;
     const parsed = sdk.Transaction.fromPSBT(base64.decode(tx));
+    if (mode.submitGate) await mode.submitGate;
+    if (mode.submitFail) throw new Error("Arkade unreachable");
     const prev = Array.from({ length: parsed.inputsLength }, (_, i) => parsed.getInput(i).witnessUtxo);
     const prevScripts = prev.map((w) => w.script);
     const prevAmounts = prev.map((w) => w.amount);
@@ -449,8 +452,8 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
   sdk.RestIndexerProvider.prototype.getVtxoChain = async () => ({ chain: [] });
   globalThis.fetch = async (u) => {
     const url = String(u?.url || u);
-    if (/coinbase\.com/.test(url)) return Response.json({ data: { amount: "60000" } });
-    if (/bitstamp/.test(url)) return Response.json({ last: "60000" });
+    if (/coinbase\.com/.test(url)) return Response.json({ data: { amount: mode.spot } });
+    if (/bitstamp/.test(url)) return Response.json({ last: mode.spot });
     return new Response("{}", { status: 503 });
   };
 
@@ -606,12 +609,43 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
       requiredSignersByInput: [[user.pubHex, lpKey.pubHex]],
       serverXOnly: server.pubXOnly,
     });
-    signPsbtWithKey(rollCk, user, 0, [hex.decode(pos2.contractPkScriptHex)], [BigInt(pos2.totalCollateralSats)], settleScript2);
-    const rolled = await lp.handleRpc("roll/finalize", {
+    // The step-1 reply got lost: the same signed tx again gets the same reply from the LP's
+    // store, without a second submit; an unsigned copy gets nothing.
+    const submitsBefore = mode.submitCalls;
+    const rollReplay = await lp.handleRpc("roll/finalize", {
       positionId: pos2.positionId,
-      arkTxid: rollStep1.arkTxid,
-      signedCkB64: base64.encode(rollCk.toPSBT()),
+      signedArkTxB64: base64.encode(rollArk.toPSBT()),
+      userManifestSigHex: rollManifestSig,
+      twoStep: true,
     });
+    assert.equal(rollReplay.step, "checkpoint");
+    assert.equal(rollReplay.replayed, true);
+    assert.equal(rollReplay.arkTxid, rollStep1.arkTxid);
+    assert.equal(rollReplay.finalArkTxB64, rollStep1.finalArkTxB64);
+    assert.equal(rollReplay.serverCkB64, rollStep1.serverCkB64);
+    assert.equal(mode.submitCalls, submitsBefore, "a replay submits nothing");
+    await assert.rejects(
+      () =>
+        lp.handleRpc("roll/finalize", {
+          positionId: pos2.positionId,
+          signedArkTxB64: rp.arkTxB64,
+          twoStep: true,
+        }),
+      /signature is missing or invalid/i
+    );
+    signPsbtWithKey(rollCk, user, 0, [hex.decode(pos2.contractPkScriptHex)], [BigInt(pos2.totalCollateralSats)], settleScript2);
+    // Step 2 comes 30 min late (past the old 10-min limit) at an unchanged price: still finished
+    Date.now = () => realDateNow() + 30 * 60_000;
+    let rolled;
+    try {
+      rolled = await lp.handleRpc("roll/finalize", {
+        positionId: pos2.positionId,
+        arkTxid: rollStep1.arkTxid,
+        signedCkB64: base64.encode(rollCk.toPSBT()),
+      });
+    } finally {
+      Date.now = realDateNow;
+    }
     assert.equal(rolled.vtxoTxid, rollStep1.arkTxid);
 
     // 4. Legacy 1-step close still works AND rejects malicious Ark server before finalizeTx
@@ -657,11 +691,28 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
     const refCk = sdk.Transaction.fromPSBT(base64.decode(refProp.ckB64));
     const refSettle = hex.decode(refProp.settleScriptHex);
     signPsbtWithKey(refArk, user, 0, [refCk.getOutput(0).script], [refCk.getOutput(0).amount], refSettle);
-    const refStep1 = await lp.handleRpc("refund/finalize", {
-      contractTxid: create.arkTx.id,
-      signedArkTxB64: base64.encode(refArk.toPSBT()),
-      twoStep: true,
-    });
+    const refundStep1 = () =>
+      lp.handleRpc("refund/finalize", {
+        contractTxid: create.arkTx.id,
+        signedArkTxB64: base64.encode(refArk.toPSBT()),
+        twoStep: true,
+      });
+    // a failed submit leaves the proposal for another try
+    mode.submitFail = true;
+    await assert.rejects(refundStep1, /Arkade unreachable/);
+    mode.submitFail = false;
+    // a retry while the first submit is still running does not submit a second time
+    const refSubmits = mode.submitCalls;
+    let openGate;
+    mode.submitGate = new Promise((r) => (openGate = r));
+    const firstTry = refundStep1();
+    await assert.rejects(refundStep1, /unknown pending refund/);
+    openGate();
+    mode.submitGate = null;
+    const refStep1 = await firstTry;
+    assert.equal(mode.submitCalls, refSubmits + 1);
+    assert.equal((await refundStep1()).replayed, true);
+    assert.equal(mode.submitCalls, refSubmits + 1);
     assert.equal(refStep1.step, "checkpoint");
     verifyFinalArkTx({
       finalArkTxB64: refStep1.finalArkTxB64,
@@ -693,6 +744,71 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
         }),
       /lacks valid Arkade server signature/i
     );
+
+    // 7. A late step 2 of a close (short user) is refused while the price rose more than the LP's
+    //    limit (0.5% by default) since step 1: that costs the LP. A fall costs only the user, whose
+    //    wallet decides that for itself, so the LP finishes it.
+    const pos3 = await openPosition("9".repeat(64));
+    const cp3 = await lp.handleRpc("close/propose", { positionId: pos3.positionId });
+    const closeArk3 = sdk.Transaction.fromPSBT(base64.decode(cp3.arkTxB64));
+    const closeCk3 = sdk.Transaction.fromPSBT(base64.decode(cp3.ckB64));
+    const settleScript3 = hex.decode(pos3.settleScriptHex);
+    signPsbtWithKey(closeArk3, user, 0, [closeCk3.getOutput(0).script], [closeCk3.getOutput(0).amount], settleScript3);
+    const step3 = await lp.handleRpc("close/finalize", {
+      positionId: pos3.positionId,
+      signedArkTxB64: base64.encode(closeArk3.toPSBT()),
+      twoStep: true,
+    });
+    signPsbtWithKey(closeCk3, user, 0, [hex.decode(pos3.contractPkScriptHex)], [BigInt(pos3.totalCollateralSats)], settleScript3);
+    const finish3 = () =>
+      lp.handleRpc("close/finalize", {
+        positionId: pos3.positionId,
+        arkTxid: step3.arkTxid,
+        signedCkB64: base64.encode(closeCk3.toPSBT()),
+      });
+    const fin3Before = mode.finalizeCalls;
+    mode.spot = "63000";
+    Date.now = () => realDateNow() + 20 * 60_000;
+    await assert.rejects(finish3, /price moved 5\.00% against the LP/);
+    // step 1 again is refused too, so the user's wallet never signs what the LP will not finish
+    const replay3 = () =>
+      lp.handleRpc("close/finalize", {
+        positionId: pos3.positionId,
+        signedArkTxB64: base64.encode(closeArk3.toPSBT()),
+        twoStep: true,
+      });
+    await assert.rejects(replay3, /price moved 5\.00% against the LP/);
+    assert.equal(mode.finalizeCalls, fin3Before);
+    mode.spot = "57000";
+    Date.now = () => realDateNow() + 40 * 60_000;
+    assert.equal((await replay3()).replayed, true);
+    const closed3 = await finish3();
+    Date.now = realDateNow;
+    assert.equal(closed3.status, "closed");
+    assert.equal(mode.finalizeCalls, fin3Before + 1);
+
+    // 8. Nor is step 1 answered again after the 7 days, or for a position no longer open
+    for (const [change, refusal] of [
+      [{ days: 8 }, /close checkpoint expired/],
+      [{ status: "disputed" }, /the position is disputed/],
+    ]) {
+      const p = await openPosition((change.days ? "7" : "8").repeat(64));
+      const prop = await lp.handleRpc("close/propose", { positionId: p.positionId });
+      const tx = sdk.Transaction.fromPSBT(base64.decode(prop.arkTxB64));
+      const ck = sdk.Transaction.fromPSBT(base64.decode(prop.ckB64));
+      signPsbtWithKey(tx, user, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], hex.decode(p.settleScriptHex));
+      const step1 = () =>
+        lp.handleRpc("close/finalize", {
+          positionId: p.positionId,
+          signedArkTxB64: base64.encode(tx.toPSBT()),
+          twoStep: true,
+        });
+      assert.equal((await step1()).step, "checkpoint");
+      if (change.status) lp.store.update((d) => void (d.positions[p.positionId].status = change.status));
+      if (change.days) Date.now = () => realDateNow() + change.days * 86_400_000;
+      await assert.rejects(step1, refusal);
+      Date.now = realDateNow;
+    }
   } finally {
     Date.now = realDateNow;
     await lp?.close?.().catch?.(() => {});
