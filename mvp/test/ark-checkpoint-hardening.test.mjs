@@ -17,6 +17,7 @@ import {
 } from "../src/crypto.mjs";
 import { buildDefaultArkScript, buildDlcContractScript, buildDisputeManifest } from "../src/contract.mjs";
 import { createLpServer } from "../src/lp.mjs";
+import { wrapGift } from "../src/nip17.mjs";
 import { createBlindExitWatcher } from "../src/lp-blind-watch.mjs";
 import { DISPUTE_RECORD_KIND, parseOffchainDisputeArkTxs } from "../src/dispute-record.mjs";
 import { computeEventId } from "../src/offerbook.mjs";
@@ -749,6 +750,16 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
     //    limit (0.5% by default) since step 1: that costs the LP. A fall costs only the user, whose
     //    wallet decides that for itself, so the LP finishes it.
     const pos3 = await openPosition("9".repeat(64));
+    // The LP keeps the transactions of its own exit on the position (24 KB in a live test on
+    // 2026-12-16). They are in no reply, so a position still fits in a NIP-17 message.
+    const exitCache = { txid: pos3.vtxoTxid, chain: [{ txid: "ab".repeat(32) }], psbtsByTxid: { x: "A".repeat(40_000) } };
+    lp.store.update((d) => void (d.positions[pos3.positionId].unrollCache = exitCache));
+    const asked = await lp.handleRpc("positions", { userPubHex: user.pubHex, positionId: pos3.positionId }, user.pubHex);
+    assert.equal(asked.positions[0].positionId, pos3.positionId);
+    assert.equal("unrollCache" in asked.positions[0], false);
+    assert.equal(asked.positions[0].contractTapTreeHex, pos3.contractTapTreeHex, "what the app needs is there");
+    wrapGift(lpKey, user.pubHex, JSON.stringify({ type: "p2pfiat-rpc-res", reqId: "r", ok: true, result: asked }));
+    assert.ok(lp.store.read().positions[pos3.positionId].unrollCache, "the LP itself keeps them while it is open");
     const cp3 = await lp.handleRpc("close/propose", { positionId: pos3.positionId });
     const closeArk3 = sdk.Transaction.fromPSBT(base64.decode(cp3.arkTxB64));
     const closeCk3 = sdk.Transaction.fromPSBT(base64.decode(cp3.ckB64));
@@ -785,6 +796,8 @@ test("LP 2-step close/roll/refund + malicious Ark refusal + finalize/recover ser
     const closed3 = await finish3();
     Date.now = realDateNow;
     assert.equal(closed3.status, "closed");
+    assert.equal("unrollCache" in closed3, false);
+    assert.equal("unrollCache" in lp.store.read().positions[pos3.positionId], false, "dropped once closed");
     assert.equal(mode.finalizeCalls, fin3Before + 1);
 
     // 8. Nor is step 1 answered again after the 7 days, or for a position no longer open
