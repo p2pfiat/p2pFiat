@@ -376,6 +376,24 @@ export function filterPositionsQuery(positions, query = {}) {
   return list;
 }
 
+/** A position without what only this LP uses: the transactions it needs to exit on its own. */
+function withoutLpCache(p) {
+  if (!p || typeof p !== "object" || !("unrollCache" in p)) return p;
+  const { unrollCache: _own, ...rest } = p;
+  return rest;
+}
+
+/**
+ * An RPC result as it is sent. The LP's exit cache of a position (tens of KB, growing with every
+ * offchain step) is left out: no caller uses it, and with it one position is already too large
+ * for a NIP-17 message, so the caller would get an error instead of the reply.
+ */
+export function rpcResultToSend(result) {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+  const out = withoutLpCache(result);
+  return Array.isArray(out.positions) ? { ...out, positions: out.positions.map(withoutLpCache) } : out;
+}
+
 // NIP-44 encrypts at most 65,535 bytes per layer. A NIP-17 reply is encrypted twice (the rumor
 // inside a seal inside the gift wrap); the inner layer grows by about a third through base64 and
 // JSON escaping. A 48 KB result already overflows the outer layer, so pages stay at ~30 KB.
@@ -386,7 +404,7 @@ export const POSITIONS_PAGE_MAX_BYTES = 30_000;
  * (always at least one). Returns { positions, total, nextOffset } with nextOffset null at the end.
  */
 export function pagePositions(list, { offset = 0, maxBytes = POSITIONS_PAGE_MAX_BYTES } = {}) {
-  const all = Array.isArray(list) ? list : [];
+  const all = (Array.isArray(list) ? list : []).map(withoutLpCache); // measured as it is sent
   const start = Math.max(0, Math.floor(Number(offset) || 0));
   const positions = [];
   let bytes = 2;
@@ -470,6 +488,8 @@ export function applyPendingFinalize(data, arkTxid) {
   if (!rec) return null;
   const p = data.positions?.[rec.positionId];
   if (p) Object.assign(p, rec.patch);
+  // a closed position needs no exit (`undefined` in the patch does not survive the JSON store)
+  if (p?.status === "closed") delete p.unrollCache;
   delete data.pendingFinalizes[arkTxid];
   return p || null;
 }
@@ -1466,6 +1486,10 @@ export async function createLpServer({
 
   // Transport-agnostic LP RPC dispatcher (shared by HTTP and NIP-17 encrypted DMs)
   async function handleRpc(method, body = {}, senderPubkey = "") {
+    return rpcResultToSend(await runRpc(method, body, senderPubkey));
+  }
+
+  async function runRpc(method, body, senderPubkey) {
     spotWarmer.touch(); // a user is active: keep prices warm for their next quote
     if (method === "faucet") {
       const net = String(info.network || "mutinynet").toLowerCase();
@@ -3154,7 +3178,6 @@ export async function createLpServer({
             closeSpotUsd: pend.closeSpotUsd,
             accruedInterestUsd: pend.accruedInterestUsd,
             closeTxid: pend.arkTxid,
-            unrollCache: undefined,
             userPayoutSats: pend.userPayoutSats,
             lpPayoutSats: pend.lpPayoutSats,
           },

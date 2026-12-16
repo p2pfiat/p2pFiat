@@ -4,7 +4,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { filterPositionsQuery, pagePositions, POSITIONS_PAGE_MAX_BYTES, sumSpendableVtxos } from "../src/lp.mjs";
+import { filterPositionsQuery, pagePositions, POSITIONS_PAGE_MAX_BYTES, rpcResultToSend, sumSpendableVtxos } from "../src/lp.mjs";
 import { wrapGift } from "../src/nip17.mjs";
 import { randomEvenKey } from "../src/crypto.mjs";
 import {
@@ -228,6 +228,15 @@ test("positions replies are paged so each page fits one NIP-17 message", () => {
   assert.equal(p1.nextOffset, 1);
   assert.deepEqual(pagePositions(huge, { offset: 1 }), { positions: [{ positionId: "next" }], total: 2, nextOffset: null });
   assert.deepEqual(pagePositions([], {}), { positions: [], total: 0, nextOffset: null });
+
+  // the LP's own exit cache is not sent and does not count towards the page size
+  const cached = ["a", "b"].map((positionId) => ({ positionId, unrollCache: { psbtsByTxid: { t: "x".repeat(POSITIONS_PAGE_MAX_BYTES) } } }));
+  assert.deepEqual(pagePositions(cached, {}), { positions: [{ positionId: "a" }, { positionId: "b" }], total: 2, nextOffset: null });
+  assert.ok(cached[0].unrollCache, "the LP's record itself is not changed");
+  // nor in a reply that is a position, such as that of a roll or close
+  assert.deepEqual(rpcResultToSend(cached[0]), { positionId: "a" });
+  assert.deepEqual(rpcResultToSend({ ok: true }), { ok: true });
+  assert.equal(rpcResultToSend(null), null);
 });
 
 test("LP applies a submitted tx's position change only after Arkade finalized it", async () => {
