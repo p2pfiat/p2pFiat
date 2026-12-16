@@ -68,6 +68,7 @@ import {
   closePayoutFromCoin,
   isLpNoPriceError,
   isPositionGoneError,
+  checkpointInFlightRecord,
   pendingCloseRecord,
 } from "./close-recovery.js";
 import { batchEventText, cleanupPlan } from "./coin-cleanup.js";
@@ -2910,33 +2911,16 @@ export class BrowserP2pFiatWallet {
     attachTapscriptSig(arkTx, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, arkHash));
     let res;
     if (prop.checkpointTwoStep === true && prop.lpPubHex) {
-      const step1 = await this.callLp(target, "refund/finalize", {
-        contractTxid,
-        signedArkTxB64: base64.encode(arkTx.toPSBT()),
-        twoStep: true,
-      });
-      if (step1?.step !== "checkpoint") {
-        throw new Error("LP did not return checkpoint step for 2-step refund");
-      }
-      this._verifyAndStoreFinalArkTx({
-        finalArkTxB64: step1.finalArkTxB64,
-        reportedArkTxid: step1.arkTxid,
-        localArkTx: arkTx,
-        localCheckpoints: [ck],
-        requiredSignersByInput: [[this.userKey.pubHex, prop.lpPubHex]],
-      });
-      verifyServerSignedCheckpoint({
-        serverCkB64: step1.serverCkB64,
-        localCk: ck,
-        serverXOnly: this.serverXOnly,
-        deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
-      });
-      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
-      res = await this._sendCheckpointStep(target, "refund/finalize", {
-        contractTxid,
-        arkTxid: step1.arkTxid || arkTx.id,
-        signedCkB64: base64.encode(ck.toPSBT()),
-      });
+      ({ reply: res } = await this._twoStepFinalize({
+        target,
+        method: "refund/finalize",
+        idParams: { contractTxid },
+        arkTx,
+        ck,
+        ckHash,
+        settleLeafHash,
+        partyKeys: [this.userKey.pubHex, prop.lpPubHex],
+      }));
       if (!res) res = { refundTxid: arkTx.id };
     } else {
       attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
@@ -2977,6 +2961,188 @@ export class BrowserP2pFiatWallet {
     }
     if (await this._outpointExists(params.arkTxid, 0).catch(() => false)) return null;
     throw lastErr;
+  }
+
+  /**
+   * Both steps of a two-step close/roll/refund. Step 1 sends the signed ark tx; the LP submits it
+   * and returns Arkade's signed copies. A lost step-1 reply is asked again with the same signed
+   * tx: an LP that already submitted it answers from what it stored, without submitting again.
+   * Then this wallet checks those copies, signs its checkpoint and sends it (step 2). Resolves
+   * once the LP finalized or the tx is final on Arkade; `reply` is the LP's step-2 reply or null.
+   */
+  async _twoStepFinalize({
+    target,
+    method,
+    idParams,
+    step1Extras = {},
+    arkTx,
+    ck,
+    ckHash,
+    settleLeafHash,
+    partyKeys,
+    delaysMs = this.checkpointStepRetryMs || CHECKPOINT_STEP_RETRY_MS,
+  }) {
+    const isFinal = () => this._outpointExists(arkTx.id, 0).catch(() => false);
+    const step1Params = { ...idParams, signedArkTxB64: base64.encode(arkTx.toPSBT()), ...step1Extras, twoStep: true };
+    let step1 = null;
+    let firstErr = null;
+    for (const waitMs of [0, ...delaysMs]) {
+      if (waitMs) {
+        await new Promise((r) => setTimeout(r, waitMs));
+        if (await isFinal()) return { reply: null };
+      }
+      try {
+        step1 = await this.callLp(target, method, step1Params);
+        break;
+      } catch (err) {
+        firstErr = firstErr || err;
+      }
+    }
+    if (!step1) {
+      if (await isFinal()) return { reply: null };
+      throw firstErr;
+    }
+    if (step1?.step !== "checkpoint") {
+      throw new Error(`LP did not return the checkpoint step for ${method}`);
+    }
+    this._verifyAndStoreFinalArkTx({
+      finalArkTxB64: step1.finalArkTxB64,
+      reportedArkTxid: step1.arkTxid,
+      localArkTx: arkTx,
+      localCheckpoints: [ck],
+      requiredSignersByInput: [partyKeys],
+    });
+    verifyServerSignedCheckpoint({
+      serverCkB64: step1.serverCkB64,
+      localCk: ck,
+      serverXOnly: this.serverXOnly,
+      deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
+    });
+    attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
+    try {
+      const reply = await this._sendCheckpointStep(
+        target,
+        method,
+        { ...idParams, arkTxid: step1.arkTxid || arkTx.id, signedCkB64: base64.encode(ck.toPSBT()) },
+        { delaysMs }
+      );
+      return { reply };
+    } catch (err) {
+      if (await isFinal()) return { reply: null };
+      throw err;
+    }
+  }
+
+  /** True unless Arkade shows the position's contract coin as unspent (unknown counts as spent). */
+  async _contractCoinSpent(pos) {
+    const r = await this.indexerProvider.getVtxos({
+      outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }],
+    });
+    const coin = (r?.vtxos || [])[0];
+    return coin ? Boolean(coin.isSpent) : true;
+  }
+
+  _setCheckpointInFlight(positionId, record) {
+    const m = loadPositions();
+    if (!m[positionId]) return;
+    if (record) m[positionId] = { ...m[positionId], checkpointInFlight: record };
+    else delete m[positionId].checkpointInFlight;
+    savePositions(m);
+  }
+
+  /**
+   * After a two-step commit failed: when the contract coin is still free, step 1 never reached
+   * Arkade and the saved record goes; when it is locked, the record stays so that
+   * resumeCheckpointInFlight can finish it, and the user is told so.
+   */
+  async _afterTwoStepFailure(positionId, pos, err, what) {
+    const spent = await this._contractCoinSpent(pos).catch(() => true);
+    if (!spent) {
+      this._setCheckpointInFlight(positionId, null);
+      throw err;
+    }
+    const e = new Error(
+      `The ${what} reached Arkade but its last step did not reach the LP (${err?.message || err}). ` +
+        `The app finishes it automatically in a few minutes; nothing else is needed.`
+    );
+    e.code = "CHECKPOINT_IN_FLIGHT";
+    throw e;
+  }
+
+  /** Keep a rolled position and send the new package to the watchtower. */
+  _saveRolled(rolled) {
+    const map = loadPositions();
+    const { checkpointInFlight: _flight, ...clean } = rolled;
+    map[clean.positionId] = clean;
+    savePositions(map);
+    this.cachePositionUnroll(clean).catch(() => {});
+    // Sync the new Watchtower package in the background so it never keeps the UI blocked.
+    const wtPub = getWatchtowerPubkey();
+    if (wtPub) {
+      // it records the package as sent on the position; autoSyncWatchtower() retries a failure
+      this.registerWithWatchtower(clean.positionId, wtPub).catch(() => {});
+    }
+    return clean;
+  }
+
+  /**
+   * Finish a roll or close left half done (see checkpointInFlightRecord) with what this wallet
+   * saved before sending it, and apply the result. Returns "final" (it had gone through),
+   * "finished", "cleared" (step 1 never reached Arkade; the record is dropped) or null.
+   */
+  async resumeCheckpointInFlight(positionId) {
+    const pos = loadPositions()[positionId];
+    const fl = pos?.checkpointInFlight;
+    if (!fl?.arkTxid || pos.status !== "open") return null;
+    const apply = () => {
+      if (fl.kind === "roll" && fl.rolled) return this._saveRolled(fl.rolled);
+      const m = loadPositions();
+      const cur = m[positionId];
+      if (!cur) return null;
+      m[positionId] = closedPositionFrom(cur, {
+        ...(cur.pendingClose || {}),
+        closeTxid: fl.arkTxid,
+        userPayoutSats: Number(Transaction.fromPSBT(base64.decode(fl.signedArkTxB64)).getOutput(0).amount),
+        closedAt: Math.floor(Date.now() / 1000),
+      });
+      savePositions(m);
+      return m[positionId];
+    };
+    if (await this._outpointExists(fl.arkTxid, 0)) {
+      apply();
+      return "final";
+    }
+    if (!(await this._contractCoinSpent(pos))) {
+      this._setCheckpointInFlight(positionId, null);
+      return "cleared";
+    }
+    const arkTx = Transaction.fromPSBT(base64.decode(fl.signedArkTxB64));
+    const ck = Transaction.fromPSBT(base64.decode(fl.ckB64));
+    if (arkTx.id !== fl.arkTxid) throw new Error("Saved two-step transaction does not match its id");
+    const settleScript = hex.decode(pos.settleScriptHex);
+    const ckHash = tapscriptSighash(
+      ck,
+      0,
+      [hex.decode(pos.contractPkScriptHex)],
+      [BigInt(pos.totalCollateralSats)],
+      settleScript
+    );
+    await this._twoStepFinalize({
+      target: fl.target,
+      method: fl.method,
+      idParams: { positionId },
+      step1Extras: fl.step1Extras || {},
+      arkTx,
+      ck,
+      ckHash,
+      settleLeafHash: tapLeafHash(settleScript),
+      partyKeys: fl.partyKeys,
+    });
+    if (!(await this._outpointExists(fl.arkTxid, 0).catch(() => false))) {
+      throw new Error("The LP finished the step, but the transaction is not visible on Arkade yet; trying again later");
+    }
+    apply();
+    return "finished";
   }
 
   /** Verify `finalArkTxB64` cryptographically and persist it locally before signing a checkpoint. */
@@ -4273,66 +4439,10 @@ export class BrowserP2pFiatWallet {
       String(pos.lpPubHex || prop.disputeManifest?.lp_pubkey_hex || pos.lpPubkey || "").toLowerCase(),
     ].filter(Boolean);
 
-    if (prop.checkpointTwoStep === true) {
-      const step1 = await this.callLp(target, "roll/finalize", {
-        positionId,
-        signedArkTxB64: base64.encode(arkTx.toPSBT()),
-        userManifestSigHex: disputeManifest?.user_manifest_sig_hex,
-        userRefundSigHex: preSignedRefundSigHex || undefined,
-        twoStep: true,
-      });
-      if (step1?.step !== "checkpoint") {
-        throw new Error("LP did not return checkpoint step for 2-step roll");
-      }
-      this._verifyAndStoreFinalArkTx({
-        finalArkTxB64: step1.finalArkTxB64,
-        reportedArkTxid: step1.arkTxid,
-        localArkTx: arkTx,
-        localCheckpoints: [ck],
-        requiredSignersByInput: [partyKeys],
-      });
-      verifyServerSignedCheckpoint({
-        serverCkB64: step1.serverCkB64,
-        localCk: ck,
-        serverXOnly: this.serverXOnly,
-        deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
-      });
-      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
-      try {
-        await this._sendCheckpointStep(target, "roll/finalize", {
-          positionId,
-          arkTxid: step1.arkTxid || arkTx.id,
-          signedCkB64: base64.encode(ck.toPSBT()),
-        });
-      } catch (err) {
-        if (!(await closeWentThrough())) throw err;
-      }
-    } else {
-      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
-      try {
-        const fin = await this.callLp(target, "roll/finalize", {
-          positionId,
-          signedArkTxB64: base64.encode(arkTx.toPSBT()),
-          signedCkB64: base64.encode(ck.toPSBT()),
-          userManifestSigHex: disputeManifest?.user_manifest_sig_hex,
-          userRefundSigHex: preSignedRefundSigHex || undefined,
-        });
-        if (fin?.finalArkTxB64) {
-          this._verifyAndStoreFinalArkTx({
-            finalArkTxB64: fin.finalArkTxB64,
-            localArkTx: arkTx,
-            localCheckpoints: [ck],
-            requiredSignersByInput: [partyKeys],
-          });
-        }
-      } catch (err) {
-        // the reply may be lost while the roll went through
-        if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
-      }
-    }
-    // The record is built from what was checked and signed, not from the LP's reply. Everything
-    // about the previous coin's dispute and watchtower package is void.
-    const { pendingDispute, lastDisputeTxHex, disputeBroadcastTxid, ...kept } = pos;
+    // The record is built from what was checked and signed, not from the LP's reply, before
+    // anything is sent: a roll left half done is finished from it. Everything about the previous
+    // coin's dispute and watchtower package is void.
+    const { pendingDispute, lastDisputeTxHex, disputeBroadcastTxid, checkpointInFlight: _flight, ...kept } = pos;
     const rolled = {
       ...kept,
       contractPkScriptHex: newPkScriptHex,
@@ -4388,17 +4498,66 @@ export class BrowserP2pFiatWallet {
       rolled.exitSuite = { ...prop.exitSuite, payouts: signedPayouts, refund: signedRefund };
     }
 
-    map[positionId] = rolled;
-    savePositions(map);
-    this.cachePositionUnroll(rolled).catch(() => {});
+    const step1Extras = {
+      userManifestSigHex: disputeManifest?.user_manifest_sig_hex,
+      userRefundSigHex: preSignedRefundSigHex || undefined,
+    };
 
-    // Sync the new Watchtower package in the background so it never keeps the UI blocked.
-    const wtPub = getWatchtowerPubkey();
-    if (wtPub) {
-      // it records the package as sent on the position; autoSyncWatchtower() retries a failure
-      this.registerWithWatchtower(positionId, wtPub).catch(() => {});
+    if (prop.checkpointTwoStep === true) {
+      // Saved before step 1: if the reply or step 2 is lost, resumeCheckpointInFlight finishes it
+      this._setCheckpointInFlight(
+        positionId,
+        checkpointInFlightRecord({
+          kind: "roll",
+          method: "roll/finalize",
+          target,
+          arkTxid: arkTx.id,
+          signedArkTxB64: base64.encode(arkTx.toPSBT()),
+          ckB64: base64.encode(ck.toPSBT()),
+          partyKeys,
+          step1Extras,
+          rolled,
+          nowSecs: Math.floor(Date.now() / 1000),
+        })
+      );
+      try {
+        await this._twoStepFinalize({
+          target,
+          method: "roll/finalize",
+          idParams: { positionId },
+          step1Extras,
+          arkTx,
+          ck,
+          ckHash,
+          settleLeafHash,
+          partyKeys,
+        });
+      } catch (err) {
+        await this._afterTwoStepFailure(positionId, pos, err, "roll");
+      }
+    } else {
+      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
+      try {
+        const fin = await this.callLp(target, "roll/finalize", {
+          positionId,
+          signedArkTxB64: base64.encode(arkTx.toPSBT()),
+          signedCkB64: base64.encode(ck.toPSBT()),
+          ...step1Extras,
+        });
+        if (fin?.finalArkTxB64) {
+          this._verifyAndStoreFinalArkTx({
+            finalArkTxB64: fin.finalArkTxB64,
+            localArkTx: arkTx,
+            localCheckpoints: [ck],
+            requiredSignersByInput: [partyKeys],
+          });
+        }
+      } catch (err) {
+        // the reply may be lost while the roll went through
+        if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
+      }
     }
-    return rolled;
+    return this._saveRolled(rolled);
   }
 
   async rollPosition(positionId, opts = {}) {
@@ -5034,36 +5193,33 @@ export class BrowserP2pFiatWallet {
     ].filter(Boolean);
 
     if (prop.checkpointTwoStep === true) {
-      const step1 = await this.callLp(target, "close/finalize", {
+      // Saved before step 1: if the reply or step 2 is lost, resumeCheckpointInFlight finishes it
+      this._setCheckpointInFlight(
         positionId,
-        signedArkTxB64: base64.encode(arkTx.toPSBT()),
-        twoStep: true,
-      });
-      if (step1?.step !== "checkpoint") {
-        throw new Error("LP did not return checkpoint step for 2-step close");
-      }
-      this._verifyAndStoreFinalArkTx({
-        finalArkTxB64: step1.finalArkTxB64,
-        reportedArkTxid: step1.arkTxid,
-        localArkTx: arkTx,
-        localCheckpoints: [ck],
-        requiredSignersByInput: [partyKeys],
-      });
-      verifyServerSignedCheckpoint({
-        serverCkB64: step1.serverCkB64,
-        localCk: ck,
-        serverXOnly: this.serverXOnly,
-        deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
-      });
-      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
+        checkpointInFlightRecord({
+          kind: "close",
+          method: "close/finalize",
+          target,
+          arkTxid: arkTx.id,
+          signedArkTxB64: base64.encode(arkTx.toPSBT()),
+          ckB64: base64.encode(ck.toPSBT()),
+          partyKeys,
+          nowSecs: Math.floor(Date.now() / 1000),
+        })
+      );
       try {
-        await this._sendCheckpointStep(target, "close/finalize", {
-          positionId,
-          arkTxid: step1.arkTxid || arkTx.id,
-          signedCkB64: base64.encode(ck.toPSBT()),
+        await this._twoStepFinalize({
+          target,
+          method: "close/finalize",
+          idParams: { positionId },
+          arkTx,
+          ck,
+          ckHash,
+          settleLeafHash,
+          partyKeys,
         });
       } catch (err) {
-        if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
+        await this._afterTwoStepFailure(positionId, pos, err, "close");
       }
     } else {
       attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));

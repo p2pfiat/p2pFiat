@@ -110,7 +110,7 @@ import {
   fetchCuratedWatchtowerList,
 } from "./nostracle-client.js";
 import { isP2pPosition, sanitizeP2pSpreadBps } from "./p2p-close.js";
-import { closeProgress, isPositionGoneError } from "./close-recovery.js";
+import { closeProgress, isPositionGoneError, positionsToResume } from "./close-recovery.js";
 import { inHowLong } from "./coin-cleanup.js";
 import { nostrProfileUrl } from "./nostr-links.js";
 import { closeAtSpotVerdict, LP_CHECK_TTL_MS, LP_RETRY_MS, lpSpotFromHealth, nextFailingSince } from "./position-lp-check.js";
@@ -5242,6 +5242,32 @@ function positionOraclesHtml(p) {
 let autoOnboardInFlight = false;
 let autoRollInFlight = false;
 const autoRollLastAttempt = new Map();
+// A roll or close left half done is tried again at most this often (each try waits on the LP)
+const CHECKPOINT_RESUME_RETRY_MS = 5 * 60_000;
+const checkpointResumeLastAttempt = new Map();
+
+/**
+ * Finish rolls and closes whose step 1 reached Arkade but whose last step never reached the LP:
+ * until then the contract coin is locked and nothing else (roll, renew, close, exit) can use it.
+ */
+async function resumeHalfDoneSteps(nowMs) {
+  for (const p of positionsToResume(loadPositions(), Math.floor(nowMs / 1000))) {
+    const last = checkpointResumeLastAttempt.get(p.positionId) || 0;
+    if (nowMs - last < CHECKPOINT_RESUME_RETRY_MS) continue;
+    checkpointResumeLastAttempt.set(p.positionId, nowMs);
+    try {
+      const r = await appWallet.resumeCheckpointInFlight(p.positionId);
+      checkpointResumeLastAttempt.delete(p.positionId);
+      if (r === "final" || r === "finished") {
+        const what = p.checkpointInFlight.kind === "roll" ? "roll" : "close";
+        showToast(`✓ Finished the ${what} of ${p.positionId} that was left half done`, 6000);
+        await refresh();
+      }
+    } catch (err) {
+      reportCaught(err, "resumeHalfDoneSteps");
+    }
+  }
+}
 
 // Last auto-roll attempt per position: { state: "blocked"|"rolling", text, at }
 const autoRollStatus = new Map();
@@ -5466,7 +5492,17 @@ async function checkAutoRolls() {
   if (!appWallet || autoRollInFlight || walletTx.busy()) return;
   const nowMs = Date.now();
   const nowSecs = Math.floor(nowMs / 1000);
-  const due = Object.values(loadPositions()).filter((p) => isAutoRollDue(p, nowSecs) && !hasLegacyDisputeLeaf(p));
+  if (positionsToResume(loadPositions(), nowSecs).length) {
+    autoRollInFlight = true;
+    try {
+      await resumeHalfDoneSteps(nowMs);
+    } finally {
+      autoRollInFlight = false;
+    }
+  }
+  const due = Object.values(loadPositions()).filter(
+    (p) => isAutoRollDue(p, nowSecs) && !hasLegacyDisputeLeaf(p) && !p.checkpointInFlight
+  );
   renderAutoRollStatus();
   if (due.length === 0) return;
 

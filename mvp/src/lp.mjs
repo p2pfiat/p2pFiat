@@ -758,32 +758,85 @@ export async function createLpServer({
   // locked), and only the user's checkpoint signature from step 2 lets it finalize. The LP's
   // half of that checkpoint is kept in the store, so a slow relay or an LP restart between the
   // two steps does not leave the contract coin locked in a pending tx.
+  //
+  // Deleting the LP's half does not unlock the coin: the submitted tx stays pending on Arkade and
+  // nobody can finish it. So the half is kept while the tx may still be pending, and the user's
+  // app can finish it later (a lost reply, a phone put away). Within CHECKPOINT_TTL_MS it is
+  // finished as agreed. After that a close or roll, whose amounts were priced at step 1, is only
+  // finished while the price is within STALE_CHECKPOINT_MAX_MOVE_BPS of that price, so a late
+  // finish is no free option on the price; otherwise the coin stays for the onchain exit.
   const CHECKPOINT_TTL_MS = 10 * 60_000;
+  const CHECKPOINT_KEEP_MS = 7 * 86_400_000;
+  const STALE_CHECKPOINT_MAX_MOVE_BPS = 100;
+  const stalePriceMoveBps = (agreed, now) =>
+    Number(agreed) > 0 && Number(now) > 0 ? (Math.abs(Number(now) - Number(agreed)) / Number(agreed)) * 10_000 : Infinity;
   const readPendingCheckpoints = () => store.read().pendingCheckpoints || {};
   function dropExpiredCheckpoints(now = Date.now()) {
     const expired = Object.entries(readPendingCheckpoints())
-      .filter(([, v]) => now - Number(v?.createdAt || 0) > CHECKPOINT_TTL_MS)
+      .filter(([, v]) => now - Number(v?.createdAt || 0) > CHECKPOINT_KEEP_MS)
       .map(([k]) => k);
     if (!expired.length) return;
     store.update((d) => {
       for (const k of expired) delete d.pendingCheckpoints?.[k];
     });
   }
-  function takePendingCheckpoint(cpKey, arkTxid, what) {
+  async function takePendingCheckpoint(cpKey, arkTxid, what) {
     const now = Date.now();
     const cp = readPendingCheckpoints()[cpKey];
     if (!cp) {
       dropExpiredCheckpoints(now);
       throw new RpcError(404, `unknown or expired ${what} checkpoint`);
     }
-    if (now - Number(cp.createdAt || 0) > CHECKPOINT_TTL_MS) {
+    const age = now - Number(cp.createdAt || 0);
+    if (age > CHECKPOINT_KEEP_MS) {
       dropExpiredCheckpoints(now);
       throw new RpcError(410, `${what} checkpoint expired; please retry`);
     }
     if (String(arkTxid || "").toLowerCase() !== cp.arkTxid) {
       throw new RpcError(400, `${what} checkpoint arkTxid does not match`);
     }
+    const positionId = cp.finalizeSpec?.positionId;
+    if (positionId) {
+      const pos = store.read().positions?.[positionId];
+      if (!pos || pos.status !== "open") {
+        store.update((d) => {
+          delete d.pendingCheckpoints?.[cpKey];
+        });
+        throw new RpcError(409, `the position is ${pos?.status || "unknown"}; this ${what} can no longer be finished`);
+      }
+    }
+    if (age > CHECKPOINT_TTL_MS && cp.priceGuard) {
+      const { currency, spotUsd } = cp.priceGuard;
+      const spot = await requireSpot(currency);
+      const moveBps = stalePriceMoveBps(spotUsd, spot.price);
+      if (moveBps > STALE_CHECKPOINT_MAX_MOVE_BPS) {
+        throw new RpcError(
+          409,
+          `the price moved ${(moveBps / 100).toFixed(2)}% since this ${what} was priced; it can no longer be finished`
+        );
+      }
+    }
     return cp;
+  }
+  /**
+   * Step 1 again for a tx this LP already submitted (the user's app lost the reply): the same
+   * reply, from what the LP stored, without submitting anything. Null when there is none.
+   */
+  function replayStepOne(cpKey, signedArkTx, what) {
+    const cp = readPendingCheckpoints()[cpKey];
+    if (!cp || cp.arkTxid !== String(signedArkTx.id).toLowerCase()) return null;
+    try {
+      verifyTapscriptSignatures(signedArkTx, 0, [cp.userPubHex]);
+    } catch {
+      throw new RpcError(400, `the user's ${what} signature is missing or invalid`);
+    }
+    return {
+      step: "checkpoint",
+      arkTxid: cp.arkTxid,
+      finalArkTxB64: cp.finalArkTxB64,
+      serverCkB64: cp.serverCkB64,
+      replayed: true,
+    };
   }
   function checkpointReply(finalized, refund, arkTxid, finalArkTxB64) {
     if (!refund) return finalized;
@@ -798,7 +851,7 @@ export async function createLpServer({
     };
   }
   async function finishTwoStepCheckpoint(cpKey, body, what) {
-    const cp = takePendingCheckpoint(cpKey, body.arkTxid, what);
+    const cp = await takePendingCheckpoint(cpKey, body.arkTxid, what);
     const userCkSigned = Transaction.fromPSBT(base64.decode(String(body.signedCkB64 || "")));
     const localCk = Transaction.fromPSBT(base64.decode(cp.ckUnsignedB64));
     if (userCkSigned.id !== localCk.id) {
@@ -832,6 +885,7 @@ export async function createLpServer({
     signedCkB64,
     finalizeSpec,
     refund = null,
+    priceGuard = null,
   }) {
     const localArkTx = Transaction.fromPSBT(base64.decode(localArkTxB64));
     const localCk = Transaction.fromPSBT(base64.decode(ckUnsignedB64));
@@ -882,6 +936,7 @@ export async function createLpServer({
           userPubHex,
           finalizeSpec: specWithFinal,
           refund,
+          priceGuard,
           createdAt: Date.now(),
         };
       });
@@ -2885,6 +2940,8 @@ export async function createLpServer({
         return finishTwoStepCheckpoint(cpKey, body, "roll");
       }
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
+      const replay = body.twoStep ? replayStepOne(cpKey, signedArkTx, "roll") : null;
+      if (replay) return replay;
       const pend = pendingRoll.take(body.positionId, {
         position: store.read().positions[body.positionId],
         txid: signedArkTx.id,
@@ -2907,6 +2964,7 @@ export async function createLpServer({
       return submitVerifiedSingleCk({
         cpKey,
         what: "roll",
+        priceGuard: { currency: (pend.pos.currency || "USD").toUpperCase(), spotUsd: Number(pend.rollSpotUsd) },
         signedArkTx,
         localArkTxB64: pend.arkTxB64,
         ckUnsignedB64: pend.ckUnsignedB64,
@@ -3045,6 +3103,8 @@ export async function createLpServer({
         return finishTwoStepCheckpoint(cpKey, body, "close");
       }
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
+      const replay = body.twoStep ? replayStepOne(cpKey, signedArkTx, "close") : null;
+      if (replay) return replay;
       const pend = pendingClose.take(body.positionId, {
         position: store.read().positions[body.positionId],
         txid: signedArkTx.id,
@@ -3059,6 +3119,7 @@ export async function createLpServer({
       return submitVerifiedSingleCk({
         cpKey,
         what: "close",
+        priceGuard: { currency: (pend.pos.currency || "USD").toUpperCase(), spotUsd: Number(pend.closeSpotUsd) },
         signedArkTx,
         localArkTxB64: pend.arkTxB64,
         ckUnsignedB64: pend.ckUnsignedB64,
@@ -3385,9 +3446,11 @@ export async function createLpServer({
       if (body.signedCkB64 && body.arkTxid && !body.signedArkTxB64) {
         return finishTwoStepCheckpoint(cpKey, body, "refund");
       }
+      const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
+      const replay = body.twoStep ? replayStepOne(cpKey, signedArkTx, "refund") : null;
+      if (replay) return replay;
       const pend = pendingRefund.get(contractTxid);
       if (!pend) throw new RpcError(404, "unknown pending refund");
-      const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
       if (signedArkTx.id !== pend.arkTxid) {
         throw new RpcError(400, "signed transaction is not the proposed refund");
       }

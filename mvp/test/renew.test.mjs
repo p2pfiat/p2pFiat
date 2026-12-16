@@ -119,6 +119,8 @@ class FakeArk {
     this.coins = new Map(); // "txid:vout" -> coin
     this.fault = {};
     this.calls = [];
+    this.held = new Map();
+    this.finalized = [];
   }
   emit(...events) {
     for (const s of this.streams) for (const e of events) s.push(structuredClone(e));
@@ -143,7 +145,10 @@ class FakeArk {
     }
     const coins = [...this.coins.values()].find((x) => x.txid === low(decode(cks[0]).getInput(0).txid));
     coins.isSpent = true;
-    this.coins.set(`${ark.id}:0`, { txid: ark.id, vout: 0, value: Number(ark.getOutput(0).amount), isSpent: false, expiresAt: coins.expiresAt });
+    const made = { txid: ark.id, vout: 0, value: Number(ark.getOutput(0).amount), isSpent: false, expiresAt: coins.expiresAt };
+    // like Arkade: with holdUntilFinalize the new coin exists only once the tx is finalized
+    if (this.fault.holdUntilFinalize) this.held.set(ark.id, made);
+    else this.coins.set(`${ark.id}:0`, made);
     return {
       arkTxid: ark.id,
       finalArkTx: base64.encode(ark.toPSBT()),
@@ -158,7 +163,14 @@ class FakeArk {
       }),
     };
   };
-  finalizeTx = async () => {};
+  finalizeTx = async (arkTxid) => {
+    this.finalized.push(arkTxid);
+    const made = this.held.get(arkTxid);
+    if (made) {
+      this.held.delete(arkTxid);
+      this.coins.set(`${arkTxid}:0`, made);
+    }
+  };
   getEventStream = (signal) => {
     const queue = [];
     let wake = () => {};
@@ -946,7 +958,7 @@ test("an LP that offers the manifest of the old contracts for it is refused", as
 });
 
 sdk.RestArkProvider.prototype.submitTx = (tx, cks) => ark.submitTx(tx, cks);
-sdk.RestArkProvider.prototype.finalizeTx = async () => {};
+sdk.RestArkProvider.prototype.finalizeTx = (id, cks) => ark.finalizeTx(id, cks);
 async function roll(pos, change) {
   const { fetch } = globalThis;
   globalThis.fetch = priceFeeds;
@@ -991,6 +1003,80 @@ test("a roll moves an older contract to two out of three parties, the same on bo
   const renewed = await renew(mine(pos.positionId));
   assert.equal(renewed.disputeManifest.manifest_version, 4);
   assert.equal(atLp(pos.positionId).exitSuite.refund.user_sig, renewed.exitSuite.refund.user_sig);
+});
+
+// The reply to step 1 of a two-step roll is lost after the LP submitted it (Dec 2026 bug reports:
+// the contract coin then stayed locked in a pending tx, and every later roll, renew, close and
+// exit failed). The wallet asks again with the same signed tx and the LP answers from its store.
+const lostReply = (times) => {
+  let left = times;
+  return (m, r) => {
+    if (m === "roll/finalize" && r?.step === "checkpoint" && left > 0) {
+      left--;
+      throw new Error("NIP-17 RPC timeout for roll/finalize");
+    }
+    return r;
+  };
+};
+
+test("a roll whose step-1 reply is lost is asked again and finished", async () => {
+  const pos = openPosition({ ...priced, disputeManifest: { manifest_version: 3, ends_at: NOW - DAY } }, FAR);
+  ark.fault = { holdUntilFinalize: true };
+  wallet.checkpointStepRetryMs = [10, 10];
+  try {
+    const r = await roll(pos, lostReply(1));
+    assert.deepEqual(sent, ["roll/propose", "roll/finalize", "roll/finalize", "roll/finalize"]);
+    assert.equal(r.vtxoTxid, atLp(pos.positionId).vtxoTxid);
+    assert.notEqual(r.vtxoTxid, pos.vtxoTxid);
+    assert.ok(ark.finalized.includes(r.vtxoTxid), "finalized on Arkade");
+    assert.equal(mine(pos.positionId).checkpointInFlight, undefined);
+    assert.equal(mine(pos.positionId).rollCount, 1);
+  } finally {
+    ark.fault = {};
+    delete wallet.checkpointStepRetryMs;
+  }
+});
+
+test("a roll left half done is finished later from what the wallet saved", async () => {
+  const pos = openPosition({ ...priced, disputeManifest: { manifest_version: 3, ends_at: NOW - DAY } }, FAR);
+  ark.fault = { holdUntilFinalize: true };
+  wallet.checkpointStepRetryMs = [10, 10];
+  try {
+    // every step-1 reply is lost: the roll reached Arkade, its last step did not
+    await assert.rejects(roll(pos, lostReply(99)), /finishes it automatically/);
+    const half = mine(pos.positionId);
+    assert.equal(half.vtxoTxid, pos.vtxoTxid, "the old record stays until it is final");
+    assert.equal(half.checkpointInFlight.kind, "roll");
+    assert.ok(ark.coins.get(`${pos.vtxoTxid}:0`).isSpent, "the contract coin is locked");
+    assert.equal(atLp(pos.positionId).vtxoTxid, pos.vtxoTxid);
+
+    // later, with the LP reachable again
+    sent = [];
+    assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId), "finished");
+    assert.deepEqual(sent, ["roll/finalize", "roll/finalize"]);
+    const done = mine(pos.positionId);
+    assert.equal(done.vtxoTxid, half.checkpointInFlight.arkTxid);
+    assert.equal(done.vtxoTxid, atLp(pos.positionId).vtxoTxid);
+    assert.equal(done.rollCount, 1);
+    assert.equal(done.checkpointInFlight, undefined);
+    assert.ok(ark.finalized.includes(done.vtxoTxid));
+    assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId), null, "nothing left to do");
+  } finally {
+    ark.fault = {};
+    delete wallet.checkpointStepRetryMs;
+  }
+});
+
+test("a saved two-step whose coin is still free never reached Arkade and is dropped", async () => {
+  const pos = openPosition({ ...priced }, FAR);
+  const m = JSON.parse(mem.get("p2pfiat_user_positions"));
+  m[pos.positionId].checkpointInFlight = { kind: "roll", arkTxid: "ee".repeat(32), startedAt: NOW - 600 };
+  mem.set("p2pfiat_user_positions", JSON.stringify(m));
+  sent = [];
+  assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId), "cleared");
+  assert.deepEqual(sent, [], "the LP is not asked");
+  assert.equal(mine(pos.positionId).checkpointInFlight, undefined);
+  assert.equal(mine(pos.positionId).vtxoTxid, pos.vtxoTxid);
 });
 
 test("a roll into the old contract, or another, is refused", async () => {

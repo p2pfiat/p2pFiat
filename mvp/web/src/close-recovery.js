@@ -57,7 +57,7 @@ export function pendingCloseRecord({ closeTxid, userPayoutSats, closeSpotUsd, ac
 
 /** The position as closed, from a close this wallet signed or one proven on Arkade. */
 export function closedPositionFrom(pos, { closeTxid, userPayoutSats, closeSpotUsd, accruedInterestUsd, closedAt }) {
-  const { pendingClose: _drop, ...rest } = pos;
+  const { pendingClose: _drop, checkpointInFlight: _flight, ...rest } = pos;
   const total = Number(pos.totalCollateralSats || 0);
   const user = Number(userPayoutSats);
   return {
@@ -94,4 +94,44 @@ export function closeProgress(show, { everyMs = 10_000, now = Date.now, setInter
       clearIntervalFn(timer);
     },
   };
+}
+
+/**
+ * A two-step roll or close stays half done when step 1 reached Arkade but step 2 (this wallet's
+ * checkpoint signature) never reached the LP: the contract coin is then locked in a pending tx.
+ * Saved on the position before step 1 is sent, this record lets the wallet finish it later.
+ * `signedArkTxB64`: the ark tx with this wallet's signature; `ckB64`: the unsigned checkpoint;
+ * `rolled`: for a roll, the position record to keep once it is final.
+ */
+export function checkpointInFlightRecord({ kind, method, target, arkTxid, signedArkTxB64, ckB64, partyKeys, step1Extras = {}, rolled = null, nowSecs }) {
+  if (kind !== "roll" && kind !== "close") throw new Error(`unknown two-step kind ${kind}`);
+  const rec = {
+    kind,
+    method: String(method),
+    target: { url: target?.url || "", pubkey: target?.pubkey || null, preferNip17: Boolean(target?.preferNip17), relays: target?.relays || [] },
+    arkTxid: String(arkTxid).toLowerCase(),
+    signedArkTxB64: String(signedArkTxB64),
+    ckB64: String(ckB64),
+    partyKeys: (partyKeys || []).map((k) => String(k).toLowerCase()),
+    step1Extras,
+    startedAt: Number(nowSecs),
+  };
+  if (rolled) {
+    const { checkpointInFlight: _flight, ...rest } = rolled;
+    rec.rolled = rest;
+  }
+  return rec;
+}
+
+/** Give a commit in progress this long before the wallet treats its record as left behind. */
+export const CHECKPOINT_RESUME_AFTER_SECS = 120;
+
+/** Open positions with a half-done roll or close that is old enough to finish now. */
+export function positionsToResume(positions, nowSecs) {
+  return Object.values(positions || {}).filter(
+    (p) =>
+      p?.status === "open" &&
+      p.checkpointInFlight?.arkTxid &&
+      nowSecs - Number(p.checkpointInFlight.startedAt || 0) >= CHECKPOINT_RESUME_AFTER_SECS
+  );
 }

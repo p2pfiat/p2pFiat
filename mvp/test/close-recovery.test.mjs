@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  CHECKPOINT_RESUME_AFTER_SECS,
+  checkpointInFlightRecord,
   closedPositionFrom,
   closePayoutFromCoin,
   closeProgress,
   isLpNoPriceError,
   isPositionGoneError,
   pendingCloseRecord,
+  positionsToResume,
 } from "../web/src/close-recovery.js";
 import { closeAtSpotVerdict, lpSpotFromHealth, LP_SPOT_MAX_AGE_MS } from "../web/src/position-lp-check.js";
 import { createWarmCache } from "../web/src/lp-health-cache.js";
@@ -124,4 +127,41 @@ test("the LP's price cache says how old its price is, and a close may use it up 
   assert.equal((await cache.refreshFresh(120_000)).price, 92_000, "a close: still usable");
   t = 121_000;
   assert.equal(await cache.refreshFresh(120_000), null);
+});
+
+test("a half-done roll or close is saved with what is needed to finish it, and resumed only when left behind", () => {
+  const rec = checkpointInFlightRecord({
+    kind: "roll",
+    method: "roll/finalize",
+    target: { url: "", pubkey: "ab", preferNip17: true, relays: ["wss://r"] },
+    arkTxid: "AA".repeat(32),
+    signedArkTxB64: "c2lnbmVk",
+    ckB64: "Y2s=",
+    partyKeys: ["CC", "dd"],
+    rolled: { positionId: "p", vtxoTxid: "aa".repeat(32), checkpointInFlight: { kind: "roll" } },
+    nowSecs: 1000,
+  });
+  assert.equal(rec.arkTxid, "aa".repeat(32));
+  assert.deepEqual(rec.partyKeys, ["cc", "dd"]);
+  assert.equal(rec.rolled.checkpointInFlight, undefined, "no record inside the record");
+  assert.throws(() => checkpointInFlightRecord({ kind: "open", arkTxid: "a", nowSecs: 0 }), /unknown two-step kind/);
+
+  const at = 1000 + CHECKPOINT_RESUME_AFTER_SECS;
+  const positions = {
+    a: { positionId: "a", status: "open", checkpointInFlight: rec },
+    b: { positionId: "b", status: "open", checkpointInFlight: { ...rec, startedAt: at - 5 } },
+    c: { positionId: "c", status: "closed", checkpointInFlight: rec },
+    d: { positionId: "d", status: "open" },
+  };
+  assert.deepEqual(positionsToResume(positions, at).map((p) => p.positionId), ["a"]);
+  assert.deepEqual(positionsToResume(positions, at - 1).map((p) => p.positionId), []);
+});
+
+test("a closed position keeps no half-done record", () => {
+  const closed = closedPositionFrom(
+    { positionId: "p", totalCollateralSats: 100, pendingClose: {}, checkpointInFlight: { kind: "close" } },
+    { closeTxid: "t", userPayoutSats: 60, closeSpotUsd: 1, closedAt: 2 }
+  );
+  assert.equal(closed.checkpointInFlight, undefined);
+  assert.equal(closed.lpPayoutSats, 40);
 });
