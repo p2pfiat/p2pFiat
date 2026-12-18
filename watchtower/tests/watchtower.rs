@@ -1069,22 +1069,28 @@ async fn backup_watchtower_claims_after_csv_delay() {
     let mut atts = HashMap::new();
     atts.insert("btcusd-3000".to_string(), att);
 
+    // the operator is gone: a backup leaves the primary 6 hours more than the outage alone
+    let d = ark_watchtower::service::BACKUP_DELAY_SECS;
+    for t in [2000, 2000 + d / 3, 2000 + 2 * d / 3, 2000 + d - 1] {
+        svc.tick(&atts, t).await.unwrap();
+        assert_eq!(svc.storage.get("backup-dlc-1").unwrap().state, WatchState::Watching);
+    }
     for _ in 0..3 {
-        svc.tick(&atts, 2010).await.unwrap();
+        svc.tick(&atts, 2010 + d).await.unwrap();
         chain.mine_blocks(1);
     }
-    svc.tick(&atts, 2020).await.unwrap();
+    svc.tick(&atts, 2020 + d).await.unwrap();
     chain.mine_blocks(EXIT_CSV as u32);
-    svc.tick(&atts, 2030).await.unwrap();
+    svc.tick(&atts, 2030 + d).await.unwrap();
     chain.mine_blocks(1);
 
     // At 1 confirmation (< CSV 4), W2 must wait.
-    svc.tick(&atts, 2040).await.unwrap();
+    svc.tick(&atts, 2040 + d).await.unwrap();
     assert!(matches!(svc.storage.get("backup-dlc-1").unwrap().state, WatchState::ExitBroadcast { .. }));
 
     // At 4 confirmations (== CSV 4), W2 sweeps!
     chain.mine_blocks(3);
-    svc.tick(&atts, 2050).await.unwrap();
+    svc.tick(&atts, 2050 + d).await.unwrap();
     chain.mine_blocks(1);
 
     let rec = svc.storage.get("backup-dlc-1").unwrap();
@@ -1664,6 +1670,93 @@ async fn a_v8_contract_decides_when_the_coin_may_go_onchain() {
         svc.tick(&HashMap::new(), start + HOUR).await.unwrap();
         assert!(matches!(state(), WatchState::Unrolling { .. }), "{:?}", state());
     }
+}
+
+/// A backup watchtower steps in `BACKUP_DELAY_SECS` after the primary would have: both would
+/// otherwise pay for the same exit, and the backup is paid only from the refund.
+#[tokio::test(flavor = "current_thread")]
+async fn a_backup_steps_in_after_the_primary() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(100);
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    let w8 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[8u8; 32]).unwrap(), Network::Regtest);
+    chain.fund_wallet(&w8, 1_000_000, 9);
+    let spec = BountySpec {
+        amount_sats: BOUNTY_AMOUNT,
+        vout: 2,
+        primary_pubkey: w1.xonly_pubkey.to_string(),
+        backup_pubkeys: vec![w8.xonly_pubkey.to_string()],
+        backup_csv: BACKUP_CSV,
+    };
+    let svc = WatchtowerService::new(
+        wt_config(dir.path()),
+        w8,
+        WatchtowerStorage::open(dir.path().join("wt.json")).unwrap(),
+        chain.clone(),
+        MockArkIndexer::new(ArkVtxoState::OperatorUnreachable),
+    );
+    let now = chain.state.lock().unwrap().tip_time;
+    let start = now + HOUR;
+    let pkg = build_contract_fixture("backup", spec, None, None, None, 160, 9);
+    let role = svc.register_package(pkg, now).unwrap();
+    assert!(matches!(role, ark_watchtower::bounty::WatchtowerRole::Backup { .. }));
+    let x = "11".repeat(32);
+    let manifest = serde_json::from_value(serde_json::json!({
+        "contract_id": "backup", "vtxo_outpoint": "", "currency": "USD", "side": "short",
+        "total_collateral_sats": 1, "notional_fiat": 1.0, "opened_at": now, "funding_rate_bps_per_day": 0.0,
+        "user_pubkey_hex": x, "lp_pubkey_hex": x, "vtxo_pk_script_hex": "", "user_payout_script_hex": "",
+        "lp_payout_script_hex": "", "user_manifest_sig_hex": "", "lp_manifest_sig_hex": "",
+        "dispute_script_hex": "", "manifest_version": 8, "watchtower_bounty_sats": 1_000, "watchtower_start_at": start,
+    }))
+    .unwrap();
+    svc.storage
+        .update("backup", |c| {
+            c.package.dispute = Some(ark_watchtower::storage::DisputePackageSpec {
+                script_hex: String::new(),
+                control_block_hex: String::new(),
+                csv_sequence: 0,
+                oracle_quorum: serde_json::from_value(serde_json::json!({"threshold": 1, "oracles": []})).unwrap(),
+                manifest: Some(manifest),
+                leaves: vec![],
+            });
+        })
+        .unwrap();
+    let state = || svc.storage.get("backup").unwrap().state;
+
+    // the primary's time: the backup waits
+    chain.advance_time(HOUR + ark_watchtower::service::BACKUP_DELAY_SECS - 1);
+    svc.tick(&HashMap::new(), start + 7 * HOUR).await.unwrap();
+    assert_eq!(state(), WatchState::Watching);
+    chain.advance_time(1);
+    svc.tick(&HashMap::new(), start + 7 * HOUR).await.unwrap();
+    assert!(matches!(state(), WatchState::Unrolling { .. }), "{:?}", state());
+}
+
+/// A backup is not named in a v8 manifest, which names only the primary's fee wallet: it takes
+/// the package all the same, to be paid from the refund.
+#[test]
+fn a_backup_takes_a_v8_package_that_names_the_primary() {
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    let w8 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[8u8; 32]).unwrap(), Network::Regtest);
+    let bounty = ScriptBuf::from_bytes([vec![0x51, 0x20], vec![7; 32]].concat());
+    let x = "11".repeat(32);
+    let m: ark_watchtower::storage::DisputeManifest = serde_json::from_value(serde_json::json!({
+        "contract_id": "b", "vtxo_outpoint": "aa:0", "currency": "USD", "side": "short",
+        "total_collateral_sats": 1, "notional_fiat": 1.0, "opened_at": 1, "funding_rate_bps_per_day": 0.0,
+        "user_pubkey_hex": x, "lp_pubkey_hex": x, "vtxo_pk_script_hex": "", "user_payout_script_hex": "",
+        "lp_payout_script_hex": "", "user_manifest_sig_hex": "", "lp_manifest_sig_hex": "",
+        "dispute_script_hex": "", "manifest_version": 8, "watchtower_bounty_sats": 1_000, "watchtower_start_at": 2,
+        "watchtower_bounty_script_hex": hex::encode(bounty.as_bytes()),
+        "watchtower_fee_script_hex": hex::encode(w1.script_pubkey.as_bytes()),
+    }))
+    .unwrap();
+    use ark_watchtower::dispute::check_v8_binding;
+    check_v8_binding(&m, "aa:0", 1_000, &bounty, Some(&w1.script_pubkey)).unwrap();
+    assert!(check_v8_binding(&m, "aa:0", 1_000, &bounty, Some(&w8.script_pubkey)).is_err());
+    check_v8_binding(&m, "aa:0", 1_000, &bounty, None).unwrap();
+    // the rest still binds a backup
+    assert!(check_v8_binding(&m, "aa:0", 999, &bounty, None).is_err());
+    assert!(check_v8_binding(&m, "bb:0", 1_000, &bounty, None).is_err());
 }
 
 /// The manifest of a v8 contract decides when the watchtower acts and what it earns: it is taken

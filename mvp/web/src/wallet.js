@@ -177,7 +177,7 @@ import {
   saveFoundContracts,
   scanForContractCoins,
 } from "./position-scan.js";
-import { applyWatchtowerReply, batchExpiresAt, bountyForCollateral, firstExpiry, positionBountySats, setBountyNetwork, watchtowerBountyDue, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
+import { acceptedBountyScripts, applyWatchtowerReply, backupWatchtowers, batchExpiresAt, bountyForCollateral, bountyScriptOf, firstExpiry, positionBountySats, setBountyNetwork, watchtowerBountyDue, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   MAX_MANIFEST_VERSION,
   computeBlindSlotPrice,
@@ -304,24 +304,7 @@ const NUMS_INTERNAL_KEY_HEX =
   "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 
 function buildWatchtowerBountyScript(bountySpec, network = btc.TEST_NETWORK) {
-  const numsXOnly = hex.decode(NUMS_INTERNAL_KEY_HEX);
-  const primaryLeaf = btc.Script.encode([hex.decode(bountySpec.primary_pubkey), "CHECKSIG"]);
-  const backupPubs = bountySpec.backup_pubkeys || [];
-  const backupCsv = Number(bountySpec.backup_csv || 4);
-  let tree;
-  if (backupPubs.length === 0) {
-    tree = { script: primaryLeaf };
-  } else {
-    const leaves = [
-      { script: primaryLeaf },
-      ...backupPubs.map((pk) => ({
-        script: btc.Script.encode([backupCsv, "CHECKSEQUENCEVERIFY", "DROP", hex.decode(pk), "CHECKSIG"]),
-      })),
-    ];
-    tree = leaves.reduce((acc, leaf) => [acc, leaf]);
-  }
-  const p2tr = btc.p2tr(numsXOnly, tree, network, true);
-  return { pkScript: p2tr.script, pkScriptHex: hex.encode(p2tr.script) };
+  return bountyScriptOf(bountySpec, network);
 }
 
 function concatBytes(...arrays) {
@@ -554,6 +537,15 @@ export function setDiscoveredWatchtowers(list) {
 
 export function getBackupWatchtowerPubkeys() {
   return discoveredWatchtowers.slice(1).map((w) => w.pubkey.toLowerCase());
+}
+
+/**
+ * The backup watchtowers a new coin's bounty names next to `primary`: the other watchtowers of the
+ * curated list, at most `MAX_BACKUP_WATCHTOWERS`. Each may claim the bounty a few blocks after the
+ * primary, and steps in hours after it would have.
+ */
+export function getWatchtowerBackups(primary = getWatchtowerPubkey()) {
+  return backupWatchtowers(primary, discoveredWatchtowers.map((w) => w.pubkey));
 }
 
 export function getWatchtowerPubkey() {
@@ -3524,6 +3516,7 @@ export class BrowserP2pFiatWallet {
           manifestVersion: 4,
           maxManifestVersion: MAX_MANIFEST_VERSION,
           watchtowerPubHex: getWatchtowerPubkey() || undefined,
+          watchtowerBackupPubs: getWatchtowerBackups(),
           userInput: {
             txid: userVtxo.txid,
             vout: userVtxo.vout,
@@ -3856,6 +3849,7 @@ export class BrowserP2pFiatWallet {
       manifestVersion: 4,
       maxManifestVersion: MAX_MANIFEST_VERSION,
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
+      watchtowerBackupPubs: getWatchtowerBackups(),
       userTreeKeyHex: treeKey.pubHex,
       userInput: userRecord,
       userChangeScriptHex,
@@ -4142,7 +4136,9 @@ export class BrowserP2pFiatWallet {
             wipeoutThresholdBps: Number(manifest?.wipeout_threshold_bps ?? 1000),
           }
         : {}),
-      ...(ver >= 8 ? { watchtowerPubHex: getWatchtowerPubkey() || null, coinExpiresAt } : {}),
+      ...(ver >= 8
+        ? { watchtowerPubHex: getWatchtowerPubkey() || null, watchtowerBackupPubs: getWatchtowerBackups(), coinExpiresAt }
+        : {}),
     };
   }
 
@@ -4242,6 +4238,36 @@ export class BrowserP2pFiatWallet {
     return Number((await this._spotGuard?.(pos)) || 0);
   }
 
+  /**
+   * The refund pays its bounty only to this wallet's watchtower and the backups it chose (or none,
+   * from an LP that does not know backups yet); without a watchtower, to the LP's key. The spec in
+   * the suite, which the watchtowers get, must describe that same output.
+   */
+  _checkRefundBounty(suite, lpPubHex) {
+    const tx = btc.Transaction.fromRaw(hex.decode(String(suite.refund.tx_hex).toLowerCase()), {
+      allowUnknownInputs: true,
+      allowUnknownOutputs: true,
+      disableScriptCheck: true,
+    });
+    if (tx.outputsLength < 3) return; // no bounty
+    const primary = (getWatchtowerPubkey() || String(lpPubHex || "")).toLowerCase();
+    const backups = getWatchtowerPubkey() ? getWatchtowerBackups(primary) : [];
+    const got = hex.encode(tx.getOutput(2).script);
+    if (!acceptedBountyScripts(primary, backups).includes(got)) {
+      throw new Error("LP refund pays its bounty to watchtowers this wallet did not choose — refusing to sign");
+    }
+    const spec = suite.bounty;
+    const ok =
+      spec &&
+      bountyScriptOf(spec).pkScriptHex === got &&
+      String(spec.primary_pubkey).toLowerCase() === primary &&
+      Number(spec.vout) === 2 &&
+      BigInt(spec.amount_sats) === BigInt(tx.getOutput(2).amount);
+    if (!ok) {
+      throw new Error("LP sent a bounty spec that does not match its refund — refusing to sign");
+    }
+  }
+
   /** Nothing in the exit suite is signed unseen: only the last-price post-term refund, verified end-to-end. */
   _checkExitSuite(
     suite,
@@ -4266,6 +4292,7 @@ export class BrowserP2pFiatWallet {
     if (!suite) return;
     if (lean && suite.payouts?.length) throw new Error("LP sent unexpected payout transactions — refusing to sign");
     if (!suite.refund?.tx_hex) return;
+    this._checkRefundBounty(suite, lpPubHex);
     const defaultMinLock = Math.floor(Date.now() / 1000) + 7 * 86_400 - MAX_CLOCK_SKEW_SECS;
     checkRefundTx(suite.refund.tx_hex, {
       outpoint: `${txid}:0`,
@@ -4316,6 +4343,7 @@ export class BrowserP2pFiatWallet {
         manifestVersion: 4,
         maxManifestVersion: MAX_MANIFEST_VERSION,
         watchtowerPubHex: getWatchtowerPubkey() || undefined,
+        watchtowerBackupPubs: getWatchtowerBackups(),
       }).then((r) => {
         proposedAt = Date.now();
         return r;
@@ -4690,6 +4718,7 @@ export class BrowserP2pFiatWallet {
       userTreeKeyHex: treeKey.pubHex,
       allowPaid: Boolean(allowPaid),
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
+      watchtowerBackupPubs: getWatchtowerBackups(),
       ...(feeRec ? { userFeeInput: feeRec, userChangeScriptHex: changeScriptHex } : {}),
     });
     if (recover && prop.recover !== true) throw new Error("This LP cannot recover swept contracts yet");
@@ -5654,8 +5683,8 @@ export class BrowserP2pFiatWallet {
     };
     markSent(); // before sending: the answer may be quick
     const wrapId = await sendPayloadTo(targetPub);
-    // Also mirror the exit package to any curated backup watchtowers from NIP-51 `p2pfiat-watchtowers`.
-    const backups = getBackupWatchtowerPubkeys().filter((pk) => pk !== targetPub.toLowerCase());
+    // Also to the backup watchtowers the coin's bounty names: no other watchtower would take it.
+    const backups = backupWatchtowers(targetPub, pkg.bounty?.backup_pubkeys || []);
     if (backups.length > 0) {
       await Promise.allSettled(backups.map((bpk) => sendPayloadTo(bpk)));
     }

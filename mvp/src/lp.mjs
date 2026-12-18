@@ -588,19 +588,23 @@ export async function createLpServer({
 } = {}) {
   const useV7Server = Boolean(manifestV7);
   const useV6Server = ENABLE_BLIND_ORACLE_V6 || useV7Server;
-  /** The bounty terms for the user's watchtower: none without one, or when `expiresAt` is unknown. */
-  const bountyTermsFor = (watchtowerPubHex, totalSats, { expiresAt, endsAt, openedAt }) => {
+  /**
+   * The bounty terms for the user's watchtower and its backups (`backupWatchtowers` cleans what the
+   * app sent): none without a watchtower, or when `expiresAt` is unknown.
+   */
+  const bountyTermsFor = (watchtowerPubHex, totalSats, { expiresAt, endsAt, openedAt }, backups = []) => {
     const key = String(watchtowerPubHex || "").trim().toLowerCase();
     return watchtowerBountyTerms(
       /^[0-9a-f]{64}$/.test(key) ? key : null,
       totalSats,
-      watchtowerStartAt({ expiresAt, endsAt, openedAt })
+      watchtowerStartAt({ expiresAt, endsAt, openedAt }),
+      backups
     );
   };
   /** The same for a new contract, or null for a v7 one: the app must know v8 and a bounty be due. */
   const newBountyTerms = (body, totalSats, times) => {
     if (!manifestV8 || !(Number(body?.maxManifestVersion) >= 8)) return null;
-    const terms = bountyTermsFor(body.watchtowerPubHex, totalSats, times);
+    const terms = bountyTermsFor(body.watchtowerPubHex, totalSats, times, body.watchtowerBackupPubs);
     return terms.watchtower_bounty_sats > 0 ? terms : null;
   };
   const useV5Server = ENABLE_OFFCHAIN_DISPUTE_V5 || useV6Server;
@@ -1376,7 +1380,7 @@ export async function createLpServer({
   }
 
   /** The dispute manifest and exit suite of a position's renewed coin: the terms do not change. */
-  function renewedPapers(pos, txid, watchtowerPubHex, coinExpiresAt = null) {
+  function renewedPapers(pos, txid, watchtowerPubHex, coinExpiresAt = null, watchtowerBackupPubs = []) {
     const side = pos.side === "long" ? "long" : "short";
     const notional = Number(pos.notional ?? pos.notionalUsd);
     const contractScript = VtxoScript.decode(hex.decode(pos.contractTapTreeHex));
@@ -1443,11 +1447,16 @@ export async function createLpServer({
             // the version does not change; the bounty follows the watchtower and the new coin
             watchtowerBounty:
               Number(pos.disputeManifest?.manifest_version) >= 8
-                ? bountyTermsFor(watchtowerPubHex, pos.totalCollateralSats, {
-                    expiresAt: coinExpiresAt,
-                    endsAt: pos.disputeManifest.ends_at,
-                    openedAt: Number(pos.lastRolledAt || pos.openedAt),
-                  })
+                ? bountyTermsFor(
+                    watchtowerPubHex,
+                    pos.totalCollateralSats,
+                    {
+                      expiresAt: coinExpiresAt,
+                      endsAt: pos.disputeManifest.ends_at,
+                      openedAt: Number(pos.lastRolledAt || pos.openedAt),
+                    },
+                    watchtowerBackupPubs
+                  )
                 : null,
           }
         : {}),
@@ -1474,6 +1483,7 @@ export async function createLpServer({
       oraclePubHex: quorum.oracles[0].pubkey,
       oracleEventId: `btc${(pos.currency || "USD").toLowerCase()}-${endsAt}`,
       watchtowerPubHex: watchtowerPubHex || lpKey.pubHex,
+      watchtowerBackupPubs: watchtowerPubHex ? watchtowerBackupPubs : [],
       refundLockTime,
       carriedInterestUsd: Number(pos.carriedInterestUsd || 0),
       fundingRateBpsPerDay: Number(pos.fundingRateBpsPerDay ?? defaultSideFunding),
@@ -1843,6 +1853,7 @@ export async function createLpServer({
             oracleEventId,
             announcement: liveAnn,
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
+            watchtowerBackupPubs: body.watchtowerPubHex ? body.watchtowerBackupPubs : [],
             refundLockTime: computeRefundLockTime({ endsAt, watchtowerStartAt: disputeManifest?.watchtower_start_at }),
             carriedInterestUsd: 0,
             fundingRateBpsPerDay: quote.fundingRateBpsPerDay,
@@ -2217,6 +2228,7 @@ export async function createLpServer({
           expireAt,
           lpOutpoint: `${lpRecord.txid}:${lpRecord.vout}`,
           watchtowerPubHex: body.watchtowerPubHex,
+          watchtowerBackupPubs: body.watchtowerBackupPubs,
           at: Date.now(),
           coin: deferred(),
           forfeit: deferred(),
@@ -2290,7 +2302,7 @@ export async function createLpServer({
           outputs: o.outputs,
           onCoin: async (outpoint, _all, expiresAt) => {
             o.outpoint = outpoint;
-            o.papers = renewedPapers(o.position, outpoint.split(":")[0], o.watchtowerPubHex, expiresAt);
+            o.papers = renewedPapers(o.position, outpoint.split(":")[0], o.watchtowerPubHex, expiresAt, o.watchtowerBackupPubs);
             o.coin.resolve(o.papers);
           },
           onForfeit: (forfeits) => o.forfeit.resolve(forfeits),
@@ -2523,6 +2535,7 @@ export async function createLpServer({
         cosigners: [userTreeKey, treeKey.pubHex],
         expireAt,
         watchtowerPubHex: body.watchtowerPubHex,
+        watchtowerBackupPubs: body.watchtowerBackupPubs,
         at: Date.now(),
         recover,
         payout: Boolean(payout),
@@ -2616,7 +2629,7 @@ export async function createLpServer({
               return;
             }
             s.outpoint = outpoint;
-            s.papers = renewedPapers(pos, outpoint.split(":")[0], s.watchtowerPubHex, expiresAt);
+            s.papers = renewedPapers(pos, outpoint.split(":")[0], s.watchtowerPubHex, expiresAt, s.watchtowerBackupPubs);
             s.coin.resolve(s.papers);
             // nothing is signed away afterwards, so the tree is signed only with both signatures
             if (s.recover) await within(s.signed.promise, 25_000, "the user's signature");
@@ -2905,6 +2918,7 @@ export async function createLpServer({
             oraclePubHex: primaryOracle.pubkey,
             oracleEventId,
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
+            watchtowerBackupPubs: body.watchtowerPubHex ? body.watchtowerBackupPubs : [],
             refundLockTime,
             carriedInterestUsd: newCarriedInterestUsd,
             fundingRateBpsPerDay: newFundingRateBpsPerDay,

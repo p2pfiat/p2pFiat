@@ -226,7 +226,7 @@ pub fn check_v8_binding(
     outpoint: &str,
     bounty_sats: u64,
     bounty_script: &ScriptBuf,
-    fee_script: &ScriptBuf,
+    fee_script: Option<&ScriptBuf>,
 ) -> Result<()> {
     if m.manifest_version < 8 {
         return Ok(());
@@ -249,10 +249,13 @@ pub fn check_v8_binding(
         is(&m.watchtower_bounty_script_hex, bounty_script),
         "the manifest pays its bounty to another script than the package"
     );
-    ensure!(
-        is(&m.watchtower_fee_script_hex, fee_script),
-        "the manifest names the fee wallet of another watchtower"
-    );
+    // `None` for a backup, which the manifest does not name
+    if let Some(fee_script) = fee_script {
+        ensure!(
+            is(&m.watchtower_fee_script_hex, fee_script),
+            "the manifest names the fee wallet of another watchtower"
+        );
+    }
     Ok(())
 }
 

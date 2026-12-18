@@ -30,6 +30,76 @@ export function tooDeepForWatchtower(coin) {
   return Number(coin?.steps || 0) > WATCHTOWER_MAX_STEPS;
 }
 
+/** Unspendable BIP-341 internal key of the bounty output (`nums_internal_key` in the watchtower). */
+const NUMS_INTERNAL_KEY_HEX = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
+
+/**
+ * At most this many backup watchtowers per coin, next to the primary (draft 6: at least two
+ * watchtowers). Each makes the bounty script a leaf larger.
+ */
+export const MAX_BACKUP_WATCHTOWERS = 2;
+/** A backup may sweep the bounty this many blocks after the exit confirms: the primary first. */
+export const BACKUP_CSV_BLOCKS = 4;
+
+const isKey = (k) => /^[0-9a-f]{64}$/.test(k);
+
+/**
+ * The backup watchtowers of a contract whose primary is `primary`: valid, distinct x-only keys
+ * other than the primary, the first `MAX_BACKUP_WATCHTOWERS`. None without a primary. The LP
+ * applies the same rule to what the app sends, so both build the same bounty script.
+ */
+export function backupWatchtowers(primary, candidates) {
+  const p = String(primary || "").trim().toLowerCase();
+  if (!isKey(p) || !Array.isArray(candidates)) return [];
+  const out = [];
+  for (const c of candidates) {
+    const k = String(c || "").trim().toLowerCase();
+    if (isKey(k) && k !== p && !out.includes(k)) out.push(k);
+    if (out.length === MAX_BACKUP_WATCHTOWERS) break;
+  }
+  return out;
+}
+
+/** The bounty spec of a watchtower package: the primary, its backups, and the CSV they wait. */
+export function bountySpecFor(primary, backups, amountSats) {
+  return {
+    amount_sats: Number(amountSats),
+    vout: 2,
+    primary_pubkey: String(primary).toLowerCase(),
+    backup_pubkeys: backupWatchtowers(primary, backups),
+    backup_csv: BACKUP_CSV_BLOCKS,
+  };
+}
+
+/**
+ * The bounty output script of `spec`, the same as `BountyScript::compile` in the watchtower: a NUMS
+ * internal key; the primary's leaf `<W1> CHECKSIG`; each backup's `<csv> CSV DROP <Wi> CHECKSIG`, in
+ * a left-nested tree `[[[W1, W2], W3], ...]`. The watchtower test `bounty_scripts_match_the_app`
+ * holds the same vectors as this file's test.
+ */
+export function bountyScriptOf(spec, network = btc.TEST_NETWORK) {
+  const primaryLeaf = { script: btc.Script.encode([hex.decode(String(spec.primary_pubkey).toLowerCase()), "CHECKSIG"]) };
+  const csv = Number(spec.backup_csv || BACKUP_CSV_BLOCKS);
+  const leaves = [
+    primaryLeaf,
+    ...(spec.backup_pubkeys || []).map((pk) => ({
+      script: btc.Script.encode([csv, "CHECKSEQUENCEVERIFY", "DROP", hex.decode(String(pk).toLowerCase()), "CHECKSIG"]),
+    })),
+  ];
+  const tree = leaves.length === 1 ? primaryLeaf : leaves.reduce((acc, leaf) => [acc, leaf]);
+  const p2tr = btc.p2tr(hex.decode(NUMS_INTERNAL_KEY_HEX), tree, network, true);
+  return { pkScript: p2tr.script, pkScriptHex: hex.encode(p2tr.script), address: p2tr.address };
+}
+
+/**
+ * The bounty scripts the app accepts in a refund the LP built for `primary` and the `backups` the
+ * app sent: with those backups, or without any (an LP from before backups).
+ */
+export function acceptedBountyScripts(primary, backups) {
+  const spec = (b) => ({ primary_pubkey: primary, backup_pubkeys: b, backup_csv: BACKUP_CSV_BLOCKS });
+  return [...new Set([bountyScriptOf(spec(backupWatchtowers(primary, backups))).pkScriptHex, bountyScriptOf(spec([])).pkScriptHex])];
+}
+
 /** The fee rate the bounty floor is priced at on Bitcoin (D9)... */
 export const MAINNET_FLOOR_SAT_VB = 20;
 /** ...and on test networks (Mutinynet, signet, regtest), whose fees stay near 1 sat/vB. */

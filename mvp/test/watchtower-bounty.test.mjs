@@ -7,8 +7,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as btc from "@scure/btc-signer";
 import { hex } from "@scure/base";
+import { schnorr } from "@noble/curves/secp256k1.js";
 import {
+  acceptedBountyScripts,
   applyWatchtowerReply,
+  backupWatchtowers,
+  bountyScriptOf,
+  bountySpecFor,
+  MAX_BACKUP_WATCHTOWERS,
   batchExpiresAt,
   bountyFloorSatVb,
   bountyForCollateral,
@@ -157,4 +163,36 @@ test("the package carries the batch expiry in unix seconds", () => {
   assert.equal(batchExpiresAt({ expiresAt: new Date(1_798_000_000_500) }), 1_798_000_000);
   assert.equal(batchExpiresAt({ expiresAt: "2026-12-20T00:00:00Z" }), Date.parse("2026-12-20T00:00:00Z") / 1000);
   for (const coin of [undefined, {}, { expiresAt: null }, { expiresAt: "soon" }]) assert.equal(batchExpiresAt(coin), null);
+});
+
+const xonly = (seed) => hex.encode(schnorr.getPublicKey(new Uint8Array(32).fill(seed)));
+
+test("the bounty script is the watchtower's, also with backups", () => {
+  // the same vectors as `bounty_scripts_match_the_app` in watchtower/src/bounty.rs
+  const vectors = [
+    [[], "51202610363f0aacddd4e68f11829377ac3fda58961e32a900a4f9626b96711e6aaa"],
+    [[2], "512022a6dd32f0579869d4b600155de632b2fb12a58e34902e55185a080dc1726c0a"],
+    [[2, 3], "51201d962fd8727714668067dc686a6d2f10cef6b7379b6da7c80fd979f0e1ad243c"],
+  ];
+  for (const [backups, want] of vectors) {
+    const spec = bountySpecFor(xonly(1), backups.map(xonly), 1_485);
+    assert.equal(bountyScriptOf(spec).pkScriptHex, want, JSON.stringify(backups));
+  }
+});
+
+test("backups are valid, distinct keys other than the primary, at most two", () => {
+  const [p, a, b, c] = [1, 2, 3, 4].map(xonly);
+  assert.equal(MAX_BACKUP_WATCHTOWERS, 2);
+  assert.deepEqual(backupWatchtowers(p, [p, a, a.toUpperCase(), "zz", b, c]), [a, b]);
+  assert.deepEqual(backupWatchtowers(null, [a, b]), [], "none without a primary");
+  assert.deepEqual(backupWatchtowers(p, "not a list"), []);
+  const spec = bountySpecFor(p.toUpperCase(), [a, p], 2_000);
+  assert.deepEqual(spec, { amount_sats: 2_000, vout: 2, primary_pubkey: p, backup_pubkeys: [a], backup_csv: 4 });
+  // with the chosen backups, or none from an older LP; never others
+  const ok = acceptedBountyScripts(p, [a, b]);
+  assert.equal(ok.length, 2);
+  assert.ok(ok.includes(bountyScriptOf(bountySpecFor(p, [a, b], 1)).pkScriptHex));
+  assert.ok(ok.includes(bountyScriptOf(bountySpecFor(p, [], 1)).pkScriptHex));
+  assert.ok(!ok.includes(bountyScriptOf(bountySpecFor(p, [c], 1)).pkScriptHex));
+  assert.equal(acceptedBountyScripts(p, []).length, 1);
 });
