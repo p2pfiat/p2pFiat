@@ -783,6 +783,81 @@ async fn profitability_guard_refuses_loss_making_unroll() {
     assert_eq!(rec.cpfp_fees_spent, CPFP_FEE);
 }
 
+/// Each hop is a package: the child pays for itself and for the zero-fee unroll transaction it
+/// carries. The last step is priced as the refund package (refund + bounty sweep).
+#[tokio::test(flavor = "current_thread")]
+async fn the_cost_of_a_hop_covers_the_unroll_transaction_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    let chain = MockChain::new(100);
+    chain.set_fee_rate(Some(10.0));
+    let spec = BountySpec {
+        amount_sats: BOUNTY_AMOUNT,
+        vout: 2,
+        primary_pubkey: w1.xonly_pubkey.to_string(),
+        backup_pubkeys: vec![],
+        backup_csv: BACKUP_CSV,
+    };
+    let pkg = build_contract_fixture("package-fee", spec, None, None, None, 180, 2);
+    let parent_vsize: Vec<u64> = pkg
+        .unroll_txs
+        .iter()
+        .map(|raw| deserialize::<Transaction>(&hex::decode(raw).unwrap()).unwrap().vsize() as u64)
+        .collect();
+    let svc = WatchtowerService::new(
+        wt_config(dir.path()),
+        w1,
+        WatchtowerStorage::open(dir.path().join("wt.json")).unwrap(),
+        chain,
+        MockArkIndexer::new(ArkVtxoState::OperatorUnreachable),
+    );
+    let (hops, next, last, total) = svc.estimate_cost(&pkg).await.unwrap();
+    let hop = |v: u64| ((v + 165) * 10).max(CPFP_FEE);
+    assert_eq!(hops, 3);
+    assert_eq!(next, hop(parent_vsize[0]));
+    assert!(next > 165 * 10, "the child alone would be {}", 165 * 10);
+    assert_eq!(last, (250 + 140) * 10);
+    assert_eq!(total, parent_vsize.iter().map(|v| hop(*v)).sum::<u64>() + last);
+}
+
+/// Once started, an exit is finished, also when fees rise past the budget halfway: stopping would
+/// lose what was spent and leave the coin to the operator's sweep.
+#[tokio::test(flavor = "current_thread")]
+async fn a_started_exit_is_finished_when_fees_rise() {
+    let dir = tempfile::tempdir().unwrap();
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    let chain = MockChain::new(100);
+    chain.fund_wallet(&w1, 1_000_000, 2);
+    let spec = BountySpec {
+        amount_sats: BOUNTY_AMOUNT,
+        vout: 2,
+        primary_pubkey: w1.xonly_pubkey.to_string(),
+        backup_pubkeys: vec![],
+        backup_csv: BACKUP_CSV,
+    };
+    let svc = WatchtowerService::new(
+        wt_config(dir.path()),
+        w1,
+        WatchtowerStorage::open(dir.path().join("wt.json")).unwrap(),
+        chain.clone(),
+        MockArkIndexer::new(ArkVtxoState::OperatorUnreachable),
+    );
+    svc.register_package(build_contract_fixture("spike", spec, None, None, None, 180, 2), 1000).unwrap();
+    svc.tick(&HashMap::new(), 1001).await.unwrap();
+    assert_eq!(svc.storage.get("spike").unwrap().cpfp_fees_spent, CPFP_FEE);
+
+    // far past the bounty: a new exit would not start, but this one goes on
+    chain.set_fee_rate(Some(50.0));
+    for i in 0..4 {
+        chain.mine_blocks(1);
+        svc.tick(&HashMap::new(), 1002 + i).await.unwrap();
+    }
+    let c = svc.storage.get("spike").unwrap();
+    assert!(matches!(c.state, WatchState::VtxoConfirmed { .. }), "{:?}", c.state);
+    assert_eq!(c.cpfp_txs_sent, 3);
+    assert!(c.cpfp_fees_spent > BOUNTY_AMOUNT, "spent {}", c.cpfp_fees_spent);
+}
+
 /// A position keeps its id when it is rolled or renewed; its coin is new.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rolled_position_is_watched_again() {
