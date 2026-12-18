@@ -1,14 +1,22 @@
 /**
- * Small positions are shown as unprotected by the watchtower instead of being sent to it
- * (`web/src/watchtower-bounty.js`): the watchtower rejects bounties below its 1,000-sat minimum.
+ * The bounty has a floor at what an exit costs at a high fee rate (exit design draft 6, D9). A pool
+ * too small for that floor keeps the old bounty, without the offline promise
+ * (`web/src/watchtower-bounty.js`).
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import * as btc from "@scure/btc-signer";
+import { hex } from "@scure/base";
 import {
   applyWatchtowerReply,
   batchExpiresAt,
+  bountyFloorSatVb,
   bountyForCollateral,
+  exitCostSats,
+  offlinePromise,
+  poolCarriesFloor,
   positionBountySats,
+  setBountyNetwork,
   watchtowerCanProtect,
   watchtowerConfirmed,
   watchtowerRefusal,
@@ -17,27 +25,76 @@ import {
   WATCHTOWER_MIN_BOUNTY_SATS,
 } from "../web/src/watchtower-bounty.js";
 
-test("bounty tiers follow total collateral", () => {
+test("the floor is the cost of three steps and the refund package", () => {
+  assert.equal(exitCostSats(20), 29_700);
+  assert.equal(exitCostSats(1), 1_485);
+  assert.equal(setBountyNetwork("bitcoin"), 20);
+  assert.equal(setBountyNetwork("mainnet"), 20);
+  assert.equal(setBountyNetwork("mutinynet"), 1);
+  assert.equal(setBountyNetwork(undefined), 1);
+  assert.equal(bountyFloorSatVb(), 1);
+});
+
+test("on Bitcoin the bounty is 1% with a floor of 29,700 sats, from a pool of 594,000", () => {
+  setBountyNetwork("bitcoin");
+  try {
+    assert.equal(bountyForCollateral(593_999), 5_939n, "the floor would take more than 5%: 1% as before");
+    assert.equal(poolCarriesFloor(593_999), false);
+    assert.equal(bountyForCollateral(594_000), 29_700n);
+    assert.equal(poolCarriesFloor(594_000), true);
+    assert.equal(bountyForCollateral(100_000), 1_000n);
+    assert.equal(bountyForCollateral(2_970_000), 29_700n);
+    assert.equal(bountyForCollateral(5_000_000), 50_000n, "1% once it is more");
+    assert.equal(bountyForCollateral(50_000_000), 500_000n, "no cap");
+  } finally {
+    setBountyNetwork("mutinynet");
+  }
+});
+
+test("on test networks the floor is priced at 1 sat/vB", () => {
+  // below the floor's pool, the rule of before D9
   assert.equal(bountyForCollateral(2_499), 0n);
   assert.equal(bountyForCollateral(2_500), 600n);
   assert.equal(bountyForCollateral(3_999), 600n);
   assert.equal(bountyForCollateral(4_000), 1_000n);
-  assert.equal(bountyForCollateral("100000"), 1_000n);
-  // 1% of the pool, rounded down: the same as nostracle's max_bounty_sats
+  assert.equal(bountyForCollateral(29_699), 1_000n);
+  assert.equal(bountyForCollateral(29_700), 1_485n);
+  assert.equal(bountyForCollateral("100000"), 1_485n);
+  // 1% of the pool, rounded down
   assert.equal(bountyForCollateral("250000"), 2_500n);
   assert.equal(bountyForCollateral(333_334), 3_333n);
-  assert.equal(bountyForCollateral(50_000_000), 20_000n);
+  assert.equal(bountyForCollateral(50_000_000), 500_000n);
   assert.equal(bountyForCollateral(undefined), 0n);
 });
 
-test("only positions whose bounty meets the watchtower minimum are protected", () => {
-  assert.equal(WATCHTOWER_MIN_BOUNTY_SATS, 1_000);
+/** A refund with `bounty` sats in a third output, or none. */
+function refundHex(bounty) {
+  const tx = new btc.Transaction({ allowUnknownOutputs: true });
+  tx.addInput({ txid: "11".repeat(32), index: 0 });
+  const p2tr = btc.p2tr(hex.decode("22".repeat(32)), undefined, btc.TEST_NETWORK).script;
+  tx.addOutput({ script: p2tr, amount: 10_000n });
+  tx.addOutput({ script: p2tr, amount: 10_000n });
+  if (bounty) tx.addOutput({ script: p2tr, amount: BigInt(bounty) });
+  return hex.encode(tx.unsignedTx);
+}
+
+test("a position pays the bounty its refund holds, also from before D9", () => {
   // pos-5e4c66758362: a 600-sat bounty the watchtower rejected
-  assert.equal(positionBountySats({ totalCollateralSats: 3_374 }), 600);
-  assert.equal(watchtowerCanProtect({ totalCollateralSats: 3_374 }), false);
-  assert.equal(watchtowerCanProtect({ totalCollateralSats: 2_000 }), false, "no bounty output at all");
-  assert.equal(watchtowerCanProtect({ totalCollateralSats: 4_000 }), true);
-  assert.equal(watchtowerCanProtect({ totalCollateralSats: 3_374 }, 500), true, "a lower minimum accepts it");
+  const old = { totalCollateralSats: 3_374, exitSuite: { refund: { tx_hex: refundHex(600) } } };
+  assert.equal(positionBountySats(old), 600);
+  assert.equal(watchtowerCanProtect(old), false);
+  assert.equal(watchtowerCanProtect(old, 500), true, "a lower minimum accepts it");
+  // 100,000 sats paid 1,000 before D9: protected, but without the offline promise
+  const before = { totalCollateralSats: 100_000, exitSuite: { refund: { tx_hex: refundHex(1_000) } } };
+  assert.equal(positionBountySats(before), 1_000);
+  assert.equal(watchtowerCanProtect(before), true);
+  assert.equal(offlinePromise(before), false);
+  assert.equal(positionBountySats({ totalCollateralSats: 100_000, exitSuite: { refund: { tx_hex: refundHex(0) } } }), 0);
+  // without a refund, the rule of now
+  assert.equal(positionBountySats({ totalCollateralSats: 100_000 }), 1_485);
+  assert.equal(offlinePromise({ totalCollateralSats: 100_000 }), true);
+  assert.equal(offlinePromise({ totalCollateralSats: 20_000 }), false);
+  assert.equal(WATCHTOWER_MIN_BOUNTY_SATS, 1_000);
 });
 
 const WT = "ab".repeat(32);

@@ -88,7 +88,7 @@ import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { FREE_REFRESH_SECS, chainHops, outlivesTerm, refreshPlan, secsLeft } from "../web/src/vtxo-refresh.js";
-import { batchExpiresAt, firstExpiry, watchtowerStartAt } from "../web/src/watchtower-bounty.js";
+import { batchExpiresAt, firstExpiry, setBountyNetwork, watchtowerStartAt } from "../web/src/watchtower-bounty.js";
 import {
   computeRefundLockTime,
   manifestNotional,
@@ -668,6 +668,7 @@ export async function createLpServer({
   const onchainProvider = new EsploraProvider(ESPLORA_URL);
   const info = await arkProvider.getInfo();
   saveArkInfo(dataDir, ARK_URL, info);
+  setBountyNetwork(info.network || "mutinynet"); // the app does the same
   const serverXOnly = toXOnly(hex.decode(info.signerPubkey));
   const deprecatedServerPubkeys = deprecatedServerXOnlyKeys(info);
   const exitDelaySecs = BigInt(info.unilateralExitDelay);

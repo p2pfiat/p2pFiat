@@ -159,7 +159,7 @@ import {
   splitRecentActivityRows,
   stampPrices,
 } from "./activity.js";
-import { positionBountySats, tooDeepForWatchtower, watchtowerCanProtect, watchtowerConfirmed, watchtowerRefusal, watchtowerSyncDue, WATCHTOWER_MAX_STEPS, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
+import { exitCostSats, offlinePromise, positionBountySats, tooDeepForWatchtower, watchtowerCanProtect, watchtowerConfirmed, watchtowerRefusal, watchtowerSyncDue, WATCHTOWER_MAX_STEPS, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   fetchNostrProfile,
   publishNostrProfile,
@@ -2512,7 +2512,9 @@ function renderPositions() {
         ? watchtowerConfirmed(p, configuredWt)
           ? isOpen && !p.onchain && tooDeepForWatchtower(contractCoins[p.vtxoTxid])
             ? notProtectedYetHtml(p)
-            : `<span class="accent-green">🛡 Protected by Watchtower</span>`
+            : offlinePromise(p)
+            ? `<span class="accent-green">🛡 Protected by Watchtower</span>`
+            : `<span class="accent-green" title="The bounty of this position (${positionBountySats(p).toLocaleString()} sats) pays for an exit while fees are low. At high fees it costs about ${exitCostSats().toLocaleString()} sats, which would be more than 5% of this pool: the watchtower may then wait. Nostracle dispute protection still applies.">🛡 Protected by Watchtower while fees are low</span>`
           : !watchtowerCanProtect(p)
           ? `<span class="muted" title="The watchtower bounty of this position (${positionBountySats(p).toLocaleString()} sats) is below the watchtower minimum of ${WATCHTOWER_MIN_BOUNTY_SATS.toLocaleString()} sats. Nostracle dispute protection still applies.">⚠ Too small for watchtower protection</span>`
           : watchtowerRefusal(p, configuredWt)

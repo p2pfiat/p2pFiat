@@ -1,13 +1,19 @@
 // The watchtower bounty a position pays, and whether the watchtower will protect it.
 //
-// The contract reserves a bounty output for the watchtower that broadcasts its exit: 1% of the
-// total collateral, at least 1,000 and at most 20,000 sats. The exit has many steps, each of which
-// costs a fee, and the watchtower does not exit at a loss. The oracles allow the same maximum. The watchtower refuses packages whose bounty is below its configured
-// minimum (1,000 sats on the default deployment), so smaller positions are not registered:
-// the app shows them as unprotected by the watchtower instead of retrying forever. Their
-// Nostracle dispute protection is unaffected.
+// The contract reserves a bounty output for the watchtower that broadcasts its exit. Exit design
+// draft 6, decision D9: the bounty is 1% of the pool (no upper cap), but at least what bringing the
+// coin onchain costs at a high fee rate, so that a watchtower is paid for the work also when fees
+// are high: three unroll steps and the refund package (`exitCostSats`). Where that floor would take
+// more than 5% of the pool (a tenth of a position at 100% collateral), the contract keeps the bounty
+// of before D9 (1%, at least 1,000 sats) and gets no offline promise: a watchtower takes it on only
+// while fees are low. A contract without a bounty would have no refund at all (`buildContract`).
+// Nostracle dispute protection is the same for all. The bounty comes out of both reserves, half
+// each, and is paid only when a watchtower did put the coin onchain. The oracles and the watchtower
+// allow up to the same maximum (`max_bounty_sats` in nostracle).
 // Pure and DOM-free so it can be unit-tested in Node.
 
+import * as btc from "@scure/btc-signer";
+import { hex } from "@scure/base";
 import { secsLeft } from "./vtxo-refresh.js";
 
 export const WATCHTOWER_MIN_BOUNTY_SATS = 1_000;
@@ -24,16 +30,88 @@ export function tooDeepForWatchtower(coin) {
   return Number(coin?.steps || 0) > WATCHTOWER_MAX_STEPS;
 }
 
-/** Bounty sats reserved for a contract of `totalCollateralSats` (0 when it is too small). */
-export function bountyForCollateral(totalCollateralSats) {
-  const total = BigInt(totalCollateralSats || 0);
-  if (total < 4_000n) return total >= 2_500n ? 600n : 0n;
-  const onePercent = total / 100n;
-  return onePercent < 1_000n ? 1_000n : onePercent > 20_000n ? 20_000n : onePercent;
+/** The fee rate the bounty floor is priced at on Bitcoin (D9)... */
+export const MAINNET_FLOOR_SAT_VB = 20;
+/** ...and on test networks (Mutinynet, signet, regtest), whose fees stay near 1 sat/vB. */
+export const TEST_FLOOR_SAT_VB = 1;
+let floorSatVb = TEST_FLOOR_SAT_VB;
+
+/**
+ * Set the fee rate of the bounty floor from the Arkade server's network. The LP and the app both
+ * call this when they connect: they read the same server, so they compute the same bounty, which
+ * each checks in the other's manifest and refund.
+ */
+export function setBountyNetwork(network) {
+  const net = String(network || "").toLowerCase();
+  floorSatVb = net === "bitcoin" || net === "mainnet" ? MAINNET_FLOOR_SAT_VB : TEST_FLOOR_SAT_VB;
+  return floorSatVb;
 }
 
-/** The bounty a stored position actually pays, from its collateral. */
+/** The fee rate the bounty floor is priced at now. */
+export function bountyFloorSatVb() {
+  return floorSatVb;
+}
+
+// The vbytes the watchtower pays for (`service.rs` in the watchtower): each step is an unroll
+// transaction of about 200 vB and the child of 165 vB that pays for both; the last, the refund
+// (250 vB) and the sweep of the bounty (140 vB).
+const STEP_VBYTES = 200 + 165;
+const LAST_VBYTES = 250 + 140;
+
+/** What bringing a coin onchain costs the watchtower at `satVb`: three steps and the refund package. */
+export function exitCostSats(satVb = floorSatVb) {
+  return Math.ceil((WATCHTOWER_MAX_STEPS * STEP_VBYTES + LAST_VBYTES) * satVb);
+}
+
+/** The largest share of the pool the floor may take: 1/20, 5%. */
+const FLOOR_POOL_DIVISOR = 20n;
+
+/** True when a pool of `totalCollateralSats` can carry the floor: its contract has the offline promise. */
+export function poolCarriesFloor(totalCollateralSats) {
+  return BigInt(exitCostSats()) * FLOOR_POOL_DIVISOR <= BigInt(totalCollateralSats || 0);
+}
+
+/**
+ * Bounty sats reserved for a contract of `totalCollateralSats`: 1% of the pool, at least the floor
+ * (`exitCostSats`): 29,700 sats at 20 sat/vB, from a pool of 594,000 sats on Bitcoin; 1,485 sats at
+ * 1 sat/vB, from 29,700 sats on test networks. A smaller pool keeps the rule of before D9: 1%, at
+ * least 1,000 sats; 600 sats from 2,500; none below that.
+ */
+export function bountyForCollateral(totalCollateralSats) {
+  const total = BigInt(totalCollateralSats || 0);
+  const onePercent = total / 100n;
+  if (poolCarriesFloor(total)) {
+    const floor = BigInt(exitCostSats());
+    return onePercent > floor ? onePercent : floor;
+  }
+  if (total < 4_000n) return total >= 2_500n ? 600n : 0n;
+  return onePercent < 1_000n ? 1_000n : onePercent;
+}
+
+/** True when a stored position's bounty pays for an exit at the high fee rate: the offline promise. */
+export function offlinePromise(pos) {
+  return positionBountySats(pos) >= exitCostSats();
+}
+
+/**
+ * The bounty a stored position actually pays: the third output of its refund, which both parties
+ * signed. Positions opened before D9 have the bounty of the rule of their day. Without a refund,
+ * the bounty the rule gives now.
+ */
 export function positionBountySats(pos) {
+  const raw = pos?.exitSuite?.refund?.tx_hex;
+  if (raw) {
+    try {
+      const tx = btc.Transaction.fromRaw(hex.decode(String(raw).trim().toLowerCase()), {
+        allowUnknownOutputs: true,
+        allowUnknownInputs: true,
+        disableScriptCheck: true,
+      });
+      return tx.outputsLength === 3 ? Number(tx.getOutput(2).amount) : 0;
+    } catch {
+      // fall through to the rule
+    }
+  }
   return Number(bountyForCollateral(pos?.totalCollateralSats));
 }
 
