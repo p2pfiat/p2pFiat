@@ -177,7 +177,7 @@ import {
   saveFoundContracts,
   scanForContractCoins,
 } from "./position-scan.js";
-import { applyWatchtowerReply, batchExpiresAt, bountyForCollateral, firstExpiry, positionBountySats, watchtowerBountyDue, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
+import { applyWatchtowerReply, batchExpiresAt, bountyForCollateral, firstExpiry, positionBountySats, setBountyNetwork, watchtowerBountyDue, watchtowerCanProtect, watchtowerSent, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
 import {
   MAX_MANIFEST_VERSION,
   computeBlindSlotPrice,
@@ -1111,6 +1111,7 @@ export class BrowserP2pFiatWallet {
       if (!info?.signerPubkey) throw new Error("Invalid Arkade info");
       this.info = info;
       this.btcNet = btcNetworkFor(info.network || getArkServerConfig().network, btc);
+      setBountyNetwork(info.network || getArkServerConfig().network); // the LP does the same
       this.serverXOnly = toXOnly(hex.decode(info.signerPubkey));
       this.exitDelaySecs = BigInt(info.unilateralExitDelay);
       saveCachedArkInfo(localStorage, info, this.arkScope || getArkScope());

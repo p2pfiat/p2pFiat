@@ -428,7 +428,7 @@ export function buildLpExitSuite({
 }) {
   const total = BigInt(totalCollateralSats);
   const dust = 350n;
-  // Reserve a Taproot bounty >= 1000 sats (matches default Watchtower min_bounty_sats) when collateral allows
+  // Reserve the watchtower bounty: 1% of the pool, at least the floor of D9, or none for a small pool
   const bountyAmt = bountyForCollateral(total);
   const distributable = total - bountyAmt;
   const bountySpec = {

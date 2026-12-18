@@ -1645,7 +1645,8 @@ fn registers_only_a_v8_manifest_that_pays_this_watchtower() {
         (serde_json::json!({"watchtower_bounty_script_hex": other}), "to another script"),
         (serde_json::json!({"watchtower_fee_script_hex": other}), "fee wallet of another watchtower"),
         (serde_json::json!({"watchtower_fee_script_hex": "0014aa"}), "not P2TR"),
-        (serde_json::json!({"watchtower_bounty_sats": 10_001}), "must be 0 or"),
+        // 1,000,000 sats: 1% is 10,000, the floor of D9 allows up to 30,000
+        (serde_json::json!({"watchtower_bounty_sats": 30_001}), "must be 0 or"),
         (serde_json::json!({"watchtower_start_at": 1_795_000_000u64}), "not after the opening"),
         (serde_json::json!({"watchtower_bounty_sats": 0}), "terms without a bounty"),
     ] {

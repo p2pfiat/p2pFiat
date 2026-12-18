@@ -196,7 +196,10 @@ fn verify_v8_bounty_fields(m: &DisputeManifest) -> Result<()> {
         );
         return Ok(());
     }
-    let max = (m.total_collateral_sats / 100).clamp(1_000, 20_000);
+    // 1% of the pool (at least 1,000 sats, no cap), or the floor of D9 up to 30,000 sats where that
+    // is at most 5% of the pool: `max_bounty_sats` in nostracle
+    let pool = m.total_collateral_sats;
+    let max = (pool / 100).max(1_000).max((pool / 20).min(30_000));
     ensure!(
         (DUST_SATS..=max).contains(&m.watchtower_bounty_sats),
         "v8 manifest watchtower_bounty_sats {} must be 0 or {DUST_SATS}..={max}",
