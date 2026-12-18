@@ -265,8 +265,15 @@ impl WatchtowerService {
         Ok((txid, FAUCET_AMOUNT_SATS))
     }
 
+    /// What the rest of the exit costs: `(hops left, fee of the next hop, fee of the last step,
+    /// total)`. Each hop is a package of a zero-fee unroll transaction and the watchtower's child, so
+    /// the child pays for both. The last step is priced as the refund package (refund + bounty
+    /// sweep), the dearest way the watchtower may have to bring its bounty in.
     pub async fn estimate_cost(&self, pkg: &WatchtowerPackage) -> Result<(usize, u64, u64, u64)> {
+        let rate = self.fee_rate().await;
         let mut remaining_hops = 0usize;
+        let mut next_hop_fee = None;
+        let mut hops_total = 0u64;
         for raw in &pkg.unroll_txs {
             let tx = decode_tx_hex(raw)?;
             let txid = tx.compute_txid().to_string();
@@ -277,27 +284,49 @@ impl WatchtowerService {
                 .is_some_and(|s| s.confirmed);
             if !confirmed {
                 remaining_hops += 1;
+                let fee = self.hop_fee(rate, &tx);
+                next_hop_fee.get_or_insert(fee);
+                hops_total = hops_total.saturating_add(fee);
             }
         }
-        let (cpfp_fee, sweep_fee) = self.current_fees().await;
-        let total = (remaining_hops as u64)
-            .saturating_mul(cpfp_fee)
-            .saturating_add(sweep_fee);
-        Ok((remaining_hops, cpfp_fee, sweep_fee, total))
+        let last_step = match rate {
+            Some(r) => (((REFUND_PARENT_VBYTES + SWEEP_TX_VBYTES) * r).ceil() as u64).max(self.sweep_fee(rate)),
+            None => self.cfg.sweep_fee_sats,
+        };
+        let next_hop_fee = next_hop_fee.unwrap_or(self.cfg.cpfp_fee_sats);
+        Ok((remaining_hops, next_hop_fee, last_step, hops_total.saturating_add(last_step)))
     }
 
-    async fn current_fees(&self) -> (u64, u64) {
-        if let Ok(Some(sat_vb)) = self.chain.fee_rate_sat_vb(2).await {
-            if sat_vb.is_finite() && sat_vb > 0.0 {
-                let dyn_cpfp = (sat_vb * CPFP_CHILD_VBYTES).ceil() as u64;
-                let dyn_sweep = (sat_vb * SWEEP_TX_VBYTES).ceil() as u64;
-                return (
-                    dyn_cpfp.max(self.cfg.cpfp_fee_sats),
-                    dyn_sweep.max(self.cfg.sweep_fee_sats),
-                );
-            }
+    /// The fee rate for the next blocks, if the chain server gives a sensible one.
+    async fn fee_rate(&self) -> Option<f64> {
+        self.chain
+            .fee_rate_sat_vb(2)
+            .await
+            .ok()
+            .flatten()
+            .filter(|r| r.is_finite() && *r > 0.0)
+    }
+
+    /// The fee of the child that carries `parent`: the vbytes of both at `rate`, at least the
+    /// configured minimum. The unroll transactions pay no fee of their own.
+    fn hop_fee(&self, rate: Option<f64>, parent: &Transaction) -> u64 {
+        match rate {
+            Some(r) => (((parent.vsize() as f64 + CPFP_CHILD_VBYTES) * r).ceil() as u64)
+                .max(self.cfg.cpfp_fee_sats),
+            None => self.cfg.cpfp_fee_sats,
         }
-        (self.cfg.cpfp_fee_sats, self.cfg.sweep_fee_sats)
+    }
+
+    fn sweep_fee(&self, rate: Option<f64>) -> u64 {
+        match rate {
+            Some(r) => ((r * SWEEP_TX_VBYTES).ceil() as u64).max(self.cfg.sweep_fee_sats),
+            None => self.cfg.sweep_fee_sats,
+        }
+    }
+
+    async fn current_sweep_fee(&self) -> u64 {
+        let rate = self.fee_rate().await;
+        self.sweep_fee(rate)
     }
 
     pub async fn tick(
@@ -734,12 +763,16 @@ impl WatchtowerService {
                     return Ok(());
                 };
 
-                let (_rem, cpfp_fee, _sweep_fee, est_remaining) = self.estimate_cost(pkg).await?;
-                // once started, the profit may shrink to nothing, but no more than the allowed loss
+                let (_rem, cpfp_fee, _last_step, est_remaining) = self.estimate_cost(pkg).await?;
+                // Once started, an exit is finished whatever fees do. Stopping halfway would lose
+                // what was spent, and leave a coin that the operator sweeps when its batch expires.
                 let most = pkg.bounty.amount_sats.saturating_add(self.cfg.max_loss_sats);
                 if contract.cpfp_fees_spent.saturating_add(est_remaining) > most {
-                    log::warn!("{}: fee spike mid-unroll, pausing", pkg.id);
-                    return Ok(());
+                    log::warn!(
+                        "{}: fees rose mid-unroll ({} spent, {est_remaining} to go, budget {most}); finishing anyway",
+                        pkg.id,
+                        contract.cpfp_fees_spent
+                    );
                 }
 
                 let utxos = self.chain.get_utxos(&self.wallet.address.to_string()).await?;
@@ -940,7 +973,7 @@ impl WatchtowerService {
                                 .flatten()
                                 .filter(|r| r.is_finite() && *r > 0.0)
                                 .unwrap_or(1.0);
-                            let (_, min_sweep_fee) = self.current_fees().await;
+                            let min_sweep_fee = self.current_sweep_fee().await;
                             let pkg_fee = (((REFUND_PARENT_VBYTES + SWEEP_TX_VBYTES) * rate).ceil()
                                 as u64)
                                 .max(min_sweep_fee);
@@ -1027,7 +1060,7 @@ impl WatchtowerService {
                     }
                 }
 
-                let (_, sweep_fee) = self.current_fees().await;
+                let sweep_fee = self.current_sweep_fee().await;
                 let bounty_op = OutPoint {
                     txid: exit_txid.parse().context("parse exit txid")?,
                     vout: *bounty_vout,
