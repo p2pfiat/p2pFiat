@@ -43,7 +43,7 @@ export {
   selectFallbackLeaf,
 } from "../web/src/dispute-manifest.js";
 import { buildDisputeLeaves, DEFAULT_BLIND_SLOT_SECS, DEFAULT_WIPEOUT_THRESHOLD_BPS } from "../web/src/dispute-manifest.js";
-import { bountyForCollateral } from "../web/src/watchtower-bounty.js";
+import { bountyForCollateral, bountyScriptOf, bountySpecFor } from "../web/src/watchtower-bounty.js";
 import { computeDisputeManifestHash as manifestHash } from "../web/src/dispute-manifest.js";
 import {
   computeRefundMinerFeeSats,
@@ -59,30 +59,7 @@ import {
  * - Backup leaves (optional): `<backup_csv> OP_CSV OP_DROP <backup_pubkey> OP_CHECKSIG`
  */
 export function buildWatchtowerBountyScript(bountySpec) {
-  const numsXOnly = hex.decode(NUMS_INTERNAL_KEY_HEX);
-  const primaryLeaf = btc.Script.encode([hex.decode(bountySpec.primary_pubkey), "CHECKSIG"]);
-  const backupPubs = bountySpec.backup_pubkeys || [];
-  const backupCsv = Number(bountySpec.backup_csv || 4);
-
-  let tree;
-  if (backupPubs.length === 0) {
-    tree = { script: primaryLeaf };
-  } else {
-    const leaves = [
-      { script: primaryLeaf },
-      ...backupPubs.map((pk) => ({
-        script: btc.Script.encode([backupCsv, "CHECKSEQUENCEVERIFY", "DROP", hex.decode(pk), "CHECKSIG"]),
-      })),
-    ];
-    // Balanced binary tree matching rust-bitcoin TaprootBuilder insertion order
-    tree = leaves.reduce((acc, leaf) => [acc, leaf]);
-  }
-  const p2tr = btc.p2tr(numsXOnly, tree, btc.TEST_NETWORK, true);
-  return {
-    pkScript: p2tr.script,
-    pkScriptHex: hex.encode(p2tr.script),
-    address: p2tr.address,
-  };
+  return bountyScriptOf(bountySpec);
 }
 
 /**
@@ -417,6 +394,7 @@ export function buildLpExitSuite({
   oracleEventId,
   announcement = null,
   watchtowerPubHex,
+  watchtowerBackupPubs = [],
   refundLockTime,
   carriedInterestUsd = 0,
   fundingRateBpsPerDay = 0,
@@ -431,13 +409,12 @@ export function buildLpExitSuite({
   // Reserve the watchtower bounty: 1% of the pool, at least the floor of D9, or none for a small pool
   const bountyAmt = bountyForCollateral(total);
   const distributable = total - bountyAmt;
-  const bountySpec = {
-    amount_sats: Number(bountyAmt > 0n ? bountyAmt : 1_000n),
-    vout: 2,
-    primary_pubkey: watchtowerPubHex || lpKey.pubHex,
-    backup_pubkeys: [],
-    backup_csv: 4,
-  };
+  // the user's watchtower and its backups; without one, the LP's own key and no backups
+  const bountySpec = bountySpecFor(
+    watchtowerPubHex || lpKey.pubHex,
+    watchtowerPubHex ? watchtowerBackupPubs : [],
+    bountyAmt > 0n ? bountyAmt : 1_000n
+  );
   const { pkScript: bountyPkScript } = buildWatchtowerBountyScript(bountySpec);
   const effectiveOracleHex = announcement?.oraclePubkeyHex || oraclePubHex;
   const effectiveEventId = announcement?.eventId || oracleEventId;

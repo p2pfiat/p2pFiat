@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CPFP_CHILD_VBYTES: f64 = 165.0;
+/// A backup watchtower steps in this long after the primary would have.
+pub const BACKUP_DELAY_SECS: u64 = 6 * 3_600;
 const REFUND_PARENT_VBYTES: f64 = 250.0;
 const SWEEP_TX_VBYTES: f64 = 140.0;
 /// An nLockTime below this is a block height, from here on a unix time.
@@ -211,12 +213,15 @@ impl WatchtowerService {
             );
             if let Some(m) = &d.manifest {
                 verify_dispute_manifest(m).context("invalid dispute manifest")?;
+                // the bounty of a dispute is due only to the primary's fee wallet: a backup is paid
+                // from the refund alone
+                let fee_wallet = matches!(role, WatchtowerRole::Primary).then_some(&self.wallet.script_pubkey);
                 check_v8_binding(
                     m,
                     &pkg.vtxo_outpoint,
                     pkg.bounty.amount_sats,
                     &compiled.script_pubkey,
-                    &self.wallet.script_pubkey,
+                    fee_wallet,
                 )?;
             }
         }
@@ -536,10 +541,15 @@ impl WatchtowerService {
     /// Whether the coin must go onchain now because its batch expires soon. Packages of older apps
     /// lack the expiry: it is asked from the indexer once and kept.
     async fn expiry_is_near(&self, contract: &WatchedContract, indexer_url: Option<&str>, now: u64) -> Result<bool> {
-        let lead = self.cfg.expiry_lead_secs;
-        if lead == 0 {
+        if self.cfg.expiry_lead_secs == 0 {
             return Ok(false);
         }
+        // a backup leaves the primary watchtower its time first
+        let lead = self
+            .cfg
+            .expiry_lead_secs
+            .saturating_sub(self.backup_delay_secs(&contract.package))
+            .max(1);
         let mut pkg = contract.package.clone();
         if pkg.batch_expires_at.is_none() {
             let Some(url) = indexer_url else { return Ok(false) };
@@ -552,6 +562,16 @@ impl WatchtowerService {
             log::warn!("{}: the coin's batch expires at {:?}; exiting onchain", pkg.id, pkg.batch_expires_at);
         }
         Ok(due)
+    }
+
+    /// How much later than the primary watchtower this one steps in: 0 as the primary,
+    /// `BACKUP_DELAY_SECS` as a backup. Both would otherwise pay for the same exit, and the backup
+    /// is paid only from the refund, after `backup_csv` blocks, if the primary did not sweep first.
+    fn backup_delay_secs(&self, pkg: &WatchtowerPackage) -> u64 {
+        match BountyScript::compile(pkg.bounty.clone()).ok().and_then(|b| b.role_of(&self.wallet.xonly_pubkey)) {
+            Some(WatchtowerRole::Backup { .. }) => BACKUP_DELAY_SECS,
+            _ => 0,
+        }
     }
 
     /// Whether the coin of a contract is onchain and its delay has passed.
@@ -592,8 +612,9 @@ impl WatchtowerService {
 
                 // v8: the contract says from when it is paid. The median time, because the block of
                 // the coin must not be older than that, and no block is older than the median.
+                let delay = self.backup_delay_secs(pkg);
                 let agreed = match pkg.agreed_start() {
-                    Some(at) => Some(self.chain.tip_mediantime().await? >= at),
+                    Some(at) => Some(self.chain.tip_mediantime().await? >= at.saturating_add(delay)),
                     None => None,
                 };
 
@@ -637,7 +658,9 @@ impl WatchtowerService {
                     // handled above
                     ArkVtxoState::SpentOffchain => return Ok(()),
                     ArkVtxoState::Unspent => {
-                        let by_height = pkg.trigger_height != 0 && tip >= pkg.trigger_height;
+                        let delay_blocks = u32::try_from(delay / 600).unwrap_or(u32::MAX);
+                        let by_height =
+                            pkg.trigger_height != 0 && tip >= pkg.trigger_height.saturating_add(delay_blocks);
                         let due = match agreed {
                             Some(reached) => reached,
                             None => by_height || self.expiry_is_near(contract, indexer_url, now).await?,
@@ -663,7 +686,7 @@ impl WatchtowerService {
                         }
                     }
                     ArkVtxoState::OperatorUnreachable if indexer_url.is_some() => {
-                        let wait = self.cfg.operator_outage_secs;
+                        let wait = self.cfg.operator_outage_secs.saturating_add(delay);
                         let outage = OperatorOutage::extend(contract.operator_outage, now, (wait / 2).max(600));
                         if contract.operator_outage.map(|o| o.since) != Some(outage.since) {
                             log::warn!("{}: operator unreachable", pkg.id);

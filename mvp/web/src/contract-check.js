@@ -16,7 +16,7 @@ import {
   computeDisputeManifestHash,
   MAX_MANIFEST_VERSION,
 } from "./dispute-manifest.js";
-import { bountyForCollateral, watchtowerStartAt } from "./watchtower-bounty.js";
+import { bountyForCollateral, bountyScriptOf, bountySpecFor, watchtowerStartAt } from "./watchtower-bounty.js";
 
 /** A manifest or refund may be dated at most this far from the wallet's clock. */
 export const MAX_CLOCK_SKEW_SECS = 600;
@@ -184,25 +184,22 @@ export function payoutScriptHex(pubXOnly) {
   return hex.encode(btc.p2tr(pub, undefined, btc.TEST_NETWORK).script);
 }
 
-/** Unspendable BIP-341 internal key of the bounty output. */
-const NUMS_KEY_HEX = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
-
 /**
  * The v8 manifest fields that pay the watchtower `watchtowerPubHex` when it puts the coin of a
  * contract of `totalSats` onchain at or after `startAt` (`watchtowerStartAt`): the bounty of the
- * refund, to the same output script, and the wallet the watchtower pays its fees from. Without a
- * watchtower or a start, or for a pool too small for a bounty, the fields say that there is none.
+ * refund, to the same output script (with the `backups` that may sweep it after the primary), and
+ * the wallet the primary pays its fees from. Without a watchtower or a start, or for a pool too
+ * small for a bounty, the fields say that there is none.
  */
-export function watchtowerBountyTerms(watchtowerPubHex, totalSats, startAt) {
+export function watchtowerBountyTerms(watchtowerPubHex, totalSats, startAt, backups = []) {
   const sats = watchtowerPubHex && startAt > 0 ? Number(bountyForCollateral(totalSats)) : 0;
   if (!sats) {
     return { watchtower_bounty_sats: 0, watchtower_bounty_script_hex: "", watchtower_fee_script_hex: "", watchtower_start_at: 0 };
   }
-  const leaf = btc.Script.encode([hex.decode(low(watchtowerPubHex)), "CHECKSIG"]);
-  const bounty = btc.p2tr(hex.decode(NUMS_KEY_HEX), { script: leaf }, btc.TEST_NETWORK, true);
+  const bounty = bountyScriptOf(bountySpecFor(low(watchtowerPubHex), backups, sats));
   return {
     watchtower_bounty_sats: sats,
-    watchtower_bounty_script_hex: hex.encode(bounty.script),
+    watchtower_bounty_script_hex: bounty.pkScriptHex,
     watchtower_fee_script_hex: payoutScriptHex(watchtowerPubHex),
     watchtower_start_at: Number(startAt),
   };
@@ -368,8 +365,10 @@ export function checkManifest(m, expected) {
     // the refund pays that watchtower in any case, so it must not be left out of the disputes
     const line = (t) => [Number(t.watchtower_bounty_sats || 0), low(t.watchtower_bounty_script_hex), low(t.watchtower_fee_script_hex)].join("/");
     const startAt = watchtowerStartAt({ expiresAt: expected.coinExpiresAt, endsAt: m.ends_at, openedAt: m.opened_at });
-    const want = line(watchtowerBountyTerms(expected.watchtowerPubHex, m.total_collateral_sats, startAt));
-    if (line(m) !== want) refuse("watchtower bounty", line(m), want);
+    // with the backups this wallet chose, or none from an LP that does not know backups yet
+    const terms = (b) => watchtowerBountyTerms(expected.watchtowerPubHex, m.total_collateral_sats, startAt, b);
+    const want = line(terms(expected.watchtowerBackupPubs || []));
+    if (line(m) !== want && line(m) !== line(terms([]))) refuse("watchtower bounty", line(m), want);
     if (want !== line({})) {
       // the batch of a new coin has no exact expiry yet: both computed it from their own clock
       const got = Number(m.watchtower_start_at);

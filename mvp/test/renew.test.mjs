@@ -25,7 +25,8 @@ import { hex, base64 } from "@scure/base";
 import { keyFromHex, randomEvenKey, schnorrSign, attachTapscriptSig, tapscriptSighash } from "../src/crypto.mjs";
 import { buildDlcContractScript, buildDisputeManifest, buildDefaultArkScript } from "../src/contract.mjs";
 import { createLpServer } from "../src/lp.mjs";
-import { watchtowerBountyTerms, manifestSigValid } from "../web/src/contract-check.js";
+import { watchtowerBountyTerms, manifestSigValid, payoutScriptHex } from "../web/src/contract-check.js";
+import { bountyScriptOf } from "../web/src/watchtower-bounty.js";
 import {
   MAX_BATCH_AT_OPEN_FEE_BPS,
   RENEW_RETRY_MS,
@@ -1645,6 +1646,63 @@ test("the wallet opens a v8 contract, offchain and in a batch, only with the rig
     await assert.rejects(openStrict(quoted(), plainCoin(user, 30_000, { days: 3 }), { change: later("open/strict/coin") }), /watchtower start/);
   } finally {
     lp.wallet.getVtxos = realCoins;
+    W.setWatchtowerPubkey(before);
+  }
+});
+
+test("the bounty names the backup watchtowers, in the refund and the v8 manifest, and the LP cannot change them", async () => {
+  const before = W.getWatchtowerPubkey();
+  const realCoins = lp.wallet.getVtxos;
+  const [tower, b1, b2, b3] = [0, 1, 2, 3].map(() => randomEvenKey().pubHex);
+  W.setWatchtowerPubkey(tower);
+  W.setDiscoveredWatchtowers([tower, b1, b2, b3].map((pubkey) => ({ pubkey })));
+  const openFast = async (userCoin, change) => {
+    const q = strictQuote({ manifestV7: true, openingFeeBps: 10, feePayerRole: "user", exitReserveSats: 400, oracleFeeSats: 0, wipeoutThresholdBps: 1_000 });
+    sent = [];
+    tamper = change || ((_m, r) => r);
+    const w = Object.create(wallet);
+    Object.assign(w, {
+      wallet: { getVtxos: async () => [userCoin] },
+      _coins: { isReserved: () => false, reserve: () => {}, release: () => {}, pick: ([c]) => c },
+      _pickOpenCoin: async () => userCoin,
+      checkedQuote: async () => q,
+    });
+    try {
+      return await w.openPosition(10, { pubkey: lpKey.pubHex, preferNip17: true }, "test", "USD", "short", { openMode: "fast" });
+    } finally {
+      tamper = (_m, r) => r;
+    }
+  };
+  try {
+    assert.deepEqual(W.getWatchtowerBackups(), [b1, b2], "the first two others of the list");
+    lp.wallet.getVtxos = async () => [plainCoin(lpKey, 50_000, { days: 5 })];
+    const pos = await openFast(plainCoin(user, 30_000, { days: 6 }));
+    const spec = pos.exitSuite.bounty;
+    assert.deepEqual([spec.primary_pubkey, ...spec.backup_pubkeys], [tower, b1, b2]);
+    const script = bountyScriptOf(spec).pkScriptHex;
+    const refund = btc.Transaction.fromRaw(hex.decode(pos.exitSuite.refund.tx_hex), { allowUnknownOutputs: true });
+    assert.equal(hex.encode(refund.getOutput(2).script), script);
+    assert.equal(pos.disputeManifest.manifest_version, 8);
+    assert.equal(pos.disputeManifest.watchtower_bounty_script_hex, script);
+    assert.equal(pos.disputeManifest.watchtower_fee_script_hex, payoutScriptHex(tower), "only the primary's fee wallet");
+    assert.deepEqual(pos.disputeManifest, atLp(pos.positionId).disputeManifest);
+
+    // a spec that does not describe the refund, which the watchtowers would refuse
+    const otherSpec = (m, r) =>
+      m === "open/propose" ? { ...r, exitSuite: { ...r.exitSuite, bounty: { ...r.exitSuite.bounty, backup_pubkeys: [b3] } } } : r;
+    await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), otherSpec), /does not match its refund/);
+    // a refund whose bounty a watchtower of the LP's choice may also sweep
+    const lpBackup = (m, r) => {
+      if (m !== "open/propose") return r;
+      const tx = btc.Transaction.fromRaw(hex.decode(r.exitSuite.refund.tx_hex), { allowUnknownOutputs: true });
+      const theirs = { primary_pubkey: tower, backup_pubkeys: [lpKey.pubHex], backup_csv: 4 };
+      tx.updateOutput(2, { script: bountyScriptOf(theirs).pkScript });
+      return { ...r, exitSuite: { ...r.exitSuite, refund: { ...r.exitSuite.refund, tx_hex: hex.encode(tx.unsignedTx) } } };
+    };
+    await assert.rejects(openFast(plainCoin(user, 30_000, { days: 6 }), lpBackup), /did not choose/);
+  } finally {
+    lp.wallet.getVtxos = realCoins;
+    W.setDiscoveredWatchtowers([]);
     W.setWatchtowerPubkey(before);
   }
 });

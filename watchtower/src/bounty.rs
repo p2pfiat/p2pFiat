@@ -119,10 +119,19 @@ impl BountyScript {
             all_leaves.push((Some(*pk), backup_leaf_script(pk, spec.backup_csv)));
         }
 
-        let weights: Vec<(u32, ScriptBuf)> =
-            all_leaves.iter().map(|(_, s)| (1u32, s.clone())).collect();
-        let builder = TaprootBuilder::with_huffman_tree(weights)
-            .map_err(|e| anyhow!("taproot huffman tree: {e:?}"))?;
+        // A left-nested tree, `[[[primary, b1], b2], b3]`, the same as the app and the LP build
+        // (`buildWatchtowerBountyScript`): the primary and the first backup deepest, every later
+        // backup one level higher. A Huffman tree of equal weights put the leaves in another order
+        // from two backups on, so the scripts differed.
+        let n = all_leaves.len();
+        let mut builder = TaprootBuilder::new();
+        for (i, (_, script)) in all_leaves.iter().enumerate() {
+            let depth = if n == 1 { 0 } else if i == 0 { n - 1 } else { n - i };
+            let depth = u8::try_from(depth).map_err(|_| anyhow!("too many backup watchtowers"))?;
+            builder = builder
+                .add_leaf(depth, script.clone())
+                .map_err(|e| anyhow!("taproot tree: {e:?}"))?;
+        }
         let secp = Secp256k1::verification_only();
         let spend_info = builder
             .finalize(&secp, nums_internal_key())
@@ -319,4 +328,40 @@ impl BountyScript {
 pub fn parse_xonly(hex_str: &str) -> Result<XOnlyPublicKey> {
     let bytes = hex::decode(hex_str.trim()).map_err(|e| anyhow!("invalid x-only pubkey hex: {e}"))?;
     XOnlyPublicKey::from_slice(&bytes).map_err(|e| anyhow!("invalid x-only pubkey: {e}"))
+}
+
+#[cfg(test)]
+mod cross_language {
+    use super::*;
+    use kormir::bitcoin::secp256k1::SecretKey;
+
+    fn xonly(seed: u8) -> String {
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&[seed; 32]).unwrap();
+        Keypair::from_secret_key(&secp, &sk).x_only_public_key().0.to_string()
+    }
+
+    /// The same vectors are in `mvp/test/watchtower-bounty.test.mjs`: the app and the LP must
+    /// build the same bounty script as the watchtower, also with backups.
+    #[test]
+    fn bounty_scripts_match_the_app() {
+        let spec = |backups: &[u8]| BountySpec {
+            amount_sats: 1_485,
+            vout: 2,
+            primary_pubkey: xonly(1),
+            backup_pubkeys: backups.iter().map(|s| xonly(*s)).collect(),
+            backup_csv: 4,
+        };
+        let vectors: [(&[u8], &str); 3] = [
+            (&[], "51202610363f0aacddd4e68f11829377ac3fda58961e32a900a4f9626b96711e6aaa"),
+            (&[2], "512022a6dd32f0579869d4b600155de632b2fb12a58e34902e55185a080dc1726c0a"),
+            (&[2, 3], "51201d962fd8727714668067dc686a6d2f10cef6b7379b6da7c80fd979f0e1ad243c"),
+        ];
+        for (backups, want) in vectors {
+            let s = BountyScript::compile(spec(backups)).unwrap();
+            assert_eq!(hex::encode(s.script_pubkey.as_bytes()), want, "backups {backups:?}");
+            // every leaf can be spent with its control block
+            assert_eq!(s.backup_leaves.len(), backups.len());
+        }
+    }
 }
