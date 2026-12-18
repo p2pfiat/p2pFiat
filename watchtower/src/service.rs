@@ -24,6 +24,21 @@ const REFUND_PARENT_VBYTES: f64 = 250.0;
 const SWEEP_TX_VBYTES: f64 = 140.0;
 /// An nLockTime below this is a block height, from here on a unix time.
 const LOCKTIME_THRESHOLD: u32 = 500_000_000;
+/// How deep a tx that spends an input of an unroll hop must be before the coin counts as lost.
+/// A shallower one could still be undone by a reorg.
+pub const UNROLL_SPENT_CONFIRMATIONS: u32 = 6;
+/// How long an unroll hop waits after Bitcoin rejected it for an input that is not onchain yet.
+pub const UNROLL_RETRY_SECS: u64 = 600;
+
+/// What the chain says about the inputs of an unroll hop that Bitcoin rejected.
+enum UnrollInputs {
+    /// A confirmed tx other than the hop spends one: the coin cannot come onchain any more.
+    Spent(String),
+    /// An input's tx is not onchain yet, or only an unconfirmed or shallow tx spends the input.
+    NotYet(String),
+    /// Every input is onchain and unspent: the rejection has another cause.
+    Available,
+}
 
 /// Nostracles sign a price every hour, so one that did not for this long does not work.
 pub const ORACLE_SEEN_SECS: u64 = 3 * 3_600;
@@ -581,6 +596,42 @@ impl WatchtowerService {
         self.exit_delay_passed(&contract.package, vtxo_txid, tip).await
     }
 
+    /// Why Bitcoin may refuse an unroll hop: what the chain says about the outputs it spends.
+    async fn unroll_inputs(&self, hop: &Transaction, tip: u32) -> Result<UnrollInputs> {
+        let hop_txid = hop.compute_txid().to_string();
+        let mut not_yet = None;
+        for input in &hop.input {
+            let prev = input.previous_output;
+            let prev_txid = prev.txid.to_string();
+            let spend = self.chain.outspend(&prev_txid, prev.vout).await?;
+            if spend.spent {
+                let Some(by) = spend.txid.filter(|t| *t != hop_txid) else { continue };
+                let depth = self
+                    .chain
+                    .tx_status(&by)
+                    .await?
+                    .filter(|s| s.confirmed)
+                    .and_then(|s| s.block_height)
+                    .map(|h| tip.saturating_sub(h).saturating_add(1))
+                    .unwrap_or(0);
+                if depth >= UNROLL_SPENT_CONFIRMATIONS {
+                    return Ok(UnrollInputs::Spent(format!(
+                        "input {prev} of hop {hop_txid} is spent by {by} ({depth} confirmations)"
+                    )));
+                }
+                not_yet.get_or_insert(format!(
+                    "input {prev} is spent by {by} with {depth} confirmations; waiting for {UNROLL_SPENT_CONFIRMATIONS}"
+                ));
+                continue;
+            }
+            let onchain = self.chain.tx_status(&prev_txid).await?.is_some_and(|s| s.confirmed);
+            if !onchain {
+                not_yet.get_or_insert(format!("input {prev}: its tx is not onchain yet"));
+            }
+        }
+        Ok(not_yet.map_or(UnrollInputs::Available, UnrollInputs::NotYet))
+    }
+
     async fn step_contract(
         &self,
         contract: &WatchedContract,
@@ -749,6 +800,9 @@ impl WatchtowerService {
             }
 
             WatchState::Unrolling { hops_done, last_cpfp_txid } => {
+                if contract.unroll_retry_at.is_some_and(|at| now < at) {
+                    return Ok(());
+                }
                 if let Some(cpfp_txid) = last_cpfp_txid {
                     let confirmed = self
                         .chain
@@ -804,7 +858,30 @@ impl WatchtowerService {
                 let child_hex = serialize_hex(&child_tx);
                 let child_txid = child_tx.compute_txid().to_string();
 
-                self.chain.broadcast_package(&parent_hex, &child_hex).await?;
+                if let Err(e) = self.chain.broadcast_package(&parent_hex, &child_hex).await {
+                    return match self.unroll_inputs(&parent_tx, tip).await? {
+                        UnrollInputs::Spent(why) => {
+                            log::warn!("{}: the coin cannot come onchain any more: {why}", pkg.id);
+                            self.storage.update(&pkg.id, |c| {
+                                c.state = WatchState::SpentOnchain;
+                                c.unroll_retry_at = None;
+                                c.updated_at = now;
+                                c.last_error = Some(format!("{why}; gave up the unroll"));
+                            })?;
+                            Ok(())
+                        }
+                        UnrollInputs::NotYet(why) => {
+                            log::warn!("{}: unroll hop {} waits: {why}", pkg.id, hop_idx + 1);
+                            self.storage.update(&pkg.id, |c| {
+                                c.unroll_retry_at = Some(now.saturating_add(UNROLL_RETRY_SECS));
+                                c.updated_at = now;
+                                c.last_error = Some(format!("{e:#}; {why}; retry in {UNROLL_RETRY_SECS} s"));
+                            })?;
+                            Ok(())
+                        }
+                        UnrollInputs::Available => Err(e),
+                    };
+                }
                 log::info!(
                     "{}: broadcast unroll hop {}/{} (parent {}, cpfp {}, fee {} sats)",
                     pkg.id,
@@ -822,6 +899,7 @@ impl WatchtowerService {
                         hops_done: (*hops_done).max(hop_idx + 1),
                         last_cpfp_txid: Some(child_txid),
                     };
+                    c.unroll_retry_at = None;
                     c.updated_at = now;
                     c.last_error = None;
                 })?;

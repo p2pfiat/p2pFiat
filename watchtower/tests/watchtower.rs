@@ -59,6 +59,11 @@ struct ChainState {
     txs: HashMap<String, Transaction>,
     outspends: HashMap<(String, u32), OutspendStatus>,
     bounty_validator: Option<BountyScript>,
+    /// Reject a package, as Bitcoin does, when an input of its parent is not onchain or is spent.
+    strict_inputs: bool,
+    /// Reject every package for a fee reason.
+    reject_packages: bool,
+    package_attempts: u32,
 }
 
 struct MockChain {
@@ -113,6 +118,25 @@ impl MockChain {
                 u.confirmed = true;
             }
         }
+    }
+
+    fn confirm_at(&self, txid: &str, height: u32) {
+        let mut st = self.state.lock().unwrap();
+        let time = st.tip_time;
+        st.tx_status.insert(
+            txid.to_string(),
+            TxStatus { confirmed: true, block_height: Some(height), block_time: Some(time) },
+        );
+    }
+
+    /// Another tx (the operator's sweep, say) spends an output, confirmed at `height`.
+    fn spend_elsewhere(&self, txid: &str, vout: u32, by: &str, height: u32) {
+        self.state
+            .lock()
+            .unwrap()
+            .outspends
+            .insert((txid.to_string(), vout), OutspendStatus { spent: true, txid: Some(by.to_string()) });
+        self.confirm_at(by, height);
     }
 
     fn wallet_balance(&self, wallet: &WatchtowerWallet) -> u64 {
@@ -238,7 +262,17 @@ impl ChainClient for MockChain {
             let child: Transaction = deserialize(&hex::decode(child_hex)?)?;
             anyhow::ensure!(child.version == Version(3), "CPFP child must be TRUC v3");
             let mut st = self.state.lock().unwrap();
+            st.package_attempts += 1;
+            anyhow::ensure!(!st.reject_packages, "package rejected: min relay fee not met");
             let p_txid = parent.compute_txid().to_string();
+            if st.strict_inputs {
+                for inp in &parent.input {
+                    let prev = (inp.previous_output.txid.to_string(), inp.previous_output.vout);
+                    let onchain = st.tx_status.get(&prev.0).is_some_and(|s| s.confirmed);
+                    let spent = st.outspends.get(&prev).is_some_and(|o| o.spent);
+                    anyhow::ensure!(onchain && !spent, "package rejected: bad-txns-inputs-missingorspent");
+                }
+            }
             Self::record_tx(&mut st, &parent);
             Self::record_tx(&mut st, &child);
             Ok(p_txid)
@@ -1822,4 +1856,121 @@ fn registers_only_a_v8_manifest_that_pays_this_watchtower() {
         assert!(e.contains(why), "{e} (expected: {why})");
     }
     register(serde_json::json!({})).unwrap();
+}
+
+/// A hop whose package Bitcoin refuses with `bad-txns-inputs-missingorspent`.
+fn rejected_hop_service(dir: &std::path::Path) -> (WatchtowerService, Arc<MockChain>, String) {
+    let w1 = WatchtowerWallet::from_secret(SecretKey::from_slice(&[1u8; 32]).unwrap(), Network::Regtest);
+    let chain = MockChain::new(1_000);
+    chain.fund_wallet(&w1, 1_000_000, 2);
+    chain.state.lock().unwrap().strict_inputs = true;
+    let spec = BountySpec {
+        amount_sats: BOUNTY_AMOUNT,
+        vout: 2,
+        primary_pubkey: w1.xonly_pubkey.to_string(),
+        backup_pubkeys: vec![],
+        backup_csv: BACKUP_CSV,
+    };
+    let svc = WatchtowerService::new(
+        wt_config(dir),
+        w1,
+        WatchtowerStorage::open(dir.join("wt.json")).unwrap(),
+        chain.clone(),
+        MockArkIndexer::new(ArkVtxoState::OperatorUnreachable),
+    );
+    svc.register_package(build_contract_fixture("swept", spec, None, None, None, 1_200, 4), 1000).unwrap();
+    // the batch output that the first hop spends
+    let batch_txid = Txid::from_byte_array([5u8; 32]).to_string();
+    (svc, chain, batch_txid)
+}
+
+fn attempts(chain: &MockChain) -> u32 {
+    chain.state.lock().unwrap().package_attempts
+}
+
+/// Live on mutinynet 2026-12-18: the operator swept the batch when it expired, and the watchtower
+/// retried the first hop every tick for two weeks.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unroll_whose_batch_was_swept_gives_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, chain, batch) = rejected_hop_service(dir.path());
+    chain.confirm_at(&batch, 900);
+    chain.spend_elsewhere(&batch, 0, "aa".repeat(32).as_str(), 990);
+
+    svc.tick(&HashMap::new(), 1001).await.unwrap();
+    let c = svc.storage.get("swept").unwrap();
+    assert_eq!(c.state, WatchState::SpentOnchain);
+    let why = c.last_error.unwrap();
+    assert!(why.contains(&"aa".repeat(32)) && why.contains("11 confirmations"), "{why}");
+    assert_eq!((c.cpfp_txs_sent, c.cpfp_fees_spent), (0, 0));
+
+    // final: no more tries
+    let tried = attempts(&chain);
+    svc.tick(&HashMap::new(), 2000).await.unwrap();
+    assert_eq!(attempts(&chain), tried);
+}
+
+/// A shallow conflicting spend could still be undone by a reorg: wait, and give up only when deep.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unroll_waits_until_a_conflicting_spend_is_deep() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, chain, batch) = rejected_hop_service(dir.path());
+    chain.confirm_at(&batch, 900);
+    chain.spend_elsewhere(&batch, 0, "bb".repeat(32).as_str(), 999);
+
+    svc.tick(&HashMap::new(), 1001).await.unwrap();
+    let c = svc.storage.get("swept").unwrap();
+    assert!(matches!(c.state, WatchState::Unrolling { hops_done: 0, .. }), "{:?}", c.state);
+    assert_eq!(c.unroll_retry_at, Some(1001 + ark_watchtower::service::UNROLL_RETRY_SECS));
+    assert!(c.last_error.unwrap().contains("2 confirmations"));
+
+    // backs off instead of trying every tick
+    let tried = attempts(&chain);
+    svc.tick(&HashMap::new(), 1200).await.unwrap();
+    assert_eq!(attempts(&chain), tried);
+
+    chain.mine_blocks(4);
+    svc.tick(&HashMap::new(), 1700).await.unwrap();
+    assert_eq!(svc.storage.get("swept").unwrap().state, WatchState::SpentOnchain);
+}
+
+/// The first hop's input is not onchain yet: not a reason to give up the coin.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unroll_whose_input_is_not_onchain_yet_retries_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, chain, batch) = rejected_hop_service(dir.path());
+
+    svc.tick(&HashMap::new(), 1001).await.unwrap();
+    let c = svc.storage.get("swept").unwrap();
+    assert!(matches!(c.state, WatchState::Unrolling { hops_done: 0, .. }), "{:?}", c.state);
+    assert!(c.last_error.unwrap().contains("not onchain yet"));
+    let retry_at = c.unroll_retry_at.unwrap();
+
+    chain.confirm_at(&batch, 1_000);
+    let tried = attempts(&chain);
+    svc.tick(&HashMap::new(), retry_at - 1).await.unwrap();
+    assert_eq!(attempts(&chain), tried, "waits for the retry time");
+
+    svc.tick(&HashMap::new(), retry_at).await.unwrap();
+    let c = svc.storage.get("swept").unwrap();
+    assert!(matches!(c.state, WatchState::Unrolling { hops_done: 1, .. }), "{:?}", c.state);
+    assert_eq!((c.cpfp_txs_sent, c.unroll_retry_at, c.last_error), (1, None, None));
+}
+
+/// A rejection with every input onchain and unspent is some other problem: reported, tried again.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unroll_rejected_for_another_reason_is_retried_each_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, chain, batch) = rejected_hop_service(dir.path());
+    chain.confirm_at(&batch, 900);
+    chain.state.lock().unwrap().reject_packages = true;
+
+    svc.tick(&HashMap::new(), 1001).await.unwrap();
+    let c = svc.storage.get("swept").unwrap();
+    assert!(matches!(c.state, WatchState::Unrolling { hops_done: 0, .. }), "{:?}", c.state);
+    assert!(c.last_error.unwrap().contains("min relay fee"));
+    assert_eq!(c.unroll_retry_at, None);
+    let tried = attempts(&chain);
+    svc.tick(&HashMap::new(), 1121).await.unwrap();
+    assert_eq!(attempts(&chain), tried + 1);
 }

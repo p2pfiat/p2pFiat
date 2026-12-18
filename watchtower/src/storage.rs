@@ -311,6 +311,10 @@ pub struct WatchedContract {
     /// watched as if it were unspent.
     #[serde(default)]
     pub spent_unproven_since: Option<u64>,
+    /// An unroll hop waits until then: Bitcoin rejected it because an input's tx is not onchain
+    /// yet, or because only an unconfirmed or shallow tx spends that input.
+    #[serde(default)]
+    pub unroll_retry_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -423,6 +427,7 @@ impl WatchtowerStorage {
                 released_at: None,
                 exit_records: Vec::new(),
                 spent_unproven_since: None,
+                unroll_retry_at: None,
             },
         );
         self.persist(&st)?;
