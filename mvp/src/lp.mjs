@@ -76,7 +76,7 @@ import { Nip17Peer } from "./nip17.mjs";
 import { startIrohServer } from "./iroh-lp.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { checkOpenProposal, checkUserOpenSigs, createProposals, OPEN_TTL_MS, QUOTE_TTL_SECS } from "./proposals.mjs";
-import { createForcedExits, fetchUnrollCacheEntry } from "./lp-exit.mjs";
+import { createForcedExits, fetchUnrollCacheEntry, hasSweptCoin } from "./lp-exit.mjs";
 import { exitOnlyUntilArkade, saveArkInfo } from "./lp-exit-only.mjs";
 import { createBlindExitWatcher } from "./lp-blind-watch.mjs";
 import { fetchDisputeRecords } from "./dispute-record.mjs";
@@ -741,9 +741,10 @@ export async function createLpServer({
     const bootBal = await getArkBalance().catch(() => ({ available: 0, settled: 0, preconfirmed: 0 }));
     balanceCache.prime(bootBal);
     const openCount = Object.values(store.read().positions || {}).filter((p) => p.status === "open").length;
+    const sweptCount = Object.values(store.read().positions || {}).filter(hasSweptCoin).length;
     bootLog(
       "3/4",
-      `Wallet ready (available: ${Number(bootBal.available || 0).toLocaleString()} sats, open positions: ${openCount}); connecting to ${relays.length} Nostr relay(s)...`
+      `Wallet ready (available: ${Number(bootBal.available || 0).toLocaleString()} sats, open positions: ${openCount}${sweptCount ? `, ${sweptCount} of them with a swept coin` : ""}); connecting to ${relays.length} Nostr relay(s)...`
     );
   } else {
     balanceCache.getNonBlocking();
@@ -1601,6 +1602,8 @@ export async function createLpServer({
         spotSources: spotUsd?.sources || 0,
         arkBalance: { available: bal.available, settled: bal.settled, preconfirmed: bal.preconfirmed },
         openPositions: Object.values(store.read().positions).filter((p) => p.status === "open").length,
+        // open, but their coin was swept: they wait for their user's app to recover them
+        sweptPositions: Object.values(store.read().positions).filter(hasSweptCoin).length,
       };
     }
 

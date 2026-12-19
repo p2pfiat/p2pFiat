@@ -125,11 +125,14 @@ test("the overview adds up, and shows nothing but what a console needs", () => {
     positions: [
       { positionId: "a", currency: "USD", side: "short", notional: 10, collateralSats: 100, lpSats: 40, termEnd: now - 1, expiresAt: now + 86_400, hasUserSignature: true },
       { positionId: "b", currency: "USD", side: "long", notional: 3, collateralSats: 50, lpSats: 20, termEnd: now + 9, expiresAt: now + 9 * 86_400, hasUserSignature: false },
+      // swept: expired, but counted apart from the coins about to expire
+      { positionId: "e", currency: "USD", side: "short", notional: 0, collateralSats: 0, lpSats: 0, termEnd: now + 9, expiresAt: now - 86_400, hasUserSignature: true, coinState: "swept" },
     ],
   };
   const positions = {
     a: { status: "open", userPubHex: "ab".repeat(32), rollCount: 2, fundingRateBpsPerDay: 3, exitSuite: { secretish: 1 } },
     b: { status: "open" },
+    e: { status: "open" },
     c: { status: "closed" },
     d: { status: "submitted" },
   };
@@ -139,8 +142,8 @@ test("the overview adds up, and shows nothing but what a console needs", () => {
   ];
   const o = buildOverview({ lp: { name: "x" }, balance: {}, coins, list, positions, relays: {}, tiers: [], pending: {}, nowSecs: now });
   assert.deepEqual(o.totals, {
-    open: 2, collateralSats: 150, lpSats: 60, owed: { USD: { toUsers: 10, fromLongs: 3 } },
-    expiringSoon: 1, termEnded: 1, withoutSignature: 1, closed: 1, other: 1,
+    open: 3, collateralSats: 150, lpSats: 60, owed: { USD: { toUsers: 10, fromLongs: 3 } },
+    swept: 1, expiringSoon: 1, termEnded: 1, withoutSignature: 1, closed: 1, other: 1,
   });
   assert.deepEqual(o.coins, [{ txid: "t", vout: 0, value: 7, daysLeft: 2, steps: 4 }]);
   assert.deepEqual([o.positions[0].user, o.positions[0].rollCount, o.positions[0].termEnded], ["abababab", 2, true]);

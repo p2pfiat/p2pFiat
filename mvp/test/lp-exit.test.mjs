@@ -7,7 +7,7 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { Unroll } from "@arkade-os/sdk";
 import { keyFromHex, randomEvenKey, schnorrSign } from "../src/crypto.mjs";
 import { buildDlcContractScript, buildDisputeManifest, buildLpExitSuite } from "../src/contract.mjs";
-import { createForcedExits, exitDecision, findPosition, findSignedManifest, settledAmounts, termEnd } from "../src/lp-exit.mjs";
+import { coinStateOf, createForcedExits, exitDecision, findPosition, hasSweptCoin, findSignedManifest, settledAmounts, termEnd } from "../src/lp-exit.mjs";
 import { accrualEnd, computeDisputeManifestHash, disputeLeavesFromTapTree, exitConsentHash, manifestAccrued } from "../web/src/dispute-manifest.js";
 import { checkManifest, payoutScriptHex } from "../web/src/contract-check.js";
 import { accruedFiat } from "../web/src/settle-check.js";
@@ -685,4 +685,30 @@ test("the oracles refuse the LP before the end, and take the user's consent", as
   assert.match(refused.errors[0], /only the user/);
   const ok = await collect(true);
   assert.equal(oraclesSigned(ok), 2);
+});
+
+test("a swept coin: its open position is marked once, and the mark ends with a new coin", async () => {
+  assert.deepEqual(
+    [coinStateOf(null), coinStateOf({}), coinStateOf({ isSwept: true }), coinStateOf({ isSwept: true, isSpent: true }), coinStateOf({ isSwept: true, isUnrolled: true })],
+    ["unknown", "live", "swept", "spent", "onchain"]
+  );
+  const w = world({ ask: false, hours: 100 });
+  await w.exits.tick();
+  assert.equal(w.pos().sweptCoin, undefined, "a live coin is not marked");
+  assert.equal((await w.exits.commands.list()).positions[0].coinState, "live");
+
+  w.coin = coin(-2, { isSwept: true });
+  await w.run(35);
+  assert.equal(w.pos().status, "open", "the contract still holds: the app recovers it");
+  assert.equal(w.pos().sweptCoin, txid);
+  assert.equal(w.pos().sweptSeenAt, NOW + 30 * 60);
+  assert.equal(w.pos().forcedExit, undefined, "nothing to exit: the coin is gone from the tree");
+  assert.ok(hasSweptCoin(w.pos()));
+  assert.equal((await w.exits.commands.list()).positions[0].coinState, "swept");
+  await w.run(60);
+  assert.equal(w.log.filter((l) => /swept by the operator/.test(l)).length, 1, "said once");
+
+  // recovered: the position has another coin, so the old mark no longer counts
+  assert.equal(hasSweptCoin({ ...w.pos(), vtxoTxid: "cd".repeat(32) }), false);
+  assert.equal(hasSweptCoin({ ...w.pos(), status: "closed" }), false);
 });

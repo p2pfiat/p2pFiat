@@ -67,8 +67,29 @@ export const SETTLE_ONCHAIN_AFTER_SECS = 24 * HOUR;
 export const EXIT_STEP_VBYTES = 350;
 /** An exit is stopped when no step reached the chain for this long. */
 export const EXIT_STALL_SECS = HOUR;
-/** How often the LP looks for coins that are about to expire. */
+/** How often the LP looks at the contract coins: swept ones, and ones about to expire. */
 export const EXPIRY_SCAN_SECS = 30 * 60;
+
+/**
+ * The state of a contract coin as the indexer reports it: "live", "swept" (the operator took the
+ * batch it hangs from; Arkade still holds the value, and the user's app recovers it with the LP),
+ * "spent", "onchain", or "unknown" when the indexer does not know it.
+ */
+export function coinStateOf(coin) {
+  if (!coin) return "unknown";
+  if (coin.isUnrolled) return "onchain";
+  if (coin.isSpent) return "spent";
+  if (coin.isSwept) return "swept";
+  return "live";
+}
+
+/**
+ * True when the LP's last look found the coin of this open position swept. The position stays
+ * open: the contract still holds, and a recovery gives it a new coin, which ends this by itself.
+ */
+export function hasSweptCoin(pos) {
+  return pos?.status === "open" && Boolean(pos.sweptCoin) && pos.sweptCoin === pos.vtxoTxid;
+}
 /** Extra wait on top of the contract's delay, which counts in median block time. */
 const CSV_MARGIN_SECS = 600;
 
@@ -382,6 +403,7 @@ export function createForcedExits({
       collateralSats: Number(pos.totalCollateralSats),
       termEnd: termEnd(pos),
       expiresAt: coin ? Math.round(nowSecs() + (secsLeft(coin, nowSecs()) ?? 0)) : null,
+      coinState: coinStateOf(coin),
       hasUserSignature: Boolean(pos.disputeManifest?.user_manifest_sig_hex),
       spot: price || null,
       userSats: user,
@@ -834,9 +856,12 @@ export function createForcedExits({
   };
 
   /**
-   * Coins that expire within EXIT_BEFORE_EXPIRY_SECS: the user's app renews them five days before,
-   * so its user is gone, and the operator sweeps the coin at expiry. Other contracts that hang from
-   * the same batch tree expire at the same moment, so they lose nothing they would keep.
+   * Every EXPIRY_SCAN_SECS, the coins of all open positions:
+   *  - a swept coin is marked on its position (`sweptCoin`), so the operator sees which open
+   *    positions wait for their user's app to recover them;
+   *  - a coin that expires within EXIT_BEFORE_EXPIRY_SECS is exited: the user's app renews it five
+   *    days before, so its user is gone, and the operator sweeps the coin at expiry. Other contracts
+   *    that hang from the same batch tree expire at the same moment, so they lose nothing they keep.
    */
   let lastExpiryScan = -Infinity;
   async function requestExpiring(open) {
@@ -844,12 +869,18 @@ export function createForcedExits({
     lastExpiryScan = nowSecs();
     const todo = open.filter(mayRequest);
     const coins = new Map();
-    for (let i = 0; i < todo.length; i += 100) {
-      const outpoints = todo.slice(i, i + 100).map((p) => ({ txid: p.vtxoTxid, vout: Number(p.vtxoVout || 0) }));
+    for (let i = 0; i < open.length; i += 100) {
+      const outpoints = open.slice(i, i + 100).map((p) => ({ txid: p.vtxoTxid, vout: Number(p.vtxoVout || 0) }));
       const found = await Promise.resolve()
         .then(() => indexerProvider.getVtxos({ outpoints }))
         .catch(() => null);
       for (const c of found?.vtxos || []) coins.set(`${c.txid}:${Number(c.vout || 0)}`, c);
+    }
+    for (const pos of open) {
+      const coin = coins.get(`${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`);
+      if (coinStateOf(coin) !== "swept" || pos.sweptCoin === pos.vtxoTxid) continue;
+      patch(pos.positionId, (p) => (p.vtxoTxid === pos.vtxoTxid ? { sweptCoin: pos.vtxoTxid, sweptSeenAt: nowSecs() } : {}));
+      say(pos.positionId, "its coin was swept by the operator; it stays open until the user's app recovers it");
     }
     for (const pos of todo) {
       const coin = coins.get(`${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`);

@@ -54,7 +54,9 @@ export function buildOverview({ lp, balance, coins, list, positions, relays, tie
       collateralSats: sum(open, (p) => p.collateralSats),
       lpSats: sum(open, (p) => p.lpSats),
       owed,
-      expiringSoon: open.filter((p) => p.expiresAt && p.expiresAt - nowSecs < 2 * DAY).length,
+      // a swept coin has expired already, but nothing is left to lose by that: it is counted apart
+      swept: open.filter((p) => p.coinState === "swept").length,
+      expiringSoon: open.filter((p) => p.coinState !== "swept" && p.expiresAt && p.expiresAt - nowSecs < 2 * DAY).length,
       termEnded: open.filter((p) => p.termEnded).length,
       withoutSignature: open.filter((p) => !p.hasUserSignature).length,
       closed: all.filter((p) => p.status === "closed").length,
