@@ -99,6 +99,8 @@ export function createNetMonitor({
   keepSecs = DEFAULT_KEEP_SECS,
   alertKBps = Number(process.env.NET_ALERT_KBPS) || DEFAULT_ALERT_KBPS,
   nowSecs = () => Math.floor(Date.now() / 1000),
+  // Optional per-day ledger (traffic-ledger.mjs) fed with the LP's own counters
+  ledger = null,
 } = {}) {
   const samples = [];
   let selfError = null;
@@ -121,6 +123,7 @@ export function createNetMonitor({
         hostError = err?.message || String(err);
       }
     }
+    if (self && ledger) ledger.record(self, t);
     if (!self && !host) return;
     samples.push({ t, self, host });
     while (samples.length > 2 && t - samples[0].t > keepSecs) samples.shift();
@@ -140,6 +143,8 @@ export function createNetMonitor({
       alerts: [],
       errors: [selfError && `own counters: ${selfError}`, hostError && `host counters: ${hostError}`].filter(Boolean),
       hostCounters: Boolean(readHost),
+      // The LP's own use per day, kept across restarts (null without a ledger)
+      lpDays: ledger ? ledger.summary(nowSecs()) : null,
     };
     if (last?.host) {
       out.host = stats(samples, (s) => s.host?.card);
