@@ -3,8 +3,9 @@
 // at the live price, and broadcasts it. Never before the term ends; for v3 contracts the oracles
 // enforce that.
 //
-// Only the operator starts one (src/lp-admin.mjs); nothing starts by itself. One position at a time,
-// in small steps: every stage is stored, so a restart continues.
+// The operator starts one (src/lp-admin.mjs), and the LP starts one by itself for a coin that would
+// otherwise expire: less than EXIT_BEFORE_EXPIRY_SECS left, so the user's app has not renewed it for
+// days. One position at a time, in small steps: every stage is stored, so a restart continues.
 //   requested -> unrolling -> waiting (for the contract's delay) -> signed -> closed
 // An exit that can no longer get onchain is stopped, so it does not hold up the next one.
 import { Transaction, Unroll, VtxoScript } from "@arkade-os/sdk";
@@ -66,6 +67,8 @@ export const SETTLE_ONCHAIN_AFTER_SECS = 24 * HOUR;
 export const EXIT_STEP_VBYTES = 350;
 /** An exit is stopped when no step reached the chain for this long. */
 export const EXIT_STALL_SECS = HOUR;
+/** How often the LP looks for coins that are about to expire. */
+export const EXPIRY_SCAN_SECS = 30 * 60;
 /** Extra wait on top of the contract's delay, which counts in median block time. */
 const CSV_MARGIN_SECS = 600;
 
@@ -818,6 +821,55 @@ export function createForcedExits({
   const active = (p) => p.status === "open" && ["unrolling", "waiting", "signed"].includes(p.forcedExit?.stage);
   let busy = false;
 
+  /**
+   * Whether the LP may still start an exit of this coin by itself: not while one is requested or
+   * running, once per coin, and never for a coin whose exit the operator cancelled.
+   */
+  const mayRequest = (p) => {
+    const fe = p.forcedExit;
+    if (!fe) return true;
+    if (fe.stage === "requested" || active(p)) return false;
+    if (fe.coin) return fe.coin !== p.vtxoTxid;
+    return fe.stage !== "cancelled";
+  };
+
+  /**
+   * Coins that expire within EXIT_BEFORE_EXPIRY_SECS: the user's app renews them five days before,
+   * so its user is gone, and the operator sweeps the coin at expiry. Other contracts that hang from
+   * the same batch tree expire at the same moment, so they lose nothing they would keep.
+   */
+  let lastExpiryScan = -Infinity;
+  async function requestExpiring(open) {
+    if (nowSecs() - lastExpiryScan < EXPIRY_SCAN_SECS) return;
+    lastExpiryScan = nowSecs();
+    const todo = open.filter(mayRequest);
+    const coins = new Map();
+    for (let i = 0; i < todo.length; i += 100) {
+      const outpoints = todo.slice(i, i + 100).map((p) => ({ txid: p.vtxoTxid, vout: Number(p.vtxoVout || 0) }));
+      const found = await Promise.resolve()
+        .then(() => indexerProvider.getVtxos({ outpoints }))
+        .catch(() => null);
+      for (const c of found?.vtxos || []) coins.set(`${c.txid}:${Number(c.vout || 0)}`, c);
+    }
+    for (const pos of todo) {
+      const coin = coins.get(`${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`);
+      const left = coin ? secsLeft(coin, nowSecs()) : null;
+      if (left === null || left <= 0 || left >= EXIT_BEFORE_EXPIRY_SECS || coin.isSwept || coin.isSpent || coin.isUnrolled) continue;
+      try {
+        const p = await plan(pos, { asked: false });
+        if (!p.possible) {
+          say(pos.positionId, `expires in ${Math.round(left / HOUR)} h, but no exit: ${p.why}`);
+          continue;
+        }
+        patch(pos.positionId, { forcedExit: { stage: "requested", reason: "expiry", coin: pos.vtxoTxid, at: nowSecs() } });
+        said.delete(pos.positionId);
+        say(pos.positionId, `exit requested by the LP: ${p.why}`);
+      } catch (err) {
+        say(pos.positionId, `expiry check failed: ${err?.message || err}`);
+      }
+    }
+  }
+
   /** One round; never throws. */
   async function tick() {
     if (busy) return;
@@ -838,10 +890,23 @@ export function createForcedExits({
       for (const pos of open.filter((p) => !active(p))) {
         await settleBeforeRefund(pos).catch((err) => say(pos.positionId, `onchain check failed: ${err?.message || err}`));
       }
+      await requestExpiring(Object.values(store.read().positions || {}).filter((p) => p.status === "open")).catch((err) =>
+        log.log(`  LP exit        : expiry check failed: ${err?.message || err}`)
+      );
       if (running) return; // one at a time: they share the coins that pay the fees
-      for (const pos of open.filter((p) => p.forcedExit?.stage === "requested")) {
+      const requested = Object.values(store.read().positions || {}).filter((p) => p.status === "open" && p.forcedExit?.stage === "requested");
+      for (const pos of requested) {
         try {
-          const p = await plan(pos);
+          const byLp = pos.forcedExit.reason === "expiry";
+          if (byLp && pos.forcedExit.coin !== pos.vtxoTxid) {
+            stop(pos.positionId, "the position has another coin now");
+            continue;
+          }
+          const p = await plan(pos, { asked: !byLp });
+          if (byLp && !p.possible && /expired|not there|not open/.test(p.why)) {
+            stop(pos.positionId, p.why);
+            continue;
+          }
           if (!p.possible) {
             say(pos.positionId, `waits: ${p.why}`);
             continue;
@@ -900,7 +965,7 @@ export function createForcedExits({
       if (loss > Number(acceptLoss)) {
         throw new Error(`${loss} other contracts would lose, or may lose, their own exit; that was not accepted`);
       }
-      patch(pos.positionId, { forcedExit: { stage: "requested", at: nowSecs(), ...(Number(maxCost) > 0 ? { maxCost: Number(maxCost) } : {}) } });
+      patch(pos.positionId, { forcedExit: { stage: "requested", coin: pos.vtxoTxid, at: nowSecs(), ...(Number(maxCost) > 0 ? { maxCost: Number(maxCost) } : {}) } });
       said.delete(pos.positionId);
       say(pos.positionId, "exit requested by the operator");
       setTimeout(() => tick().catch(() => {}), 0);
@@ -913,7 +978,7 @@ export function createForcedExits({
       if (stage !== "requested" && !(stage === "unrolling" && !steps)) {
         throw new Error(stage && active(pos) ? "too late: the exit is onchain already" : "no exit was requested");
       }
-      setExit(pos.positionId, { stage: "cancelled" });
+      setExit(pos.positionId, { stage: "cancelled", coin: pos.vtxoTxid });
       say(pos.positionId, "exit cancelled by the operator");
       return { positionId: pos.positionId, stage: "cancelled" };
     },

@@ -3712,7 +3712,7 @@ export async function createLpServer({
   }, 5_000);
   bootFinalizeTimer.unref?.();
 
-  // Forced exits: when the operator asks for one, or someone else put a coin onchain (see lp-exit.mjs and lp-admin.mjs).
+  // Forced exits: when the operator asks for one, when a coin is about to expire, or someone else put a coin onchain (see lp-exit.mjs and lp-admin.mjs).
   const exitIdentity = SingleKey.fromHex(lpKey.privHex);
   const forcedExits = createForcedExits({
     store,
