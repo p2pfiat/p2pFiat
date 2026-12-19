@@ -2,12 +2,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as btc from "@scure/btc-signer";
-import { hex } from "@scure/base";
+import { base64, hex } from "@scure/base";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { Unroll } from "@arkade-os/sdk";
 import { keyFromHex, randomEvenKey, schnorrSign } from "../src/crypto.mjs";
 import { buildDlcContractScript, buildDisputeManifest, buildLpExitSuite } from "../src/contract.mjs";
-import { coinStateOf, createForcedExits, exitDecision, findPosition, hasSweptCoin, findSignedManifest, settledAmounts, termEnd } from "../src/lp-exit.mjs";
+import { coinStateOf, createForcedExits, exitDecision, findPosition, hasSweptCoin, offchainCloseOf, findSignedManifest, settledAmounts, termEnd } from "../src/lp-exit.mjs";
 import { accrualEnd, computeDisputeManifestHash, disputeLeavesFromTapTree, exitConsentHash, manifestAccrued } from "../web/src/dispute-manifest.js";
 import { checkManifest, payoutScriptHex } from "../web/src/contract-check.js";
 import { accruedFiat } from "../web/src/settle-check.js";
@@ -711,4 +711,64 @@ test("a swept coin: its open position is marked once, and the mark ends with a n
   // recovered: the position has another coin, so the old mark no longer counts
   assert.equal(hasSweptCoin({ ...w.pos(), vtxoTxid: "cd".repeat(32) }), false);
   assert.equal(hasSweptCoin({ ...w.pos(), status: "closed" }), false);
+});
+
+// ---- A contract settled offchain without the LP (the user's app with the oracles)
+
+const ARK = { user: `5120${"71".repeat(32)}`, lp: `5120${"72".repeat(32)}` };
+function payoutTx(outs) {
+  const tx = new btc.Transaction({ version: 3, allowUnknownOutputs: true });
+  tx.addInput({ txid: "cd".repeat(32), index: 0, witnessUtxo: { script: hex.decode(ARK.user), amount: 40_000n } });
+  for (const [script, amount] of outs) tx.addOutput({ script: hex.decode(script), amount: BigInt(amount) });
+  return tx;
+}
+function withArkScripts(pos) {
+  pos.disputeManifest = { ...pos.disputeManifest, user_ark_script_hex: ARK.user, lp_ark_script_hex: ARK.lp };
+  return pos;
+}
+
+test("offchainCloseOf: only a payout to the manifest's parties", () => {
+  const pos = withArkScripts(position());
+  const anchor = { script: "51024e73", amount: 0 };
+  assert.deepEqual(offchainCloseOf(pos, [{ script: ARK.user, amount: 21_000 }, { script: ARK.lp, amount: 18_900 }, anchor]), { userPayoutSats: 21_000, lpPayoutSats: 18_900 });
+  assert.deepEqual(offchainCloseOf(pos, [{ script: ARK.lp, amount: 39_900 }, anchor]), { userPayoutSats: 0, lpPayoutSats: 39_900 }, "a wipeout");
+  assert.equal(offchainCloseOf(pos, [{ script: `5120${"73".repeat(32)}`, amount: 40_000 }, anchor]), null, "a new contract coin: a roll or renewal");
+  assert.equal(offchainCloseOf(pos, [{ script: ARK.user, amount: 21_000 }, { script: `5120${"73".repeat(32)}`, amount: 19_000 }]), null);
+  assert.equal(offchainCloseOf(pos, [{ script: ARK.user, amount: 40_001 }]), null, "more than the collateral");
+  assert.equal(offchainCloseOf(pos, [anchor]), null);
+  assert.equal(offchainCloseOf(position(), [{ script: ARK.user, amount: 21_000 }]), null, "a manifest without Arkade scripts");
+});
+
+test("a coin the user's app settled with the oracles: the LP closes the position", async () => {
+  const w = world({ ask: false, hours: 100, pos: withArkScripts(position()) });
+  const tx = payoutTx([[ARK.user, 21_000], [ARK.lp, 18_900], ["51024e73", 0]]);
+  w.coin = coin(100, { isSpent: true, arkTxId: tx.id });
+  w.indexer.getVirtualTxs = async (ids) => ({ txs: ids.includes(tx.id) ? [base64.encode(tx.toPSBT())] : [] });
+  await w.exits.tick();
+  const p = w.pos();
+  assert.equal(p.status, "closed");
+  assert.equal(p.closeTxid, tx.id);
+  assert.equal(p.closedWithoutLp, true);
+  assert.deepEqual([p.userPayoutSats, p.lpPayoutSats], [21_000, 18_900]);
+  assert.match(w.log.join("\n"), /settled offchain without the LP/);
+});
+
+test("a spent coin is left open when it is not a payout, or the LP has work in flight for it", async () => {
+  const roll = world({ ask: false, hours: 100, pos: withArkScripts(position()) });
+  const tx = payoutTx([[`5120${"73".repeat(32)}`, 40_000]]);
+  roll.coin = coin(100, { isSpent: true, arkTxId: tx.id });
+  roll.indexer.getVirtualTxs = async () => ({ txs: [base64.encode(tx.toPSBT())] });
+  await roll.exits.tick();
+  assert.equal(roll.pos().status, "open");
+  assert.match(roll.log.join("\n"), /not a payout of this contract; left open/);
+
+  const busy = world({ ask: false, hours: 100, pos: withArkScripts(position()) });
+  const close = payoutTx([[ARK.user, 21_000], [ARK.lp, 18_900]]);
+  busy.coin = coin(100, { isSpent: true, arkTxId: close.id });
+  let asked = 0;
+  busy.indexer.getVirtualTxs = async () => (asked++, { txs: [base64.encode(close.toPSBT())] });
+  busy.data.pendingFinalizes = { [close.id]: { kind: "close", positionId: "pos-1" } };
+  await busy.exits.tick();
+  assert.equal(busy.pos().status, "open", "the LP's own close finishes it");
+  assert.equal(asked, 0);
 });

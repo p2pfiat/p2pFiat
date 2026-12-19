@@ -383,6 +383,7 @@ test("LP forced exit unrolls via local unrollCache when Arkade indexer is offlin
   let broadcastRaw = null;
   let broadcastTxid = null;
 
+  let exitAsks = 0;
   const forced = createForcedExits({
     store,
     // Arkade indexer completely offline!
@@ -435,6 +436,7 @@ test("LP forced exit unrolls via local unrollCache when Arkade indexer is offlin
       throw new Error("all oracles offline");
     },
     requestExit: async () => {
+      exitAsks++;
       throw new Error("all oracles offline");
     },
     lpPubHex: lpKey.pubHex,
@@ -467,6 +469,11 @@ test("LP forced exit unrolls via local unrollCache when Arkade indexer is offlin
   // 2. Oracles offline, BEFORE refundLockTime: must NOT broadcast refund yet
   await forced.tick();
   assert.equal(broadcastRaw, null, "waits before refundLockTime");
+  const asked = exitAsks;
+  assert.ok(asked > 0);
+  await forced.tick();
+  assert.equal(exitAsks, asked, "oracles that did not answer are not asked again within LOCK_RETRY_SECS");
+  assert.equal(broadcastRaw, null);
 
   const failingSince = store.read().positions["pos-off"].forcedExit.oraclesFailingSince;
   assert.equal(failingSince, endsAt + 100, "remembers when the oracles started failing");
