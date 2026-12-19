@@ -1430,7 +1430,18 @@ function startCloseStatus(_id) {
 async function settleGonePosition(id, err) {
   if (!isPositionGoneError(err)) return false;
   const done = await appWallet.confirmClosedPosition(id).catch(() => null);
-  if (!done) return false;
+  if (!done) {
+    // Not closed: maybe renewed or rolled where this browser did not see it. Then the LP holds
+    // the live coin, and retrying with the spent one would fail until the live one expires.
+    const moved = await appWallet.adoptLpCoin(id).catch(() => null);
+    if (!moved) return false;
+    noteRenewTry(id, null);
+    showToast(`✓ ${id} was renewed or rolled elsewhere: the app now uses its new contract coin. Try again.`, 8000);
+    contractExpiryAt = 0;
+    await refreshContractExpiry().catch(() => {});
+    await refresh().catch(() => {});
+    return true;
+  }
   closeRefusedMap.delete(id);
   openExitDrawers.delete(id);
   showToast(

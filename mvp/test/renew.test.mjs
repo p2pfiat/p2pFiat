@@ -1706,3 +1706,75 @@ test("the bounty names the backup watchtowers, in the refund and the v8 manifest
     W.setWatchtowerPubkey(before);
   }
 });
+
+// ---- A coin renewed where this browser did not see it (another device, a lost reply)
+
+/** Renew `pos`, then make this browser forget it: its record holds the old, spent coin again. */
+async function renewedElsewhere(pos) {
+  const r = await renew(pos);
+  const map = JSON.parse(mem.get("p2pfiat_user_positions"));
+  map[pos.positionId] = structuredClone(pos);
+  mem.set("p2pfiat_user_positions", JSON.stringify(map));
+  assert.equal(ark.coins.get(`${pos.vtxoTxid}:0`).isSpent, true);
+  return r;
+}
+
+test("a coin renewed elsewhere: the app takes the LP's coin over and renews it again", async () => {
+  const pos = openPosition();
+  const r = await renewedElsewhere(pos);
+  // what the user saw: every renewal failed on the spent coin
+  await assert.rejects(renew(pos), /already spent/);
+  const adopted = await wallet.adoptLpCoin(pos.positionId);
+  assert.equal(adopted.vtxoTxid, r.vtxoTxid);
+  assert.equal(mine(pos.positionId).prevVtxoTxid, pos.vtxoTxid);
+  assert.deepEqual(mine(pos.positionId).disputeManifest, atLp(pos.positionId).disputeManifest);
+  assert.deepEqual(registered.at(-1), [pos.positionId, r.vtxoTxid], "the watchtower gets the live coin");
+  for (const k of ["notional", "openedAt", "totalCollateralSats", "fundingRateBpsPerDay"]) assert.equal(mine(pos.positionId)[k], pos[k], k);
+  ark.coins.get(`${r.vtxoTxid}:0`).expiresAt = new Date(Date.now() + 3 * DAY * 1000);
+  const again = await renew(mine(pos.positionId));
+  assert.notEqual(again.vtxoTxid, r.vtxoTxid);
+  assert.equal(atLp(pos.positionId).vtxoTxid, again.vtxoTxid);
+});
+
+test("the app's sync with the LP finds a coin renewed elsewhere before a renewal fails", async () => {
+  const pos = openPosition();
+  const r = await renewedElsewhere(pos);
+  const res = await wallet.syncPositionsFromLp({ pubkey: lpKey.pubHex, preferNip17: true });
+  assert.deepEqual(res.adoptedIds, [pos.positionId]);
+  assert.equal(mine(pos.positionId).vtxoTxid, r.vtxoTxid);
+});
+
+test("the LP's coin is not taken over on the LP's word alone", async () => {
+  const pos = openPosition();
+  await renewedElsewhere(pos);
+  const lpSays = (edit) => (m, res) =>
+    m === "positions" ? { ...res, positions: res.positions.map((p) => (p.positionId === pos.positionId ? edit(structuredClone(p)) : p)) } : res;
+  const cases = {
+    "a manifest this wallet did not sign": (p) => ((p.disputeManifest.user_manifest_sig_hex = "00".repeat(64)), p),
+    "a manifest for another coin": (p) => ((p.vtxoTxid = "ef".repeat(32)), p),
+    "another amount than the manifest": (p) => ((p.totalCollateralSats += 1), p),
+    "a coin Arkade does not have": (p) => {
+      p.vtxoTxid = "ef".repeat(32);
+      p.disputeManifest.vtxo_outpoint = `${p.vtxoTxid}:0`;
+      return p;
+    },
+  };
+  for (const [name, edit] of Object.entries(cases)) {
+    tamper = lpSays(edit);
+    try {
+      assert.equal(await wallet.adoptLpCoin(pos.positionId), null, name);
+    } finally {
+      tamper = (_m, x) => x;
+    }
+    assert.equal(mine(pos.positionId).vtxoTxid, pos.vtxoTxid, name);
+  }
+  // the local coin is not spent: nothing to take over, whatever the LP says
+  const fresh = openPosition();
+  tamper = lpSays(() => ({ ...atLp(pos.positionId), positionId: fresh.positionId }));
+  try {
+    assert.equal(await wallet.adoptLpCoin(fresh.positionId), null);
+  } finally {
+    tamper = (_m, x) => x;
+  }
+  assert.equal(mine(fresh.positionId).vtxoTxid, fresh.vtxoTxid);
+});

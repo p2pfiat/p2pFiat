@@ -55,6 +55,7 @@ import { BACKUP_RELAYS } from "./relay-pool.js";
 import { computeKormirOutcomePoint, fetchSlotAttestationProofs, oraclesAnswering } from "./nostracle-client.js";
 import {
   mergeRecoveredLpPositions,
+  lpCoinPatch,
   buildPendingPosition,
   reconcilePendingPosition,
   spentByTx,
@@ -149,6 +150,7 @@ import {
   computeRefundLockTime,
   computeRefundSplit,
   refundSigValid,
+  manifestSigValid,
   rollRateBase,
   manifestNotional,
   payoutScriptHex,
@@ -2555,6 +2557,14 @@ export class BrowserP2pFiatWallet {
       { userPubHex: this.userKey.pubHex, target: t }
     );
     if (recoveredCount > 0) savePositions(merged);
+    // Open on both sides, but the LP holds another coin: renewed or rolled where this browser
+    // did not see it. Taken over only when checked (see adoptLpCoin).
+    const adoptedIds = [];
+    for (const r of remote) {
+      const here = loadPositions()[r?.positionId];
+      if (!here || here.status !== "open" || !r?.vtxoTxid || r.vtxoTxid === here.vtxoTxid) continue;
+      if (await this.adoptLpCoin(r.positionId, r).catch(() => null)) adoptedIds.push(r.positionId);
+    }
     // Open here but no longer open at the LP: closed from another device or after a lost reply.
     // Marked closed only when Arkade shows the close coin paying this wallet.
     const lpPub = String(t.pubkey || "").toLowerCase();
@@ -2566,7 +2576,7 @@ export class BrowserP2pFiatWallet {
       const done = await this.confirmClosedPosition(p.positionId).catch(() => null);
       if (done) closedIds.push(p.positionId);
     }
-    return { recoveredCount, recoveredIds, closedIds };
+    return { recoveredCount, recoveredIds, closedIds, adoptedIds };
   }
 
   /**
@@ -5346,6 +5356,58 @@ export class BrowserP2pFiatWallet {
    * First the close this wallet saved before sending it, else the LP's close record, never the
    * LP's word alone. Returns the closed position, or null when nothing proves a close.
    */
+  /**
+   * The local coin of an open position is spent, and the LP holds the position with another coin:
+   * a renewal or roll whose result this browser never stored (another device, a lost reply).
+   * Without this, every renewal keeps failing on the spent coin while the live one expires.
+   * Takes the LP's coin over only when the new coin's manifest carries this wallet's signature and
+   * the LP's, Arkade shows that coin unspent with the manifest's script and amount, and the local
+   * coin is spent. `remote` is the LP's record when the caller already has it. Returns the updated
+   * position, or null.
+   */
+  async adoptLpCoin(positionId, remote = null) {
+    const pos = loadPositions()[positionId];
+    if (!pos || pos.status !== "open") return null;
+    if (!remote) {
+      const target = {
+        url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
+        pubkey: pos.lpPubkey || pos.lpPubHex || null,
+        preferNip17: pos.lpTransport === "nostr-nip17",
+      };
+      const res = await this.callLp(target, "positions", { userPubHex: this.userKey.pubHex, positionId });
+      remote = (res?.positions || []).find((p) => p?.positionId === positionId) || null;
+    }
+    const { patch, why } = lpCoinPatch(pos, remote, { userPubHex: this.userKey.pubHex, sigValid: manifestSigValid });
+    if (!patch) {
+      console.warn(`[coin] ${positionId}: the LP's coin is not taken over: ${why}`);
+      return null;
+    }
+    const coinAt = async (txid, vout) =>
+      ((await this.indexerProvider.getVtxos({ outpoints: [{ txid, vout: Number(vout || 0) }] }))?.vtxos || [])[0] || null;
+    const [oldCoin, newCoin] = await Promise.all([coinAt(pos.vtxoTxid, pos.vtxoVout), coinAt(patch.vtxoTxid, patch.vtxoVout)]);
+    if (!oldCoin?.isSpent) {
+      console.warn(`[coin] ${positionId}: the LP's coin is not taken over: the local coin is not spent`);
+      return null;
+    }
+    if (
+      !newCoin ||
+      newCoin.isSpent ||
+      Number(newCoin.value) !== Number(patch.totalCollateralSats) ||
+      String(newCoin.script || "").toLowerCase() !== String(patch.contractPkScriptHex).toLowerCase()
+    ) {
+      console.warn(`[coin] ${positionId}: the LP's coin is not taken over: Arkade does not show it as the manifest says`);
+      return null;
+    }
+    const map = loadPositions();
+    if (!map[positionId] || map[positionId].vtxoTxid !== pos.vtxoTxid) return null; // changed meanwhile
+    const { pendingDispute, lastDisputeTxHex, disputeBroadcastTxid, ...kept } = map[positionId];
+    const spentCoins = withSpentCoin(kept, patch.vtxoTxid, Math.floor(Date.now() / 1000));
+    map[positionId] = { ...kept, ...patch, spentCoins };
+    savePositions(map);
+    console.warn(`[coin] ${positionId}: took over coin ${patch.vtxoTxid.slice(0, 12)}… from the LP; ${pos.vtxoTxid.slice(0, 12)}… is spent`);
+    return this._afterRenewal(positionId);
+  }
+
   async confirmClosedPosition(positionId) {
     const pos = loadPositions()[positionId];
     if (!pos || pos.status !== "open") return null;
