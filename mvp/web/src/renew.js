@@ -126,6 +126,21 @@ export function batchAtOpenDue(pos, coin, { lpSponsors = false } = {}) {
   return true;
 }
 
+/**
+ * What the app does by itself, while it is open, with the contract coin of `pos` (`coin` as in the
+ * app's coin list: { expiresAt, swept, steps }): "recover" a coin the operator swept, "renew" one
+ * that is due, or nothing (null). Recovering is free and keeps the position as it is, so it needs
+ * no one; a swept contract that can only be paid out (`payoutOnly`, the old dispute format) closes
+ * the position at the price of now, which stays the user's choice. `anchored`: the coin is to be
+ * anchored in a batch now (see open-modes.js).
+ */
+export function autoRenewal(pos, coin, { payoutOnly = false, legacy = false, anchored = false, nowSecs = Date.now() / 1000 } = {}) {
+  if (!pos || pos.status !== "open" || pos.pendingDispute || pos.onchain || !coin) return null;
+  if (coin.swept) return payoutOnly ? null : "recover";
+  if (legacy) return null;
+  return anchored || renewDue(coin.expiresAt, coin.steps, nowSecs) ? "renew" : null;
+}
+
 /** Why this contract coin (as the indexer reports it) cannot be renewed, or null. */
 export function renewBlocked(coin, totalSats, nowSecs = Date.now() / 1000, { allowPaid = false, feeSats = 0 } = {}) {
   if (!coin) return "the contract coin is not on Arkade";
