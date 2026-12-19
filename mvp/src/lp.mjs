@@ -82,6 +82,7 @@ import { createBlindExitWatcher } from "./lp-blind-watch.mjs";
 import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
 import { buildOverview } from "./lp-overview.mjs";
+import { createOracleWatch, fetchNewestByAuthor, ORACLE_WATCH_MS } from "./oracle-watch.mjs";
 import { chooseCoin, chooseStrictCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
 import { OPEN_MODES, openChange, planStrictOpen, planUserPaidAnchor } from "../web/src/open-modes.js";
 import { results } from "./lp-result.mjs";
@@ -721,6 +722,7 @@ export async function createLpServer({
   }
   const balanceCache = createWarmCache({ fetcher: () => getArkBalance(), ttlMs: 10_000 });
   let cachedArkAddress = "";
+  let oracleWatch = null; // set once the relays are known, see createOracleWatch
   const getCachedArkAddress = async () => {
     if (cachedArkAddress) return cachedArkAddress;
     cachedArkAddress = await wallet.getAddress().catch(() => "");
@@ -1604,6 +1606,8 @@ export async function createLpServer({
         openPositions: Object.values(store.read().positions).filter((p) => p.status === "open").length,
         // open, but their coin was swept: they wait for their user's app to recover them
         sweptPositions: Object.values(store.read().positions).filter(hasSweptCoin).length,
+        // whether the oracles still publish prices (null until the first check)
+        oracles: oracleWatch?.status() || null,
       };
     }
 
@@ -3741,6 +3745,16 @@ export async function createLpServer({
     forcedExits.tick().catch((err) => console.warn(`  LP exit        : ${err?.message || err}`));
   }, 3 * 60_000);
   exitTimer.unref?.();
+  // Do the oracles still publish prices? Without a quorum of them no exit or settlement works.
+  oracleWatch = createOracleWatch({
+    oracles: oracleQuorum.oracles,
+    threshold: Number(oracleQuorum.threshold || 2),
+    fetchNewest: (authors, since) => fetchNewestByAuthor({ relays: [...relays], authors, since }),
+  });
+  const oracleWatchBoot = setTimeout(() => oracleWatch.check().catch(() => {}), 60_000);
+  oracleWatchBoot.unref?.();
+  const oracleWatchTimer = setInterval(() => oracleWatch.check().catch(() => {}), ORACLE_WATCH_MS);
+  oracleWatchTimer.unref?.();
   const blindWatcher = createBlindExitWatcher({
     store,
     arkProvider,
@@ -3813,6 +3827,7 @@ export async function createLpServer({
         pending: { finalizes: Object.keys(data.pendingFinalizes || {}).length, renewals: renewals.size, opens: opensInProgress(), renewingCoins: settling },
         netTraffic: netMonitor.snapshot(),
         bugReports: bugInbox?.snapshot() || null,
+        oracles: oracleWatch?.status() || null,
       });
     },
     /** Fetch new bug reports now instead of waiting for the next 10-minute round. */
