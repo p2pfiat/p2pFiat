@@ -149,3 +149,62 @@ export function spentByTx(coin, arkTxid) {
   const want = String(arkTxid || "").toLowerCase();
   return Boolean(want) && String(coin?.arkTxId || "").toLowerCase() === want;
 }
+
+/**
+ * What a renewal or a roll changes in a position: the coin and everything bound to it. Settings
+ * that only live in this browser (auto-roll, LP address) are not among them.
+ */
+export const COIN_FIELDS = [
+  "vtxoTxid", "vtxoVout", "contractPkScriptHex", "contractTapTreeHex", "settleScriptHex", "exitScriptHex",
+  "disputeScriptHex", "disputeControlBlockHex", "disputeCsvSequence", "exitDelaySecs", "disputeManifest",
+  "exitSuite", "totalCollateralSats", "userCollateralSats", "lpCollateralSats", "notional", "notionalUsd",
+  "openSpotUsd", "openSpotPrice", "liquidationPrice", "termSecs", "fundingRateBpsPerDay", "agreedRateBps",
+  "lastRolledAt", "rollCount", "lastRollInterestUsd", "carriedInterestUsd", "lastRollUserSurplusSats",
+  "totalPaidInterestSats", "renewedTxid", "renewedAt", "renewCount",
+];
+
+/** Work in flight on the local coin: its own recovery finds out how that ended. */
+const IN_FLIGHT = ["pendingRenew", "pendingClose", "pendingPayout", "pendingDispute", "pendingBlindExit", "pendingExit"];
+
+/**
+ * The LP holds this position with another coin: renewed or rolled on another device, or after a
+ * reply this browser missed. Returns `{ patch }` to take that coin over, or `{ why }` when it may
+ * not be taken over. The LP's word alone is not enough: the new coin's dispute manifest must carry
+ * this wallet's own signature and the LP's, and name the coin, its script and amount the record
+ * claims. The caller still checks on Arkade that the coin exists with that script and amount, and
+ * that the local coin is spent.
+ */
+export function lpCoinPatch(local, remote, { userPubHex, sigValid }) {
+  const no = (why) => ({ why });
+  const me = String(userPubHex || "").toLowerCase();
+  if (!local || local.status !== "open") return no("not open here");
+  if (!remote || String(remote.status || "").toLowerCase() !== "open") return no("not open at the LP");
+  if (remote.positionId !== local.positionId) return no("another position");
+  if (!me || String(remote.userPubHex || "").toLowerCase() !== me || String(local.userPubHex || me).toLowerCase() !== me) {
+    return no("another user");
+  }
+  if (!HEX_64.test(String(remote.vtxoTxid || ""))) return no("no coin at the LP");
+  if (String(remote.vtxoTxid).toLowerCase() === String(local.vtxoTxid || "").toLowerCase()) return no("the same coin");
+  if (local.onchain || IN_FLIGHT.some((k) => local[k])) return no("work on the local coin is in flight");
+  const m = remote.disputeManifest;
+  const vout = Number(remote.vtxoVout || 0);
+  if (!m || String(m.vtxo_outpoint || "").toLowerCase() !== `${String(remote.vtxoTxid).toLowerCase()}:${vout}`) {
+    return no("the manifest names another coin");
+  }
+  const lpPub = String(local.lpPubHex || local.disputeManifest?.lp_pubkey_hex || "").toLowerCase();
+  if (String(m.user_pubkey_hex || "").toLowerCase() !== me || !lpPub || String(m.lp_pubkey_hex || "").toLowerCase() !== lpPub) {
+    return no("the manifest names other parties");
+  }
+  if (!sigValid(m, m.user_manifest_sig_hex, me)) return no("the manifest lacks this wallet's signature");
+  if (!sigValid(m, m.lp_manifest_sig_hex, lpPub)) return no("the manifest lacks the LP's signature");
+  if (String(m.vtxo_pk_script_hex || "").toLowerCase() !== String(remote.contractPkScriptHex || "").toLowerCase()) {
+    return no("the manifest names another contract script");
+  }
+  if (Number(m.total_collateral_sats) !== Number(remote.totalCollateralSats)) return no("the manifest names another amount");
+  if (m.dispute_script_hex && remote.disputeScriptHex && String(m.dispute_script_hex).toLowerCase() !== String(remote.disputeScriptHex).toLowerCase()) {
+    return no("the manifest names another dispute leaf");
+  }
+  const patch = { prevVtxoTxid: local.vtxoTxid };
+  for (const k of COIN_FIELDS) if (remote[k] !== undefined) patch[k] = remote[k];
+  return { patch };
+}

@@ -9,6 +9,7 @@ import { wrapGift } from "../src/nip17.mjs";
 import { randomEvenKey } from "../src/crypto.mjs";
 import {
   mergeRecoveredLpPositions,
+  lpCoinPatch,
   buildPendingPosition,
   reconcilePendingPosition,
 } from "../web/src/position-sync.js";
@@ -269,4 +270,45 @@ test("a pending lock is held by Arkade only when its own tx spent the coin", asy
   assert.equal(spentByTx({ isSpent: true, arkTxId: "ab".repeat(32) }, tx), false);
   assert.equal(spentByTx({ isSpent: true }, tx), false);
   assert.equal(spentByTx({ isSpent: true, arkTxId: tx }, ""), false);
+});
+
+test("lpCoinPatch: what makes the LP's coin one to take over", () => {
+  const local = {
+    positionId: "pos-1", status: "open", userPubHex: USER_A, lpPubHex: LP_PUB, vtxoTxid: TX_1, vtxoVout: 0,
+    autoRoll: true, lpUrl: "http://lp", contractPkScriptHex: "51201111", totalCollateralSats: 10_000,
+  };
+  const manifest = {
+    vtxo_outpoint: `${TX_2}:0`, user_pubkey_hex: USER_A, lp_pubkey_hex: LP_PUB, vtxo_pk_script_hex: "51202222",
+    total_collateral_sats: 10_000, dispute_script_hex: "abcd", user_manifest_sig_hex: "us", lp_manifest_sig_hex: "ls",
+  };
+  const remote = {
+    ...local, autoRoll: false, lpUrl: "http://elsewhere", vtxoTxid: TX_2, contractPkScriptHex: "51202222",
+    disputeScriptHex: "abcd", disputeManifest: manifest, renewCount: 1,
+  };
+  const sigValid = (_m, sig, pub) => (sig === "us" && pub === USER_A) || (sig === "ls" && pub === LP_PUB);
+  const check = (l, r) => lpCoinPatch(l, r, { userPubHex: USER_A, sigValid });
+
+  const { patch } = check(local, remote);
+  assert.equal(patch.vtxoTxid, TX_2);
+  assert.equal(patch.prevVtxoTxid, TX_1);
+  assert.equal(patch.renewCount, 1);
+  assert.equal(patch.contractPkScriptHex, "51202222");
+  assert.equal("autoRoll" in patch || "lpUrl" in patch || "status" in patch, false, "local settings stay");
+
+  const why = (l, r) => check(l, r).why;
+  assert.match(why(local, { ...remote, vtxoTxid: TX_1, disputeManifest: { ...manifest, vtxo_outpoint: `${TX_1}:0` } }), /same coin/);
+  assert.match(why(local, { ...remote, status: "closed" }), /not open at the LP/);
+  assert.match(why({ ...local, status: "closed" }, remote), /not open here/);
+  assert.match(why(local, { ...remote, userPubHex: USER_B }), /another user/);
+  assert.match(why({ ...local, pendingRenew: { at: 1 } }, remote), /in flight/);
+  assert.match(why({ ...local, pendingClose: { at: 1 } }, remote), /in flight/);
+  assert.match(why({ ...local, onchain: true }, remote), /in flight/);
+  assert.match(why(local, { ...remote, vtxoTxid: "33".repeat(32) }), /another coin/);
+  assert.match(why({ ...local, lpPubHex: "dd".repeat(32) }, remote), /other parties/);
+  assert.match(why(local, { ...remote, disputeManifest: { ...manifest, user_manifest_sig_hex: "x" } }), /this wallet's signature/);
+  assert.match(why(local, { ...remote, disputeManifest: { ...manifest, lp_manifest_sig_hex: "x" } }), /LP's signature/);
+  assert.match(why(local, { ...remote, contractPkScriptHex: "51203333" }), /contract script/);
+  assert.match(why(local, { ...remote, totalCollateralSats: 10_001 }), /amount/);
+  assert.match(why(local, { ...remote, disputeScriptHex: "ffff" }), /dispute leaf/);
+  assert.match(why(local, { ...remote, disputeManifest: undefined }), /another coin/);
 });
