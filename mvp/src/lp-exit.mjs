@@ -67,6 +67,8 @@ export const SETTLE_ONCHAIN_AFTER_SECS = 24 * HOUR;
 export const EXIT_STEP_VBYTES = 350;
 /** An exit is stopped when no step reached the chain for this long. */
 export const EXIT_STALL_SECS = HOUR;
+/** After a blind exit request no oracle quorum answered, the LP asks again this much later. */
+export const LOCK_RETRY_SECS = 30 * 60;
 /** How often the LP looks at the contract coins: swept ones, and ones about to expire. */
 export const EXPIRY_SCAN_SECS = 30 * 60;
 
@@ -81,6 +83,43 @@ export function coinStateOf(coin) {
   if (coin.isSpent) return "spent";
   if (coin.isSwept) return "swept";
   return "live";
+}
+
+/**
+ * The payouts of `pos` when `outputs` ([{ script, amount }], hex scripts) settle its contract
+ * without the LP: the user's app with the oracles, or anyone else the contract allows. Every
+ * output with value pays a party the signed manifest names, and the user or the LP gets
+ * something; a roll or renewal (a new contract coin) or any other spend is null.
+ */
+export function offchainCloseOf(pos, outputs) {
+  const m = pos?.disputeManifest;
+  const low = (v) => String(v || "").toLowerCase();
+  const userScript = low(m?.user_ark_script_hex);
+  const lpScript = low(m?.lp_ark_script_hex);
+  if (!m || !userScript || !lpScript || !Array.isArray(outputs)) return null;
+  const others = new Set(
+    [
+      m.user_payout_script_hex,
+      m.lp_payout_script_hex,
+      m.watchtower_bounty_script_hex,
+      m.watchtower_fee_script_hex,
+      ...(m.oracle_payout_scripts || []).flatMap((o) => [o?.ark_script_hex, o?.l1_script_hex]),
+    ]
+      .map(low)
+      .filter(Boolean)
+  );
+  let userPayoutSats = 0;
+  let lpPayoutSats = 0;
+  for (const o of outputs) {
+    const amount = Number(o?.amount);
+    if (!(amount > 0)) continue; // the anchor
+    const script = low(o.script);
+    if (script === userScript) userPayoutSats += amount;
+    else if (script === lpScript) lpPayoutSats += amount;
+    else if (!others.has(script)) return null;
+  }
+  if (userPayoutSats + lpPayoutSats <= 0 || userPayoutSats + lpPayoutSats > Number(pos.totalCollateralSats)) return null;
+  return { userPayoutSats, lpPayoutSats };
 }
 
 /**
@@ -620,14 +659,22 @@ export function createForcedExits({
           if (await refundInstead("blind exit hooks unavailable")) return;
           return say(id, "blind oracle v6 exit requires requestExit and signAsLp hooks");
         }
+        // oracles that did not answer are asked again only after LOCK_RETRY_SECS: each ask waits
+        // minutes for them, and every other exit and check waits with it
+        const { lockRetryAt, lockFailure } = pos.forcedExit;
+        if (Number(lockRetryAt) > nowSecs()) {
+          if (lockFailure && !lockFailure.healthy && (await refundInstead(lockFailure.msg))) return;
+          return;
+        }
         const locked = await lockSlot(manifest, pos.oracleQuorum.oracles, Number(pos.oracleQuorum?.threshold || 2));
         if (!locked.slot) {
-          const msg = `blind exit request locked only ${locked.locked} oracles (${locked.errors.join("; ")})`;
+          const msg = `blind exit request locked only ${locked.locked} oracles (${locked.errors.join("; ")}); asking again in ${Math.round(LOCK_RETRY_SECS / 60)} min`;
+          setExit(id, { lockRetryAt: nowSecs() + LOCK_RETRY_SECS, lockFailure: { msg, healthy: Boolean(locked.healthy) } });
           // oracles that answer are not gone: no refund at an old price for that
           if (!locked.healthy && (await refundInstead(msg))) return;
           return say(id, msg);
         }
-        setExit(id, { targetSlotEpoch: locked.slot, slotRequester: locked.requester });
+        setExit(id, { targetSlotEpoch: locked.slot, slotRequester: locked.requester, lockRetryAt: null, lockFailure: null });
         return say(
           id,
           `blind exit slot ${locked.slot} ${locked.requester === lpPubHex.toLowerCase() ? "requested" : "was requested by the user"}; waiting for slot attestation`
@@ -863,6 +910,56 @@ export function createForcedExits({
    *    days before, so its user is gone, and the operator sweeps the coin at expiry. Other contracts
    *    that hang from the same batch tree expire at the same moment, so they lose nothing they keep.
    */
+  /**
+   * Coins spent offchain while the LP still holds their position open, and the LP has nothing of
+   * its own in flight for it: the user's app settled the contract with the oracles (or the LP's
+   * reply was lost). When the spending Arkade transaction pays exactly the parties of the signed
+   * manifest, the position is closed with what each got.
+   */
+  async function closeSpentWithoutLp(open, coins) {
+    const data = store.read();
+    const inFlight = JSON.stringify([data.pendingFinalizes || {}, data.pendingCheckpoints || {}]);
+    const spentBy = new Map();
+    const todo = open.filter((pos) => {
+      const coin = coins.get(`${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`);
+      const by = String(coin?.arkTxId || coin?.arkTxid || "").toLowerCase();
+      if (coinStateOf(coin) !== "spent" || !/^[0-9a-f]{64}$/.test(by) || active(pos)) return false;
+      if (inFlight.includes(pos.positionId) || inFlight.includes(pos.vtxoTxid)) return false;
+      spentBy.set(pos.positionId, by);
+      return true;
+    });
+    if (!todo.length || typeof indexerProvider.getVirtualTxs !== "function") return;
+    const ids = [...new Set(spentBy.values())];
+    const res = await indexerProvider.getVirtualTxs(ids);
+    const byId = new Map();
+    for (const b64 of res?.txs || []) {
+      try {
+        const tx = Transaction.fromPSBT(base64.decode(b64), { allowUnknown: true, allowUnknownInputs: true, allowUnknownOutputs: true });
+        const outputs = [];
+        for (let i = 0; i < tx.outputsLength; i++) {
+          const o = tx.getOutput(i);
+          outputs.push({ script: hex.encode(o.script), amount: Number(o.amount) });
+        }
+        byId.set(tx.id, outputs);
+      } catch {}
+    }
+    for (const pos of todo) {
+      const by = spentBy.get(pos.positionId);
+      const outputs = byId.get(by);
+      const paid = outputs && offchainCloseOf(pos, outputs);
+      if (!paid) {
+        say(pos.positionId, `its coin was spent by ${by.slice(0, 14)}..., which is not a payout of this contract; left open`);
+        continue;
+      }
+      patch(pos.positionId, (p) =>
+        p.status === "open" && p.vtxoTxid === pos.vtxoTxid
+          ? { status: "closed", closedAt: nowSecs(), closeTxid: by, closedWithoutLp: true, unrollCache: undefined, ...paid }
+          : {}
+      );
+      say(pos.positionId, `was settled offchain without the LP by ${by.slice(0, 14)}...: user ${paid.userPayoutSats}, LP ${paid.lpPayoutSats} sats; closed`);
+    }
+  }
+
   let lastExpiryScan = -Infinity;
   async function requestExpiring(open) {
     if (nowSecs() - lastExpiryScan < EXPIRY_SCAN_SECS) return;
@@ -876,6 +973,7 @@ export function createForcedExits({
         .catch(() => null);
       for (const c of found?.vtxos || []) coins.set(`${c.txid}:${Number(c.vout || 0)}`, c);
     }
+    await closeSpentWithoutLp(open, coins).catch((err) => log.log(`  LP exit        : offchain close check failed: ${err?.message || err}`));
     for (const pos of open) {
       const coin = coins.get(`${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`);
       if (coinStateOf(coin) !== "swept" || pos.sweptCoin === pos.vtxoTxid) continue;
@@ -907,6 +1005,8 @@ export function createForcedExits({
     busy = true;
     try {
       const open = Object.values(store.read().positions || {}).filter((p) => p.status === "open");
+      // the coin scan does not wait for the exits below, which may wait minutes for oracles
+      const scan = requestExpiring(open).catch((err) => log.log(`  LP exit        : expiry check failed: ${err?.message || err}`));
       let running = false;
       for (const pos of open.filter(active)) {
         if (!pos.forcedExit.auto) running = true; // an automatic one has its coin onchain: no fees to share
@@ -921,9 +1021,7 @@ export function createForcedExits({
       for (const pos of open.filter((p) => !active(p))) {
         await settleBeforeRefund(pos).catch((err) => say(pos.positionId, `onchain check failed: ${err?.message || err}`));
       }
-      await requestExpiring(Object.values(store.read().positions || {}).filter((p) => p.status === "open")).catch((err) =>
-        log.log(`  LP exit        : expiry check failed: ${err?.message || err}`)
-      );
+      await scan;
       if (running) return; // one at a time: they share the coins that pay the fees
       const requested = Object.values(store.read().positions || {}).filter((p) => p.status === "open" && p.forcedExit?.stage === "requested");
       for (const pos of requested) {
