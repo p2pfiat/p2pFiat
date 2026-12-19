@@ -28,6 +28,7 @@ import { createLpServer } from "../src/lp.mjs";
 import { watchtowerBountyTerms, manifestSigValid, payoutScriptHex } from "../web/src/contract-check.js";
 import { bountyScriptOf } from "../web/src/watchtower-bounty.js";
 import {
+  autoRenewal,
   MAX_BATCH_AT_OPEN_FEE_BPS,
   RENEW_RETRY_MS,
   estimateRenewIntentFeeSats,
@@ -709,6 +710,26 @@ test("a tab closed after the forfeit: the next start finds the new coin, keeping
   mem.set("p2pfiat_user_positions", JSON.stringify(map));
   assert.equal(await wallet.settleRenewals(), 1);
   assert.equal(mine(pos.positionId).vtxoTxid, r.vtxoTxid);
+});
+
+test("what the app does by itself with a contract coin", () => {
+  const open = { status: "open" };
+  const at = (days) => new Date((NOW + days * DAY) * 1000);
+  const swept = { expiresAt: at(-3), swept: true, steps: 0 };
+  // a swept coin is recovered without the user, unless only a payout can save it
+  assert.equal(autoRenewal(open, swept, { nowSecs: NOW }), "recover");
+  assert.equal(autoRenewal(open, swept, { payoutOnly: true, nowSecs: NOW }), null, "a payout closes the position: the user's choice");
+  assert.equal(autoRenewal(open, swept, { legacy: true, nowSecs: NOW }), "recover", "payoutOnly decides for a swept coin");
+  for (const pos of [{ status: "closed" }, { ...open, pendingDispute: {} }, { ...open, onchain: true }, null]) {
+    assert.equal(autoRenewal(pos, swept, { nowSecs: NOW }), null);
+  }
+  assert.equal(autoRenewal(open, undefined, { nowSecs: NOW }), null, "a coin not known yet");
+  // a live coin: renewed when due, never one of the old format
+  assert.equal(autoRenewal(open, { expiresAt: at(4), steps: 1 }, { nowSecs: NOW }), "renew");
+  assert.equal(autoRenewal(open, { expiresAt: at(4), steps: 1 }, { legacy: true, nowSecs: NOW }), null);
+  assert.equal(autoRenewal(open, { expiresAt: at(6.5), steps: 1 }, { nowSecs: NOW }), null);
+  assert.equal(autoRenewal(open, { expiresAt: at(6.5), steps: 1 }, { anchored: true, nowSecs: NOW }), "renew");
+  assert.equal(autoRenewal(open, { expiresAt: at(-0.1), steps: 1 }, { nowSecs: NOW }), null, "expired, not swept yet");
 });
 
 test("a swept contract is recovered: no forfeit, and both manifest signatures before the tree", async () => {
