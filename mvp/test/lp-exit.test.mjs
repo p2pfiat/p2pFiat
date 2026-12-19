@@ -265,11 +265,69 @@ test("a whole exit: unroll, wait, sign at the live price, broadcast, close", asy
   assert.equal(w.exits.isExiting(p), false);
 });
 
-test("nothing is exited unless the operator asks", async () => {
-  const w = world({ ask: false });
+test("far from expiry, nothing is exited unless the operator asks", async () => {
+  const w = world({ ask: false, hours: 100 });
   await w.run(60);
   assert.equal(w.pos().forcedExit, undefined);
   assert.deepEqual(w.log, []);
+});
+
+test("a coin about to expire: the LP exits it by itself", async () => {
+  const w = world({ ask: false, hours: 37 });
+  await w.exits.tick();
+  assert.equal(w.pos().forcedExit.reason, "expiry");
+  assert.equal(w.pos().forcedExit.coin, txid);
+  assert.equal(w.pos().forcedExit.stage, "unrolling");
+  assert.match(w.log.join("\n"), /exit requested by the LP: the coin expires in 37 h/);
+  await w.run(90);
+  assert.equal(w.pos().status, "closed");
+  assert.equal(w.pos().settledOnchain, true);
+});
+
+test("the LP looks every half hour, and only below 38 h", async () => {
+  const w = world({ ask: false, hours: 39 });
+  await w.exits.tick();
+  assert.equal(w.pos().forcedExit, undefined, "39 h left: the app renews long before, the LP waits");
+  w.coin = coin(37.5);
+  await w.run(25);
+  assert.equal(w.pos().forcedExit, undefined, "not looked again yet");
+  await w.run(10);
+  assert.equal(w.pos().forcedExit.reason, "expiry");
+});
+
+test("not before the term ends, not for a coin the operator cancelled, once per coin", async () => {
+  const early = world({ ask: false, hours: 30, pos: position({ endsAt: NOW + DAY, openedAt: NOW - HOUR }) });
+  await early.exits.tick();
+  assert.equal(early.pos().forcedExit, undefined);
+  assert.match(early.log.join("\n"), /expires in 30 h, but no exit: the term has not ended/);
+
+  for (const fe of [{ stage: "cancelled", coin: txid }, { stage: "cancelled" }, { stage: "stopped", coin: txid }]) {
+    const w = world({ ask: false, hours: 30, pos: position({ pos: { forcedExit: fe } }) });
+    await w.exits.tick();
+    assert.deepEqual(w.pos().forcedExit, fe, JSON.stringify(fe));
+  }
+  // an exit of an older coin does not count
+  const renewed = world({ ask: false, hours: 30, pos: position({ pos: { forcedExit: { stage: "stopped", coin: "cd".repeat(32) } } }) });
+  await renewed.exits.tick();
+  assert.equal(renewed.pos().forcedExit.reason, "expiry");
+});
+
+test("an exit the LP asked for is dropped when the coin is swept or replaced before it starts", async () => {
+  const poor = world({ ask: false, hours: 30, funds: 100 });
+  await poor.exits.tick();
+  assert.equal(poor.pos().forcedExit.stage, "requested");
+  assert.match(poor.log.join("\n"), /fund tb1lp/);
+  poor.coin.isSwept = true;
+  await poor.exits.tick();
+  assert.equal(poor.pos().forcedExit.stage, "stopped");
+  assert.match(poor.pos().forcedExit.why, /expired/);
+
+  const moved = world({ ask: false, hours: 30, funds: 100 });
+  await moved.exits.tick();
+  moved.data.positions["pos-1"].vtxoTxid = "cd".repeat(32);
+  await moved.exits.tick();
+  assert.equal(moved.pos().forcedExit.stage, "stopped");
+  assert.match(moved.pos().forcedExit.why, /another coin/);
 });
 
 /** A position with a signed refund, whose coin somebody put onchain at NOW. */
@@ -284,7 +342,7 @@ function onchainPosition({ endsAt = NOW - DAY } = {}) {
 }
 
 test("a coin somebody put onchain: the LP settles it at the oracle price a day later", async () => {
-  const w = world({ ask: false, pos: onchainPosition(), spot: 75_000 });
+  const w = world({ ask: false, hours: 100, pos: onchainPosition(), spot: 75_000 });
   await w.run(23 * 60);
   assert.equal(w.pos().forcedExit, undefined, "first the user's time to settle it");
   await w.run(120);
