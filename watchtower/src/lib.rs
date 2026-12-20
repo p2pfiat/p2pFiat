@@ -7,4 +7,5 @@ pub mod dispute;
 pub mod nostr_io;
 pub mod service;
 pub mod storage;
+pub mod traffic;
 pub mod wallet;

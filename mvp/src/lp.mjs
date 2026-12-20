@@ -143,6 +143,7 @@ import {
 } from "../web/src/l1-close.js";
 import { csvMaturityStatus } from "../web/src/l1-exit.js";
 import { createNetMonitor, DEFAULT_SAMPLE_MS } from "./net-monitor.mjs";
+import { createTrafficLedger } from "./traffic-ledger.mjs";
 import { BUG_POLL_MS, createBugInbox, loadOrCreateBugKey } from "./bug-inbox.mjs";
 import { splitClosePayout } from "./close-split.mjs";
 import {
@@ -723,6 +724,8 @@ export async function createLpServer({
   const balanceCache = createWarmCache({ fetcher: () => getArkBalance(), ttlMs: 10_000 });
   let cachedArkAddress = "";
   let oracleWatch = null; // set once the relays are known, see createOracleWatch
+  // The LP's own network use per day, in traffic.json next to lp.json (see traffic-ledger.mjs)
+  const trafficLedger = createTrafficLedger({ file: path.join(dataDir, "traffic.json") });
   const getCachedArkAddress = async () => {
     if (cachedArkAddress) return cachedArkAddress;
     cachedArkAddress = await wallet.getAddress().catch(() => "");
@@ -1608,6 +1611,8 @@ export async function createLpServer({
         sweptPositions: Object.values(store.read().positions).filter(hasSweptCoin).length,
         // whether the oracles still publish prices (null until the first check)
         oracles: oracleWatch?.status() || null,
+        // the LP's own network use: today, this month, last 30 days (MB)
+        traffic: (({ today, month, last30Days }) => ({ today, month, last30Days }))(trafficLedger.summary()),
       };
     }
 
@@ -3782,7 +3787,7 @@ export async function createLpServer({
   }, 30_000);
   blindWatchTimer.unref?.();
   // Network counters for the console (see net-monitor.mjs): cheap, local, no extra requests
-  const netMonitor = createNetMonitor();
+  const netMonitor = createNetMonitor({ ledger: trafficLedger });
   netMonitor.sample();
   const netTimer = setInterval(() => netMonitor.sample(), DEFAULT_SAMPLE_MS);
   netTimer.unref?.();

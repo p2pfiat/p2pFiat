@@ -114,6 +114,7 @@ async fn main() -> Result<()> {
             let tick = Duration::from_secs(cfg.tick_secs);
             let relays = cfg.relays.clone();
             let accept_nostr = cfg.accept_nostr_packages;
+            let traffic_file = ark_watchtower::traffic::ledger_path(&cfg.db_file);
             let svc = open_service(cfg, net)?;
             log::info!(
                 "ark-watchtower started (pubkey {}, address {})",
@@ -182,9 +183,13 @@ async fn main() -> Result<()> {
             let mut exit_record_look = 0;
             let mut tick_interval = tokio::time::interval(tick);
             tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Own network use per day, in traffic.json next to the data (see traffic.rs).
+            let traffic = ark_watchtower::traffic::run(traffic_file);
+            tokio::pin!(traffic);
 
             loop {
                 tokio::select! {
+                    _ = &mut traffic => {}
                     recv = async {
                         match notifications.as_mut() {
                             Some(rx) => rx.recv().await,
