@@ -311,4 +311,12 @@ test("lpCoinPatch: what makes the LP's coin one to take over", () => {
   assert.match(why(local, { ...remote, totalCollateralSats: 10_001 }), /amount/);
   assert.match(why(local, { ...remote, disputeScriptHex: "ffff" }), /dispute leaf/);
   assert.match(why(local, { ...remote, disputeManifest: undefined }), /another coin/);
+
+  const localFull = { ...local, side: "short", currency: "USD", openedAt: 1_800_000_000 };
+  const manifestFull = { ...manifest, side: "short", currency: "USD", opened_at: 1_800_000_100 };
+  const remoteFull = { ...remote, side: "short", currency: "USD", disputeManifest: manifestFull };
+  assert.equal(check(localFull, remoteFull).patch.vtxoTxid, TX_2);
+  assert.match(why(localFull, { ...remoteFull, disputeManifest: { ...manifestFull, side: "long" } }), /another side/);
+  assert.match(why(localFull, { ...remoteFull, disputeManifest: { ...manifestFull, currency: "EUR" } }), /another currency/);
+  assert.match(why(localFull, { ...remoteFull, disputeManifest: { ...manifestFull, opened_at: 1_799_999_999 } }), /older than the local coin/);
 });

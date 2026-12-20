@@ -11,17 +11,26 @@ const LOOKBACK_SECS = 3 * 3600;
 
 /**
  * Newest `created_at` per author of the given kind on any of the relays, read once.
- * Authors with nothing found are left out.
+ * Authors with nothing found are left out. Throws if no relay answered at all.
  */
-export async function fetchNewestByAuthor({ relays, authors, kind = KIND_ORACLE_ATTESTATION, since, timeoutMs = 8_000, WebSocketImpl = globalThis.WebSocket }) {
+export async function fetchNewestByAuthor({ relays, authors, kind = KIND_ORACLE_ATTESTATION, since, timeoutMs = 8_000, nowSecs = () => Math.floor(Date.now() / 1000), WebSocketImpl = globalThis.WebSocket }) {
   const wanted = new Set(authors.map((a) => String(a).toLowerCase()));
   const newest = new Map();
+  const maxAt = nowSecs() + 300;
+  let answered = 0;
   await Promise.all(
     relays.map(
       (url) =>
         new Promise((resolve) => {
           let ws;
           let done = false;
+          let relayAnswered = false;
+          const markAnswered = () => {
+            if (!relayAnswered) {
+              relayAnswered = true;
+              answered += 1;
+            }
+          };
           const finish = () => {
             if (done) return;
             done = true;
@@ -39,13 +48,17 @@ export async function fetchNewestByAuthor({ relays, authors, kind = KIND_ORACLE_
               try {
                 const frame = JSON.parse(String(msg.data));
                 if (frame[0] === "EVENT") {
+                  markAnswered();
                   const ev = frame[2] || {};
                   const author = String(ev.pubkey || "").toLowerCase();
                   const at = Number(ev.created_at);
-                  if (ev.kind === kind && wanted.has(author) && Number.isFinite(at) && at > (newest.get(author) || 0)) {
+                  if (ev.kind === kind && wanted.has(author) && Number.isFinite(at) && at <= maxAt && at > (newest.get(author) || 0)) {
                     newest.set(author, at);
                   }
-                } else if (frame[0] === "EOSE" || frame[0] === "CLOSED") {
+                } else if (frame[0] === "EOSE") {
+                  markAnswered();
+                  finish();
+                } else if (frame[0] === "CLOSED") {
                   finish();
                 }
               } catch {}
@@ -58,6 +71,9 @@ export async function fetchNewestByAuthor({ relays, authors, kind = KIND_ORACLE_
         })
     )
   );
+  if (relays.length > 0 && answered === 0) {
+    throw new Error("no relay answered");
+  }
   return newest;
 }
 

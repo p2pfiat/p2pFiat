@@ -772,3 +772,37 @@ test("a spent coin is left open when it is not a payout, or the LP has work in f
   assert.equal(busy.pos().status, "open", "the LP's own close finishes it");
   assert.equal(asked, 0);
 });
+
+test("expiry scan does not overwrite a position that changed while it was checking", async () => {
+  // 1. Position closed concurrently before expiry patch applies
+  const closedRace = world({ ask: false, hours: 10 }); // expires within EXIT_BEFORE_EXPIRY_SECS
+  const origGetVtxoChain1 = closedRace.indexer.getVtxoChain;
+  closedRace.indexer.getVtxoChain = async (args) => {
+    closedRace.data.positions["pos-1"].status = "closed";
+    return origGetVtxoChain1(args);
+  };
+  await closedRace.exits.tick();
+  assert.equal(closedRace.pos().forcedExit, undefined, "closed position must not get forcedExit");
+
+  // 2. Position renewed to a new coin concurrently before expiry patch applies
+  const renewedRace = world({ ask: false, hours: 10 });
+  const newTxid = "99".repeat(32);
+  const origGetVtxoChain2 = renewedRace.indexer.getVtxoChain;
+  renewedRace.indexer.getVtxoChain = async (args) => {
+    renewedRace.data.positions["pos-1"].vtxoTxid = newTxid;
+    return origGetVtxoChain2(args);
+  };
+  await renewedRace.exits.tick();
+  assert.equal(renewedRace.pos().forcedExit, undefined, "renewed position must not get forcedExit for old coin");
+
+  // 3. Position already has an active forcedExit before expiry patch applies
+  const activeRace = world({ ask: false, hours: 10 });
+  const existingExit = { stage: "unrolling", reason: "operator", coin: txid, at: NOW };
+  const origGetVtxoChain3 = activeRace.indexer.getVtxoChain;
+  activeRace.indexer.getVtxoChain = async (args) => {
+    activeRace.data.positions["pos-1"].forcedExit = { ...existingExit };
+    return origGetVtxoChain3(args);
+  };
+  await activeRace.exits.tick();
+  assert.deepEqual(activeRace.pos().forcedExit, existingExit, "existing forcedExit must not be overwritten");
+});

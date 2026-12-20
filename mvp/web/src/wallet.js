@@ -5400,6 +5400,11 @@ export class BrowserP2pFiatWallet {
     }
     const map = loadPositions();
     if (!map[positionId] || map[positionId].vtxoTxid !== pos.vtxoTxid) return null; // changed meanwhile
+    const targetTxid = String(patch.vtxoTxid).toLowerCase();
+    if (Object.values(map).some((p) => p && p.positionId !== positionId && String(p.vtxoTxid || "").toLowerCase() === targetTxid)) {
+      console.warn(`[coin] ${positionId}: the LP's coin is not taken over: another position already holds it`);
+      return null;
+    }
     const { pendingDispute, lastDisputeTxHex, disputeBroadcastTxid, ...kept } = map[positionId];
     const spentCoins = withSpentCoin(kept, patch.vtxoTxid, Math.floor(Date.now() / 1000));
     map[positionId] = { ...kept, ...patch, spentCoins };
