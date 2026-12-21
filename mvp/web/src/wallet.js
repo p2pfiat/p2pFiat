@@ -3719,7 +3719,7 @@ export class BrowserP2pFiatWallet {
             userRefundSigHex: preSignedRefundSigHex || undefined,
           }),
         exists: () => this._outpointExists(arkTx.id, 0),
-        onWait: () => status("The LP's answer is not in yet; looking on Arkade whether the contract is open…"),
+        onWait: () => status("Waiting for the LP and Arkade to confirm the contract…"),
       });
       pos = done.found ? reconcilePendingPosition(pendingPos, { vtxoExistsOnArkade: true }).position : done.reply;
     } catch (finErr) {
