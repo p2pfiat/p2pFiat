@@ -244,6 +244,10 @@ const $ = (id) => document.getElementById(id);
 
 // --- Bug reports: errors the app shows are sent scrubbed and NIP-17 encrypted to the maintainer. ---
 const LS_BUG_REPORTS = "p2pfiat_bug_reports";
+const LS_AUTO_PAID_ANCHOR = "p2pfiat_auto_paid_anchor"; // "0": never pay to anchor a deep coin by itself
+function autoPaidAnchorEnabled() {
+  return localStorage.getItem(LS_AUTO_PAID_ANCHOR) !== "0";
+}
 /* global __BUILD_ID__ */
 const BUILD_ID = typeof __BUILD_ID__ !== "undefined" ? __BUILD_ID__ : "dev";
 function currentNetworkName() {
@@ -4901,16 +4905,17 @@ function lpTakesUserPaidAnchor(p) {
  * takes this position, and Spending holds more than the Arkade fee (0.2% of the coins it takes).
  */
 function payToProtect(p) {
-  return Boolean(getWatchtowerPubkey()) && watchtowerCanProtect(p) && lastAvailSats > Math.ceil(Number(p.totalCollateralSats) * 0.0025);
+  return autoPaidAnchorEnabled() && Boolean(getWatchtowerPubkey()) && watchtowerCanProtect(p) && lastAvailSats > Math.ceil(Number(p.totalCollateralSats) * 0.0025);
 }
 
 /** The watchtower has this position, but an exit of its coin takes more steps than it can pay for. */
 function notProtectedYetHtml(p) {
   const coin = contractCoins[p.vtxoTxid];
   const soon = Boolean(anchorPlanFor(p)) || renewDue(coin.expiresAt, coin.steps);
+  const byHand = !soon && manualAnchorOffer(coin, { lpUserPaid: lpTakesUserPaidAnchor(p) });
   return (
     `<span class="accent-red" title="An exit of this coin takes ${coin.steps} Bitcoin transactions; the watchtower can pay for about ${WATCHTOWER_MAX_STEPS}. A coin from a fresh Arkade batch takes one to three.">⏳ Not protected yet (${coin.steps} exit steps)</span> ` +
-    `<span class="muted">${soon ? "The app puts the coin in an Arkade batch; keep it open while the LP is online." : "The app puts the coin in an Arkade batch once that is free, within about a day. Open the app again then."}</span>`
+    `<span class="muted">${soon ? "The app puts the coin in an Arkade batch; keep it open while the LP is online." : byHand ? "The app puts the coin in an Arkade batch once that is free. To do it now and pay the fee, use the button at the Arkade coin line." : "The app puts the coin in an Arkade batch once that is free, within about a day. Open the app again then."}</span>`
   );
 }
 
@@ -8426,6 +8431,11 @@ async function boot() {
   };
   $("advanced-settings").ontoggle = () => {
     if ($("advanced-settings").open) refreshNostracleReputation();
+  };
+  $("auto-paid-anchor").checked = autoPaidAnchorEnabled();
+  $("auto-paid-anchor").onchange = () => {
+    localStorage.setItem(LS_AUTO_PAID_ANCHOR, $("auto-paid-anchor").checked ? "1" : "0");
+    refresh().catch(() => {});
   };
   $("bug-reports-toggle").checked = bugReportsEnabled();
   $("bug-reports-toggle").onchange = () => {
