@@ -30,6 +30,8 @@ export function isRetryableOpenError(err) {
 
 /** While the LP's reply to `open/finalize` is out, how often to look for the contract on Arkade. */
 export const FINALIZE_POLL_MS = 3_000;
+/** After this long without the LP's reply, the app says once that it is still waiting. */
+export const FINALIZE_NOTICE_MS = 5_000;
 /** How long to keep looking after the LP did not answer, or said that Arkade is not done yet. */
 export const FINALIZE_GRACE_MS = 20_000;
 
@@ -45,10 +47,21 @@ export function isOpenOutcomeUnknown(err) {
  * Send the signed open and find out how it ended. The LP's reply can get lost while the contract is
  * open, so Arkade is asked too: `{ reply }` when the LP answered first, `{ found: true }` when the
  * contract coin was seen first. `exists()` says whether that coin is live; it may throw (offline).
+ * `onWait()` is called once, after `noticeMs` without a reply: a reply over Nostr usually takes longer
+ * than the first look on Arkade, so an earlier notice would show on almost every open.
  * A refusal is thrown after one last look. When the outcome stays unknown, the thrown error has
  * `openOutcomeUnknown` and says that the contract may still open.
  */
-export async function finalizeOrFound({ send, exists, onWait = () => {}, pollMs = FINALIZE_POLL_MS, graceMs = FINALIZE_GRACE_MS }) {
+export async function finalizeOrFound({
+  send,
+  exists,
+  onWait = () => {},
+  pollMs = FINALIZE_POLL_MS,
+  graceMs = FINALIZE_GRACE_MS,
+  noticeMs = FINALIZE_NOTICE_MS,
+}) {
+  const started = Date.now();
+  let noticed = false;
   const look = async () => Boolean(await Promise.resolve().then(exists).catch(() => false));
   let answer = null;
   const replied = Promise.resolve()
@@ -61,7 +74,10 @@ export async function finalizeOrFound({ send, exists, onWait = () => {}, pollMs 
   while (!answer) {
     await Promise.race([replied, pause()]);
     if (answer) break;
-    onWait();
+    if (!noticed && Date.now() - started >= noticeMs) {
+      noticed = true;
+      onWait();
+    }
     if (await look()) return { found: true };
   }
   if (!answer.error) return { reply: answer.reply };
@@ -72,7 +88,7 @@ export async function finalizeOrFound({ send, exists, onWait = () => {}, pollMs 
     if (await look()) return { found: true };
   }
   const err = new Error(
-    `The LP did not confirm the contract in time, but it may still open. The app keeps checking; wait a few minutes before you lock again (${answer.error?.message || answer.error})`
+    `The LP has not confirmed the contract yet; it may still open. The app keeps checking: wait a few minutes before you lock again (${answer.error?.message || answer.error})`
   );
   if (answer.error?.code) err.code = answer.error.code;
   err.openOutcomeUnknown = true;

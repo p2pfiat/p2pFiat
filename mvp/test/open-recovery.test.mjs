@@ -98,3 +98,26 @@ test("a refusal by Arkade is thrown as it is, after one look", async () => {
   );
   assert.equal(looks, 1);
 });
+
+test("the waiting notice shows once, and only after the notice time without a reply", async () => {
+  let notices = 0;
+  let looks = 0;
+  const quick = await finalizeOrFound({
+    send: () => new Promise((r) => setTimeout(() => r({ status: "open" }), 30)),
+    exists: async () => false,
+    onWait: () => notices++,
+    pollMs: 5,
+    noticeMs: 1_000,
+  });
+  assert.deepEqual(quick, { reply: { status: "open" } });
+  assert.equal(notices, 0);
+  const slow = await finalizeOrFound({
+    send: () => new Promise(() => {}),
+    exists: async () => ++looks >= 10,
+    onWait: () => notices++,
+    pollMs: 5,
+    noticeMs: 10,
+  });
+  assert.deepEqual(slow, { found: true });
+  assert.equal(notices, 1);
+});
