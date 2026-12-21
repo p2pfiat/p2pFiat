@@ -268,6 +268,17 @@ export function fastAnchorDue(coin, nowSecs = Date.now() / 1000) {
 }
 
 /**
+ * True when the user may anchor this contract coin in a batch now, paying the Arkade fee itself,
+ * with a button: it is still preconfirmed and alive, too deep for its watchtower, renewing it is
+ * not free yet (then the usual renew button shows), and its LP takes a user's coin for the fee.
+ */
+export function manualAnchorOffer(coin, { lpUserPaid = false } = {}, nowSecs = Date.now() / 1000) {
+  if (!coin?.isPreconfirmed || !lpUserPaid || !tooDeepForWatchtower(coin)) return false;
+  const left = secsLeft(coin, nowSecs);
+  return left !== null && left >= FREE_REFRESH_SECS;
+}
+
+/**
  * Whether a position's contract coin should be anchored in a batch now, and who pays:
  *  - next-batch: the coin of a fresh open, at once; the LP pays when it sponsors that, else the
  *    user pays with a coin of its own (when the LP takes one: `lpUserPaid`);

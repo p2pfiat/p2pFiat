@@ -129,7 +129,7 @@ import { marginSats, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
 import { autoRenewal, isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
-import { OPEN_MODE_TEXT, OPEN_MODES, anchorNow, getOpenMode, lpOpenModes, setOpenMode } from "./open-modes.js";
+import { OPEN_MODE_TEXT, OPEN_MODES, anchorNow, getOpenMode, lpOpenModes, manualAnchorOffer, setOpenMode } from "./open-modes.js";
 import { cameraErrorText, startQrScan } from "./qr-scan.js";
 import {
   canFundSend,
@@ -2802,6 +2802,13 @@ function renderPositions() {
     };
   });
 
+  container.querySelectorAll("[data-anchor]").forEach((btn) => {
+    btn.onclick = () => {
+      if (walletBusyGuard()) return;
+      renewPositionNow(btn.getAttribute("data-anchor"), { allowPaid: true, userPays: true, reason: "batch-at-open" });
+    };
+  });
+
   container.querySelectorAll("[data-autoroll]").forEach((cb) => {
     cb.onchange = () => {
       const id = cb.getAttribute("data-autoroll");
@@ -4760,11 +4767,21 @@ function noteRenewTry(id, failure, early = false) {
 function renewHtml(p, coin) {
   const left = (coin.expiresAt.getTime() - Date.now()) / 1000;
   const possible = coin.swept || (left > 0 && left < FREE_REFRESH_SECS);
-  if (p.status !== "open" || (hasLegacyDisputeLeaf(p) && !coin.swept) || !possible) return "";
+  if (p.status !== "open" || (hasLegacyDisputeLeaf(p) && !coin.swept)) return "";
   const last = renewTries()[p.positionId];
+  const lastHtml = last ? `<br/><span class="muted">Last try failed ${fmtTxWhen(last.at)}: ${escapeHtml(last.text)}</span>` : "";
+  if (!possible) {
+    // too deep for the watchtower and not free yet: the user may pay the Arkade fee now
+    if (p.onchain || !manualAnchorOffer(coin, { lpUserPaid: lpTakesUserPaidAnchor(p) })) return "";
+    const fee = Math.ceil(Number(p.totalCollateralSats || 0) * 0.002);
+    return (
+      ` <button class="link-btn" data-anchor="${p.positionId}" title="Takes the contract coin through the next Arkade batch together with the LP, so that an exit takes one to three steps and your watchtower can protect it. You pay the Arkade fee, about 0.2% of the contract, from Spending. Takes up to a minute; keep this tab open.">Put in a batch now (about ${fee.toLocaleString()} sats)</button>` +
+      lastHtml
+    );
+  }
   return (
     ` <button class="link-btn" data-renew="${p.positionId}" title="Takes the contract coin through an Arkade batch together with the LP: 7 new days, nothing else changes. Takes up to a minute; keep this tab open.">${coin.swept ? (appWallet?.needsPayout(p) ? "Recover and pay out" : "Recover") : "Renew for 7 days"}</button>` +
-    (last ? `<br/><span class="muted">Last try failed ${fmtTxWhen(last.at)}: ${escapeHtml(last.text)}</span>` : "")
+    lastHtml
   );
 }
 

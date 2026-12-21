@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_OPEN_MODE,
   anchorNow,
+  manualAnchorOffer,
   fastAnchorDue,
   getOpenMode,
   lpOpenModes,
@@ -167,4 +168,15 @@ test("an instant open never leaves 330 sats or more in the anchor", () => {
     }
   assert.deepEqual(openChange(0n, 340n), { user: 0n, lp: 340n });
   assert.deepEqual(openChange(170n, 170n), { user: 340n, lp: 0n });
+});
+
+test("a button to anchor a coin that is too deep for the watchtower, before that is free", () => {
+  const deep = (days, steps = 8) => ({ isPreconfirmed: true, expiresAt: at(days), steps });
+  const lp = { lpUserPaid: true };
+  assert.equal(manualAnchorOffer(deep(6.7), lp, NOW), true);
+  assert.equal(manualAnchorOffer(deep(5.9), lp, NOW), false, "free now: the usual renew button shows");
+  assert.equal(manualAnchorOffer(deep(6.7, 3), lp, NOW), false, "the watchtower can do three steps");
+  assert.equal(manualAnchorOffer(deep(6.7), {}, NOW), false, "the LP takes no fee coin");
+  assert.equal(manualAnchorOffer({ ...deep(6.7), isPreconfirmed: false }, lp, NOW), false, "already in a batch");
+  assert.equal(manualAnchorOffer({ isPreconfirmed: true, steps: 8 }, lp, NOW), false, "expiry not known");
 });
