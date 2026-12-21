@@ -712,6 +712,20 @@ walletTx.onChange(({ running, waiting }) => {
 });
 
 /**
+ * An open or close is done: show the position as it is now, and sync the rest in the background.
+ * The position's own amount is no longer pending; Spending is, until the sync has the new balance.
+ */
+function showResultThenSync(pendingId) {
+  if (pendingId) pendingDeltas.updateAmount(pendingId, { stable: 0, long: 0 });
+  renderPositions();
+  renderPendingDeltas();
+  refresh().finally(() => {
+    pendingDeltas.remove(pendingId);
+    renderPendingDeltas();
+  });
+}
+
+/**
  * Steps of a running transaction in the busy pill, refreshed at least every 10 s with the time
  * elapsed, so the user sees it is still working. Returns `{ set, stop }`; pass `set` as `onStatus`.
  */
@@ -3287,6 +3301,7 @@ function renderPositions() {
       btn.disabled = true;
       btn.textContent = "Closing…";
       const progress = startCloseStatus(id);
+      let syncing = false;
       try {
         const closed = await walletTx.run(`Closing ${id}`, () =>
           runOwnPayoutOp(() => appWallet.closePosition(id, { onStatus: progress.set }), (r) => r?.userPayoutSats)
@@ -3294,7 +3309,8 @@ function renderPositions() {
         progress.stop();
         closeRefusedMap.delete(id);
         showToast(closedToastText(id, closed), 8000);
-        await refresh();
+        syncing = true;
+        showResultThenSync(pendingId);
       } catch (e) {
         progress.stop();
         reportCaught(e, "main");
@@ -3318,7 +3334,8 @@ function renderPositions() {
               .finally(() => progress2.stop());
             closeRefusedMap.delete(id);
             showToast(closedToastText(id, closed), 8000);
-            await refresh();
+            syncing = true;
+            showResultThenSync(pendingId);
             return;
           } catch (retryErr) {
             e = retryErr;
@@ -3340,8 +3357,10 @@ function renderPositions() {
           });
         }
       } finally {
-        pendingDeltas.remove(pendingId);
-        renderPendingDeltas();
+        if (!syncing) {
+          pendingDeltas.remove(pendingId);
+          renderPendingDeltas();
+        }
       }
     };
   });
@@ -8939,6 +8958,7 @@ async function boot() {
     $("open-btn").textContent = "Signing & Opening…";
     // the steps of the open in the toast, at least every 10 s with the time elapsed
     const progress = startTxStatus();
+    let syncing = false;
     try {
       const pos = await walletTx
         .run(`Locking ${fmtFiat(amt, cur)}`, () =>
@@ -8951,7 +8971,8 @@ async function boot() {
           : `Locked ${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} ${cur} via ${pos.lpName}`
       );
       scheduleBatchAtOpen(pos);
-      await refresh();
+      syncing = true;
+      showResultThenSync(pendingId);
     } catch (e) {
       reportCaught(e, "#open-btn");
       if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
@@ -8972,7 +8993,8 @@ async function boot() {
               : `Locked ${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} ${cur} via ${pos.lpName}`
           );
           scheduleBatchAtOpen(pos);
-          await refresh();
+          syncing = true;
+          showResultThenSync(pendingId);
           return;
         } catch (retryErr) {
           e = retryErr;
@@ -8986,8 +9008,10 @@ async function boot() {
       );
       if (e?.openOutcomeUnknown) refresh().catch(() => {}); // shows it once Arkade has it
     } finally {
-      pendingDeltas.remove(pendingId);
-      renderPendingDeltas();
+      if (!syncing) {
+        pendingDeltas.remove(pendingId);
+        renderPendingDeltas();
+      }
       $("open-btn").disabled = false;
       applyCurrencyUi();
     }
