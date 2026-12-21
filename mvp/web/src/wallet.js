@@ -3813,10 +3813,8 @@ export class BrowserP2pFiatWallet {
     // Automatically register keyless Watchtower package via NIP-17 if configured in Settings
     const wtPub = getWatchtowerPubkey();
     if (wtPub) {
-      try {
-        await this.registerWithWatchtower(pos.positionId, wtPub);
-        pos = loadPositions()[pos.positionId] || pos;
-      } catch {} // the app sends it again later
+      // in the background: the contract is open, and the app sends it again later when this fails
+      this.registerWithWatchtower(pos.positionId, wtPub).catch(() => {});
     }
     return pos;
   }
@@ -4080,7 +4078,7 @@ export class BrowserP2pFiatWallet {
   /** A strictly opened position is in the batch: keep it as open and tell the watchtower. */
   async _afterStrictOpen(pendingPos, t, q, lpName) {
     const { pendingSince, inputOutpoint, awaitingFinalize, ...agreed } = pendingPos;
-    let pos = {
+    const pos = {
       ...agreed,
       status: "open",
       lpUrl: t.url || "",
@@ -4095,10 +4093,8 @@ export class BrowserP2pFiatWallet {
     this.cachePositionUnroll(pos).catch(() => {});
     const wtPub = getWatchtowerPubkey();
     if (wtPub) {
-      try {
-        await this.registerWithWatchtower(pos.positionId, wtPub);
-        pos = loadPositions()[pos.positionId] || pos;
-      } catch {} // the app sends it again later
+      // in the background: the contract is open, and the app sends it again later when this fails
+      this.registerWithWatchtower(pos.positionId, wtPub).catch(() => {});
     }
     return pos;
   }
@@ -5673,8 +5669,21 @@ export class BrowserP2pFiatWallet {
 
   /**
    * Send a complete `WatchtowerPackage` directly to an `ark-watchtower` over NIP-17 Gift Wrap.
+   * An open starts this in the background, so the app's own sync may ask for the same coin
+   * meanwhile: it then gets the send in progress instead of a second one.
    */
-  async registerWithWatchtower(positionId, watchtowerPubHex = getWatchtowerPubkey()) {
+  registerWithWatchtower(positionId, watchtowerPubHex = getWatchtowerPubkey()) {
+    const pos = loadPositions()[positionId];
+    const key = `${positionId}|${pos?.vtxoTxid}:${pos?.vtxoVout}|${watchtowerPubHex}`;
+    this._wtSends ??= new Map();
+    const running = this._wtSends.get(key);
+    if (running) return running;
+    const send = this._registerWithWatchtower(positionId, watchtowerPubHex).finally(() => this._wtSends.delete(key));
+    this._wtSends.set(key, send);
+    return send;
+  }
+
+  async _registerWithWatchtower(positionId, watchtowerPubHex) {
     const stored = loadPositions()[positionId];
     if (stored && !watchtowerCanProtect(stored)) {
       throw new Error(
