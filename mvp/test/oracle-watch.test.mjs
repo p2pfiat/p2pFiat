@@ -111,8 +111,58 @@ test("fetchNewestByAuthor: newest attestation per oracle across relays, others i
     }
     close() {}
   }
-  const got = await fetchNewestByAuthor({ relays: ["r1", "r2"], authors: [A, B], since: 10, WebSocketImpl: FakeWs, timeoutMs: 1000 });
+  const got = await fetchNewestByAuthor({ relays: ["r1", "r2"], authors: [A, B], since: 10, WebSocketImpl: FakeWs, timeoutMs: 1000, nowSecs: () => 1000 });
   assert.deepEqual(Object.fromEntries(got), { [A]: 700, [B]: 650 });
   assert.deepEqual(sent[0].kinds, [89]);
   assert.equal(sent[0].since, 10);
+});
+
+test("fetchNewestByAuthor: throws when no relay answers so oracle watch keeps last status", async () => {
+  class DeadWs {
+    constructor() {
+      setTimeout(() => this.onerror?.(), 0);
+    }
+    send() {}
+    close() {}
+  }
+  await assert.rejects(
+    () => fetchNewestByAuthor({ relays: ["r1", "r2"], authors: [A], since: 10, WebSocketImpl: DeadWs, timeoutMs: 100 }),
+    /no relay answered/
+  );
+  const log = quietLog();
+  const w = createOracleWatch({
+    oracles,
+    threshold: 2,
+    fetchNewest: (authors, since) => fetchNewestByAuthor({ relays: ["r1"], authors, since, WebSocketImpl: DeadWs, timeoutMs: 100 }),
+    nowSecs: () => 2000,
+    log,
+  });
+  const st = await w.check();
+  assert.equal(st.lastError, "no relay answered");
+  assert.equal(st.checkedAt, null);
+  assert.equal(st.quorumMissing, false);
+});
+
+test("fetchNewestByAuthor: ignores created_at more than 300s in the future", async () => {
+  const now = 1000;
+  const events = [
+    { kind: 89, pubkey: A, created_at: now + 301 }, // rogue future timestamp: ignored
+    { kind: 89, pubkey: A, created_at: now + 300 }, // right at the boundary: accepted
+    { kind: 89, pubkey: B, created_at: now + 99999 }, // far future: ignored
+  ];
+  class FakeWs {
+    constructor() {
+      setTimeout(() => this.onopen?.(), 0);
+    }
+    send(raw) {
+      const [, sub] = JSON.parse(raw);
+      setTimeout(() => {
+        for (const ev of events) this.onmessage?.({ data: JSON.stringify(["EVENT", sub, ev]) });
+        this.onmessage?.({ data: JSON.stringify(["EOSE", sub]) });
+      }, 0);
+    }
+    close() {}
+  }
+  const got = await fetchNewestByAuthor({ relays: ["r1"], authors: [A, B], since: 0, nowSecs: () => now, WebSocketImpl: FakeWs, timeoutMs: 1000 });
+  assert.deepEqual(Object.fromEntries(got), { [A]: now + 300 });
 });

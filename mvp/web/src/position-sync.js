@@ -195,6 +195,16 @@ export function lpCoinPatch(local, remote, { userPubHex, sigValid }) {
   if (String(m.user_pubkey_hex || "").toLowerCase() !== me || !lpPub || String(m.lp_pubkey_hex || "").toLowerCase() !== lpPub) {
     return no("the manifest names other parties");
   }
+  if (local.side && String(m.side || "").toLowerCase() !== String(local.side).toLowerCase()) {
+    return no("the manifest has another side");
+  }
+  if (local.currency && String(m.currency || "").toUpperCase() !== String(local.currency).toUpperCase()) {
+    return no("the manifest has another currency");
+  }
+  const localOpened = Number(local.disputeManifest?.opened_at || local.openedAt || 0);
+  if (localOpened > 0 && Number(m.opened_at || 0) < localOpened) {
+    return no("the manifest is older than the local coin");
+  }
   if (!sigValid(m, m.user_manifest_sig_hex, me)) return no("the manifest lacks this wallet's signature");
   if (!sigValid(m, m.lp_manifest_sig_hex, lpPub)) return no("the manifest lacks the LP's signature");
   if (String(m.vtxo_pk_script_hex || "").toLowerCase() !== String(remote.contractPkScriptHex || "").toLowerCase()) {

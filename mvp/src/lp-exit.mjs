@@ -990,7 +990,13 @@ export function createForcedExits({
           say(pos.positionId, `expires in ${Math.round(left / HOUR)} h, but no exit: ${p.why}`);
           continue;
         }
-        patch(pos.positionId, { forcedExit: { stage: "requested", reason: "expiry", coin: pos.vtxoTxid, at: nowSecs() } });
+        let applied = false;
+        patch(pos.positionId, (p) => {
+          if (p.status !== "open" || p.vtxoTxid !== pos.vtxoTxid || !mayRequest(p)) return {};
+          applied = true;
+          return { forcedExit: { stage: "requested", reason: "expiry", coin: pos.vtxoTxid, at: nowSecs() } };
+        });
+        if (!applied) continue;
         said.delete(pos.positionId);
         say(pos.positionId, `exit requested by the LP: ${p.why}`);
       } catch (err) {
