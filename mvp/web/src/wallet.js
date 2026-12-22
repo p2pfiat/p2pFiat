@@ -3719,7 +3719,7 @@ export class BrowserP2pFiatWallet {
             userRefundSigHex: preSignedRefundSigHex || undefined,
           }),
         exists: () => this._outpointExists(arkTx.id, 0),
-        onWait: () => status("Waiting for the LP and Arkade to confirm the contract…"),
+        onWait: () => status("Waiting for Arkade to finalize the contract; this can take up to a minute…"),
       });
       pos = done.found ? reconcilePendingPosition(pendingPos, { vtxoExistsOnArkade: true }).position : done.reply;
     } catch (finErr) {
@@ -5272,7 +5272,7 @@ export class BrowserP2pFiatWallet {
       }
       return false;
     };
-    status("Sending the signed close to the LP; waiting for it to submit to Arkade…");
+    status("Signed close sent; waiting for Arkade to finalize it, this can take up to a minute…");
 
     const partyKeys = [
       String(pos.userPubHex || this.userKey.pubHex).toLowerCase(),

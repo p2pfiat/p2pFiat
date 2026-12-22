@@ -62,6 +62,7 @@ import {
 } from "./contract.mjs";
 import * as btc from "@scure/btc-signer";
 import { JsonStore } from "./store.mjs";
+import { timeArkadeCalls } from "./arkade-timing.mjs";
 import {
   DEFAULT_RELAYS,
   DEFAULT_NOSTRACLE_QUORUM,
@@ -669,7 +670,7 @@ export async function createLpServer({
   };
 
   bootLog("1/4", `Starting ${lpName} (Arkade: ${ARK_URL}, relays: ${relays.length})...`);
-  const arkProvider = new RestArkProvider(ARK_URL);
+  const arkProvider = timeArkadeCalls(new RestArkProvider(ARK_URL));
   const indexerProvider = new RestIndexerProvider(ARK_URL);
   const onchainProvider = new EsploraProvider(ESPLORA_URL);
   const info = await arkProvider.getInfo();
