@@ -3456,9 +3456,10 @@ export class BrowserP2pFiatWallet {
    * The slow part of an open, done before the click: a checked quote, a coin that can pay it and the
    * LP's contract proposal. Signs nothing and reserves nothing here; openPosition() still makes
    * every check on the proposal. Returns null when an open needs more than this (a strict open,
-   * coins to combine or renew, a P2P maker): then it takes the normal way.
+   * coins to combine or renew, a P2P maker): then it takes the normal way. `onSplit({ need,
+   * termSecs })` is called when the coins would have to be combined, see combineAhead().
    */
-  async prepareOpen(notional, target = getLpUrl(), currency = "USD", side = "short") {
+  async prepareOpen(notional, target = getLpUrl(), currency = "USD", side = "short", { onSplit = null } = {}) {
     const openMode = normalizeOpenMode(getOpenMode());
     if (openMode === "strict") return null;
     const cur = String(currency || "USD").toUpperCase();
@@ -3472,7 +3473,10 @@ export class BrowserP2pFiatWallet {
     if (String(q.quoteId).startsWith("p2pq-") || q.makerType === "p2p") return null;
     if (openMode !== "fast" && openModeRefusal(openMode, health, { p2p: false })) return null;
     const coin = this._coins.pick(coins.filter((v) => isLiveCoin(v)), q.userCollateralSats);
-    if (!coin) return null;
+    if (!coin) {
+      tellApp(onSplit, { need: Number(q.userCollateralSats), termSecs: q.termSecs });
+      return null;
+    }
     this._coins.release(coin); // only looked up: nothing is reserved until the click
     const coinSeenAt = Date.now();
     if (!outlivesTerm(coin, q.termSecs)) return null;
@@ -3499,6 +3503,36 @@ export class BrowserP2pFiatWallet {
       userPubHex: this.userKey.pubHex,
       watchtower: getWatchtowerPubkey() || "",
     };
+  }
+
+  /**
+   * Combine coins before the click, for an open of `need` sats. Only when nothing else uses them
+   * and every one lasts the term: the combined coin expires with the first of them. Resolves to
+   * true once a coin that is big enough is there, to false when there was nothing to do.
+   */
+  async combineAhead({ need, termSecs }) {
+    if (this.arkOnline === false || this._coins.size() > 0) return false;
+    const coins = (await this.wallet.getVtxos()).filter((v) => isLiveCoin(v));
+    const plan = planOpenCoin(coins, need, (c) => this._coins.isReserved(c));
+    if (plan.action !== "combine" || !coins.every((c) => outlivesTerm(c, termSecs))) return false;
+    // a P2P request from someone else does not go through the app's queue
+    for (const c of coins) this._coins.reserve(c);
+    try {
+      await this._combineCoins(need, plan);
+      const deadline = Date.now() + OPEN_COIN_WAIT_MS;
+      while (Date.now() < deadline) {
+        if ((await this.wallet.getVtxos()).some((v) => isLiveCoin(v) && Number(v.value) >= Number(need))) return true;
+        await new Promise((r) => setTimeout(r, 1_000));
+      }
+      return false;
+    } finally {
+      for (const c of coins) this._coins.release(c);
+    }
+  }
+
+  /** Send enough for `need` to oneself on Arkade, so there is one coin of that size. */
+  async _combineCoins(need, plan) {
+    await this.wallet.send({ address: await this.wallet.getAddress(), amount: combineAmount(need, plan.freeSum) });
   }
 
   /** `prepared` when it is for exactly this open and the price has not moved away since, else null. */
@@ -3553,7 +3587,7 @@ export class BrowserP2pFiatWallet {
         status(
           `Your Spending is split over ${plan.freeCount} coins (largest ${plan.largestFree.toLocaleString("en-US")} sats, needed ${Number(need).toLocaleString("en-US")}); combining them into one by sending to yourself on Arkade…`
         );
-        await this.wallet.send({ address: await this.wallet.getAddress(), amount: combineAmount(need, plan.freeSum) });
+        await this._combineCoins(need, plan);
         status("Coins combined; waiting for the new coin to appear on Arkade…");
       } else if (combined) {
         status("Waiting for the combined coin to appear on Arkade…");

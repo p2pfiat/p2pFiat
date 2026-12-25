@@ -419,3 +419,75 @@ test("a close with an old price, or whose proposal is gone, asks the LP again", 
     wallet.callLp = call;
   }
 });
+
+// ------------------------------------------------------------------ coins combined before the click
+const inDays = (d) => new Date(Date.now() + d * DAY * 1000);
+/** The wallet with these coins; a send makes one coin of the amount and one of the rest. */
+async function withCoins(list, fn) {
+  const real = wallet.wallet;
+  const script = hex.encode(userScript.pkScript);
+  let mine = list.map(([value, days = 6], i) => ({
+    txid: `${i + 1}`.repeat(64), vout: 0, value, script, isSpent: false, virtualStatus: { state: "settled" }, expiresAt: inDays(days),
+  }));
+  const sends = [];
+  let heldDuringSend = 0;
+  wallet.wallet = {
+    getAddress: async () => "tark1me",
+    getVtxos: async () => mine,
+    send: async ({ address, amount }) => {
+      heldDuringSend = wallet._coins.size();
+      sends.push([address, amount]);
+      const rest = mine.reduce((s, c) => s + c.value, 0) - amount;
+      mine = [amount, rest].filter(Boolean).map((value, vout) => ({ ...mine[0], txid: "9".repeat(64), vout, value }));
+    },
+  };
+  try {
+    await fn({ sends, held: () => heldDuringSend });
+  } finally {
+    wallet.wallet = real;
+  }
+}
+
+test("an open that needs coins combined says so, and they are combined before the click", async () => {
+  await withCoins([[9_000], [8_000], [7_000]], async ({ sends, held }) => {
+    const asked = [];
+    const prepare = () => wallet.prepareOpen(10, target, "USD", "short", { onSplit: (s) => asked.push(s) });
+    assert.equal(await prepare(), null);
+    assert.equal(asked.length, 1);
+    assert.ok(asked[0].need > 16_000 && asked[0].need < 18_000, `${asked[0].need}`);
+    assert.equal(sends.length, 0, "looking at an offer alone sends nothing");
+    assert.equal(await wallet.combineAhead(asked[0]), true);
+    assert.deepEqual(sends, [["tark1me", Math.ceil(asked[0].need * 1.003)]], "only to oneself");
+    assert.equal(held(), 3, "nothing else can pick the coins meanwhile");
+    assert.equal(wallet._coins.size(), 0);
+    assert.ok(await prepare(), "now it can be prepared");
+    assert.equal(asked.length, 1);
+    assert.equal(await wallet.combineAhead(asked[0]), false, "nothing left to do");
+    assert.equal(sends.length, 1);
+  });
+});
+
+test("coins are not combined ahead when it does not help or something else uses them", async () => {
+  const need = 17_000;
+  const termSecs = DAY;
+  await withCoins([[9_000], [1_000]], async ({ sends }) => {
+    assert.equal(await wallet.combineAhead({ need, termSecs }), false, "not enough in all");
+    assert.equal(sends.length, 0);
+  });
+  await withCoins([[9_000], [9_000, 0.5]], async ({ sends }) => {
+    assert.equal(await wallet.combineAhead({ need, termSecs }), false, "the combined coin would expire too soon");
+    assert.equal(sends.length, 0);
+  });
+  await withCoins([[9_000], [9_000]], async ({ sends }) => {
+    const other = { txid: "ab".repeat(32), vout: 0 };
+    wallet._coins.reserve(other);
+    assert.equal(await wallet.combineAhead({ need, termSecs }), false, "another transaction is running");
+    wallet._coins.release(other);
+    assert.equal(sends.length, 0);
+    wallet.wallet.send = async () => {
+      throw new Error("Arkade is offline");
+    };
+    await assert.rejects(wallet.combineAhead({ need, termSecs }), /offline/);
+    assert.equal(wallet._coins.size(), 0, "a failure holds no coins");
+  });
+});

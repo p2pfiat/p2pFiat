@@ -127,7 +127,7 @@ import { confirmingKind } from "./confirming.js";
 import { CLOSE_PREPARED_MAX_AGE_MS, OPEN_PREPARED_MAX_AGE_MS, createPreparer } from "./prepared.js";
 import { createRollCoordinator } from "./roll-flow.js";
 import { createAutoRecoverer } from "./auto-recover.js";
-import { marginSats, userEquitySats } from "./settle-check.js";
+import { estimatedPayoutSats, exitReserveOf, longPnl, marginSats, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
 import { autoRenewal, isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
@@ -742,7 +742,8 @@ walletTx.onChange(({ running, waiting }) => {
 const preparedAllowed = () =>
   Boolean(appWallet) && arkOnlineState && !walletTx.busy() && document.visibilityState === "visible";
 const openPreparer = createPreparer({
-  prepare: ({ amt, lp, cur, side }) => appWallet.prepareOpen(amt, lp, cur, side),
+  prepare: ({ amt, lp, cur, side, key, combine }) =>
+    appWallet.prepareOpen(amt, lp, cur, side, { onSplit: combine ? (split) => combineCoinsAhead(key, split) : null }),
   maxAgeMs: OPEN_PREPARED_MAX_AGE_MS,
   renewals: 3,
   allowed: () => preparedAllowed() && lockFormShown(),
@@ -760,14 +761,33 @@ function lockFormShown() {
 function openPrepareKey(lp) {
   return [$("usd-input").value, activeCurrency, activeSide, lp.offerKey, lp.acceptOracles].join("|");
 }
-function prepareOpenSoon() {
+function prepareOpenSoon({ combine = true } = {}) {
   const lp = getSelectedLp();
   const amt = getActiveTradeNotionalFiat();
   if (!(amt > 0) || !lp.pubkey || lp.offer?.makerType === "p2p" || !preparedAllowed() || !lockFormShown()) {
     openPreparer.clear();
     return;
   }
-  openPreparer.want(openPrepareKey(lp), { amt, lp, cur: activeCurrency, side: activeSide });
+  const key = openPrepareKey(lp);
+  openPreparer.want(key, { amt, lp, cur: activeCurrency, side: activeSide, key, combine });
+}
+/**
+ * The amount the user is looking at needs coins combined first, which takes Arkade about 10
+ * seconds: do that now, not after the click. The user only sends to themselves here, and a click
+ * meanwhile waits its turn. If it fails, the click combines them.
+ */
+function combineCoinsAhead(key, split) {
+  if (!preparedAllowed() || !lockFormShown() || key !== openPrepareKey(getSelectedLp())) return;
+  walletTx
+    .run("Combining your coins for this amount", () => {
+      setWalletTxConfirming(true); // an open or close may be asked for already
+      return runOwnPayoutOp(
+        () => appWallet.combineAhead(split),
+        () => 0
+      );
+    })
+    .then((done) => done && prepareOpenSoon({ combine: false }))
+    .catch(() => {});
 }
 
 /** The signed open or close is on its way: show it and give the screen back to the user. */
@@ -1565,7 +1585,7 @@ function shownSpot(cur) {
 function closedToastText(id, closed) {
   return closed?.refunded
     ? `Refunded ${id}: the LP had no record of this position (its open failed at the LP), so both sides got back what they put in — ${Number(closed.userPayoutSats || 0).toLocaleString()} sats to you`
-    : `Closed ${id}: received ${closed.userPayoutSats} sats at $${closed.closeSpotUsd}`;
+    : `Closed ${id}: received ${closed.userPayoutSats} sats at ${curSym(closed.currency)}${Number(closed.closeSpotUsd).toLocaleString()}`;
 }
 
 function getActiveTradeNotionalFiat() {
@@ -2112,19 +2132,8 @@ function startOrderBookSubscription() {
   relayTopUpTimer = setInterval(checkRelays, 20_000);
 }
 
-function estimatePositionSats(pos, spotPrice, interestFiat) {
-  const total = Number(pos.totalCollateralSats || 0);
-  const notional = Number(pos.notional ?? pos.notionalUsd ?? 0);
-  if (!spotPrice || spotPrice <= 0) return pos.userPayoutSats || pos.userCollateralSats || 0;
-  const dust = 330;
-  if (pos.side === "long") {
-    const lpFiat = Math.max(0.01, notional - interestFiat);
-    const lpRaw = Math.round((lpFiat / spotPrice) * 1e8);
-    const lpClamped = Math.min(Math.max(lpRaw, dust), Math.max(dust, total - dust));
-    return Math.max(0, total - lpClamped);
-  }
-  const userRaw = Math.round((Math.max(0.01, notional + interestFiat) / spotPrice) * 1e8);
-  return Math.min(Math.max(userRaw, dust), Math.max(dust, total - dust));
+function estimatePositionSats(pos, spotPrice) {
+  return estimatedPayoutSats(pos, spotPrice, Date.now() / 1000);
 }
 
 function tickInterest() {
@@ -2133,9 +2142,11 @@ function tickInterest() {
   let totalInterestActive = 0;
   let peggedActive = 0;
   let peggedWeightedAprSum = 0;
-  let peggedSatsTotal = 0;
+  let peggedSatsTotal = 0; // with the exit reserve, which comes back when the position is closed
+  let peggedReserveSats = 0;
   let longEquityActive = 0;
   let longCostActive = 0;
+  let longPnlFiat = 0;
   let longSatsTotal = 0;
   let longInitSatsTotal = 0;
   let longWeightedEntrySum = 0;
@@ -2149,7 +2160,7 @@ function tickInterest() {
     const pNotional = Number(p.notional ?? p.notionalUsd ?? 0);
     const interest = computeAccruedInterestUsd(p, nowMs);
     const pSpot = spots[pCur] || p.openSpotPrice || p.openSpotUsd || activeSpot;
-    const estSats = estimatePositionSats(p, pSpot, interest);
+    const estSats = estimatePositionSats(p, pSpot);
 
     const fx =
       pCur === activeCurrency
@@ -2170,9 +2181,8 @@ function tickInterest() {
       longCostActive += pNotional * fx;
       longWeightedEntrySum += entryP * Math.max(1, initSats);
       longWeightedLiqSum += liqP * Math.max(1, initSats);
-      const pnlFiat = valFiat - pNotional;
-      const pnlSats = estSats - initSats;
-      const pnlPct = pNotional > 0 ? (pnlFiat / pNotional) * 100 : 0;
+      const { fiat: pnlFiat, sats: pnlSats, pct: pnlPct } = longPnl(p, pSpot, nowMs / 1000);
+      longPnlFiat += pnlFiat * fx;
       const el = document.querySelector(`[data-interest-pos="${p.positionId}"]`);
       if (el) {
         const sign = pnlFiat >= 0 ? "+" : "-";
@@ -2186,6 +2196,7 @@ function tickInterest() {
       peggedActive += posFiatActive;
       peggedWeightedAprSum += posFiatActive * posApr;
       peggedSatsTotal += estSats;
+      peggedReserveSats += exitReserveOf(p);
       totalInterestActive += interest * fx;
       const el = document.querySelector(`[data-interest-pos="${p.positionId}"]`);
       if (el) {
@@ -2200,7 +2211,11 @@ function tickInterest() {
   lastPeggedSats = peggedSatsTotal;
   lastPeggedFiat = peggedActive + totalInterestActive;
   $("pegged-usd").textContent = fmtFiat(peggedActive, activeCurrency);
-  if ($("pegged-sats")) $("pegged-sats").textContent = `≈ ${peggedSatsTotal.toLocaleString()} sats`;
+  if ($("pegged-sats")) {
+    $("pegged-sats").textContent =
+      `≈ ${(peggedSatsTotal - peggedReserveSats).toLocaleString()} sats` +
+      (peggedReserveSats > 0 ? ` + ${peggedReserveSats.toLocaleString()} sats exit reserve` : "");
+  }
   const sub = $("accrued-interest-total");
   if (sub) {
     const weightedApr = peggedActive > 0 ? peggedWeightedAprSum / peggedActive : 0;
@@ -2237,17 +2252,16 @@ function tickInterest() {
         manageBtn.textContent = "Manage";
         manageBtn.dataset.mode = "manage";
       }
-      const longPnl = longEquityActive - longCostActive;
       const longPnlSats = longSatsTotal - longInitSatsTotal;
-      const longPnlPct = longCostActive > 0 ? (longPnl / longCostActive) * 100 : 0;
-      const sign = longPnl >= 0 ? "+" : "-";
+      const longPnlPct = longCostActive > 0 ? (longPnlFiat / longCostActive) * 100 : 0;
+      const sign = longPnlFiat >= 0 ? "+" : "-";
       const sSign = longPnlSats >= 0 ? "+" : "-";
       if ($("long-sats")) $("long-sats").textContent = `${longSatsTotal.toLocaleString()} sats`;
       if ($("long-fiat")) $("long-fiat").textContent = `≈ ${fmtFiat(longEquityActive, activeCurrency)}`;
       const lr = $("long-return");
       if (lr) {
-        lr.textContent = `${sign}${sym}${Math.abs(longPnl).toFixed(2)} (${sign}${Math.abs(longPnlPct).toFixed(1)}%) · ${sSign}${Math.abs(longPnlSats).toLocaleString()} sats`;
-        lr.className = `interest-sub ${longPnl >= 0 ? "accent-green" : "accent-red"}`;
+        lr.textContent = `${sign}${sym}${Math.abs(longPnlFiat).toFixed(2)} (${sign}${Math.abs(longPnlPct).toFixed(1)}%) · ${sSign}${Math.abs(longPnlSats).toLocaleString()} sats`;
+        lr.className = `interest-sub ${longPnlFiat >= 0 ? "accent-green" : "accent-red"}`;
       }
       const denom = Math.max(1, longInitSatsTotal);
       const avgEntry = Math.round(longWeightedEntrySum / denom);
@@ -2404,8 +2418,9 @@ function tickInterest() {
       renderLongChartAxis(scale, 0); // no margin yet: multiples
     }
   }
+  const reserveFiat = activeSpot > 0 ? (peggedReserveSats / 1e8) * activeSpot : 0;
   $("total-usd").textContent = fmtFiat(
-    peggedActive + totalInterestActive + longEquityActive + spendingFiat + vaultFiat,
+    peggedActive + totalInterestActive + reserveFiat + longEquityActive + spendingFiat + vaultFiat,
     activeCurrency
   );
   const totalSats = Math.round(peggedSatsTotal + longSatsTotal + displayedAvailSats() + lastVaultSats);
@@ -2620,12 +2635,11 @@ function renderPositions() {
       const interest = computeAccruedInterestUsd(p, nowMs);
       const yieldBps = Number(p.fundingRateBpsPerDay ?? (isLong ? -3 : 3));
       const estSats = isOpen
-        ? estimatePositionSats(p, pSpot, interest)
+        ? estimatePositionSats(p, pSpot)
         : p.userPayoutSats || p.userCollateralSats;
       const liqPrice = isLong ? Math.round(Number(p.liquidationPrice || Number(p.openSpotPrice ?? p.openSpotUsd) * 0.5)) : 0;
-      const longValFiat = isLong && pSpot > 0 ? (estSats / 1e8) * pSpot : pNotional;
-      const longPnlFiat = longValFiat - pNotional;
-      const longPnlPct = pNotional > 0 ? (longPnlFiat / pNotional) * 100 : 0;
+      const { fiat: longPnlFiat, pct: longPnlPct } =
+        isLong && isOpen ? longPnl(p, pSpot, nowSecs) : { fiat: 0, pct: 0 };
       const longPnlSign = longPnlFiat >= 0 ? "+" : "-";
       const rollHint = isOpen ? getRollReason(p, nowSecs) : null;
       const wtStatusHtml = configuredWt
@@ -3113,7 +3127,7 @@ function renderPositions() {
       const pCur = (p?.currency || activeCurrency || "USD").toUpperCase();
       const pSpot = spots[pCur] || p?.openSpotPrice || p?.openSpotUsd || 60_000;
       const estSats = p
-        ? estimatePositionSats(p, pSpot, computeAccruedInterestUsd(p, Date.now()))
+        ? estimatePositionSats(p, pSpot)
         : 0;
       const pNotional = Number(p?.notional ?? p?.notionalUsd ?? 0);
       const pendingId =
@@ -3218,7 +3232,7 @@ function renderPositions() {
       if (!window.confirm("Force close this v5 DLC directly on Ark via k-of-n Nostracles (0 L1 fee, pays into Spending BTC)?")) return;
       const cur = (pos?.currency || activeCurrency || "USD").toUpperCase();
       const spot = spots[cur] || pos?.openSpotPrice || pos?.openSpotUsd || 60_000;
-      const estSats = pos ? estimatePositionSats(pos, spot, computeAccruedInterestUsd(pos, Date.now())) : 0;
+      const estSats = pos ? estimatePositionSats(pos, spot) : 0;
       const pNotional = Number(pos?.notional ?? pos?.notionalUsd ?? 0);
       const pendingId =
         estSats > 0
@@ -3292,7 +3306,7 @@ function renderPositions() {
       if (!window.confirm(msg)) return;
       const cur = (pos?.currency || activeCurrency || "USD").toUpperCase();
       const spot = spots[cur] || pos?.openSpotPrice || pos?.openSpotUsd || 60_000;
-      const estSats = pos?.onchain ? estimatePositionSats(pos, spot, computeAccruedInterestUsd(pos, Date.now())) : 0;
+      const estSats = pos?.onchain ? estimatePositionSats(pos, spot) : 0;
       const pNotional = Number(pos?.notional ?? pos?.notionalUsd ?? 0);
       const pendingId =
         pos?.onchain && estSats > 0
@@ -3382,7 +3396,7 @@ function renderPositions() {
       const pCur = (p?.currency || activeCurrency || "USD").toUpperCase();
       const pSpot = spots[pCur] || p?.openSpotPrice || p?.openSpotUsd || 60_000;
       const estSats = p
-        ? estimatePositionSats(p, pSpot, computeAccruedInterestUsd(p, Date.now()))
+        ? estimatePositionSats(p, pSpot)
         : 0;
       const pNotional = Number(p?.notional ?? p?.notionalUsd ?? 0);
       const pendingId =
@@ -4911,7 +4925,7 @@ async function recoverPayoutNow(id) {
   const cur = (p.currency || "USD").toUpperCase();
   if (!confirm(`This closes the position: your share is paid to your Spending wallet at the BTC/${cur} price of now. Go on?`)) return;
   const spot = spots[cur] || p?.openSpotPrice || p?.openSpotUsd || 60_000;
-  const estSats = p ? estimatePositionSats(p, spot, computeAccruedInterestUsd(p, Date.now())) : 0;
+  const estSats = p ? estimatePositionSats(p, spot) : 0;
   const pNotional = Number(p?.notional ?? p?.notionalUsd ?? 0);
   const pendingId =
     estSats > 0
@@ -8662,7 +8676,7 @@ async function boot() {
   });
 
   // while typing already: the click on the button may follow at once
-  $("usd-input").oninput = prepareOpenSoon;
+  $("usd-input").oninput = () => prepareOpenSoon();
   $("usd-input").onchange = () => {
     renderOrderBook();
     fetchQuoteUi();
@@ -9140,7 +9154,8 @@ async function boot() {
         renderPendingDeltas();
       }
       resetOpenBtn();
-      prepareOpenSoon();
+      // the user may well be done now: no coins are combined for a next open nobody asked for
+      prepareOpenSoon({ combine: false });
     }
   };
 
@@ -9713,7 +9728,7 @@ async function boot() {
   refreshNostrProfile();
   appWallet.onP2pPositionClosed = (closed) => {
     showToast(
-      `🤝 Peer closed P2P ${closed.positionId}: settled ${Number(closed.userPayoutSats || 0).toLocaleString()} sats at $${closed.closeSpotUsd}`,
+      `🤝 Peer closed P2P ${closed.positionId}: settled ${Number(closed.userPayoutSats || 0).toLocaleString()} sats at ${curSym(closed.currency)}${Number(closed.closeSpotUsd).toLocaleString()}`,
       6000
     );
     refresh().catch(() => {});
