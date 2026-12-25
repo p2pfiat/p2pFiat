@@ -1452,7 +1452,7 @@ test("a strict open is refused before signing when the LP cheats", async () => {
       ["outputs", (m, r) => (m === "open/strict/propose" ? { ...r, outputs: r.outputs.map((o, i) => (i === 1 ? { ...o, amount: o.amount - 50 } : o)) } : r), /other batch outputs/],
       ["fee", (m, r) => (m === "open/strict/propose" ? { ...r, feeSats: r.feeSats + 50 } : r), /other batch outputs/],
       ["coin", (m, r) => (m === "open/strict/propose" ? { ...r, lpInput: { ...r.lpInput, value: r.lpInput.value + 1 } } : r), /not a live coin/],
-      ["contract", (m, r) => (m === "open/strict/propose" ? { ...r, contractPkScriptHex: r.contractPkScriptHex.slice(0, -2) + "00" } : r), /wrong contract/],
+      ["contract", (m, r) => (m === "open/strict/propose" ? { ...r, contractPkScriptHex: r.contractPkScriptHex.slice(0, -2) + (r.contractPkScriptHex.endsWith("00") ? "01" : "00") } : r), /wrong contract/],
       ["notional", (m, r) => {
         if (m !== "open/strict/coin") return r;
         const { lp_manifest_sig_hex, ...f } = r.disputeManifest;
