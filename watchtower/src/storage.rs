@@ -1,11 +1,14 @@
 //! Crash-safe JSON storage for registered watchtower exit packages and
 //! per-contract fee / bounty accounting.
+//!
+//! Every save rewrites the whole file, so finished contracts move to an append-only archive
+//! next to it (`<db_file>.archive.jsonl`) and only what is still watched is written each time.
 
 use crate::bounty::BountySpec;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -279,6 +282,22 @@ pub enum WatchState {
     SkippedUnprofitable { estimated_cost_sats: u64, bounty_sats: u64 },
 }
 
+impl WatchState {
+    /// Nothing is left to do for the contract, whatever happens.
+    pub fn is_final(&self) -> bool {
+        matches!(self, Self::BountySwept { .. } | Self::SettledOffchain | Self::SpentOnchain)
+    }
+}
+
+/// What stays in the live file of a contract that moved to the archive: enough to know the coin
+/// when its package is sent again (apps do, and relays hand out old messages), and to count it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedContract {
+    pub vtxo_outpoint: String,
+    #[serde(flatten)]
+    pub state: WatchState,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatchedContract {
     pub package: WatchtowerPackage,
@@ -345,11 +364,21 @@ impl WatchedContract {
     pub fn net_profit_sats(&self) -> i64 {
         self.bounty_earned as i64 - self.cpfp_fees_spent as i64 - self.sweep_fee_spent as i64
     }
+
+    /// The contract both parties signed, and when it was opened. A roll keeps the id, on a newer
+    /// coin with the same or a later opening.
+    fn signed_contract(&self) -> Option<(&str, u64)> {
+        let m = self.package.dispute.as_ref()?.manifest.as_ref()?;
+        Some((m.contract_id.as_str(), m.opened_at))
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct StoreState {
     contracts: BTreeMap<String, WatchedContract>,
+    /// Contracts moved to the archive file, by package id.
+    #[serde(default)]
+    archived: BTreeMap<String, ArchivedContract>,
     #[serde(default)]
     total_cpfp_fees_spent: u64,
     #[serde(default)]
@@ -383,7 +412,7 @@ impl WatchtowerStorage {
 
     fn persist(&self, state: &StoreState) -> Result<()> {
         let tmp = self.path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(state)?;
+        let bytes = serde_json::to_vec(state)?;
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
@@ -396,7 +425,10 @@ impl WatchtowerStorage {
     /// to the old one, as `<id>@<start of the txid>`, so no package ever replaces another.
     pub fn insert(&self, mut package: WatchtowerPackage, now: u64) -> Result<bool> {
         let mut st = self.state.lock().unwrap();
-        let same_coin = |id: &str| st.contracts.get(id).map(|c| c.package.vtxo_outpoint == package.vtxo_outpoint);
+        let same_coin = |id: &str| {
+            let live = st.contracts.get(id).map(|c| &c.package.vtxo_outpoint);
+            live.or_else(|| st.archived.get(id).map(|a| &a.vtxo_outpoint)).map(|coin| *coin == package.vtxo_outpoint)
+        };
         match same_coin(&package.id) {
             None => {}
             Some(true) => return Ok(false),
@@ -467,6 +499,73 @@ impl WatchtowerStorage {
         Ok(out)
     }
 
+    /// Change a contract in memory only: the next save of anything takes it along. For values that
+    /// change at every look and may be lost in a crash, because the next look finds them again.
+    pub fn update_unsaved(&self, id: &str, f: impl FnOnce(&mut WatchedContract)) {
+        if let Some(c) = self.state.lock().unwrap().contracts.get_mut(id) {
+            f(c);
+        }
+    }
+
+    pub fn archive_path(&self) -> PathBuf {
+        self.path.with_extension("archive.jsonl")
+    }
+
+    /// Move contracts that are finished since `cutoff` or longer to the archive file. Returns how
+    /// many moved. A finished coin stays while an older coin of the same contract is watched: it may
+    /// be the proof that the older one was rolled (`WatchtowerService::spend_proof`).
+    pub fn archive_final_before(&self, cutoff: u64) -> Result<usize> {
+        let mut st = self.state.lock().unwrap();
+        let mut watched_since: BTreeMap<&str, u64> = BTreeMap::new();
+        for (id, opened_at) in st.contracts.values().filter(|c| !c.state.is_final()).filter_map(|c| c.signed_contract()) {
+            let first = watched_since.entry(id).or_insert(opened_at);
+            *first = opened_at.min(*first);
+        }
+        let may_prove_a_roll = |c: &WatchedContract| {
+            c.signed_contract().is_some_and(|(id, at)| watched_since.get(id).is_some_and(|first| at >= *first))
+        };
+        let done: Vec<String> = st
+            .contracts
+            .iter()
+            .filter(|(_, c)| c.state.is_final() && c.updated_at < cutoff)
+            .filter(|(_, c)| !may_prove_a_roll(c))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if done.is_empty() {
+            return Ok(0);
+        }
+        // The archive is safe on disk before anything leaves the live file: a crash in between
+        // only means that the same lines are written once more.
+        let mut lines = Vec::new();
+        for id in &done {
+            serde_json::to_writer(&mut lines, &st.contracts[id])?;
+            lines.push(b'\n');
+        }
+        let path = self.archive_path();
+        append_lines(&path, &lines).with_context(|| format!("append to {path:?}"))?;
+
+        let mut moved = Vec::new();
+        for id in &done {
+            let c = st.contracts.remove(id).expect("listed above");
+            let kept = ArchivedContract { vtxo_outpoint: c.package.vtxo_outpoint.clone(), state: c.state.clone() };
+            st.archived.insert(id.clone(), kept);
+            moved.push((id.clone(), c));
+        }
+        if let Err(e) = self.persist(&st) {
+            for (id, c) in moved {
+                st.archived.remove(&id);
+                st.contracts.insert(id, c);
+            }
+            return Err(e);
+        }
+        Ok(done.len())
+    }
+
+    /// The final states of the archived contracts.
+    pub fn archived_states(&self) -> Vec<WatchState> {
+        self.state.lock().unwrap().archived.values().map(|a| a.state.clone()).collect()
+    }
+
     pub fn totals(&self) -> (u64, u64, u64) {
         let st = self.state.lock().unwrap();
         (st.total_cpfp_fees_spent, st.total_sweep_fees_spent, st.total_bounties_earned)
@@ -486,9 +585,35 @@ impl WatchtowerStorage {
     }
 }
 
+/// Append whole lines and wait until they are on disk. A line that a crash cut off is closed
+/// first, so it cannot spoil the next one.
+fn append_lines(path: &Path, lines: &[u8]) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    if f.metadata()?.len() > 0 {
+        let mut last = [0u8];
+        f.seek(SeekFrom::End(-1))?;
+        f.read_exact(&mut last)?;
+        if last != *b"\n" {
+            f.write_all(b"\n")?;
+        }
+    }
+    f.write_all(lines)?;
+    f.sync_all()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::exit_start;
+    use super::{append_lines, exit_start};
+
+    #[test]
+    fn a_cut_off_archive_line_does_not_spoil_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        append_lines(&path, b"one\n").unwrap();
+        append_lines(&path, b"two\ncut").unwrap();
+        append_lines(&path, b"three\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\ncut\nthree\n");
+    }
 
     #[test]
     fn the_exit_starts_before_the_expiry_and_after_the_term() {

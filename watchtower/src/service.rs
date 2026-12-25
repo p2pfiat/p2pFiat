@@ -44,6 +44,8 @@ enum UnrollInputs {
 pub const ORACLE_SEEN_SECS: u64 = 3 * 3_600;
 /// The refund goes only after too few oracles worked for this long.
 pub const ORACLES_GONE_SECS: u64 = 24 * 3_600;
+/// A finished contract stays in the live file for this long, then moves to the archive.
+pub const ARCHIVE_AFTER_SECS: u64 = 24 * 3_600;
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
@@ -358,14 +360,7 @@ impl WatchtowerService {
     }
 
     pub fn has_active_contracts(&self) -> bool {
-        self.storage.list().into_iter().any(|c| {
-            !matches!(
-                c.state,
-                WatchState::BountySwept { .. }
-                    | WatchState::SettledOffchain
-                    | WatchState::SpentOnchain
-            )
-        })
+        self.storage.list().iter().any(|c| !c.state.is_final())
     }
 
     pub async fn tick_with_disputes(
@@ -374,6 +369,12 @@ impl WatchtowerService {
         dispute_txs: &HashMap<String, Transaction>,
         now: u64,
     ) -> Result<()> {
+        // never a reason to skip watching
+        match self.storage.archive_final_before(now.saturating_sub(ARCHIVE_AFTER_SECS)) {
+            Ok(0) => {}
+            Ok(n) => log::info!("moved {n} finished contracts to {:?}", self.storage.archive_path()),
+            Err(e) => log::warn!("could not archive finished contracts: {e:#}"),
+        }
         if !self.has_active_contracts() {
             return Ok(());
         }
@@ -384,10 +385,17 @@ impl WatchtowerService {
                 .await
             {
                 log::warn!("watchtower {}: {e:#}", contract.package.id);
-                let _ = self.storage.update(&contract.package.id, |c| {
-                    c.last_error = Some(format!("{e:#}"));
-                    c.updated_at = now;
-                });
+                let id = &contract.package.id;
+                let error = Some(format!("{e:#}"));
+                // the same error at every look is not worth a write each time
+                if self.storage.get(id).is_some_and(|c| c.last_error == error) {
+                    self.storage.update_unsaved(id, |c| c.updated_at = now);
+                } else {
+                    let _ = self.storage.update(id, |c| {
+                        c.last_error = error;
+                        c.updated_at = now;
+                    });
+                }
             }
         }
         Ok(())
@@ -780,7 +788,14 @@ impl WatchtowerService {
                             pkg.bounty.amount_sats
                         );
                     }
-                    if contract.state != skipped {
+                    if matches!(contract.state, WatchState::SkippedUnprofitable { .. }) {
+                        // only the estimate moved, as it does with every change of the fee rate
+                        self.storage.update_unsaved(&pkg.id, |c| {
+                            c.state = skipped;
+                            c.updated_at = now;
+                            c.last_error = None;
+                        });
+                    } else {
                         self.storage.update(&pkg.id, |c| {
                             c.state = skipped;
                             c.updated_at = now;
@@ -1205,9 +1220,10 @@ impl WatchtowerService {
             address: self.wallet.address.to_string(),
             ..Default::default()
         };
-        for c in self.storage.list() {
+        let states = self.storage.list().into_iter().map(|c| c.state).chain(self.storage.archived_states());
+        for state in states {
             s.packages_total += 1;
-            match c.state {
+            match state {
                 WatchState::Watching => s.watching += 1,
                 WatchState::Unrolling { .. } => s.unrolling += 1,
                 WatchState::VtxoConfirmed { .. } => s.waiting_exit += 1,

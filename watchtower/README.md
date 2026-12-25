@@ -38,6 +38,7 @@ bounty to a P2TR script with an unspendable BIP-341 NUMS internal key:
 7. **Exit finalization:** once the VTXO confirms and satisfies `exit_csv`, broadcasts in priority order: (a) matching kind-89 BIP-340 adaptor payout, (b) autonomous Leaf 2 `k-of-n` Nostracle dispute tx, or (c) pre-signed timelocked refund at `refund_height`, once its own onchain delay has passed (60 days longer than the contract's for new contracts) and too few of the contract's oracles signed a price for a day on end. The refund pays the price of the last roll, so it is only for when the oracles are gone; a coin that is onchain does not expire, so the watchtower waits as long as they work.
 8. **Bounty of a party's settlement:** when another transaction spends the coin, checks that its output really is the bounty (the refund, or a manifest v8 dispute of a coin this watchtower put onchain) before it waits to sweep it.
 9. **Bounty sweep:** sweeps the bounty output immediately (`Primary`) or after `backup_csv` confirmations (`Backup`) and tracks net profit in `watchtower.json`.
+10. **Archive:** a day after a contract is finished it moves to `watchtower.archive.jsonl` (one JSON line per contract). Every save rewrites `watchtower.json`, so that file holds only what is still watched, plus the coin and final state of each archived contract, so a package that is sent again is recognised. `list` shows the live contracts; `info` counts both.
 
 ## Usage
 
