@@ -123,6 +123,8 @@ import { MAX_PRICE_TOLERANCE_PCT } from "./price-negotiation.js";
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
+import { confirmingKind } from "./confirming.js";
+import { CLOSE_PREPARED_MAX_AGE_MS, OPEN_PREPARED_MAX_AGE_MS, createPreparer } from "./prepared.js";
 import { createRollCoordinator } from "./roll-flow.js";
 import { createAutoRecoverer } from "./auto-recover.js";
 import { marginSats, userEquitySats } from "./settle-check.js";
@@ -654,8 +656,13 @@ function renderStuckTxs() {
 // Auto-Stabilize, Auto-Roll, onboarding): two at once could pick the same coin. While one runs,
 // the action buttons are greyed out and a pill says what is running.
 const walletTx = createTxQueue();
-function walletBusyGuard() {
+/**
+ * True (and says so) when a new transaction has to wait. With `mayQueue`, one may already be asked
+ * for while the running one only waits for Arkade: it starts by itself right after.
+ */
+function walletBusyGuard({ mayQueue = false } = {}) {
   if (!walletTx.busy()) return false;
+  if (mayQueue && walletTxConfirming && walletTxState.waiting === 0) return false;
   showToast(`⏳ Wait until "${walletTx.current() || "the previous transaction"}" has finished`, 3500);
   return true;
 }
@@ -663,6 +670,14 @@ function walletBusyGuard() {
 // shown inside the busy pill so it is never hidden behind it.
 let walletTxDetail = "";
 let walletTxState = { running: null, waiting: 0 };
+// Set once the running open or close is signed and sent: only Arkade still has to confirm it.
+let walletTxConfirming = false;
+const CONFIRMING_TEXT = "usually 15 to 25 seconds";
+function setWalletTxConfirming(on) {
+  walletTxConfirming = on;
+  document.body.classList.toggle("wallet-confirming", on);
+  renderWalletBusyPill();
+}
 function renderWalletBusyPill() {
   const { running, waiting } = walletTxState;
   const busy = running !== null || waiting > 0;
@@ -679,7 +694,7 @@ function renderWalletBusyPill() {
   if (busy) {
     const head = document.createElement("div");
     head.className = "wallet-busy-head";
-    head.textContent = `⏳ ${running || "Waiting"}…${waiting > 0 ? ` (+${waiting} waiting)` : ""}`;
+    head.textContent = `⏳ ${walletTxConfirming ? `Signed, being confirmed: ${running}` : `${running || "Waiting"}…`}${waiting > 0 ? ` (+${waiting} waiting)` : ""}`;
     pill.appendChild(head);
     if (walletTxDetail) {
       const step = document.createElement("div");
@@ -689,7 +704,9 @@ function renderWalletBusyPill() {
     }
     const note = document.createElement("div");
     note.className = "wallet-busy-note";
-    note.textContent = "Other transactions wait until this one is done";
+    note.textContent = walletTxConfirming
+      ? "You can keep using the app; keep it open until this is done"
+      : "Other transactions wait until this one is done";
     pill.appendChild(note);
   }
   pill.hidden = !busy;
@@ -704,12 +721,80 @@ function setWalletTxDetail(text) {
 walletTx.onChange(({ running, waiting }) => {
   const busy = running !== null || waiting > 0;
   if (!busy) lastWalletTxEndedAtMs = Date.now();
-  if (!busy || running !== walletTxState.running) walletTxDetail = ""; // a new step list per transaction
+  if (!busy || running !== walletTxState.running) {
+    walletTxDetail = ""; // a new step list per transaction
+    walletTxConfirming = false;
+    document.body.classList.remove("wallet-confirming");
+  }
   walletTxState = { running, waiting };
+  // whatever was prepared may use a coin this transaction spends
+  // and a price fetched now would be old by the time a queued close gets its turn
+  if (busy) {
+    openPreparer.clear();
+    closePreparer.clear();
+  }
   queueMicrotask(() => renderFiatSendPending());
   document.body.classList.toggle("wallet-busy", busy);
   renderWalletBusyPill();
 });
+
+// The slow part of an open or a close, fetched while the user looks at it (see prepared.js).
+const preparedAllowed = () =>
+  Boolean(appWallet) && arkOnlineState && !walletTx.busy() && document.visibilityState === "visible";
+const openPreparer = createPreparer({
+  prepare: ({ amt, lp, cur, side }) => appWallet.prepareOpen(amt, lp, cur, side),
+  maxAgeMs: OPEN_PREPARED_MAX_AGE_MS,
+  renewals: 3,
+  allowed: () => preparedAllowed() && lockFormShown(),
+});
+const closePreparer = createPreparer({
+  prepare: (id) => appWallet.prepareClose(id),
+  maxAgeMs: CLOSE_PREPARED_MAX_AGE_MS,
+  allowed: preparedAllowed,
+});
+function lockFormShown() {
+  const el = $("lock-body");
+  return Boolean(el) && el.offsetParent !== null;
+}
+/** What exactly would be opened now: a preparation for anything else is not used. */
+function openPrepareKey(lp) {
+  return [$("usd-input").value, activeCurrency, activeSide, lp.offerKey, lp.acceptOracles].join("|");
+}
+function prepareOpenSoon() {
+  const lp = getSelectedLp();
+  const amt = getActiveTradeNotionalFiat();
+  if (!(amt > 0) || !lp.pubkey || lp.offer?.makerType === "p2p" || !preparedAllowed() || !lockFormShown()) {
+    openPreparer.clear();
+    return;
+  }
+  openPreparer.want(openPrepareKey(lp), { amt, lp, cur: activeCurrency, side: activeSide });
+}
+
+/** The signed open or close is on its way: show it and give the screen back to the user. */
+function showConfirming() {
+  setWalletTxConfirming(true); // the pill says so, until Arkade is done
+  renderPositions();
+}
+/** The LP no longer had the proposal: nothing is being confirmed, it is done all over again. */
+function showRestarted() {
+  setWalletTxConfirming(false);
+  renderPositions();
+}
+
+/**
+ * Queue an open or close. Its steps are shown from the moment its turn comes: before that the
+ * pill is about the transaction still running.
+ */
+function runWithStatus(label, fn) {
+  return walletTx.run(label, async () => {
+    const progress = startTxStatus();
+    try {
+      return await fn(progress.set);
+    } finally {
+      progress.stop();
+    }
+  });
+}
 
 /**
  * An open or close is done: show the position as it is now, and sync the rest in the background.
@@ -1468,6 +1553,12 @@ async function settleGonePosition(id, err) {
   );
   await refresh().catch(() => {});
   return true;
+}
+
+/** The price the app shows now, to compare with one fetched a moment before the click; 0 without. */
+function shownSpot(cur) {
+  const c = String(cur || "USD").toUpperCase();
+  return Number(liveSpot.getSpot(c)?.price || 0) || Number(spots[c] || 0);
 }
 
 /** The message after Close at Spot: a normal close, or a refund when the LP had no record. */
@@ -2670,7 +2761,10 @@ function renderPositions() {
                 </div>`;
             })()
           : "";
-      const actionsHtml = isOpen
+      const confirming = confirmingKind(p, Math.floor(Date.now() / 1000));
+      const actionsHtml = confirming === "close"
+        ? `<div class="autoroll-status">⏳ Signed. Arkade is confirming the close, ${CONFIRMING_TEXT}. Keep the app open until then.</div>`
+        : isOpen
         ? policy.isL1Position
           ? `<div class="action-row">
                <button class="btn danger small" data-close-l1="${p.positionId}" ${policy.canCoopCloseOnL1 && !policy.requiresCsvWait ? "" : "disabled"}>
@@ -2720,7 +2814,7 @@ function renderPositions() {
         <details class="pos-item" data-pos-details="${escapeHtml(p.positionId)}"${expanded ? " open" : ""}>
           <summary class="pos-top">
             <strong>${isLong ? `🚀 2× Long BTC (${fmtFiat(pNotional, pCur)} margin)` : `${fmtFiat(pNotional, pCur)} ${pCur} Peg`} ${lpLinkHtml(p)}${isOpen ? lpStateBadgeHtml(p) : ""}</strong>
-            <span class="pill ${isOpen ? (p.onchain ? "l1-pill" : "ok") : "muted-pill"}">${isOpen && p.onchain ? "⛓ L1" : p.status}</span>
+            <span class="pill ${isOpen ? (p.onchain ? "l1-pill" : "ok") : "muted-pill"}">${confirming === "close" ? "closing" : confirming === "open" ? "confirming" : isOpen && p.onchain ? "⛓ L1" : p.status}</span>
           </summary>
           <div class="pos-body">
           ${isOpen && p.pendingBlindExit ? blindExitBannerHtml(p) : ""}
@@ -2736,7 +2830,9 @@ function renderPositions() {
                     ? `<br/><span class="accent-green">Paid to Available BTC: +${Number(p.totalPaidInterestSats).toLocaleString()} sats</span>`
                     : "")
                 : p.status === "pending"
-                ? (() => {
+                ? confirming === "open"
+                  ? `<span class="muted">⏳ Signed. Arkade is confirming it, ${CONFIRMING_TEXT}. Not final yet.</span>`
+                  : (() => {
                     const recSt = autoRecoverer?.getState("lock:" + p.positionId);
                     const recCtrl = !p.awaitingFinalize
                       ? ""
@@ -2786,6 +2882,8 @@ function renderPositions() {
     d.addEventListener("toggle", () => {
       const id = d.getAttribute("data-pos-details");
       if (d.open) {
+        // drawing an open card again fires this too: prepare only when the user opens it
+        if (!expandedPositions.has(id) && preparedAllowed()) closePreparer.want(id, id);
         expandedPositions.add(id);
         checkPositionLp(id);
       } else {
@@ -3278,7 +3376,8 @@ function renderPositions() {
   container.querySelectorAll("[data-close]").forEach((btn) => {
     btn.onclick = async () => {
       const id = btn.getAttribute("data-close");
-      if (walletBusyGuard()) return;
+      if (walletBusyGuard({ mayQueue: true })) return;
+      const prepared = closePreparer.take(id);
       const p = loadPositions()[id];
       const pCur = (p?.currency || activeCurrency || "USD").toUpperCase();
       const pSpot = spots[pCur] || p?.openSpotPrice || p?.openSpotUsd || 60_000;
@@ -3300,19 +3399,20 @@ function renderPositions() {
       renderPendingDeltas();
       btn.disabled = true;
       btn.textContent = "Closing…";
-      const progress = startCloseStatus(id);
+      const steps = { onSent: showConfirming, onRestart: showRestarted };
       let syncing = false;
       try {
-        const closed = await walletTx.run(`Closing ${id}`, () =>
-          runOwnPayoutOp(() => appWallet.closePosition(id, { onStatus: progress.set }), (r) => r?.userPayoutSats)
+        const closed = await runWithStatus(`Closing ${id}`, (onStatus) =>
+          runOwnPayoutOp(
+            () => appWallet.closePosition(id, { onStatus, prepared, nowSpot: shownSpot(pCur), ...steps }),
+            (r) => r?.userPayoutSats
+          )
         );
-        progress.stop();
         closeRefusedMap.delete(id);
         showToast(closedToastText(id, closed), 8000);
         syncing = true;
         showResultThenSync(pendingId);
       } catch (e) {
-        progress.stop();
         reportCaught(e, "main");
         if (await settleGonePosition(id, e)) return;
         if (e?.noIndependentSpot) {
@@ -3323,15 +3423,12 @@ function renderPositions() {
         if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
           try {
             const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));
-            const progress2 = startCloseStatus(id);
-            const closed = await walletTx
-              .run(`Closing ${id}`, () =>
-                runOwnPayoutOp(
-                  () => appWallet.closePosition(id, { maxDriftPct: overridePct, onStatus: progress2.set }),
-                  (r) => r?.userPayoutSats
-                )
+            const closed = await runWithStatus(`Closing ${id}`, (onStatus) =>
+              runOwnPayoutOp(
+                () => appWallet.closePosition(id, { maxDriftPct: overridePct, onStatus, ...steps }),
+                (r) => r?.userPayoutSats
               )
-              .finally(() => progress2.stop());
+            );
             closeRefusedMap.delete(id);
             showToast(closedToastText(id, closed), 8000);
             syncing = true;
@@ -6025,6 +6122,7 @@ let quoteReqSeq = 0;
 
 async function fetchQuoteUi() {
   const reqSeq = ++quoteReqSeq;
+  prepareOpenSoon();
   const amt = getActiveTradeNotionalFiat();
   if (amt <= 0) return;
   const selected = getSelectedLp();
@@ -6418,6 +6516,7 @@ async function boot() {
     if (!body) return;
     body.classList.toggle("hidden", !open);
     head?.classList.toggle("open", open);
+    if (open && bodyId === "lock-body") prepareOpenSoon();
   }
 
   function toggleSection(bodyId) {
@@ -8562,6 +8661,8 @@ async function boot() {
     };
   });
 
+  // while typing already: the click on the button may follow at once
+  $("usd-input").oninput = prepareOpenSoon;
   $("usd-input").onchange = () => {
     renderOrderBook();
     fetchQuoteUi();
@@ -8931,11 +9032,22 @@ async function boot() {
     };
   }
 
+  // the second click of a double-click must not open another position
+  const OPEN_AGAIN_MS = 3_000;
+  let openSentAt = 0;
+  let openClicks = 0;
   $("open-btn").onclick = async () => {
     const amt = getActiveTradeNotionalFiat();
     if (amt <= 0) return;
-    if (walletBusyGuard()) return;
+    if (Date.now() - openSentAt < OPEN_AGAIN_MS || walletBusyGuard({ mayQueue: true })) return;
+    const click = ++openClicks;
+    const resetOpenBtn = () => {
+      if (click !== openClicks) return; // a later open uses the button now
+      $("open-btn").disabled = false;
+      applyCurrencyUi();
+    };
     const selected = getSelectedLp();
+    const prepared = openPreparer.take(openPrepareKey(selected));
     const cur = activeCurrency;
     const side = activeSide;
     const estSats =
@@ -8956,15 +9068,32 @@ async function boot() {
     renderPendingDeltas();
     $("open-btn").disabled = true;
     $("open-btn").textContent = "Signing & Opening…";
-    // the steps of the open in the toast, at least every 10 s with the time elapsed
-    const progress = startTxStatus();
+    let resetTimer = null;
+    const steps = {
+      onSent: () => {
+        showConfirming();
+        openSentAt = Date.now();
+        $("open-btn").textContent = "✓ Signed";
+        resetTimer = setTimeout(resetOpenBtn, OPEN_AGAIN_MS);
+      },
+      onRestart: () => {
+        clearTimeout(resetTimer);
+        showRestarted();
+        if (click !== openClicks) return;
+        $("open-btn").disabled = true;
+        $("open-btn").textContent = "Signing & Opening…";
+      },
+    };
     let syncing = false;
     try {
-      const pos = await walletTx
-        .run(`Locking ${fmtFiat(amt, cur)}`, () =>
-          appWallet.openPosition(amt, selected, selected.lpName, cur, side, { onStatus: progress.set })
-        )
-        .finally(() => progress.stop());
+      const pos = await runWithStatus(`Locking ${fmtFiat(amt, cur)}`, (onStatus) =>
+        appWallet.openPosition(amt, selected, selected.lpName, cur, side, {
+          onStatus,
+          prepared,
+          nowSpot: shownSpot(cur),
+          ...steps,
+        })
+      );
       showToast(
         side === "long"
           ? `Opened 2× Long BTC (${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} margin) via ${pos.lpName}`
@@ -8978,15 +9107,13 @@ async function boot() {
       if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
         try {
           const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));
-          const progress2 = startTxStatus();
-          const pos = await walletTx
-            .run(`Locking ${fmtFiat(amt, cur)}`, () =>
-              appWallet.openPosition(amt, selected, selected.lpName, cur, side, {
-                maxDriftPct: overridePct,
-                onStatus: progress2.set,
-              })
-            )
-            .finally(() => progress2.stop());
+          const pos = await runWithStatus(`Locking ${fmtFiat(amt, cur)}`, (onStatus) =>
+            appWallet.openPosition(amt, selected, selected.lpName, cur, side, {
+              maxDriftPct: overridePct,
+              onStatus,
+              ...steps,
+            })
+          );
           showToast(
             side === "long"
               ? `Opened 2× Long BTC (${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} margin) via ${pos.lpName}`
@@ -9012,8 +9139,8 @@ async function boot() {
         pendingDeltas.remove(pendingId);
         renderPendingDeltas();
       }
-      $("open-btn").disabled = false;
-      applyCurrencyUi();
+      resetOpenBtn();
+      prepareOpenSoon();
     }
   };
 

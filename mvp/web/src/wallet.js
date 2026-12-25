@@ -83,6 +83,7 @@ import {
   OPEN_COIN_WAIT_MS,
   OPEN_RETRY_MS,
   OPEN_TRIES,
+  isProposalGone,
   planOpenCoin,
 } from "./open-recovery.js";
 import {
@@ -999,6 +1000,18 @@ async function postJson(url, body) {
 
 // Waits before each retry of a two-step checkpoint call (see _sendCheckpointStep).
 export const CHECKPOINT_STEP_RETRY_MS = [2_000, 5_000, 10_000];
+
+/** Tell the app how far an open or close is; a problem on screen must not stop the wallet. */
+function tellApp(callback, ...args) {
+  try {
+    callback?.(...args);
+  } catch (err) {
+    console.warn(`[app] ${err?.message || err}`);
+  }
+}
+
+const sameOutpoints = (a, b) =>
+  Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((o, i) => o.txid === b[i].txid && o.vout === b[i].vout);
 
 export class BrowserP2pFiatWallet {
   static async create() {
@@ -3397,13 +3410,126 @@ export class BrowserP2pFiatWallet {
   /**
    * `opts.autoRoll` overrides the saved choice. For the rest of a fiat send: `opts.fiatSendTag`
    * marks the position, and `opts.minNotional` lets it be a little smaller (see _quoteForCoins).
+   * `opts.prepared` is what prepareOpen() returned (or a promise of it) and `opts.nowSpot` the price
+   * the app sees now; `opts.onSent(position)` is called once the signed open is on its way, and
+   * `opts.onRestart()` when the LP no longer had the proposal and it starts over after that.
    */
   async openPosition(notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short", opts = {}) {
     const held = [];
+    const release = () => {
+      for (const coin of held.splice(0)) this._coins.release(coin);
+    };
     try {
       return await this._openPosition(held, notional, target, lpName, currency, side, opts);
+    } catch (err) {
+      if (!err?.preparedGone) throw err;
+      // the LP no longer had what was prepared, and refused before submitting anything: start over
+      release();
+      tellApp(opts.onRestart);
+      return await this._openPosition(held, notional, target, lpName, currency, side, { ...opts, prepared: null });
     } finally {
-      for (const coin of held) this._coins.release(coin);
+      release();
+    }
+  }
+
+  /** What the LP is asked for a contract on quote `q`, paid with this wallet's coin `userVtxo`. */
+  _askOpenContract(t, q, userVtxo) {
+    return this.callLp(t, "open/propose", {
+      quoteId: q.quoteId,
+      userPubHex: this.userKey.pubHex,
+      manifestVersion: 4,
+      maxManifestVersion: MAX_MANIFEST_VERSION,
+      watchtowerPubHex: getWatchtowerPubkey() || undefined,
+      watchtowerBackupPubs: getWatchtowerBackups(),
+      userInput: {
+        txid: userVtxo.txid,
+        vout: userVtxo.vout,
+        value: Number(userVtxo.value),
+        tapTreeHex: hex.encode(this.userArkScript.encode()),
+        leafScriptHex: hex.encode(this.userArkScript.forfeit()[1].slice(0, -1)),
+      },
+      userChangeScriptHex: hex.encode(this.userArkScript.pkScript),
+    });
+  }
+
+  /**
+   * The slow part of an open, done before the click: a checked quote, a coin that can pay it and the
+   * LP's contract proposal. Signs nothing and reserves nothing here; openPosition() still makes
+   * every check on the proposal. Returns null when an open needs more than this (a strict open,
+   * coins to combine or renew, a P2P maker): then it takes the normal way.
+   */
+  async prepareOpen(notional, target = getLpUrl(), currency = "USD", side = "short") {
+    const openMode = normalizeOpenMode(getOpenMode());
+    if (openMode === "strict") return null;
+    const cur = String(currency || "USD").toUpperCase();
+    const posSide = side === "long" ? "long" : "short";
+    const t = this._normalizeTarget(target);
+    const [q, coins, health] = await Promise.all([
+      this.checkedQuote(notional, t, cur, posSide),
+      this.wallet.getVtxos(),
+      openMode === "fast" ? null : this.fetchLpHealth(t).catch(() => null),
+    ]);
+    if (String(q.quoteId).startsWith("p2pq-") || q.makerType === "p2p") return null;
+    if (openMode !== "fast" && openModeRefusal(openMode, health, { p2p: false })) return null;
+    const coin = this._coins.pick(coins.filter((v) => isLiveCoin(v)), q.userCollateralSats);
+    if (!coin) return null;
+    this._coins.release(coin); // only looked up: nothing is reserved until the click
+    const coinSeenAt = Date.now();
+    if (!outlivesTerm(coin, q.termSecs)) return null;
+    const prop = await this._askOpenContract(t, q, coin);
+    let coinExpiresAt = null;
+    if (Number(prop?.disputeManifest?.manifest_version || 4) >= 8 && prop.lpCkB64) {
+      const inputs = [prop.userCkB64, prop.lpCkB64].map((b64) => {
+        const input = Transaction.fromPSBT(base64.decode(b64)).getInput(0);
+        return { txid: hex.encode(input.txid), vout: Number(input.index) };
+      });
+      coinExpiresAt = { inputs, at: await this._expiryOf(inputs) };
+    }
+    return {
+      q,
+      prop,
+      coin,
+      coinSeenAt,
+      coinExpiresAt,
+      notional,
+      cur,
+      side: posSide,
+      openMode,
+      lp: t.pubkey || t.url,
+      userPubHex: this.userKey.pubHex,
+      watchtower: getWatchtowerPubkey() || "",
+    };
+  }
+
+  /** `prepared` when it is for exactly this open and the price has not moved away since, else null. */
+  _fittingOpen(prepared, { notional, t, cur, posSide, openMode, nowSpot, maxDriftPct }) {
+    if (!prepared || maxDriftPct != null) return null;
+    const wanted = Number(notional);
+    const offBy = Math.abs(Number(prepared.notional) - wanted);
+    const same =
+      // a 2x long is entered in sats: its amount in fiat moves a little with the price
+      offBy <= (posSide === "long" ? 0.01 * wanted : 0) &&
+      prepared.cur === cur &&
+      prepared.side === posSide &&
+      prepared.openMode === openMode &&
+      prepared.lp === (t.pubkey || t.url) &&
+      prepared.userPubHex === this.userKey.pubHex &&
+      prepared.watchtower === (getWatchtowerPubkey() || "") &&
+      !this._coins.isReserved(prepared.coin) &&
+      // a P2P request from someone else does not go through the app's queue and may have spent it
+      !this._coins.heldSince(prepared.coin, prepared.coinSeenAt);
+    if (!same || !this._stillPriced("open", prepared.q.spotPrice ?? prepared.q.spotUsd, nowSpot)) return null;
+    return prepared;
+  }
+
+  /** A price fetched before the click may still be signed: it was checked then, and `nowSpot` agrees. */
+  _stillPriced(action, lpSpot, nowSpot) {
+    if (!(Number(nowSpot) > 0)) return false;
+    try {
+      checkSpotDrift(action, Number(lpSpot), Number(nowSpot), effectiveSpotDriftPct(loadPriceNegotiation(), MAX_PRICE_TOLERANCE_PCT));
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -3470,10 +3596,20 @@ export class BrowserP2pFiatWallet {
         }
       }
     };
-    await getQuote("Getting a quote from the LP and checking its price against your own…");
     // How to open (Settings): strict waits for a batch; next-batch and fast open at once
     const openMode = normalizeOpenMode(opts.openMode ?? getOpenMode());
-    if (openMode !== "fast") {
+    const ready = this._fittingOpen(await opts.prepared, {
+      notional,
+      t,
+      cur,
+      posSide,
+      openMode,
+      nowSpot: opts.nowSpot,
+      maxDriftPct: opts.maxDriftPct,
+    });
+    if (ready) ({ q, notional } = ready);
+    else await getQuote("Getting a quote from the LP and checking its price against your own…");
+    if (openMode !== "fast" && !ready) {
       const p2p = String(q.quoteId).startsWith("p2pq-") || q.makerType === "p2p";
       const health = p2p ? null : await this.fetchLpHealth(t).catch(() => null);
       const why = openModeRefusal(openMode, health, { p2p });
@@ -3483,8 +3619,10 @@ export class BrowserP2pFiatWallet {
       return this._openStrict(held, { getQ: () => q, getQuote, t, lpName, cur, posSide, opts, status });
     }
     const pickStarted = Date.now();
-    let userVtxo = await this._pickOpenCoin(q.userCollateralSats, status);
-    if (userVtxo && !outlivesTerm(userVtxo, q.termSecs)) {
+    let userVtxo = ready?.coin;
+    if (ready) this._coins.reserve(userVtxo);
+    else userVtxo = await this._pickOpenCoin(q.userCollateralSats, status);
+    if (userVtxo && !ready && !outlivesTerm(userVtxo, q.termSecs)) {
       // The contract would expire on Arkade with this coin: renew first
       status("Your coin expires on Arkade before the term ends; renewing your coins first…");
       this._coins.release(userVtxo);
@@ -3512,31 +3650,15 @@ export class BrowserP2pFiatWallet {
     // Asked again with a new quote when the LP does not answer in time or cannot answer right
     // now. Safe: nothing is signed before a proposal is checked, and the LP's coin reservation
     // for an unanswered proposal runs out by itself.
-    let prop;
-    for (let attempt = 1; ; attempt++) {
+    let prop = ready?.prop;
+    for (let attempt = 1; !prop; attempt++) {
       status(
         attempt === 1
           ? "Asking the LP for the contract…"
           : `Asking the LP for the contract again (try ${attempt} of ${OPEN_TRIES})…`
       );
       try {
-        prop = await this.callLp(t, "open/propose", {
-          quoteId: q.quoteId,
-          userPubHex: this.userKey.pubHex,
-          manifestVersion: 4,
-          maxManifestVersion: MAX_MANIFEST_VERSION,
-          watchtowerPubHex: getWatchtowerPubkey() || undefined,
-          watchtowerBackupPubs: getWatchtowerBackups(),
-          userInput: {
-            txid: userVtxo.txid,
-            vout: userVtxo.vout,
-            value: Number(userVtxo.value),
-            tapTreeHex: hex.encode(this.userArkScript.encode()),
-            leafScriptHex: hex.encode(defaultLeafScript),
-          },
-          userChangeScriptHex: hex.encode(this.userArkScript.pkScript),
-        });
-        break;
+        prop = await this._askOpenContract(t, q, userVtxo);
       } catch (err) {
         if (!isRetryableOpenError(err) || attempt >= OPEN_TRIES) throw err;
         status(
@@ -3615,7 +3737,8 @@ export class BrowserP2pFiatWallet {
     let preSignedManifest = null;
     if (disputeClosure) {
       // v8: the watchtower's time follows from the expiry of both coins
-      const coinExpiresAt = manifestVer >= 8 ? await this._expiryOf(openCoins) : null;
+      const known = sameOutpoints(ready?.coinExpiresAt?.inputs, openCoins) ? ready.coinExpiresAt.at : null;
+      const coinExpiresAt = manifestVer >= 8 ? known || (await this._expiryOf(openCoins)) : null;
       if (manifestVer >= 8 && !coinExpiresAt) throw new Error("Arkade does not say when the coins expire; try again in a minute");
       checkManifest(prop.disputeManifest, {
         contractId: prop.positionId,
@@ -3710,19 +3833,28 @@ export class BrowserP2pFiatWallet {
       // LP's reply never arrives. A known but unfinalized tx (submitted, never finalized) has no
       // outputs and does not count.
       const done = await finalizeOrFound({
-        send: () =>
-          this.callLp(t, "open/finalize", {
+        send: () => {
+          const reply = this.callLp(t, "open/finalize", {
             positionId: prop.positionId,
             signedArkTxB64: base64.encode(arkTx.toPSBT()),
             signedUserCkB64: base64.encode(userCk.toPSBT()),
             userManifestSigHex: preSignedManifest?.user_manifest_sig_hex || undefined,
             userRefundSigHex: preSignedRefundSigHex || undefined,
-          }),
+          });
+          tellApp(opts.onSent, pendingPos);
+          status("Waiting for Arkade, usually 15 to 25 seconds…");
+          return reply;
+        },
         exists: () => this._outpointExists(arkTx.id, 0),
-        onWait: () => status("Waiting for Arkade to finalize the contract; this can take up to a minute…"),
       });
       pos = done.found ? reconcilePendingPosition(pendingPos, { vtxoExistsOnArkade: true }).position : done.reply;
     } catch (finErr) {
+      if (ready && isProposalGone(finErr) && (await this.noneSpent([pendingPos.inputOutpoint]).catch(() => false))) {
+        const m = loadPositions();
+        delete m[pendingPos.positionId];
+        savePositions(m);
+        throw Object.assign(finErr, { preparedGone: true });
+      }
       // Fallback: ask LP if it recorded the finalized position.
       if (!pos) {
         try {
@@ -3739,7 +3871,14 @@ export class BrowserP2pFiatWallet {
           if (recovered) pos = recovered;
         } catch {}
       }
-      if (!pos) throw finErr;
+      if (!pos) {
+        const m = loadPositions();
+        if (!finErr.openOutcomeUnknown && m[pendingPos.positionId]) {
+          m[pendingPos.positionId] = { ...m[pendingPos.positionId], openRefused: true };
+          savePositions(m);
+        }
+        throw finErr;
+      }
     }
     // The terms come from what was checked and signed; from the reply only whether it is open yet
     const { pendingSince, inputOutpoint, ...agreed } = pendingPos;
@@ -5140,7 +5279,33 @@ export class BrowserP2pFiatWallet {
     return { settled: false, position: pos };
   }
 
-  async closePosition(positionId, { maxDriftPct = null, onStatus = null } = {}) {
+  /**
+   * The slow part of a close, done before the click: the LP's close proposal and an independent
+   * price of the same moment. Signs nothing. Null when the position is not one to simply close.
+   */
+  async prepareClose(positionId) {
+    const pos = loadPositions()[positionId];
+    if (!pos || pos.status !== "open" || pos.onchain || pos.p2p || pos.pendingClose || pos.checkpointInFlight) return null;
+    if (hasLegacyDisputeLeaf(pos)) return null;
+    const target = {
+      url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
+      pubkey: pos.lpPubkey || pos.lpPubHex || null,
+      preferNip17: pos.lpTransport === "nostr-nip17",
+    };
+    const at = Math.floor(Date.now() / 1000);
+    const [liveSpot, prop] = await Promise.all([
+      this._independentSpot(pos),
+      this.callLp(target, "close/propose", { positionId }),
+    ]);
+    return { vtxoTxid: pos.vtxoTxid, liveSpot, prop, at };
+  }
+
+  /**
+   * `prepared` is what prepareClose() returned (or a promise of it) and `nowSpot` the price the app
+   * sees now; `onSent(position)` is called once the signed close is on its way, and `onRestart()`
+   * when the LP no longer had the proposal and it starts over after that.
+   */
+  async closePosition(positionId, { maxDriftPct = null, onStatus = null, prepared = null, nowSpot = 0, onSent = null, onRestart = null } = {}) {
     const status = (text) => {
       try {
         onStatus?.(text);
@@ -5164,6 +5329,10 @@ export class BrowserP2pFiatWallet {
     }
     await this._assertNoHalfDoneStep(positionId);
 
+    let ready = await prepared;
+    if (ready && (maxDriftPct != null || ready.vtxoTxid !== pos.vtxoTxid || !this._stillPriced("close", ready.prop.closeSpotUsd, nowSpot))) {
+      ready = null;
+    }
     status("Asking the LP for its close price…");
     const proposeOnce = () => this.callLp(target, "close/propose", { positionId });
     const proposeWithRetry = async () => {
@@ -5183,7 +5352,8 @@ export class BrowserP2pFiatWallet {
     let liveSpot;
     let prop;
     try {
-      [liveSpot, prop] = await Promise.all([this._independentSpot(pos), proposeWithRetry()]);
+      if (ready) ({ liveSpot, prop } = ready);
+      else [liveSpot, prop] = await Promise.all([this._independentSpot(pos), proposeWithRetry()]);
     } catch (err) {
       // The LP has no record of it (its open failed at the LP after Arkade took it): refund
       if (/unknown positionId/i.test(String(err?.message || ""))) {
@@ -5238,7 +5408,7 @@ export class BrowserP2pFiatWallet {
     checkClosePayout(pos, {
       spot: prop.closeSpotUsd,
       payoutSats: arkTx.getOutput(0).amount,
-      nowSecs: Math.floor(Date.now() / 1000),
+      nowSecs: ready?.at || Math.floor(Date.now() / 1000), // the interest up to the proposal
     });
 
     const ckHash = tapscriptSighash(ck, 0, [contractPkScript], [BigInt(pos.totalCollateralSats)], settleScript);
@@ -5272,7 +5442,7 @@ export class BrowserP2pFiatWallet {
       }
       return false;
     };
-    status("Signed close sent; waiting for Arkade to finalize it, this can take up to a minute…");
+    status("Waiting for Arkade, usually 15 to 25 seconds…");
 
     const partyKeys = [
       String(pos.userPubHex || this.userKey.pubHex).toLowerCase(),
@@ -5295,6 +5465,7 @@ export class BrowserP2pFiatWallet {
           nowSecs: Math.floor(Date.now() / 1000),
         })
       );
+      tellApp(onSent, loadPositions()[positionId]);
       try {
         await this._twoStepFinalize({
           target,
@@ -5307,7 +5478,20 @@ export class BrowserP2pFiatWallet {
           partyKeys,
         });
       } catch (err) {
-        await this._afterTwoStepFailure(positionId, pos, err, "close");
+        try {
+          await this._afterTwoStepFailure(positionId, pos, err, "close");
+        } catch (failure) {
+          // the LP no longer had what was prepared, and nothing was submitted: start over
+          if (!ready || failure !== err || !isProposalGone(err)) throw failure;
+          // it never reached Arkade, so there is no earlier close left to look for
+          const m = loadPositions();
+          if (m[positionId]?.pendingClose?.closeTxid === arkTx.id) {
+            delete m[positionId].pendingClose;
+            savePositions(m);
+          }
+          tellApp(onRestart);
+          return this.closePosition(positionId, { onStatus, onSent });
+        }
       }
     } else {
       attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
