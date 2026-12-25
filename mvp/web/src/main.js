@@ -728,7 +728,11 @@ walletTx.onChange(({ running, waiting }) => {
   }
   walletTxState = { running, waiting };
   // whatever was prepared may use a coin this transaction spends
-  if (busy) openPreparer.clear();
+  // and a price fetched now would be old by the time a queued close gets its turn
+  if (busy) {
+    openPreparer.clear();
+    closePreparer.clear();
+  }
   queueMicrotask(() => renderFiatSendPending());
   document.body.classList.toggle("wallet-busy", busy);
   renderWalletBusyPill();
@@ -770,6 +774,26 @@ function prepareOpenSoon() {
 function showConfirming() {
   setWalletTxConfirming(true); // the pill says so, until Arkade is done
   renderPositions();
+}
+/** The LP no longer had the proposal: nothing is being confirmed, it is done all over again. */
+function showRestarted() {
+  setWalletTxConfirming(false);
+  renderPositions();
+}
+
+/**
+ * Queue an open or close. Its steps are shown from the moment its turn comes: before that the
+ * pill is about the transaction still running.
+ */
+function runWithStatus(label, fn) {
+  return walletTx.run(label, async () => {
+    const progress = startTxStatus();
+    try {
+      return await fn(progress.set);
+    } finally {
+      progress.stop();
+    }
+  });
 }
 
 /**
@@ -3375,23 +3399,20 @@ function renderPositions() {
       renderPendingDeltas();
       btn.disabled = true;
       btn.textContent = "Closing…";
-      const progress = startCloseStatus(id);
-      const onSent = showConfirming;
+      const steps = { onSent: showConfirming, onRestart: showRestarted };
       let syncing = false;
       try {
-        const closed = await walletTx.run(`Closing ${id}`, () =>
+        const closed = await runWithStatus(`Closing ${id}`, (onStatus) =>
           runOwnPayoutOp(
-            () => appWallet.closePosition(id, { onStatus: progress.set, prepared, nowSpot: shownSpot(pCur), onSent }),
+            () => appWallet.closePosition(id, { onStatus, prepared, nowSpot: shownSpot(pCur), ...steps }),
             (r) => r?.userPayoutSats
           )
         );
-        progress.stop();
         closeRefusedMap.delete(id);
         showToast(closedToastText(id, closed), 8000);
         syncing = true;
         showResultThenSync(pendingId);
       } catch (e) {
-        progress.stop();
         reportCaught(e, "main");
         if (await settleGonePosition(id, e)) return;
         if (e?.noIndependentSpot) {
@@ -3402,15 +3423,12 @@ function renderPositions() {
         if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
           try {
             const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));
-            const progress2 = startCloseStatus(id);
-            const closed = await walletTx
-              .run(`Closing ${id}`, () =>
-                runOwnPayoutOp(
-                  () => appWallet.closePosition(id, { maxDriftPct: overridePct, onStatus: progress2.set, onSent }),
-                  (r) => r?.userPayoutSats
-                )
+            const closed = await runWithStatus(`Closing ${id}`, (onStatus) =>
+              runOwnPayoutOp(
+                () => appWallet.closePosition(id, { maxDriftPct: overridePct, onStatus, ...steps }),
+                (r) => r?.userPayoutSats
               )
-              .finally(() => progress2.stop());
+            );
             closeRefusedMap.delete(id);
             showToast(closedToastText(id, closed), 8000);
             syncing = true;
@@ -9050,26 +9068,32 @@ async function boot() {
     renderPendingDeltas();
     $("open-btn").disabled = true;
     $("open-btn").textContent = "Signing & Opening…";
-    // the steps of the open in the toast, at least every 10 s with the time elapsed
-    const progress = startTxStatus();
-    const onSent = () => {
-      showConfirming();
-      openSentAt = Date.now();
-      $("open-btn").textContent = "✓ Signed";
-      setTimeout(resetOpenBtn, OPEN_AGAIN_MS);
+    let resetTimer = null;
+    const steps = {
+      onSent: () => {
+        showConfirming();
+        openSentAt = Date.now();
+        $("open-btn").textContent = "✓ Signed";
+        resetTimer = setTimeout(resetOpenBtn, OPEN_AGAIN_MS);
+      },
+      onRestart: () => {
+        clearTimeout(resetTimer);
+        showRestarted();
+        if (click !== openClicks) return;
+        $("open-btn").disabled = true;
+        $("open-btn").textContent = "Signing & Opening…";
+      },
     };
     let syncing = false;
     try {
-      const pos = await walletTx
-        .run(`Locking ${fmtFiat(amt, cur)}`, () =>
-          appWallet.openPosition(amt, selected, selected.lpName, cur, side, {
-            onStatus: progress.set,
-            prepared,
-            nowSpot: shownSpot(cur),
-            onSent,
-          })
-        )
-        .finally(() => progress.stop());
+      const pos = await runWithStatus(`Locking ${fmtFiat(amt, cur)}`, (onStatus) =>
+        appWallet.openPosition(amt, selected, selected.lpName, cur, side, {
+          onStatus,
+          prepared,
+          nowSpot: shownSpot(cur),
+          ...steps,
+        })
+      );
       showToast(
         side === "long"
           ? `Opened 2× Long BTC (${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} margin) via ${pos.lpName}`
@@ -9083,16 +9107,13 @@ async function boot() {
       if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
         try {
           const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));
-          const progress2 = startTxStatus();
-          const pos = await walletTx
-            .run(`Locking ${fmtFiat(amt, cur)}`, () =>
-              appWallet.openPosition(amt, selected, selected.lpName, cur, side, {
-                maxDriftPct: overridePct,
-                onStatus: progress2.set,
-                onSent,
-              })
-            )
-            .finally(() => progress2.stop());
+          const pos = await runWithStatus(`Locking ${fmtFiat(amt, cur)}`, (onStatus) =>
+            appWallet.openPosition(amt, selected, selected.lpName, cur, side, {
+              maxDriftPct: overridePct,
+              onStatus,
+              ...steps,
+            })
+          );
           showToast(
             side === "long"
               ? `Opened 2× Long BTC (${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} margin) via ${pos.lpName}`

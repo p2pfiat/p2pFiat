@@ -293,7 +293,7 @@ test("a prepared open only sends the signed contract, and is told before Arkade 
 test("a preparation that no longer fits is left alone and the open asks anew", async () => {
   const normal = ["quote", "open/propose", "open/finalize"];
   for (const [why, change, extra] of [
-    ["another amount", {}, { notional: 11 }],
+    ["another amount", {}, { notional: 10.05 }],
     ["another side", { side: "long" }, {}],
     ["another LP", { lp: "ab".repeat(32) }, {}],
     ["another account", { userPubHex: "ab".repeat(32) }, {}],
@@ -305,6 +305,16 @@ test("a preparation that no longer fits is left alone and the open asks anew", a
     assert.equal(fits, null, why);
   }
   const prepared = await wallet.prepareOpen(10, target, "USD", "short");
+  const now = { t: wallet._normalizeTarget(target), cur: "USD", openMode: "fast", nowSpot: PRICE };
+  assert.ok(wallet._fittingOpen(prepared, { ...now, notional: 10, posSide: "short" }));
+  // a 2x long is entered in sats, so its amount in fiat follows the price a little
+  const long = { ...prepared, side: "long" };
+  assert.ok(wallet._fittingOpen(long, { ...now, notional: 10.05, posSide: "long" }));
+  assert.equal(wallet._fittingOpen(long, { ...now, notional: 10.2, posSide: "long" }), null);
+  // someone else's P2P request used the coin meanwhile, and may have spent it
+  wallet._coins.reserve(prepared.coin, Date.now() + 1);
+  wallet._coins.release(prepared.coin);
+  assert.equal(wallet._fittingOpen(prepared, { ...now, notional: 10, posSide: "short" }), null);
   sent = [];
   const pos = await open(prepared, { nowSpot: PRICE * 1.05 });
   assert.deepEqual(sent, normal);
@@ -324,8 +334,13 @@ test("an open whose proposal the LP forgot starts over and leaves nothing behind
     return call(t, method, params);
   };
   sent = [];
+  const events = [];
   try {
-    const pos = await open(prepared);
+    const pos = await open(prepared, {
+      onSent: (p) => events.push(`sent ${p.positionId === prepared.prop.positionId ? "prepared" : "new"}`),
+      onRestart: () => events.push(`restart, ${W.loadPositions()[prepared.prop.positionId] ? "still" : "no longer"} shown`),
+    });
+    assert.deepEqual(events, ["sent prepared", "restart, no longer shown", "sent new"]);
     assert.deepEqual(sent, ["open/finalize", "quote", "open/propose", "open/finalize"]);
     assert.equal(pos.status, "open");
     assert.equal(W.loadPositions()[prepared.prop.positionId], undefined);
@@ -387,9 +402,19 @@ test("a close with an old price, or whose proposal is gone, asks the LP again", 
     return call(t, method, params);
   };
   sent = [];
+  const events = [];
+  const steps = {
+    onSent: () => events.push("sent"),
+    onRestart: () => {
+      const { pendingClose, checkpointInFlight } = W.loadPositions()[two.positionId];
+      events.push(pendingClose || checkpointInFlight ? "restart, closing" : "restart, clean");
+    },
+  };
   try {
-    assert.equal((await wallet.closePosition(two.positionId, { prepared, nowSpot: PRICE })).status, "closed");
-    assert.ok(sent.includes("close/propose"));
+    assert.equal((await wallet.closePosition(two.positionId, { prepared, nowSpot: PRICE, ...steps })).status, "closed");
+    assert.deepEqual(events, ["sent", "restart, clean", "sent"]);
+    // straight to a new proposal: no search for the close that never was
+    assert.equal(sent[0], "close/propose");
   } finally {
     wallet.callLp = call;
   }

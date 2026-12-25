@@ -1001,12 +1001,12 @@ async function postJson(url, body) {
 // Waits before each retry of a two-step checkpoint call (see _sendCheckpointStep).
 export const CHECKPOINT_STEP_RETRY_MS = [2_000, 5_000, 10_000];
 
-/** Tell the app that `position` is signed and on its way; a problem on screen must not stop the wallet. */
-function tellSent(onSent, position) {
+/** Tell the app how far an open or close is; a problem on screen must not stop the wallet. */
+function tellApp(callback, ...args) {
   try {
-    onSent?.(position);
+    callback?.(...args);
   } catch (err) {
-    console.warn(`[sent] ${err?.message || err}`);
+    console.warn(`[app] ${err?.message || err}`);
   }
 }
 
@@ -3411,7 +3411,8 @@ export class BrowserP2pFiatWallet {
    * `opts.autoRoll` overrides the saved choice. For the rest of a fiat send: `opts.fiatSendTag`
    * marks the position, and `opts.minNotional` lets it be a little smaller (see _quoteForCoins).
    * `opts.prepared` is what prepareOpen() returned (or a promise of it) and `opts.nowSpot` the price
-   * the app sees now; `opts.onSent(position)` is called once the signed open is on its way.
+   * the app sees now; `opts.onSent(position)` is called once the signed open is on its way, and
+   * `opts.onRestart()` when the LP no longer had the proposal and it starts over after that.
    */
   async openPosition(notional, target = getLpUrl(), lpName = "", currency = "USD", side = "short", opts = {}) {
     const held = [];
@@ -3424,6 +3425,7 @@ export class BrowserP2pFiatWallet {
       if (!err?.preparedGone) throw err;
       // the LP no longer had what was prepared, and refused before submitting anything: start over
       release();
+      tellApp(opts.onRestart);
       return await this._openPosition(held, notional, target, lpName, currency, side, { ...opts, prepared: null });
     } finally {
       release();
@@ -3472,6 +3474,7 @@ export class BrowserP2pFiatWallet {
     const coin = this._coins.pick(coins.filter((v) => isLiveCoin(v)), q.userCollateralSats);
     if (!coin) return null;
     this._coins.release(coin); // only looked up: nothing is reserved until the click
+    const coinSeenAt = Date.now();
     if (!outlivesTerm(coin, q.termSecs)) return null;
     const prop = await this._askOpenContract(t, q, coin);
     let coinExpiresAt = null;
@@ -3486,6 +3489,7 @@ export class BrowserP2pFiatWallet {
       q,
       prop,
       coin,
+      coinSeenAt,
       coinExpiresAt,
       notional,
       cur,
@@ -3500,16 +3504,20 @@ export class BrowserP2pFiatWallet {
   /** `prepared` when it is for exactly this open and the price has not moved away since, else null. */
   _fittingOpen(prepared, { notional, t, cur, posSide, openMode, nowSpot, maxDriftPct }) {
     if (!prepared || maxDriftPct != null) return null;
+    const wanted = Number(notional);
+    const offBy = Math.abs(Number(prepared.notional) - wanted);
     const same =
       // a 2x long is entered in sats: its amount in fiat moves a little with the price
-      Math.abs(Number(prepared.notional) - Number(notional)) <= 0.01 * Number(notional) &&
+      offBy <= (posSide === "long" ? 0.01 * wanted : 0) &&
       prepared.cur === cur &&
       prepared.side === posSide &&
       prepared.openMode === openMode &&
       prepared.lp === (t.pubkey || t.url) &&
       prepared.userPubHex === this.userKey.pubHex &&
       prepared.watchtower === (getWatchtowerPubkey() || "") &&
-      !this._coins.isReserved(prepared.coin);
+      !this._coins.isReserved(prepared.coin) &&
+      // a P2P request from someone else does not go through the app's queue and may have spent it
+      !this._coins.heldSince(prepared.coin, prepared.coinSeenAt);
     if (!same || !this._stillPriced("open", prepared.q.spotPrice ?? prepared.q.spotUsd, nowSpot)) return null;
     return prepared;
   }
@@ -3833,7 +3841,7 @@ export class BrowserP2pFiatWallet {
             userManifestSigHex: preSignedManifest?.user_manifest_sig_hex || undefined,
             userRefundSigHex: preSignedRefundSigHex || undefined,
           });
-          tellSent(opts.onSent, pendingPos);
+          tellApp(opts.onSent, pendingPos);
           status("Waiting for Arkade, usually 15 to 25 seconds…");
           return reply;
         },
@@ -5294,9 +5302,10 @@ export class BrowserP2pFiatWallet {
 
   /**
    * `prepared` is what prepareClose() returned (or a promise of it) and `nowSpot` the price the app
-   * sees now; `onSent(position)` is called once the signed close is on its way.
+   * sees now; `onSent(position)` is called once the signed close is on its way, and `onRestart()`
+   * when the LP no longer had the proposal and it starts over after that.
    */
-  async closePosition(positionId, { maxDriftPct = null, onStatus = null, prepared = null, nowSpot = 0, onSent = null } = {}) {
+  async closePosition(positionId, { maxDriftPct = null, onStatus = null, prepared = null, nowSpot = 0, onSent = null, onRestart = null } = {}) {
     const status = (text) => {
       try {
         onStatus?.(text);
@@ -5456,7 +5465,7 @@ export class BrowserP2pFiatWallet {
           nowSecs: Math.floor(Date.now() / 1000),
         })
       );
-      tellSent(onSent, loadPositions()[positionId]);
+      tellApp(onSent, loadPositions()[positionId]);
       try {
         await this._twoStepFinalize({
           target,
@@ -5474,6 +5483,13 @@ export class BrowserP2pFiatWallet {
         } catch (failure) {
           // the LP no longer had what was prepared, and nothing was submitted: start over
           if (!ready || failure !== err || !isProposalGone(err)) throw failure;
+          // it never reached Arkade, so there is no earlier close left to look for
+          const m = loadPositions();
+          if (m[positionId]?.pendingClose?.closeTxid === arkTx.id) {
+            delete m[positionId].pendingClose;
+            savePositions(m);
+          }
+          tellApp(onRestart);
           return this.closePosition(positionId, { onStatus, onSent });
         }
       }

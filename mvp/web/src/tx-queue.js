@@ -63,6 +63,11 @@ const coinKey = (c) => `${String(c.txid).toLowerCase()}:${Number(c.vout)}`;
  */
 export function createCoinReservations({ ttlMs = COIN_RESERVATION_TTL_MS } = {}) {
   const held = new Map();
+  const lastHeld = new Map(); // coin -> when it was last set aside
+  const hold = (key, now) => {
+    held.set(key, now + ttlMs);
+    lastHeld.set(key, now);
+  };
   const live = (key, now) => {
     const until = held.get(key);
     if (until === undefined) return false;
@@ -74,8 +79,10 @@ export function createCoinReservations({ ttlMs = COIN_RESERVATION_TTL_MS } = {})
   };
   return {
     isReserved: (coin, now = Date.now()) => live(coinKey(coin), now),
+    /** Was `coin` set aside after `since`? It may then be spent, also when it is released again. */
+    heldSince: (coin, since) => (lastHeld.get(coinKey(coin)) ?? -Infinity) > since,
     reserve(coin, now = Date.now()) {
-      held.set(coinKey(coin), now + ttlMs);
+      hold(coinKey(coin), now);
       return coinKey(coin);
     },
     release(coinOrKey) {
@@ -91,7 +98,7 @@ export function createCoinReservations({ ttlMs = COIN_RESERVATION_TTL_MS } = {})
         .filter((c) => isLiveCoin(c, now / 1000) && Number(c.value) >= Number(minValue) && !live(coinKey(c), now))
         .sort(byLifeThenValue(now / 1000))[0];
       if (!coin) return null;
-      held.set(coinKey(coin), now + ttlMs);
+      hold(coinKey(coin), now);
       return coin;
     },
     size: () => held.size,
