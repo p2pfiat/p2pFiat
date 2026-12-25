@@ -644,6 +644,70 @@ async fn the_operators_word_alone_does_not_end_the_watch() {
     assert_eq!(chain.wallet_balance(&w1), 1_000_000);
 }
 
+/// Every save rewrites the live file, so a finished contract leaves it after a day. It stays known:
+/// the same package is not watched again, and it is still counted.
+#[tokio::test(flavor = "current_thread")]
+async fn a_finished_contract_moves_to_the_archive() {
+    const DAY: u64 = 86_400;
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(100);
+    let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::new(ArkVtxoState::Unspent), 0);
+    let done = build_contract_fixture("done", spec.clone(), None, None, None, 160, 9);
+    let live = build_contract_fixture("live", spec.clone(), None, None, None, 160, 8);
+    let renewed = build_contract_fixture("done", spec, None, None, None, 160, 7);
+    svc.register_package(done.clone(), 1000).unwrap();
+    svc.register_package(live, 1000).unwrap();
+    svc.storage
+        .update("done", |c| {
+            c.state = WatchState::SettledOffchain;
+            c.updated_at = 1000;
+        })
+        .unwrap();
+
+    svc.tick(&HashMap::new(), 1000 + DAY).await.unwrap();
+    assert!(svc.storage.get("done").is_some(), "not a full day yet");
+    svc.tick(&HashMap::new(), 1001 + DAY).await.unwrap();
+    assert!(svc.storage.get("done").is_none());
+    assert_eq!(svc.storage.get("live").unwrap().state, WatchState::Watching);
+
+    let archive = std::fs::read_to_string(svc.storage.archive_path()).unwrap();
+    assert_eq!(archive.lines().count(), 1);
+    let kept: ark_watchtower::storage::WatchedContract = serde_json::from_str(archive.trim()).unwrap();
+    assert_eq!((kept.package, kept.state), (done.clone(), WatchState::SettledOffchain), "the whole contract");
+
+    // also after a restart
+    let reopened = WatchtowerStorage::open(dir.path().join("wt.json")).unwrap();
+    for storage in [&svc.storage, &reopened] {
+        assert_eq!(storage.archived_states(), [WatchState::SettledOffchain]);
+        assert!(!storage.insert(done.clone(), 2 * DAY).unwrap(), "a package sent again is known");
+        assert_eq!(storage.list().len(), 1);
+    }
+    let s = svc.summary();
+    assert_eq!((s.packages_total, s.settled_offchain, s.watching), (2, 1, 1));
+
+    // the position's next coin is watched, under its own name
+    assert!(svc.register_new_package(renewed.clone(), 2 * DAY).unwrap().1);
+    assert!(svc.storage.get(&format!("done@{}", &renewed.vtxo_outpoint[..16])).is_some());
+    // nothing left to move: nothing is written
+    svc.tick(&HashMap::new(), 3 * DAY).await.unwrap();
+    assert_eq!(std::fs::read_to_string(svc.storage.archive_path()).unwrap(), archive);
+}
+
+/// When the archive cannot be written, nothing leaves the live file and the watch goes on.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failing_archive_loses_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(100);
+    let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::new(ArkVtxoState::SpentOffchain), 0);
+    svc.register_package(build_contract_fixture("done", spec.clone(), None, None, None, 160, 9), 1000).unwrap();
+    svc.register_package(build_contract_fixture("live", spec, None, None, None, 160, 8), 1000).unwrap();
+    svc.storage.update("done", |c| c.state = WatchState::SpentOnchain).unwrap();
+    std::fs::create_dir(svc.storage.archive_path()).unwrap();
+    svc.tick(&HashMap::new(), 1_000_000).await.unwrap();
+    assert_eq!(svc.storage.get("done").unwrap().state, WatchState::SpentOnchain);
+    assert_eq!(svc.storage.get("live").unwrap().spent_unproven_since, Some(1_000_000), "still watched");
+}
+
 /// The attack: a colluding operator calls the coin spent once. Without proof the watchtower still
 /// takes the coin onchain when it is due.
 #[tokio::test(flavor = "current_thread")]
@@ -719,9 +783,17 @@ async fn a_roll_or_the_oracles_records_prove_an_offchain_spend() {
     // the user's own roll: proof
     let mut rolled = build_contract_fixture("pos-9", spec.clone(), None, None, None, 160, 7);
     attach(&mut rolled, 1_795_086_400, 19);
+    let rolled_id = format!("pos-9@{}", &rolled.vtxo_outpoint[..16]);
     svc.register_package(rolled, 1100).unwrap();
+    // finished before the older coin was looked at: it stays, because it is that coin's proof
+    svc.storage.update(&rolled_id, |c| c.state = WatchState::SettledOffchain).unwrap();
+    assert_eq!(svc.storage.archive_final_before(u64::MAX).unwrap(), 0);
     svc.tick(&HashMap::new(), 1101).await.unwrap();
     assert_eq!(state("pos-9"), WatchState::SettledOffchain);
+    // a finished older coin proves nothing about the newer one: it may go
+    svc.storage.update(&rolled_id, |c| c.state = WatchState::Watching).unwrap();
+    assert_eq!(svc.storage.archive_final_before(u64::MAX).unwrap(), 1);
+    assert!(svc.storage.get("pos-9").is_none() && svc.storage.get(&rolled_id).is_some());
 
     // another contract with the same oracles: a record of one oracle is not enough, two are
     let mut other_pos = build_contract_fixture("pos-x", spec.clone(), None, None, None, 160, 6);
@@ -976,8 +1048,18 @@ async fn a_short_operator_outage_does_not_start_an_exit() {
     svc.register_package(build_contract_fixture("outage-1", spec, None, None, None, 180, 3), 1000).unwrap();
     let state = || svc.storage.get("outage-1").unwrap().state;
 
+    let db = dir.path().join("wt.json");
+    let outage = |st: &WatchtowerStorage| st.get("outage-1").unwrap().operator_outage.map(|o| (o.since, o.last_seen));
     svc.tick(&HashMap::new(), 10_000).await.unwrap();
+    // the start is saved; each look after that only now and then
+    let file = std::fs::read(&db).unwrap();
+    svc.tick(&HashMap::new(), 10_030).await.unwrap();
+    svc.tick(&HashMap::new(), 10_060).await.unwrap();
+    assert_eq!(std::fs::read(&db).unwrap(), file);
+    assert_eq!(outage(&svc.storage), Some((10_000, 10_060)));
+    assert_eq!(outage(&WatchtowerStorage::open(&db).unwrap()), Some((10_000, 10_000)));
     svc.tick(&HashMap::new(), 11_000).await.unwrap();
+    assert_eq!(outage(&WatchtowerStorage::open(&db).unwrap()), Some((10_000, 11_000)));
     assert_eq!(state(), WatchState::Watching);
     // the watchtower itself was off for hours: one failed check is not an outage of hours
     svc.tick(&HashMap::new(), 50_000).await.unwrap();
@@ -1605,10 +1687,19 @@ async fn an_expiring_coin_waits_for_lower_fees() {
     let expires = t0 + 168 * HOUR;
     let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::with_expiry(expires), 36 * HOUR);
     svc.register_package(build_contract_fixture("dear", spec, None, None, None, 160, 9), t0).unwrap();
-    for i in 0..3 {
-        svc.tick(&HashMap::new(), expires - 30 * HOUR + i).await.unwrap();
-        assert!(matches!(svc.storage.get("dear").unwrap().state, WatchState::SkippedUnprofitable { .. }));
+    let mut costs = Vec::new();
+    let mut on_disk = Vec::new();
+    for (i, rate) in [20.0, 19.0, 18.0].into_iter().enumerate() {
+        chain.set_fee_rate(Some(rate));
+        svc.tick(&HashMap::new(), expires - 30 * HOUR + i as u64).await.unwrap();
+        let WatchState::SkippedUnprofitable { estimated_cost_sats, .. } = svc.storage.get("dear").unwrap().state else {
+            panic!("not skipped");
+        };
+        costs.push(estimated_cost_sats);
+        on_disk.push(std::fs::read(dir.path().join("wt.json")).unwrap());
     }
+    assert!(costs[0] > costs[1] && costs[1] > costs[2], "each look has the new estimate: {costs:?}");
+    assert!(on_disk[0] == on_disk[1] && on_disk[1] == on_disk[2], "a moving estimate alone is not saved");
     chain.set_fee_rate(None);
     svc.tick(&HashMap::new(), expires - 29 * HOUR).await.unwrap();
     assert!(matches!(svc.storage.get("dear").unwrap().state, WatchState::Unrolling { .. }));
