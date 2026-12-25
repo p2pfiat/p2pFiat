@@ -2,7 +2,8 @@
 //! per-contract fee / bounty accounting.
 //!
 //! Every save rewrites the whole file, so finished contracts move to an append-only archive
-//! next to it (`<db_file>.archive.jsonl`) and only what is still watched is written each time.
+//! next to it (`watchtower.archive.jsonl` for `watchtower.json`) and only what is still watched is
+//! written each time.
 
 use crate::bounty::BountySpec;
 use anyhow::{anyhow, Context, Result};

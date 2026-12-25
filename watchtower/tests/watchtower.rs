@@ -1048,8 +1048,18 @@ async fn a_short_operator_outage_does_not_start_an_exit() {
     svc.register_package(build_contract_fixture("outage-1", spec, None, None, None, 180, 3), 1000).unwrap();
     let state = || svc.storage.get("outage-1").unwrap().state;
 
+    let db = dir.path().join("wt.json");
+    let outage = |st: &WatchtowerStorage| st.get("outage-1").unwrap().operator_outage.map(|o| (o.since, o.last_seen));
     svc.tick(&HashMap::new(), 10_000).await.unwrap();
+    // the start is saved; each look after that only now and then
+    let file = std::fs::read(&db).unwrap();
+    svc.tick(&HashMap::new(), 10_030).await.unwrap();
+    svc.tick(&HashMap::new(), 10_060).await.unwrap();
+    assert_eq!(std::fs::read(&db).unwrap(), file);
+    assert_eq!(outage(&svc.storage), Some((10_000, 10_060)));
+    assert_eq!(outage(&WatchtowerStorage::open(&db).unwrap()), Some((10_000, 10_000)));
     svc.tick(&HashMap::new(), 11_000).await.unwrap();
+    assert_eq!(outage(&WatchtowerStorage::open(&db).unwrap()), Some((10_000, 11_000)));
     assert_eq!(state(), WatchState::Watching);
     // the watchtower itself was off for hours: one failed check is not an outage of hours
     svc.tick(&HashMap::new(), 50_000).await.unwrap();

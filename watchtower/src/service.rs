@@ -746,11 +746,19 @@ impl WatchtowerService {
                     }
                     ArkVtxoState::OperatorUnreachable if indexer_url.is_some() => {
                         let wait = self.cfg.operator_outage_secs.saturating_add(delay);
-                        let outage = OperatorOutage::extend(contract.operator_outage, now, (wait / 2).max(600));
+                        let max_gap = (wait / 2).max(600);
+                        let outage = OperatorOutage::extend(contract.operator_outage, now, max_gap);
                         if contract.operator_outage.map(|o| o.since) != Some(outage.since) {
                             log::warn!("{}: operator unreachable", pkg.id);
                         }
-                        self.storage.update(&pkg.id, |c| c.operator_outage = Some(outage))?;
+                        // An outage concerns every contract at every look, and a save writes them
+                        // all. After a crash the last look may be a quarter of the gap too old.
+                        let saved_as = |o: OperatorOutage| (o.since, o.last_seen / (max_gap / 4));
+                        if contract.operator_outage.map(saved_as) == Some(saved_as(outage)) {
+                            self.storage.update_unsaved(&pkg.id, |c| c.operator_outage = Some(outage));
+                        } else {
+                            self.storage.update(&pkg.id, |c| c.operator_outage = Some(outage))?;
+                        }
                         if now.saturating_sub(outage.since) < wait {
                             return Ok(());
                         }
