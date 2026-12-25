@@ -1237,7 +1237,9 @@ export async function createLpServer({
     if (finalizeRetryBusy) return;
     finalizeRetryBusy = true;
     try {
-      const pending = Object.entries(store.read().pendingFinalizes || {});
+      // The file is megabytes and this runs every 30 s: read it again only after a change
+      let data = store.read();
+      const pending = Object.entries(data.pendingFinalizes || {});
       for (const [arkTxid, rec] of pending) {
         if (rec.kind === "renew") {
           await settleRenewal(arkTxid, rec);
@@ -1273,7 +1275,8 @@ export async function createLpServer({
           });
         }
       }
-      const orphans = findOrphanSubmittedPositions(store.read());
+      if (pending.length > 0) data = store.read();
+      const orphans = findOrphanSubmittedPositions(data);
       for (const pos of orphans) {
         try {
           const r = await indexerProvider.getVtxos({
@@ -1288,7 +1291,8 @@ export async function createLpServer({
           }
         } catch {}
       }
-      const needCache = Object.values(store.read().positions || {}).filter(
+      if (orphans.length > 0) data = store.read();
+      const needCache = Object.values(data.positions || {}).filter(
         (p) => p?.status === "open" && p.vtxoTxid && (!p.unrollCache || p.unrollCache.txid !== p.vtxoTxid)
       );
       for (const pos of needCache.slice(0, 4)) {

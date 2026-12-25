@@ -199,6 +199,94 @@ export async function fetchBlindExitRequests(outpoint, relays, authors, timeoutM
   return fetchRecordsByKind(EXIT_REQUEST_RECORD_KIND, outpoint, relays, authors, timeoutMs);
 }
 
+/** Coins per question, and records per answer: relays limit both. */
+export const COINS_PER_REQ = 20;
+const RECORDS_PER_REQ = 500;
+
+/**
+ * The records of many coins, over one connection per relay: `Map` of outpoint -> events. A new
+ * connection per coin costs far more than the question (a TLS handshake each).
+ *
+ * A relay that refuses a question about several coins, or may have cut off its answer, is asked
+ * again about half of them, down to one coin. As with one coin, unreachable relays are skipped.
+ */
+async function fetchRecordsByCoin(kind, outpoints, relays, authors, timeoutMs) {
+  const byCoin = new Map(outpoints.map((o) => [String(o).trim().toLowerCase(), new Map()]));
+  const coins = [...byCoin.keys()];
+  const normalizedAuthors = [...new Set(authors.map((a) => String(a).trim().toLowerCase()))];
+  if (!relays?.length || !normalizedAuthors.length || !coins.length) return new Map();
+  const groups = [];
+  for (let i = 0; i < coins.length; i += COINS_PER_REQ) groups.push(coins.slice(i, i + COINS_PER_REQ));
+
+  const askRelay = (url) =>
+    new Promise((resolve) => {
+      const todo = [...groups];
+      let ws;
+      let asked = null; // { id, coins, got }
+      let n = 0;
+      const done = () => {
+        clearTimeout(timer);
+        try {
+          ws?.close();
+        } catch {}
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      const next = () => {
+        const group = todo.shift();
+        if (!group) return done();
+        const limit = group.length === 1 ? 100 : RECORDS_PER_REQ;
+        asked = { id: `recs-${kind}-${n++}`, coins: group, got: 0, limit };
+        ws.send(JSON.stringify(["REQ", asked.id, { kinds: [kind], authors: normalizedAuthors, "#x": group, limit }]));
+      };
+      const halve = () => {
+        const half = Math.ceil(asked.coins.length / 2);
+        if (asked.coins.length > 1) todo.unshift(asked.coins.slice(0, half), asked.coins.slice(half));
+      };
+      try {
+        ws = new WebSocket(url);
+        ws.onopen = next;
+        ws.onerror = done;
+        ws.onclose = done;
+        ws.onmessage = (msg) => {
+          try {
+            const m = JSON.parse(msg.data);
+            if (m[0] === "EVENT" && m[1] === asked?.id) {
+              asked.got++;
+              for (const t of m[2].tags || []) {
+                if (t[0] === "x") byCoin.get(String(t[1]).toLowerCase())?.set(m[2].id, m[2]);
+              }
+            } else if (m[0] === "EOSE" && m[1] === asked?.id) {
+              ws.send(JSON.stringify(["CLOSE", asked.id]));
+              // a relay can have a lower limit than ours: a round number of records is suspect too
+              if (asked.got >= asked.limit || (asked.got > 0 && asked.got % 100 === 0)) halve();
+              next();
+            } else if (m[0] === "CLOSED" && m[1] === asked?.id) {
+              if (/^(rate-limited|auth-required|restricted|blocked)/.test(String(m[2] || ""))) return done();
+              halve();
+              next();
+            } else if (m[0] === "NOTICE" && asked?.coins.length > 1) {
+              // some relays refuse a question this way only; about one coin it may be just a message
+              halve();
+              next();
+            }
+          } catch {
+            done();
+          }
+        };
+      } catch {
+        done();
+      }
+    });
+  await Promise.all(relays.map(askRelay));
+  return new Map([...byCoin].map(([coin, events]) => [coin, [...events.values()]]));
+}
+
+/** Phase-1 `kind: 8882` Blind Exit lock events of many coins: `Map` of outpoint -> events. */
+export async function fetchBlindExitRequestsByCoin(outpoints, relays, authors, timeoutMs = 6_000) {
+  return fetchRecordsByCoin(EXIT_REQUEST_RECORD_KIND, outpoints, relays, authors, timeoutMs);
+}
+
 /**
  * Parse and verify `kind: 8881` offchain Ark dispute records containing a server-signed
  * `final_ark_tx_b64` so the counterparty or watchtower can broadcast `finalArkTx` on L1 if the

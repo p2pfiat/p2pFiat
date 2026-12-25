@@ -20,7 +20,7 @@ import {
   manifestBountyFields,
 } from "../web/src/dispute-manifest.js";
 import { fetchSlotAttestationProofs } from "./nostracle-client.mjs";
-import { fetchBlindExitRequests, parseBlindExitRequests } from "./dispute-record.mjs";
+import { fetchBlindExitRequests, fetchBlindExitRequestsByCoin, parseBlindExitRequests } from "./dispute-record.mjs";
 
 function outpointOf(pos) {
   return `${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`.toLowerCase();
@@ -101,6 +101,8 @@ export function createBlindExitWatcher({
   deprecatedServerPubkeys = [],
   checkpointTapscript,
   fetchExitRequests = fetchBlindExitRequests,
+  /** The same for all open positions at once. Without it, each round asks per position. */
+  fetchExitRequestsByCoin = fetchExitRequests === fetchBlindExitRequests ? fetchBlindExitRequestsByCoin : null,
   requestExit = null,
   requestDisputeSig,
   fetchSlotProofs = fetchSlotAttestationProofs,
@@ -125,13 +127,14 @@ export function createBlindExitWatcher({
       return p;
     });
 
-  async function refreshLocks(pos, timeoutMs = 4_000) {
+  /** `known`: the exit requests of this coin, when they were fetched already. */
+  async function refreshLocks(pos, timeoutMs = 4_000, known = null) {
     const manifest = pos.disputeManifest;
     const oracles = pos.oracleQuorum?.oracles || [];
     if (!manifest || Number(manifest.manifest_version) < 6 || oracles.length === 0) return null;
     const outpoint = outpointOf(pos);
     const authors = oracles.map((o) => String(o.pubkey).toLowerCase());
-    const events = await fetchExitRequests(outpoint, relays, authors, timeoutMs).catch(() => []);
+    const events = known || (await fetchExitRequests(outpoint, relays, authors, timeoutMs).catch(() => []));
     const parsed = parseBlindExitRequests(events, outpoint, oracles, manifest);
     if (parsed.length === 0) return pos.blindExitLock || null;
 
@@ -180,12 +183,12 @@ export function createBlindExitWatcher({
     return Boolean(lock?.lockedOracles?.length > 0);
   }
 
-  async function checkPosition(pos) {
+  async function checkPosition(pos, known = null) {
     const manifest = pos.disputeManifest;
     if (!manifest || Number(manifest.manifest_version) < 6 || pos.status !== "open") return null;
     const threshold = Number(pos.oracleQuorum?.threshold || manifest.oracle_quorum_threshold || 2);
     const oracles = pos.oracleQuorum?.oracles || [];
-    const lock = await refreshLocks(pos);
+    const lock = await refreshLocks(pos, undefined, known);
     if (!lock) return null;
 
     const now = nowSecs();
@@ -335,15 +338,23 @@ export function createBlindExitWatcher({
       const open = Object.values(store.read().positions || {}).filter(
         (p) => p.status === "open" && Number(p.disputeManifest?.manifest_version) >= 6
       );
-      for (const pos of open) {
+      const waits = (pos) => nowSecs() < (retry.get(pos.positionId)?.nextAt ?? 0);
+      const due = open.filter((pos) => !waits(pos));
+      const byCoin = fetchExitRequestsByCoin
+        ? await fetchExitRequestsByCoin(
+            due.map(outpointOf),
+            relays,
+            due.flatMap((pos) => (pos.oracleQuorum?.oracles || []).map((o) => String(o.pubkey).toLowerCase()))
+          ).catch(() => new Map())
+        : null;
+      for (const pos of due) {
         const now = nowSecs();
         const r = retry.get(pos.positionId);
-        if (r && now < r.nextAt) continue;
         const callsBefore = oracleCalls;
         let settled = false;
         let failed = false;
         try {
-          settled = (await checkPosition(pos))?.status === "settled";
+          settled = (await checkPosition(pos, byCoin && (byCoin.get(outpointOf(pos)) || [])))?.status === "settled";
         } catch (err) {
           failed = true;
           log.warn?.(`  Blind watch    : ${pos.positionId} ${err?.message || err}`);
