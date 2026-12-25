@@ -1,6 +1,8 @@
 // The simple view of the wallet: the fiat balance. Everything else is under "Advanced".
 // Pure and DOM-free so it can be unit-tested in Node.
 
+import { confirmingKind } from "./confirming.js";
+
 /** "↑ To USD" makes sense once the rest is shown and there is bitcoin to lock. */
 export function showToFiat({ advanced, spendingSats, vaultSats }) {
   return Boolean(advanced) && (Number(spendingSats) > 0 || Number(vaultSats) > 0);
@@ -21,7 +23,7 @@ export function positionSummary(
   let refreshing = 0;
   for (const p of Object.values(positions || {})) {
     if (p?.status === "pending") {
-      if (p.awaitingFinalize) attention++;
+      if (p.awaitingFinalize && !confirmingKind(p, nowSecs)) attention++;
       continue;
     }
     if (p?.status !== "open") continue;

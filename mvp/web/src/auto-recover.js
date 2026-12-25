@@ -1,6 +1,8 @@
 // Automatic background recovery for submitted-but-unfinalized Arkade transactions.
 // Pure and DOM-free so it can run both in the web wallet and in Node unit tests.
 
+import { confirmingKind } from "./confirming.js";
+
 const PERMANENT_ERROR_RE =
   /no pending transaction|expired|no coin of this wallet is locked|no position with the same contract address/i;
 
@@ -8,7 +10,7 @@ const PERMANENT_ERROR_RE =
  * Collect ordered recovery targets from locally stored positions and Arkade-discovered
  * stuck transactions, deduplicating orphan txs that already match a tracked pending lock.
  */
-export function collectRecoveryTargets({ positions, stuckTxs } = {}) {
+export function collectRecoveryTargets({ positions, stuckTxs, nowSecs = Math.floor(Date.now() / 1000) } = {}) {
   const posList = Array.isArray(positions) ? positions : Object.values(positions || {});
   const seenTxids = new Set();
   const targets = [];
@@ -17,6 +19,7 @@ export function collectRecoveryTargets({ positions, stuckTxs } = {}) {
     if (p?.status !== "pending" || p?.awaitingFinalize !== true || !p?.vtxoTxid || !p?.positionId) continue;
     const arkTxid = String(p.vtxoTxid).toLowerCase();
     seenTxids.add(arkTxid);
+    if (confirmingKind(p, nowSecs)) continue; // Arkade is still working on it
     targets.push({ kind: "lock", key: `lock:${p.positionId}`, id: p.positionId, arkTxid });
   }
 

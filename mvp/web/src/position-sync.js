@@ -131,6 +131,7 @@ export function reconcilePendingPosition(
     const promoted = { ...pendingPos, status: "open" };
     delete promoted.pendingSince;
     delete promoted.awaitingFinalize;
+    delete promoted.openRefused;
     return { action: "promote", position: promoted };
   }
   const ageSecs = nowSecs - Number(pendingPos.pendingSince || pendingPos.openedAt || nowSecs);

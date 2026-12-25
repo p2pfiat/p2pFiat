@@ -28,6 +28,11 @@ export function isRetryableOpenError(err) {
   );
 }
 
+/** True when the LP refuses because it no longer has the proposal: it submitted nothing then. */
+export function isProposalGone(err) {
+  return /(open|close) proposal expired|unknown pending (positionId|close)/i.test(String(err?.message || err || ""));
+}
+
 /** While the LP's reply to `open/finalize` is out, how often to look for the contract on Arkade. */
 export const FINALIZE_POLL_MS = 3_000;
 /** After this long without the LP's reply, the app says once that it is still waiting. */
