@@ -128,6 +128,32 @@ export function combineAmount(need, freeSum) {
   return Math.min(Number(freeSum), Math.ceil(Number(need) * COMBINE_MARGIN));
 }
 
+/**
+ * At most this many coins are combined before the click. The exit to L1 of the new coin takes one
+ * transaction per coin more, plus one, on top of those of the coins themselves. Those are often
+ * dozens already (measured for payouts of closed positions on Mutinynet: 35 to 46), so a limit on
+ * their depth would block nearly every combination.
+ */
+export const COMBINE_AHEAD_MAX_COINS = 4;
+
+/**
+ * The coins to combine before the click, or null when one coin is enough, or not even the few
+ * largest are: those first, so as few as possible, with a little margin where there is.
+ */
+export function coinsToCombine(coins, need) {
+  const n = Number(need);
+  const list = (coins || []).filter((c) => Number(c?.value) > 0).sort((a, b) => Number(b.value) - Number(a.value));
+  if (!(n > 0) || list.length < 2 || Number(list[0].value) >= n) return null;
+  const picked = [];
+  let sum = 0;
+  for (const c of list) {
+    if (sum >= n * COMBINE_MARGIN || picked.length === COMBINE_AHEAD_MAX_COINS) break;
+    picked.push(c);
+    sum += Number(c.value);
+  }
+  return sum >= n ? picked : null;
+}
+
 /** The message when Spending does not hold enough for the open at all. */
 export function notEnoughText(plan) {
   return `Not enough bitcoin in Spending for this position: it needs ${plan.need.toLocaleString("en-US")} sats, you have ${plan.allSum.toLocaleString("en-US")} sats. Add bitcoin to Spending or lock a smaller amount.`;

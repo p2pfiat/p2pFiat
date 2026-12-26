@@ -63,6 +63,33 @@ export function marginSats(pos) {
   return userShare(pos, spot, Number(pos.carriedInterestUsd || 0), base) + res;
 }
 
+/**
+ * What an open position pays out at `spot` now, for the screen: the same sum the wallet checks a
+ * close against, or what was put in while there is no price yet.
+ */
+export function estimatedPayoutSats(pos, spot, nowSecs) {
+  if (!(Number(spot) > 0) || !(Number(pos?.totalCollateralSats) - 2 * exitReserveOf(pos) > 2 * DUST)) {
+    return Number(pos?.userPayoutSats || pos?.userCollateralSats || 0);
+  }
+  return Math.max(0, userEquitySats(pos, Number(spot), nowSecs));
+}
+
+/**
+ * Profit or loss of an open 2x long at `spot`. The exit reserve comes back whole, so it is no
+ * profit: in fiat it is left out, in sats it is in the margin as well as in the payout.
+ */
+export function longPnl(pos, spot, nowSecs) {
+  const payoutSats = estimatedPayoutSats(pos, spot, nowSecs);
+  const notional = Number(pos.notional ?? pos.notionalUsd ?? 0);
+  const fiat = Number(spot) > 0 ? ((payoutSats - exitReserveOf(pos)) / 1e8) * Number(spot) - notional : 0;
+  return {
+    payoutSats,
+    sats: payoutSats - Number(marginSats(pos) || 0),
+    fiat,
+    pct: notional > 0 ? (fiat / notional) * 100 : 0,
+  };
+}
+
 // Clocks differ a little between wallet and LP, and both round.
 const tolerance = (pos) => 10 + Math.ceil(Number(pos.totalCollateralSats) * 0.0005);
 

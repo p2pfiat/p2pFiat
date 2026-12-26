@@ -10,6 +10,8 @@ import {
   checkRollSplit,
   carriedAfterRoll,
   checkSpotDrift,
+  estimatedPayoutSats,
+  longPnl,
   marginSats,
   userEquitySats,
 } from "../web/src/settle-check.js";
@@ -175,4 +177,38 @@ test("the margin follows the last roll, not the opening", () => {
   assert.equal(marginSats(position()), null, "unknown");
   assert.equal(marginSats(undefined), null);
   assert.equal(marginSats(position({ rollCount: 2, userCollateralSats: 5, openSpotPrice: 0 })), 5, "incomplete record");
+});
+
+// Two positions opened and closed on Mutinynet on 2026-12-25: what the app shows has to be what
+// the LP paid. Each side has an exit reserve in the contract.
+const livePeg = {
+  status: "open", side: "short", currency: "EUR", notional: 2, openSpotPrice: 46642, fundingRateBpsPerDay: 3, openedAt: 1798238384,
+  userCollateralSats: 4378, lpCollateralSats: 4370, totalCollateralSats: 8748, exitReserveSats: 86,
+};
+const liveLong = {
+  status: "open", side: "long", currency: "USD", notional: 2, openSpotPrice: 49866, fundingRateBpsPerDay: -3, openedAt: 1798238592,
+  userCollateralSats: 4094, lpCollateralSats: 4086, totalCollateralSats: 8180, exitReserveSats: 80,
+};
+
+test("the payout shown is the one the LP pays, exit reserve included", () => {
+  assert.equal(estimatedPayoutSats(livePeg, 46643, 1798238487), 4374);
+  assert.equal(estimatedPayoutSats(liveLong, 49842, 1798239568), 4087);
+  // without a price yet, or with an incomplete record: what was put in
+  assert.equal(estimatedPayoutSats(livePeg, 0, 1798238487), 4378);
+  assert.equal(estimatedPayoutSats({ ...livePeg, totalCollateralSats: undefined }, 46643, 1798238487), 4378);
+  // contracts without a reserve are as before
+  assert.equal(estimatedPayoutSats(position(), 60_000, T0), userEquitySats(position(), 60_000, T0));
+});
+
+test("a 2x long that was just opened shows no profit", () => {
+  const now = longPnl(liveLong, 49866, liveLong.openedAt);
+  assert.ok(Math.abs(now.pct) < 0.3, `${now.pct}%`);
+  assert.ok(now.sats <= 0 && now.sats >= -10, `${now.sats} sats: the opening fee`);
+  const later = longPnl(liveLong, 49842, 1798239568);
+  assert.equal(later.payoutSats, 4087);
+  assert.equal(later.sats, -7);
+  assert.ok(later.fiat < 0);
+  // twice the move of the price
+  assert.ok(Math.abs(longPnl(liveLong, 49866 * 1.1, liveLong.openedAt).pct - 20) < 0.5);
+  assert.equal(longPnl(liveLong, 0, liveLong.openedAt).fiat, 0, "no price yet");
 });

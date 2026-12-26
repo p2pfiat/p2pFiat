@@ -75,6 +75,7 @@ import {
 import { batchEventText, cleanupPlan } from "./coin-cleanup.js";
 import { STALE_FINISH_AFTER_MS, loadStaleFinishMaxLossBps, staleFinishRefusal } from "./stale-finish.js";
 import {
+  coinsToCombine,
   combineAmount,
   finalizeOrFound,
   isRetryableOpenError,
@@ -3456,9 +3457,10 @@ export class BrowserP2pFiatWallet {
    * The slow part of an open, done before the click: a checked quote, a coin that can pay it and the
    * LP's contract proposal. Signs nothing and reserves nothing here; openPosition() still makes
    * every check on the proposal. Returns null when an open needs more than this (a strict open,
-   * coins to combine or renew, a P2P maker): then it takes the normal way.
+   * coins to combine or renew, a P2P maker): then it takes the normal way. `onSplit({ need,
+   * termSecs })` is called when combining coins first would help, see combineAhead().
    */
-  async prepareOpen(notional, target = getLpUrl(), currency = "USD", side = "short") {
+  async prepareOpen(notional, target = getLpUrl(), currency = "USD", side = "short", { onSplit = null } = {}) {
     const openMode = normalizeOpenMode(getOpenMode());
     if (openMode === "strict") return null;
     const cur = String(currency || "USD").toUpperCase();
@@ -3472,7 +3474,11 @@ export class BrowserP2pFiatWallet {
     if (String(q.quoteId).startsWith("p2pq-") || q.makerType === "p2p") return null;
     if (openMode !== "fast" && openModeRefusal(openMode, health, { p2p: false })) return null;
     const coin = this._coins.pick(coins.filter((v) => isLiveCoin(v)), q.userCollateralSats);
-    if (!coin) return null;
+    if (!coin) {
+      const split = { need: Number(q.userCollateralSats), termSecs: q.termSecs };
+      if (this._coinsToCombine(coins, split)) tellApp(onSplit, split);
+      return null;
+    }
     this._coins.release(coin); // only looked up: nothing is reserved until the click
     const coinSeenAt = Date.now();
     if (!outlivesTerm(coin, q.termSecs)) return null;
@@ -3499,6 +3505,46 @@ export class BrowserP2pFiatWallet {
       userPubHex: this.userKey.pubHex,
       watchtower: getWatchtowerPubkey() || "",
     };
+  }
+
+  /**
+   * Which of `coins` to combine before the click, or null when that does not help or is not free:
+   * another transaction is running, or a coin would expire before the term ends (the combined coin
+   * expires with the first of them).
+   */
+  _coinsToCombine(coins, { need, termSecs }) {
+    if (this.arkOnline === false || this._coins.size() > 0 || Number(this.info?.fees?.txFeeRate || 0) > 0) return null;
+    const live = coins.filter((c) => isLiveCoin(c));
+    if (live.some((c) => Number(c.value) >= need)) return null;
+    return coinsToCombine(live.filter((c) => outlivesTerm(c, termSecs) && !c.assets?.length), need);
+  }
+
+  /**
+   * Combine coins before the click, for an open of `need` sats. They are sent whole to oneself:
+   * without change there is nothing an operator can keep. `onSend()` is called right before that.
+   * Resolves to true once the new coin is there, to false when there was nothing to do.
+   */
+  async combineAhead({ need, termSecs }, { onSend = null } = {}) {
+    const since = Date.now() - 1;
+    const coins = this._coinsToCombine(await this.wallet.getVtxos(), { need, termSecs });
+    const address = coins && (await this.wallet.getAddress());
+    // A P2P request from someone else does not go through the app's queue: it may have taken a coin
+    // while we were looking. From this check to the reservation nothing else can run.
+    if (!coins || this._coins.size() > 0 || coins.some((c) => this._coins.heldSince(c, since))) return false;
+    for (const c of coins) this._coins.reserve(c);
+    try {
+      tellApp(onSend);
+      const amount = coins.reduce((sum, c) => sum + Number(c.value), 0);
+      await this.wallet.send({ recipients: [{ address, amount }], selectedVtxos: coins, maxChangeFee: 0 });
+      const deadline = Date.now() + OPEN_COIN_WAIT_MS;
+      while (Date.now() < deadline) {
+        if ((await this.wallet.getVtxos()).some((v) => isLiveCoin(v) && Number(v.value) >= need)) return true;
+        await new Promise((r) => setTimeout(r, 1_000));
+      }
+      return false;
+    } finally {
+      for (const c of coins) this._coins.release(c);
+    }
   }
 
   /** `prepared` when it is for exactly this open and the price has not moved away since, else null. */
