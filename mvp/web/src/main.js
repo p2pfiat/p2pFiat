@@ -124,7 +124,7 @@ import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
 import { confirmingKind } from "./confirming.js";
-import { CLOSE_PREPARED_MAX_AGE_MS, OPEN_PREPARED_MAX_AGE_MS, createPreparer } from "./prepared.js";
+import { CLOSE_PREPARED_MAX_AGE_MS, OPEN_PREPARED_MAX_AGE_MS, createCombineAhead, createPreparer } from "./prepared.js";
 import { createRollCoordinator } from "./roll-flow.js";
 import { createAutoRecoverer } from "./auto-recover.js";
 import { estimatedPayoutSats, exitReserveOf, longPnl, marginSats, userEquitySats } from "./settle-check.js";
@@ -742,8 +742,8 @@ walletTx.onChange(({ running, waiting }) => {
 const preparedAllowed = () =>
   Boolean(appWallet) && arkOnlineState && !walletTx.busy() && document.visibilityState === "visible";
 const openPreparer = createPreparer({
-  prepare: ({ amt, lp, cur, side, key, combine }) =>
-    appWallet.prepareOpen(amt, lp, cur, side, { onSplit: combine ? (split) => combineCoinsAhead(key, split) : null }),
+  prepare: ({ amt, lp, cur, side, key }) =>
+    appWallet.prepareOpen(amt, lp, cur, side, { onSplit: (split) => combiner.split(key, split) }),
   maxAgeMs: OPEN_PREPARED_MAX_AGE_MS,
   renewals: 3,
   allowed: () => preparedAllowed() && lockFormShown(),
@@ -761,7 +761,8 @@ function lockFormShown() {
 function openPrepareKey(lp) {
   return [$("usd-input").value, activeCurrency, activeSide, lp.offerKey, lp.acceptOracles].join("|");
 }
-function prepareOpenSoon({ combine = true } = {}) {
+/** `chosen`: the user just chose this amount, currency, side or offer (not only looks at the form). */
+function prepareOpenSoon({ chosen = true } = {}) {
   const lp = getSelectedLp();
   const amt = getActiveTradeNotionalFiat();
   if (!(amt > 0) || !lp.pubkey || lp.offer?.makerType === "p2p" || !preparedAllowed() || !lockFormShown()) {
@@ -769,26 +770,29 @@ function prepareOpenSoon({ combine = true } = {}) {
     return;
   }
   const key = openPrepareKey(lp);
-  openPreparer.want(key, { amt, lp, cur: activeCurrency, side: activeSide, key, combine });
+  openPreparer.want(key, { amt, lp, cur: activeCurrency, side: activeSide, key });
+  if (chosen) combiner.chose(key);
 }
 /**
- * The amount the user is looking at needs coins combined first, which takes Arkade about 10
- * seconds: do that now, not after the click. The user only sends to themselves here, and a click
- * meanwhile waits its turn. If it fails, the click combines them.
+ * The amount the user chose needs coins combined first, which takes Arkade about 10 seconds: do
+ * that now, not after the click. The user only sends to themselves here, and a click meanwhile
+ * waits its turn. If it fails, the click combines them.
  */
-function combineCoinsAhead(key, split) {
-  if (!preparedAllowed() || !lockFormShown() || key !== openPrepareKey(getSelectedLp())) return;
-  walletTx
-    .run("Combining your coins for this amount", () => {
-      setWalletTxConfirming(true); // an open or close may be asked for already
-      return runOwnPayoutOp(
-        () => appWallet.combineAhead(split),
-        () => 0
-      );
-    })
-    .then((done) => done && prepareOpenSoon({ combine: false }))
-    .catch(() => {});
-}
+const combiner = createCombineAhead({
+  currentKey: () => openPrepareKey(getSelectedLp()),
+  allowed: () => preparedAllowed() && lockFormShown(),
+  run: (split) =>
+    walletTx
+      .run("Combining your coins for this amount", () =>
+        runOwnPayoutOp(
+          // once it is sent, an open or close may be asked for already
+          () => appWallet.combineAhead(split, { onSend: () => setWalletTxConfirming(true) }),
+          () => 0
+        )
+      )
+      .then((done) => done && prepareOpenSoon({ chosen: false }))
+      .catch(() => {}),
+});
 
 /** The signed open or close is on its way: show it and give the screen back to the user. */
 function showConfirming() {
@@ -1585,7 +1589,7 @@ function shownSpot(cur) {
 function closedToastText(id, closed) {
   return closed?.refunded
     ? `Refunded ${id}: the LP had no record of this position (its open failed at the LP), so both sides got back what they put in — ${Number(closed.userPayoutSats || 0).toLocaleString()} sats to you`
-    : `Closed ${id}: received ${closed.userPayoutSats} sats at ${curSym(closed.currency)}${Number(closed.closeSpotUsd).toLocaleString()}`;
+    : `Closed ${id}: received ${closed.userPayoutSats} sats at ${curSym(closed.currency || "USD")}${Number(closed.closeSpotUsd).toLocaleString()}`;
 }
 
 function getActiveTradeNotionalFiat() {
@@ -6530,7 +6534,7 @@ async function boot() {
     if (!body) return;
     body.classList.toggle("hidden", !open);
     head?.classList.toggle("open", open);
-    if (open && bodyId === "lock-body") prepareOpenSoon();
+    if (open && bodyId === "lock-body") prepareOpenSoon({ chosen: false });
   }
 
   function toggleSection(bodyId) {
@@ -9062,6 +9066,7 @@ async function boot() {
     };
     const selected = getSelectedLp();
     const prepared = openPreparer.take(openPrepareKey(selected));
+    combiner.reset(); // the user may well be done after this one: only for a new choice
     const cur = activeCurrency;
     const side = activeSide;
     const estSats =
@@ -9154,8 +9159,7 @@ async function boot() {
         renderPendingDeltas();
       }
       resetOpenBtn();
-      // the user may well be done now: no coins are combined for a next open nobody asked for
-      prepareOpenSoon({ combine: false });
+      prepareOpenSoon({ chosen: false });
     }
   };
 
@@ -9728,7 +9732,7 @@ async function boot() {
   refreshNostrProfile();
   appWallet.onP2pPositionClosed = (closed) => {
     showToast(
-      `🤝 Peer closed P2P ${closed.positionId}: settled ${Number(closed.userPayoutSats || 0).toLocaleString()} sats at ${curSym(closed.currency)}${Number(closed.closeSpotUsd).toLocaleString()}`,
+      `🤝 Peer closed P2P ${closed.positionId}: settled ${Number(closed.userPayoutSats || 0).toLocaleString()} sats at ${curSym(closed.currency || "USD")}${Number(closed.closeSpotUsd).toLocaleString()}`,
       6000
     );
     refresh().catch(() => {});

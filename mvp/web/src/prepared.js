@@ -86,3 +86,57 @@ export function createPreparer({
     },
   };
 }
+
+/** The amount must stay the same this long before coins are combined for it: no half-typed one. */
+export const COMBINE_DELAY_MS = 2_000;
+
+/**
+ * Decides when coins are combined before the click. Unlike a preparation this signs something (a
+ * send to oneself), so only for what the user chose (`chose`), when the preparation found that it
+ * is needed (`split`), once the choice stands for `delayMs`, and at most once until `reset`.
+ * `run(split)` does it; `currentKey()` is what the screen shows at that moment.
+ */
+export function createCombineAhead({
+  run,
+  currentKey,
+  allowed = () => true,
+  delayMs = COMBINE_DELAY_MS,
+  now = Date.now,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
+}) {
+  let chosen = null; // { key, at }
+  let found = null; // { key, split }
+  let used = false;
+  let timer = null;
+  const stopTimer = () => {
+    if (timer !== null) clearTimer(timer);
+    timer = null;
+  };
+  const plan = () => {
+    stopTimer();
+    if (used || !chosen || chosen.key !== found?.key) return;
+    const { key, split } = found;
+    timer = setTimer(() => {
+      timer = null;
+      if (!allowed() || currentKey() !== key) return;
+      used = true;
+      run(split);
+    }, Math.max(0, chosen.at + delayMs - now()));
+  };
+  return {
+    chose(key) {
+      if (chosen?.key !== key) chosen = { key, at: now() };
+      plan();
+    },
+    split(key, split) {
+      found = { key, split };
+      plan();
+    },
+    reset() {
+      stopTimer();
+      chosen = found = null;
+      used = false;
+    },
+  };
+}

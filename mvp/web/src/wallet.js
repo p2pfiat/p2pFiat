@@ -75,6 +75,7 @@ import {
 import { batchEventText, cleanupPlan } from "./coin-cleanup.js";
 import { STALE_FINISH_AFTER_MS, loadStaleFinishMaxLossBps, staleFinishRefusal } from "./stale-finish.js";
 import {
+  coinsToCombine,
   combineAmount,
   finalizeOrFound,
   isRetryableOpenError,
@@ -3457,7 +3458,7 @@ export class BrowserP2pFiatWallet {
    * LP's contract proposal. Signs nothing and reserves nothing here; openPosition() still makes
    * every check on the proposal. Returns null when an open needs more than this (a strict open,
    * coins to combine or renew, a P2P maker): then it takes the normal way. `onSplit({ need,
-   * termSecs })` is called when the coins would have to be combined, see combineAhead().
+   * termSecs })` is called when combining coins first would help, see combineAhead().
    */
   async prepareOpen(notional, target = getLpUrl(), currency = "USD", side = "short", { onSplit = null } = {}) {
     const openMode = normalizeOpenMode(getOpenMode());
@@ -3474,7 +3475,8 @@ export class BrowserP2pFiatWallet {
     if (openMode !== "fast" && openModeRefusal(openMode, health, { p2p: false })) return null;
     const coin = this._coins.pick(coins.filter((v) => isLiveCoin(v)), q.userCollateralSats);
     if (!coin) {
-      tellApp(onSplit, { need: Number(q.userCollateralSats), termSecs: q.termSecs });
+      const split = { need: Number(q.userCollateralSats), termSecs: q.termSecs };
+      if (this._coinsToCombine(coins, split)) tellApp(onSplit, split);
       return null;
     }
     this._coins.release(coin); // only looked up: nothing is reserved until the click
@@ -3506,33 +3508,43 @@ export class BrowserP2pFiatWallet {
   }
 
   /**
-   * Combine coins before the click, for an open of `need` sats. Only when nothing else uses them
-   * and every one lasts the term: the combined coin expires with the first of them. Resolves to
-   * true once a coin that is big enough is there, to false when there was nothing to do.
+   * Which of `coins` to combine before the click, or null when that does not help or is not free:
+   * another transaction is running, or a coin would expire before the term ends (the combined coin
+   * expires with the first of them).
    */
-  async combineAhead({ need, termSecs }) {
-    if (this.arkOnline === false || this._coins.size() > 0) return false;
-    const coins = (await this.wallet.getVtxos()).filter((v) => isLiveCoin(v));
-    const plan = planOpenCoin(coins, need, (c) => this._coins.isReserved(c));
-    if (plan.action !== "combine" || !coins.every((c) => outlivesTerm(c, termSecs))) return false;
-    // a P2P request from someone else does not go through the app's queue
+  _coinsToCombine(coins, { need, termSecs }) {
+    if (this.arkOnline === false || this._coins.size() > 0 || Number(this.info?.fees?.txFeeRate || 0) > 0) return null;
+    const live = coins.filter((c) => isLiveCoin(c));
+    if (live.some((c) => Number(c.value) >= need)) return null;
+    return coinsToCombine(live.filter((c) => outlivesTerm(c, termSecs) && !c.assets?.length), need);
+  }
+
+  /**
+   * Combine coins before the click, for an open of `need` sats. They are sent whole to oneself:
+   * without change there is nothing an operator can keep. `onSend()` is called right before that.
+   * Resolves to true once the new coin is there, to false when there was nothing to do.
+   */
+  async combineAhead({ need, termSecs }, { onSend = null } = {}) {
+    const since = Date.now() - 1;
+    const coins = this._coinsToCombine(await this.wallet.getVtxos(), { need, termSecs });
+    const address = coins && (await this.wallet.getAddress());
+    // A P2P request from someone else does not go through the app's queue: it may have taken a coin
+    // while we were looking. From this check to the reservation nothing else can run.
+    if (!coins || this._coins.size() > 0 || coins.some((c) => this._coins.heldSince(c, since))) return false;
     for (const c of coins) this._coins.reserve(c);
     try {
-      await this._combineCoins(need, plan);
+      tellApp(onSend);
+      const amount = coins.reduce((sum, c) => sum + Number(c.value), 0);
+      await this.wallet.send({ recipients: [{ address, amount }], selectedVtxos: coins, maxChangeFee: 0 });
       const deadline = Date.now() + OPEN_COIN_WAIT_MS;
       while (Date.now() < deadline) {
-        if ((await this.wallet.getVtxos()).some((v) => isLiveCoin(v) && Number(v.value) >= Number(need))) return true;
+        if ((await this.wallet.getVtxos()).some((v) => isLiveCoin(v) && Number(v.value) >= need)) return true;
         await new Promise((r) => setTimeout(r, 1_000));
       }
       return false;
     } finally {
       for (const c of coins) this._coins.release(c);
     }
-  }
-
-  /** Send enough for `need` to oneself on Arkade, so there is one coin of that size. */
-  async _combineCoins(need, plan) {
-    await this.wallet.send({ address: await this.wallet.getAddress(), amount: combineAmount(need, plan.freeSum) });
   }
 
   /** `prepared` when it is for exactly this open and the price has not moved away since, else null. */
@@ -3587,7 +3599,7 @@ export class BrowserP2pFiatWallet {
         status(
           `Your Spending is split over ${plan.freeCount} coins (largest ${plan.largestFree.toLocaleString("en-US")} sats, needed ${Number(need).toLocaleString("en-US")}); combining them into one by sending to yourself on Arkade…`
         );
-        await this._combineCoins(need, plan);
+        await this.wallet.send({ address: await this.wallet.getAddress(), amount: combineAmount(need, plan.freeSum) });
         status("Coins combined; waiting for the new coin to appear on Arkade…");
       } else if (combined) {
         status("Waiting for the combined coin to appear on Arkade…");
