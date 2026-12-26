@@ -8,7 +8,7 @@ const AUTHOR = "a".repeat(64);
 
 /** A relay with `events` ({ id, coin }) that answers as `answer(filter, id, hits)` says. */
 function fakeRelays(relays) {
-  const seen = { connections: 0, reqs: [] };
+  const seen = { connections: 0, reqs: [], open: new Set() };
   const real = globalThis.WebSocket;
   globalThis.WebSocket = class {
     constructor(url) {
@@ -19,10 +19,13 @@ function fakeRelays(relays) {
     }
     send(text) {
       const [type, id, filter] = JSON.parse(text);
+      if (type === "CLOSE") seen.open.delete(id);
       if (type !== "REQ") return;
       seen.reqs.push({ id, coins: filter["#x"].length });
-      const say = (...m) => setTimeout(() => this.onmessage?.({ data: JSON.stringify(m) }), 0);
+      seen.open.add(id);
+      const say = (...m) => setTimeout(() => this.onmessage?.({ data: JSON.stringify(m) }), this.relay.delay || 0);
       const refusal = this.relay.refuse?.(filter, id);
+      if (refusal?.[0] === "CLOSED") seen.open.delete(id);
       if (refusal) return say(...refusal);
       if (this.relay.silent) return;
       const cap = Math.min(filter.limit, this.relay.cap ?? Infinity);
@@ -71,7 +74,15 @@ test("a relay that takes only a few coins per question still answers for all", a
     const { seen, ids } = await ask({ "wss://strict": { events, refuse } }, COINS);
     assert.equal(seen.connections, 1);
     assert.equal(Object.keys(ids).length, COINS.length);
+    assert.equal(seen.open.size, 0, "no question is left open on the relay");
   }
+});
+
+test("a relay that is slow but keeps answering gets through its whole list", async () => {
+  // three questions of 150 ms each, with at most 300 ms of silence
+  const events = COINS.map((c, i) => ({ id: `e${i}`, coin: c }));
+  const { ids } = await ask({ "wss://slow": { events, delay: 150 } }, COINS, 300);
+  assert.equal(Object.keys(ids).length, COINS.length);
 });
 
 test("an answer that may be cut off is asked again in parts", async () => {
@@ -89,13 +100,14 @@ test("a silent or limiting relay does not hold up the others for longer than the
       "wss://ok": { events },
       "wss://silent": { events, silent: true },
       "wss://limits": { events, refuse: (f, id) => ["CLOSED", id, "rate-limited: slow down"] },
+      "wss://limits2": { events, refuse: () => ["NOTICE", "ERROR: Rate limited, slow down"] },
     },
     COINS,
     300
   );
   assert.ok(Date.now() - t < 1_500);
   assert.deepEqual(ids, { [coin(1)]: ["e1"] });
-  assert.equal(seen.reqs.length, 3 + 1 + 1, "no more questions to the relay that limits");
+  assert.equal(seen.reqs.length, 3 + 1 + 1 + 1, "no more questions to the relays that limit");
 });
 
 test("one round of the watcher asks for all open positions at once", async () => {
@@ -128,6 +140,12 @@ test("one round of the watcher asks for all open positions at once", async () =>
   });
   await watcher.tick();
   assert.deepEqual(asked, [{ coins: [coin(1), coin(2), coin(4)], authors: [AUTHOR] }]);
+  // with more coins than fit in one question, each round starts with others
+  for (let n = 10; n < 40; n++) positions[`p${n}`] = pos(n);
+  asked.length = 0;
+  for (let i = 0; i < 3; i++) await watcher.tick();
+  assert.equal(new Set(asked.map((a) => a.coins[0])).size, 3);
+  for (const a of asked) assert.equal(new Set(a.coins).size, 33, "and still asks about all");
   // the relays do not answer at all: no error, and the next round asks again
   const failing = createBlindExitWatcher({
     ...base,

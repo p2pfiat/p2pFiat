@@ -20,7 +20,7 @@ import {
   manifestBountyFields,
 } from "../web/src/dispute-manifest.js";
 import { fetchSlotAttestationProofs } from "./nostracle-client.mjs";
-import { fetchBlindExitRequests, fetchBlindExitRequestsByCoin, parseBlindExitRequests } from "./dispute-record.mjs";
+import { COINS_PER_REQ, fetchBlindExitRequests, fetchBlindExitRequestsByCoin, parseBlindExitRequests } from "./dispute-record.mjs";
 
 function outpointOf(pos) {
   return `${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`.toLowerCase();
@@ -331,6 +331,7 @@ export function createBlindExitWatcher({
   }
 
   let busy = false;
+  let round = 0;
   async function tick() {
     if (busy) return;
     busy = true;
@@ -340,9 +341,12 @@ export function createBlindExitWatcher({
       );
       const waits = (pos) => nowSecs() < (retry.get(pos.positionId)?.nextAt ?? 0);
       const due = open.filter((pos) => !waits(pos));
+      // Each round starts further in the list, so a slow relay does not always miss the same coins
+      const coins = due.map(outpointOf);
+      const start = coins.length ? (round++ * COINS_PER_REQ) % coins.length : 0;
       const byCoin = fetchExitRequestsByCoin
         ? await fetchExitRequestsByCoin(
-            due.map(outpointOf),
+            [...coins.slice(start), ...coins.slice(0, start)],
             relays,
             due.flatMap((pos) => (pos.oracleQuorum?.oracles || []).map((o) => String(o.pubkey).toLowerCase()))
           ).catch(() => new Map())

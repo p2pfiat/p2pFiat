@@ -202,6 +202,10 @@ export async function fetchBlindExitRequests(outpoint, relays, authors, timeoutM
 /** Coins per question, and records per answer: relays limit both. */
 export const COINS_PER_REQ = 20;
 const RECORDS_PER_REQ = 500;
+/** The longest one relay may take for all questions together, however busily it answers. */
+const RELAY_MAX_MS = 20_000;
+/** A relay that says this wants fewer questions, not smaller ones. */
+const REFUSES_US = /rate.?limit|auth-required|restricted|blocked/i;
 
 /**
  * The records of many coins, over one connection per relay: `Map` of outpoint -> events. A new
@@ -209,8 +213,9 @@ const RECORDS_PER_REQ = 500;
  *
  * A relay that refuses a question about several coins, or may have cut off its answer, is asked
  * again about half of them, down to one coin. As with one coin, unreachable relays are skipped.
+ * `timeoutMs` is the longest silence of a relay: one that keeps answering gets through its list.
  */
-async function fetchRecordsByCoin(kind, outpoints, relays, authors, timeoutMs) {
+async function fetchRecordsByCoin(kind, outpoints, relays, authors, timeoutMs, maxMs = RELAY_MAX_MS) {
   const byCoin = new Map(outpoints.map((o) => [String(o).trim().toLowerCase(), new Map()]));
   const coins = [...byCoin.keys()];
   const normalizedAuthors = [...new Set(authors.map((a) => String(a).trim().toLowerCase()))];
@@ -224,17 +229,25 @@ async function fetchRecordsByCoin(kind, outpoints, relays, authors, timeoutMs) {
       let ws;
       let asked = null; // { id, coins, got }
       let n = 0;
+      let silence;
       const done = () => {
-        clearTimeout(timer);
+        clearTimeout(silence);
+        clearTimeout(cap);
         try {
           ws?.close();
         } catch {}
         resolve();
       };
-      const timer = setTimeout(done, timeoutMs);
+      const cap = setTimeout(done, maxMs);
+      const heard = () => {
+        clearTimeout(silence);
+        silence = setTimeout(done, timeoutMs);
+      };
+      heard();
       const next = () => {
         const group = todo.shift();
         if (!group) return done();
+        heard();
         const limit = group.length === 1 ? 100 : RECORDS_PER_REQ;
         asked = { id: `recs-${kind}-${n++}`, coins: group, got: 0, limit };
         ws.send(JSON.stringify(["REQ", asked.id, { kinds: [kind], authors: normalizedAuthors, "#x": group, limit }]));
@@ -253,6 +266,7 @@ async function fetchRecordsByCoin(kind, outpoints, relays, authors, timeoutMs) {
             const m = JSON.parse(msg.data);
             if (m[0] === "EVENT" && m[1] === asked?.id) {
               asked.got++;
+              heard();
               for (const t of m[2].tags || []) {
                 if (t[0] === "x") byCoin.get(String(t[1]).toLowerCase())?.set(m[2].id, m[2]);
               }
@@ -262,11 +276,15 @@ async function fetchRecordsByCoin(kind, outpoints, relays, authors, timeoutMs) {
               if (asked.got >= asked.limit || (asked.got > 0 && asked.got % 100 === 0)) halve();
               next();
             } else if (m[0] === "CLOSED" && m[1] === asked?.id) {
-              if (/^(rate-limited|auth-required|restricted|blocked)/.test(String(m[2] || ""))) return done();
+              if (REFUSES_US.test(String(m[2] || ""))) return done();
               halve();
               next();
-            } else if (m[0] === "NOTICE" && asked?.coins.length > 1) {
-              // some relays refuse a question this way only; about one coin it may be just a message
+            } else if (m[0] === "NOTICE" && asked) {
+              // Some relays refuse a question this way only. It does not name the question, so that
+              // one may still be open; about one coin it may be just a message.
+              if (REFUSES_US.test(String(m[1] || ""))) return done();
+              if (asked.coins.length === 1) return;
+              ws.send(JSON.stringify(["CLOSE", asked.id]));
               halve();
               next();
             }
