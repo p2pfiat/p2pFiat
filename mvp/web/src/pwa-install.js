@@ -291,12 +291,10 @@ export function initPwaInstallPrompt({ showToast } = {}) {
   const stepsEl = document.getElementById("pwa-install-steps");
   const footnoteEl = document.getElementById("pwa-install-footnote");
   const footerBtn = document.getElementById("footer-install-btn");
-  const footerSep = document.getElementById("footer-install-sep");
   const tabBtns = Array.from(modal.querySelectorAll(".pwa-tab-btn[data-pwa-platform]"));
 
   const hideFooterBtn = () => {
     footerBtn?.classList.add("hidden");
-    footerSep?.classList.add("hidden");
   };
 
   if (isStandaloneDisplayMode(window)) {
@@ -306,7 +304,6 @@ export function initPwaInstallPrompt({ showToast } = {}) {
   }
 
   footerBtn?.classList.remove("hidden");
-  footerSep?.classList.remove("hidden");
 
   let deferredPrompt = null;
   const detected = detectInstallPlatform(window);

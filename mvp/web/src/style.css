@@ -288,6 +288,12 @@ body {
   padding: 10px 4px 18px;
   font-size: 0.78rem;
 }
+.footer-nav {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
 .footer-links {
   display: flex;
   align-items: center;
