@@ -13,6 +13,7 @@ import {
   estimatedPayoutSats,
   longPnl,
   marginSats,
+  payoutText,
   userEquitySats,
 } from "../web/src/settle-check.js";
 import { createProposals } from "../src/proposals.mjs";
@@ -198,6 +199,12 @@ test("the payout shown is the one the LP pays, exit reserve included", () => {
   assert.equal(estimatedPayoutSats({ ...livePeg, totalCollateralSats: undefined }, 46643, 1798238487), 4378);
   // contracts without a reserve are as before
   assert.equal(estimatedPayoutSats(position(), 60_000, T0), userEquitySats(position(), 60_000, T0));
+});
+
+test("a position card names the exit reserve that is part of the payout", () => {
+  const sats = (n) => n.toLocaleString();
+  assert.equal(payoutText(livePeg, 4374), `Est. payout: ${sats(4374)} sats (incl. 86 sats exit reserve)`);
+  assert.equal(payoutText(position(), 4374), `Est. payout: ${sats(4374)} sats`, "a contract without a reserve");
 });
 
 test("a 2x long that was just opened shows no profit", () => {
