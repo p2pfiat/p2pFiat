@@ -74,6 +74,13 @@ export function estimatedPayoutSats(pos, spot, nowSecs) {
   return Math.max(0, userEquitySats(pos, Number(spot), nowSecs));
 }
 
+/** The payout on a position card, naming the exit reserve that is part of it. */
+export function payoutText(pos, payoutSats) {
+  const res = exitReserveOf(pos);
+  const incl = res > 0 ? ` (incl. ${res.toLocaleString()} sats exit reserve)` : "";
+  return `Est. payout: ${Number(payoutSats).toLocaleString()} sats${incl}`;
+}
+
 /**
  * Profit or loss of an open 2x long at `spot`. The exit reserve comes back whole, so it is no
  * profit: in fiat it is left out, in sats it is in the margin as well as in the payout.

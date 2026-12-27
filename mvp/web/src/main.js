@@ -127,7 +127,7 @@ import { confirmingKind } from "./confirming.js";
 import { CLOSE_PREPARED_MAX_AGE_MS, OPEN_PREPARED_MAX_AGE_MS, createCombineAhead, createPreparer } from "./prepared.js";
 import { createRollCoordinator } from "./roll-flow.js";
 import { createAutoRecoverer } from "./auto-recover.js";
-import { estimatedPayoutSats, exitReserveOf, longPnl, marginSats, userEquitySats } from "./settle-check.js";
+import { estimatedPayoutSats, exitReserveOf, longPnl, marginSats, payoutText, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
 import { autoRenewal, isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
@@ -2191,7 +2191,7 @@ function tickInterest() {
       if (el) {
         const sign = pnlFiat >= 0 ? "+" : "-";
         const sSign = pnlSats >= 0 ? "+" : "-";
-        el.textContent = `${sign}${curSym(pCur)}${Math.abs(pnlFiat).toFixed(2)} (${sign}${Math.abs(pnlPct).toFixed(1)}%) · ${sSign}${Math.abs(pnlSats).toLocaleString()} sats · Est. payout: ${estSats.toLocaleString()} sats`;
+        el.textContent = `${sign}${curSym(pCur)}${Math.abs(pnlFiat).toFixed(2)} (${sign}${Math.abs(pnlPct).toFixed(1)}%) · ${sSign}${Math.abs(pnlSats).toLocaleString()} sats · ${payoutText(p, estSats)}`;
         el.className = pnlFiat >= 0 ? "accent-green" : "accent-red";
       }
     } else {
@@ -2204,7 +2204,7 @@ function tickInterest() {
       totalInterestActive += interest * fx;
       const el = document.querySelector(`[data-interest-pos="${p.positionId}"]`);
       if (el) {
-        el.textContent = `${fmtInterestFiat(interest, pCur)} · Est. payout: ${estSats.toLocaleString()} sats`;
+        el.textContent = `${fmtInterestFiat(interest, pCur)} · ${payoutText(p, estSats)}`;
         el.className = interest >= 0 ? "accent-green" : "accent-red";
       }
     }
@@ -2216,9 +2216,8 @@ function tickInterest() {
   lastPeggedFiat = peggedActive + totalInterestActive;
   $("pegged-usd").textContent = fmtFiat(peggedActive, activeCurrency);
   if ($("pegged-sats")) {
-    $("pegged-sats").textContent =
-      `≈ ${(peggedSatsTotal - peggedReserveSats).toLocaleString()} sats` +
-      (peggedReserveSats > 0 ? ` + ${peggedReserveSats.toLocaleString()} sats exit reserve` : "");
+    // without the exit reserve, so it matches the amount above it; the position card names the reserve
+    $("pegged-sats").textContent = `≈ ${(peggedSatsTotal - peggedReserveSats).toLocaleString()} sats`;
   }
   const sub = $("accrued-interest-total");
   if (sub) {
@@ -2842,8 +2841,8 @@ function renderPositions() {
             ${
               isOpen
                 ? (isLong
-                    ? `Live P&amp;L: <strong data-interest-pos="${p.positionId}" class="${longPnlFiat >= 0 ? "accent-green" : "accent-red"}">${longPnlSign}${pSym}${Math.abs(longPnlFiat).toFixed(2)} (${longPnlSign}${Math.abs(longPnlPct).toFixed(1)}%) · Est. payout: ${estSats.toLocaleString()} sats</strong>`
-                    : `Accrued interest: <strong data-interest-pos="${p.positionId}" class="${interest >= 0 ? "accent-green" : "accent-red"}">${fmtInterestFiat(interest, pCur)} · Est. payout: ${estSats.toLocaleString()} sats</strong>`) +
+                    ? `Live P&amp;L: <strong data-interest-pos="${p.positionId}" class="${longPnlFiat >= 0 ? "accent-green" : "accent-red"}">${longPnlSign}${pSym}${Math.abs(longPnlFiat).toFixed(2)} (${longPnlSign}${Math.abs(longPnlPct).toFixed(1)}%) · ${payoutText(p, estSats)}</strong>`
+                    : `Accrued interest: <strong data-interest-pos="${p.positionId}" class="${interest >= 0 ? "accent-green" : "accent-red"}">${fmtInterestFiat(interest, pCur)} · ${payoutText(p, estSats)}</strong>`) +
                   (Number(p.totalPaidInterestSats || 0) > 0
                     ? `<br/><span class="accent-green">Paid to Available BTC: +${Number(p.totalPaidInterestSats).toLocaleString()} sats</span>`
                     : "")
