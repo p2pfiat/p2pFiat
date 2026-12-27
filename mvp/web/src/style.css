@@ -281,10 +281,9 @@ body {
 }
 .app-footer {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
   padding: 10px 4px 18px;
   font-size: 0.78rem;
 }
