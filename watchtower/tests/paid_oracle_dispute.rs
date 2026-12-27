@@ -16,7 +16,7 @@ use ark_watchtower::nostr_io::{
     KIND_ANNOUNCEMENT, KIND_ATTESTATION,
 };
 use ark_watchtower::service::WatchtowerService;
-use ark_watchtower::storage::{ExitRefund, WatchtowerPackage, WatchtowerStorage};
+use ark_watchtower::storage::{ExitRefund, WatchState, WatchtowerPackage, WatchtowerStorage};
 use ark_watchtower::wallet::{WalletUtxo, WatchtowerWallet};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -55,7 +55,7 @@ impl ChainClient for DummyChain {
 
 struct DummyIndexer;
 impl ArkIndexerClient for DummyIndexer {
-    fn check_vtxo(&self, _u: &str, _s: &str, _o: &str) -> BoxFuture<'_, ArkVtxoState> {
+    fn check_vtxo(&self, _u: &str, _o: &str) -> BoxFuture<'_, ArkVtxoState> {
         Box::pin(async { Ok(ArkVtxoState::Unspent) })
     }
 }
@@ -216,6 +216,12 @@ async fn paid_oracle_dispute_flow_over_nip17() {
     // First: an attacker sends a spoofed NIP-17 message claiming to be the attestation -> must be ignored
     let attacker_keys = Keys::generate();
     let attacker_client = connect_client(attacker_keys, &[relay_url.clone()]).await.unwrap();
+    let onchain = |yes: bool| {
+        let id = wt_svc.storage.list()[0].package.id.clone();
+        let state = if yes { WatchState::Unrolling { hops_done: 0, last_cpfp_txid: None } } else { WatchState::Watching };
+        wt_svc.storage.update(&id, |c| c.state = state).unwrap();
+    };
+    onchain(true);
     let spoof_msg = OracleBuyerMessage::Attestation {
         event_id: event_id.into(),
         announcement_id: ann_ev.id.to_hex(),
@@ -240,6 +246,11 @@ async fn paid_oracle_dispute_flow_over_nip17() {
         .unwrap();
 
     // 6. Watchtower unwraps NIP-17 GiftWrap, verifies kind:89 against kind:88, and recovers exact price!
+    // Of no use while the coin is offchain: the mailbox, which is large, is not read for it
+    onchain(false);
+    let offchain = fetch_external_attestations(&wt_client, &wt_svc, &mut Default::default(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()).await.unwrap();
+    assert!(offchain.is_empty());
+    onchain(true);
     let after_pay = fetch_external_attestations(&wt_client, &wt_svc, &mut Default::default(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()).await.unwrap();
     let recovered = after_pay
         .get(event_id)

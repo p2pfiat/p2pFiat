@@ -2,7 +2,7 @@
 
 use crate::adaptor::{attestation_outcome_string, finalize_exit_tx, sum_attestation_scalars, AdaptorSig};
 use crate::bounty::{parse_xonly, BountyScript, WatchtowerRole};
-use crate::client::{parse_outpoint, ArkIndexerClient, ArkVtxoState, ChainClient};
+use crate::client::{parse_outpoint, ArkIndexerClient, ArkVtxoState, ChainClient, TxStatus};
 use crate::config::Config;
 use crate::dispute::{check_v8_binding, verify_dispute_manifest};
 use crate::storage::{OperatorOutage, WatchState, WatchedContract, WatchtowerPackage, WatchtowerStorage};
@@ -10,7 +10,7 @@ use crate::wallet::WatchtowerWallet;
 use anyhow::{anyhow, ensure, Context, Result};
 use kormir::bitcoin::consensus::encode::{deserialize, serialize_hex};
 use kormir::bitcoin::taproot::ControlBlock;
-use kormir::bitcoin::{OutPoint, ScriptBuf, Transaction};
+use kormir::bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
 use kormir::OracleAttestation;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -29,6 +29,8 @@ const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 pub const UNROLL_SPENT_CONFIRMATIONS: u32 = 6;
 /// How long an unroll hop waits after Bitcoin rejected it for an input that is not onchain yet.
 pub const UNROLL_RETRY_SECS: u64 = 600;
+/// Most transactions remembered as settled onchain; at the limit the list starts over.
+const MAX_SETTLED_TXS: usize = 10_000;
 
 /// What the chain says about the inputs of an unroll hop that Bitcoin rejected.
 enum UnrollInputs {
@@ -139,6 +141,31 @@ pub struct WatchtowerService {
     pub answered: Mutex<HashSet<String>>,
     /// When each oracle last signed a price, as seen on the relays.
     oracle_seen: Mutex<HashMap<String, u64>>,
+    /// Transactions with enough confirmations to stay onchain: their status is not asked again.
+    settled_txs: Mutex<HashSet<Txid>>,
+    /// Answers that are the same for every contract, asked once per round.
+    round: Mutex<RoundCache>,
+}
+
+#[derive(Default)]
+struct RoundCache {
+    mediantime: Option<u64>,
+    fee_rate: Option<f64>,
+}
+
+/// What the rest of an exit costs, see [`WatchtowerService::estimate_cost`].
+#[derive(Debug, Clone)]
+pub struct ExitCost {
+    pub hops_left: usize,
+    /// The first unroll transaction that is not onchain yet.
+    pub next_hop: Option<Transaction>,
+    pub next_hop_fee: u64,
+    /// Priced as the refund package (refund + bounty sweep), the dearest way the watchtower may have
+    /// to bring its bounty in.
+    pub last_step_fee: u64,
+    pub total: u64,
+    /// The count stopped because `total` passed the limit: the hops and the total are at least this.
+    pub over_limit: bool,
 }
 
 impl WatchtowerService {
@@ -149,7 +176,17 @@ impl WatchtowerService {
         chain: Arc<dyn ChainClient>,
         indexer: Arc<dyn ArkIndexerClient>,
     ) -> Self {
-        Self { cfg, wallet, storage, chain, indexer, answered: Mutex::default(), oracle_seen: Mutex::default() }
+        Self {
+            cfg,
+            wallet,
+            storage,
+            chain,
+            indexer,
+            answered: Mutex::default(),
+            oracle_seen: Mutex::default(),
+            settled_txs: Mutex::default(),
+            round: Mutex::default(),
+        }
     }
 
     pub fn register_package(&self, pkg: WatchtowerPackage, now: u64) -> Result<WatchtowerRole> {
@@ -287,46 +324,88 @@ impl WatchtowerService {
         Ok((txid, FAUCET_AMOUNT_SATS))
     }
 
-    /// What the rest of the exit costs: `(hops left, fee of the next hop, fee of the last step,
-    /// total)`. Each hop is a package of a zero-fee unroll transaction and the watchtower's child, so
-    /// the child pays for both. The last step is priced as the refund package (refund + bounty
-    /// sweep), the dearest way the watchtower may have to bring its bounty in.
-    pub async fn estimate_cost(&self, pkg: &WatchtowerPackage) -> Result<(usize, u64, u64, u64)> {
+    /// What the rest of the exit costs. Each hop is a package of a zero-fee unroll transaction and
+    /// the watchtower's child, so the child pays for both. With a `limit` the count stops as soon as
+    /// the total is over it: whether the exit is affordable is then known, and a coin deep in its
+    /// batch has dozens of transactions left to ask for.
+    pub async fn estimate_cost(&self, pkg: &WatchtowerPackage, tip: u32, limit: Option<u64>) -> Result<ExitCost> {
         let rate = self.fee_rate().await;
-        let mut remaining_hops = 0usize;
-        let mut next_hop_fee = None;
-        let mut hops_total = 0u64;
-        for raw in &pkg.unroll_txs {
-            let tx = decode_tx_hex(raw)?;
-            let txid = tx.compute_txid().to_string();
-            let confirmed = self
-                .chain
-                .tx_status(&txid)
-                .await?
-                .is_some_and(|s| s.confirmed);
-            if !confirmed {
-                remaining_hops += 1;
-                let fee = self.hop_fee(rate, &tx);
-                next_hop_fee.get_or_insert(fee);
-                hops_total = hops_total.saturating_add(fee);
-            }
-        }
-        let last_step = match rate {
+        let last_step_fee = match rate {
             Some(r) => (((REFUND_PARENT_VBYTES + SWEEP_TX_VBYTES) * r).ceil() as u64).max(self.sweep_fee(rate)),
             None => self.cfg.sweep_fee_sats,
         };
-        let next_hop_fee = next_hop_fee.unwrap_or(self.cfg.cpfp_fee_sats);
-        Ok((remaining_hops, next_hop_fee, last_step, hops_total.saturating_add(last_step)))
+        let mut cost = ExitCost {
+            hops_left: 0,
+            next_hop: None,
+            next_hop_fee: self.cfg.cpfp_fee_sats,
+            last_step_fee,
+            total: last_step_fee,
+            over_limit: false,
+        };
+        for raw in &pkg.unroll_txs {
+            let tx = decode_tx_hex(raw)?;
+            if self.is_confirmed(&tx.compute_txid(), tip).await? {
+                continue;
+            }
+            let fee = self.hop_fee(rate, &tx);
+            cost.hops_left += 1;
+            cost.total = cost.total.saturating_add(fee);
+            if cost.next_hop.is_none() {
+                cost.next_hop_fee = fee;
+                cost.next_hop = Some(tx);
+            }
+            if limit.is_some_and(|l| cost.total > l) {
+                cost.over_limit = true;
+                break;
+            }
+        }
+        Ok(cost)
+    }
+
+    /// Whether a transaction is onchain. Once it is deep enough for no reorg to undo it, the answer
+    /// is remembered.
+    async fn is_confirmed(&self, txid: &Txid, tip: u32) -> Result<bool> {
+        if self.settled_txs.lock().unwrap().contains(txid) {
+            return Ok(true);
+        }
+        let Some(status) = self.chain.tx_status(&txid.to_string()).await?.filter(|s| s.confirmed) else {
+            return Ok(false);
+        };
+        if confirmations(&status, tip) >= UNROLL_SPENT_CONFIRMATIONS {
+            let mut settled = self.settled_txs.lock().unwrap();
+            if settled.len() >= MAX_SETTLED_TXS {
+                settled.clear();
+            }
+            settled.insert(*txid);
+        }
+        Ok(true)
     }
 
     /// The fee rate for the next blocks, if the chain server gives a sensible one.
     async fn fee_rate(&self) -> Option<f64> {
-        self.chain
+        if let Some(rate) = self.round.lock().unwrap().fee_rate {
+            return Some(rate);
+        }
+        let rate = self
+            .chain
             .fee_rate_sat_vb(2)
             .await
             .ok()
             .flatten()
-            .filter(|r| r.is_finite() && *r > 0.0)
+            .filter(|r| r.is_finite() && *r > 0.0)?;
+        self.round.lock().unwrap().fee_rate = Some(rate);
+        Some(rate)
+    }
+
+    /// The median time of the tip. It only moves forward, so an answer of this round is at most a
+    /// little early: a wait ends one round later, never too soon.
+    async fn tip_mediantime(&self) -> Result<u64> {
+        if let Some(time) = self.round.lock().unwrap().mediantime {
+            return Ok(time);
+        }
+        let time = self.chain.tip_mediantime().await?;
+        self.round.lock().unwrap().mediantime = Some(time);
+        Ok(time)
     }
 
     /// The fee of the child that carries `parent`: the vbytes of both at `rate`, at least the
@@ -378,6 +457,7 @@ impl WatchtowerService {
         if !self.has_active_contracts() {
             return Ok(());
         }
+        *self.round.lock().unwrap() = RoundCache::default();
         let tip = self.chain.tip_height().await.context("fetch bitcoin tip height")?;
         for contract in self.storage.list() {
             if let Err(e) = self
@@ -545,7 +625,7 @@ impl WatchtowerService {
         let delay = u64::from(sequence.to_consensus_u32() & 0xffff) * 512;
         let Some(st) = self.chain.tx_status(vtxo_txid).await? else { return Ok(false) };
         let Some(vtxo_time) = st.block_time else { return Ok(false) };
-        Ok(self.chain.tip_mediantime().await? >= vtxo_time.saturating_add(delay))
+        Ok(self.tip_mediantime().await? >= vtxo_time.saturating_add(delay))
     }
 
     /// The contract's delay after its coin confirmed has passed. The oracles sign only then.
@@ -554,7 +634,7 @@ impl WatchtowerService {
         let Some(conf_h) = st.block_height else { return Ok(false) };
         if let Some(csv_secs) = pkg.exit_csv_seconds {
             let Some(vtxo_time) = st.block_time else { return Ok(false) };
-            let tip_mtp = self.chain.tip_mediantime().await?;
+            let tip_mtp = self.tip_mediantime().await?;
             return Ok(tip_mtp >= vtxo_time.saturating_add(csv_secs as u64));
         }
         let confs = tip.saturating_sub(conf_h).saturating_add(1);
@@ -618,10 +698,7 @@ impl WatchtowerService {
                     .chain
                     .tx_status(&by)
                     .await?
-                    .filter(|s| s.confirmed)
-                    .and_then(|s| s.block_height)
-                    .map(|h| tip.saturating_sub(h).saturating_add(1))
-                    .unwrap_or(0);
+                    .map_or(0, |s| confirmations(&s, tip));
                 if depth >= UNROLL_SPENT_CONFIRMATIONS {
                     return Ok(UnrollInputs::Spent(format!(
                         "input {prev} of hop {hop_txid} is spent by {by} ({depth} confirmations)"
@@ -632,12 +709,23 @@ impl WatchtowerService {
                 ));
                 continue;
             }
-            let onchain = self.chain.tx_status(&prev_txid).await?.is_some_and(|s| s.confirmed);
-            if !onchain {
+            if !self.is_confirmed(&prev.txid, tip).await? {
                 not_yet.get_or_insert(format!("input {prev}: its tx is not onchain yet"));
             }
         }
         Ok(not_yet.map_or(UnrollInputs::Available, UnrollInputs::NotYet))
+    }
+
+    /// The coin can never come onchain any more: nothing is left to watch.
+    fn give_up_unroll(&self, id: &str, why: &str, now: u64) -> Result<()> {
+        log::warn!("{id}: the coin cannot come onchain any more: {why}");
+        self.storage.update(id, |c| {
+            c.state = WatchState::SpentOnchain;
+            c.unroll_retry_at = None;
+            c.updated_at = now;
+            c.last_error = Some(format!("{why}; gave up the unroll"));
+        })?;
+        Ok(())
     }
 
     async fn step_contract(
@@ -663,7 +751,7 @@ impl WatchtowerService {
                     .or(self.cfg.ark_indexer_url.as_deref());
                 let operator_state = if let Some(url) = indexer_url {
                     self.indexer
-                        .check_vtxo(url, &pkg.vtxo_pk_script, &pkg.vtxo_outpoint)
+                        .check_vtxo(url, &pkg.vtxo_outpoint)
                         .await?
                 } else {
                     ArkVtxoState::OperatorUnreachable
@@ -673,7 +761,7 @@ impl WatchtowerService {
                 // the coin must not be older than that, and no block is older than the median.
                 let delay = self.backup_delay_secs(pkg);
                 let agreed = match pkg.agreed_start() {
-                    Some(at) => Some(self.chain.tip_mediantime().await? >= at.saturating_add(delay)),
+                    Some(at) => Some(self.tip_mediantime().await? >= at.saturating_add(delay)),
                     None => None,
                 };
 
@@ -782,17 +870,26 @@ impl WatchtowerService {
                 }
 
                 // 3. Profitability guard.
-                let (hops, _cpfp_fee, _sweep_fee, est_cost) = self.estimate_cost(pkg).await?;
                 let budget = self.cfg.exit_budget_sats(pkg.bounty.amount_sats);
+                let cost = self.estimate_cost(pkg, tip, Some(budget)).await?;
+                let est_cost = cost.total;
                 if est_cost > budget {
+                    // Nothing to wait for when the coin is gone: the operator sweeps a batch that
+                    // expired, and then the unroll can never be sent.
+                    if let Some(hop) = &cost.next_hop {
+                        if let UnrollInputs::Spent(why) = self.unroll_inputs(hop, tip).await? {
+                            return self.give_up_unroll(&pkg.id, &why, now);
+                        }
+                    }
                     let skipped = WatchState::SkippedUnprofitable {
                         estimated_cost_sats: est_cost,
                         bounty_sats: pkg.bounty.amount_sats,
                     };
                     if contract.state == WatchState::Watching {
                         log::warn!(
-                            "{}: unprofitable now ({hops} hops, est cost {est_cost} > {budget} to spend for a bounty of {}); will look again",
+                            "{}: unprofitable now (at least {} hops, est cost {est_cost} > {budget} to spend for a bounty of {}); will look again",
                             pkg.id,
+                            cost.hops_left,
                             pkg.bounty.amount_sats
                         );
                     }
@@ -840,13 +937,7 @@ impl WatchtowerService {
                 let mut next_unconfirmed: Option<(usize, String, Transaction)> = None;
                 for (i, raw) in pkg.unroll_txs.iter().enumerate() {
                     let tx = decode_tx_hex(raw)?;
-                    let txid = tx.compute_txid().to_string();
-                    let confirmed = self
-                        .chain
-                        .tx_status(&txid)
-                        .await?
-                        .is_some_and(|s| s.confirmed);
-                    if !confirmed {
+                    if !self.is_confirmed(&tx.compute_txid(), tip).await? {
                         next_unconfirmed = Some((i, raw.clone(), tx));
                         break;
                     }
@@ -863,7 +954,8 @@ impl WatchtowerService {
                     return Ok(());
                 };
 
-                let (_rem, cpfp_fee, _last_step, est_remaining) = self.estimate_cost(pkg).await?;
+                let cost = self.estimate_cost(pkg, tip, None).await?;
+                let (cpfp_fee, est_remaining) = (cost.next_hop_fee, cost.total);
                 // Once started, an exit is finished whatever fees do. Stopping halfway would lose
                 // what was spent, and leave a coin that the operator sweeps when its batch expires.
                 let most = pkg.bounty.amount_sats.saturating_add(self.cfg.max_loss_sats);
@@ -883,16 +975,7 @@ impl WatchtowerService {
 
                 if let Err(e) = self.chain.broadcast_package(&parent_hex, &child_hex).await {
                     return match self.unroll_inputs(&parent_tx, tip).await? {
-                        UnrollInputs::Spent(why) => {
-                            log::warn!("{}: the coin cannot come onchain any more: {why}", pkg.id);
-                            self.storage.update(&pkg.id, |c| {
-                                c.state = WatchState::SpentOnchain;
-                                c.unroll_retry_at = None;
-                                c.updated_at = now;
-                                c.last_error = Some(format!("{why}; gave up the unroll"));
-                            })?;
-                            Ok(())
-                        }
+                        UnrollInputs::Spent(why) => self.give_up_unroll(&pkg.id, &why, now),
                         UnrollInputs::NotYet(why) => {
                             log::warn!("{}: unroll hop {} waits: {why}", pkg.id, hop_idx + 1);
                             self.storage.update(&pkg.id, |c| {
@@ -1045,7 +1128,7 @@ impl WatchtowerService {
                 if finalized.is_none() && pkg.refund.is_some() && self.oracles_are_gone(contract, now)? {
                     if let Some(refund) = &pkg.refund {
                         let due = if refund.refund_height >= LOCKTIME_THRESHOLD {
-                            self.chain.tip_mediantime().await? > u64::from(refund.refund_height)
+                            self.tip_mediantime().await? > u64::from(refund.refund_height)
                         } else {
                             tip >= refund.refund_height
                         };
@@ -1251,6 +1334,13 @@ impl WatchtowerService {
     }
 }
 
+fn confirmations(status: &TxStatus, tip: u32) -> u32 {
+    match status.block_height {
+        Some(h) if status.confirmed => tip.saturating_sub(h).saturating_add(1),
+        _ => 0,
+    }
+}
+
 pub fn decode_tx_hex(tx_hex: &str) -> Result<Transaction> {
     let bytes = hex::decode(tx_hex.trim()).context("tx is not valid hex")?;
     deserialize(&bytes).context("deserialize bitcoin transaction")
@@ -1320,7 +1410,7 @@ mod tests {
 
     struct DummyIndexer;
     impl ArkIndexerClient for DummyIndexer {
-        fn check_vtxo(&self, _: &str, _: &str, _: &str) -> BoxFuture<'_, ArkVtxoState> {
+        fn check_vtxo(&self, _: &str, _: &str) -> BoxFuture<'_, ArkVtxoState> {
             Box::pin(async { Ok(ArkVtxoState::Unspent) })
         }
     }

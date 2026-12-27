@@ -64,6 +64,10 @@ struct ChainState {
     /// Reject every package for a fee reason.
     reject_packages: bool,
     package_attempts: u32,
+    /// How often each question was asked: statuses of transactions, fee rates, median times.
+    status_asked: u32,
+    fee_asked: u32,
+    time_asked: u32,
 }
 
 struct MockChain {
@@ -189,7 +193,9 @@ impl ChainClient for MockChain {
     }
 
     fn tip_mediantime(&self) -> BoxFuture<'_, u64> {
-        let t = self.state.lock().unwrap().tip_time;
+        let mut st = self.state.lock().unwrap();
+        st.time_asked += 1;
+        let t = st.tip_time;
         Box::pin(async move { Ok(t) })
     }
 
@@ -199,7 +205,9 @@ impl ChainClient for MockChain {
     }
 
     fn tx_status(&self, txid: &str) -> BoxFuture<'_, Option<TxStatus>> {
-        let s = self.state.lock().unwrap().tx_status.get(txid).cloned();
+        let mut st = self.state.lock().unwrap();
+        st.status_asked += 1;
+        let s = st.tx_status.get(txid).cloned();
         Box::pin(async move { Ok(s) })
     }
 
@@ -216,7 +224,9 @@ impl ChainClient for MockChain {
     }
 
     fn fee_rate_sat_vb(&self, _target_blocks: u16) -> BoxFuture<'_, Option<f64>> {
-        let r = self.state.lock().unwrap().fee_rate_sat_vb;
+        let mut st = self.state.lock().unwrap();
+        st.fee_asked += 1;
+        let r = st.fee_rate_sat_vb;
         Box::pin(async move { Ok(r) })
     }
 
@@ -297,7 +307,7 @@ impl MockArkIndexer {
 }
 
 impl ArkIndexerClient for MockArkIndexer {
-    fn check_vtxo(&self, _url: &str, _pk: &str, _op: &str) -> BoxFuture<'_, ArkVtxoState> {
+    fn check_vtxo(&self, _url: &str, _op: &str) -> BoxFuture<'_, ArkVtxoState> {
         let s = *self.state.lock().unwrap();
         Box::pin(async move { Ok(s) })
     }
@@ -917,13 +927,105 @@ async fn the_cost_of_a_hop_covers_the_unroll_transaction_too() {
         chain,
         MockArkIndexer::new(ArkVtxoState::OperatorUnreachable),
     );
-    let (hops, next, last, total) = svc.estimate_cost(&pkg).await.unwrap();
+    let cost = svc.estimate_cost(&pkg, 100, None).await.unwrap();
     let hop = |v: u64| ((v + 165) * 10).max(CPFP_FEE);
-    assert_eq!(hops, 3);
-    assert_eq!(next, hop(parent_vsize[0]));
-    assert!(next > 165 * 10, "the child alone would be {}", 165 * 10);
-    assert_eq!(last, (250 + 140) * 10);
-    assert_eq!(total, parent_vsize.iter().map(|v| hop(*v)).sum::<u64>() + last);
+    assert_eq!((cost.hops_left, cost.over_limit), (3, false));
+    assert_eq!(cost.next_hop_fee, hop(parent_vsize[0]));
+    assert!(cost.next_hop_fee > 165 * 10, "the child alone would be {}", 165 * 10);
+    assert_eq!(cost.last_step_fee, (250 + 140) * 10);
+    assert_eq!(cost.total, parent_vsize.iter().map(|v| hop(*v)).sum::<u64>() + cost.last_step_fee);
+
+    // with a limit the count stops at the first hop that passes it, and not before
+    let two_hops = cost.last_step_fee + hop(parent_vsize[0]) + hop(parent_vsize[1]);
+    let short = svc.estimate_cost(&pkg, 100, Some(two_hops - 1)).await.unwrap();
+    assert_eq!((short.hops_left, short.total, short.over_limit), (2, two_hops, true));
+    let whole = svc.estimate_cost(&pkg, 100, Some(cost.total)).await.unwrap();
+    assert_eq!((whole.hops_left, whole.total, whole.over_limit), (3, cost.total, false));
+}
+
+fn hop_txids(pkg: &WatchtowerPackage) -> Vec<String> {
+    pkg.unroll_txs
+        .iter()
+        .map(|raw| deserialize::<Transaction>(&hex::decode(raw).unwrap()).unwrap().compute_txid().to_string())
+        .collect()
+}
+
+/// A tx that is deep enough is not asked for again; a fresh one is, as a reorg may undo it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_settled_transaction_is_asked_for_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(1_000);
+    let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::new(ArkVtxoState::Unspent), 36 * HOUR);
+    let pkg = build_contract_fixture("deep", spec, None, None, None, 180, 2);
+    let ids = hop_txids(&pkg);
+    chain.confirm_at(&ids[0], 995); // 6 confirmations
+    chain.confirm_at(&ids[1], 996); // 5
+    let asked = || chain.state.lock().unwrap().status_asked;
+    assert_eq!(svc.estimate_cost(&pkg, 1_000, None).await.unwrap().hops_left, 1);
+    assert_eq!(asked(), 3);
+    // the shallow one is undone by a reorg, and seen
+    chain.state.lock().unwrap().tx_status.remove(&ids[1]);
+    let cost = svc.estimate_cost(&pkg, 1_000, None).await.unwrap();
+    assert_eq!((cost.hops_left, asked()), (2, 5));
+    assert_eq!(cost.next_hop.unwrap().compute_txid().to_string(), ids[1]);
+}
+
+/// Live on mutinynet 2026-12-27: 18 contracts whose exit was too expensive asked the status of 602
+/// transactions every round, for coins the operator had swept weeks before.
+#[tokio::test(flavor = "current_thread")]
+async fn a_swept_coin_that_is_too_expensive_is_no_longer_watched() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(1_000);
+    chain.set_fee_rate(Some(20.0));
+    let t0 = 1_000_000;
+    let expires = t0 + 168 * HOUR;
+    let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::with_expiry(expires), 36 * HOUR);
+    let pkg = build_contract_fixture("swept-dear", spec, None, None, None, 9_000, 4);
+    let first: Transaction = deserialize(&hex::decode(&pkg.unroll_txs[0]).unwrap()).unwrap();
+    let batch = first.input[0].previous_output;
+    svc.register_package(pkg, t0).unwrap();
+    chain.confirm_at(&batch.txid.to_string(), 900);
+    let state = || svc.storage.get("swept-dear").unwrap().state;
+
+    // too expensive, but the coin is still there: keep looking, for lower fees
+    svc.tick(&HashMap::new(), expires - 30 * HOUR).await.unwrap();
+    assert!(matches!(state(), WatchState::SkippedUnprofitable { .. }), "{:?}", state());
+    svc.tick(&HashMap::new(), expires + HOUR).await.unwrap();
+    assert!(matches!(state(), WatchState::SkippedUnprofitable { .. }), "expired alone proves nothing");
+
+    // swept, but a reorg could still undo it
+    chain.spend_elsewhere(&batch.txid.to_string(), batch.vout, "aa".repeat(32).as_str(), 996);
+    svc.tick(&HashMap::new(), expires + 2 * HOUR).await.unwrap();
+    assert!(matches!(state(), WatchState::SkippedUnprofitable { .. }), "{:?}", state());
+
+    chain.mine_blocks(1);
+    svc.tick(&HashMap::new(), expires + 3 * HOUR).await.unwrap();
+    assert_eq!(state(), WatchState::SpentOnchain);
+    assert!(svc.storage.get("swept-dear").unwrap().last_error.unwrap().contains(&"aa".repeat(32)));
+    assert!(!svc.has_active_contracts());
+}
+
+/// The fee rate and the median time are the same for every contract: asked once per round, and again
+/// in the next one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_round_asks_the_fee_rate_and_the_time_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(1_000);
+    chain.set_fee_rate(Some(20.0));
+    let t0 = 1_000_000;
+    let expires = t0 + 168 * HOUR;
+    let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::with_expiry(expires), 36 * HOUR);
+    for (i, id) in ["one", "two", "three"].into_iter().enumerate() {
+        svc.register_package(build_contract_fixture(id, spec.clone(), None, None, None, 9_000, 4 + i as u8), t0).unwrap();
+    }
+    for round in 1..=2 {
+        svc.tick(&HashMap::new(), expires - 30 * HOUR + round).await.unwrap();
+        let st = chain.state.lock().unwrap();
+        assert_eq!(st.fee_asked, round as u32);
+        assert!(st.time_asked <= round as u32);
+        // 3 contracts, each: one hop is enough to know, and whether its input is onchain
+        assert_eq!(st.status_asked, 3 * 2 * round as u32);
+    }
 }
 
 /// Once started, an exit is finished, also when fees rise past the budget halfway: stopping would
