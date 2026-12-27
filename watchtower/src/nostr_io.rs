@@ -661,9 +661,17 @@ pub async fn fetch_external_attestations(
     }
 
     // Pay-on-Dispute path: also scan private NIP-17 GiftWraps addressed to this watchtower
-    // for paid `nostracle` attestations (`OracleBuyerMessage::Attestation`).
-    let missing_any = wanted_events.iter().any(|(_, ev_id)| !cache.found.contains_key(ev_id));
-    if missing_any && cache.wrap_scan_due(now) {
+    // for paid `nostracle` attestations (`OracleBuyerMessage::Attestation`). One is only of use for a
+    // coin that comes onchain, and each scan downloads the mailbox of three days from every relay.
+    let missing_onchain = wt.storage.list().iter().any(|c| {
+        matches!(c.state, WatchState::Unrolling { .. } | WatchState::VtxoConfirmed { .. })
+            && wanted_events.iter().any(|(pk, ev_id)| {
+                c.package.oracle_event_id.as_ref() == Some(ev_id)
+                    && c.package.oracle_pubkey.as_deref().and_then(|p| PublicKey::parse(p).ok()) == Some(*pk)
+                    && !cache.found.contains_key(ev_id)
+            })
+    });
+    if missing_onchain && cache.wrap_scan_due(now) {
         let own_pk = wt.wallet.nostr_keys().public_key();
         let since = Timestamp::from(now.saturating_sub(3 * 86400));
         let wrap_filter = Filter::new()

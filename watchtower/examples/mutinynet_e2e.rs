@@ -44,7 +44,7 @@ const BACKUP_CSV: u16 = 4;
 
 struct OfflineOperatorIndexer;
 impl ArkIndexerClient for OfflineOperatorIndexer {
-    fn check_vtxo(&self, _url: &str, _pk: &str, _op: &str) -> BoxFuture<'_, ArkVtxoState> {
+    fn check_vtxo(&self, _url: &str, _op: &str) -> BoxFuture<'_, ArkVtxoState> {
         // Simulate Ark operator offline so watchtower proceeds to onchain exit.
         Box::pin(async move { Ok(ArkVtxoState::OperatorUnreachable) })
     }

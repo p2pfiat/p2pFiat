@@ -48,12 +48,7 @@ pub enum ArkVtxoState {
 }
 
 pub trait ArkIndexerClient: Send + Sync {
-    fn check_vtxo(
-        &self,
-        indexer_url: &str,
-        pk_script_hex: &str,
-        outpoint: &str,
-    ) -> BoxFuture<'_, ArkVtxoState>;
+    fn check_vtxo(&self, indexer_url: &str, outpoint: &str) -> BoxFuture<'_, ArkVtxoState>;
 
     /// When the coin's batch expires (unix seconds), or None when the indexer does not say.
     fn batch_expiry(&self, _indexer_url: &str, _outpoint: &str) -> BoxFuture<'_, Option<u64>> {
@@ -302,6 +297,14 @@ struct ArkVtxosResp {
     vtxos: Vec<ArkVtxoItem>,
 }
 
+impl ArkVtxosResp {
+    fn find(&self, outpoint: &str) -> Option<&ArkVtxoItem> {
+        self.vtxos
+            .iter()
+            .find(|v| format!("{}:{}", v.outpoint.txid, v.outpoint.vout).eq_ignore_ascii_case(outpoint.trim()))
+    }
+}
+
 #[derive(Deserialize)]
 struct ArkVtxoItem {
     outpoint: ArkOutpoint,
@@ -324,17 +327,12 @@ struct ArkOutpoint {
 }
 
 impl ArkIndexerClient for HttpArkIndexer {
-    fn check_vtxo(
-        &self,
-        indexer_url: &str,
-        pk_script_hex: &str,
-        outpoint: &str,
-    ) -> BoxFuture<'_, ArkVtxoState> {
-        let base = indexer_url.trim_end_matches('/').to_string();
-        let script = pk_script_hex.to_string();
+    /// Asks for this one coin. Asking by its script also returned every earlier coin of the same
+    /// user and LP, up to 94 of them.
+    fn check_vtxo(&self, indexer_url: &str, outpoint: &str) -> BoxFuture<'_, ArkVtxoState> {
+        let url = format!("{}/v1/indexer/vtxos?outpoints={}", indexer_url.trim_end_matches('/'), outpoint.trim());
         let target = outpoint.to_string();
         Box::pin(async move {
-            let url = format!("{base}/v1/indexer/vtxos?scripts={script}&spentOnly=true");
             let resp = match self.http.get(&url).timeout(Duration::from_secs(5)).send().await {
                 Ok(r) if r.status().is_success() => r,
                 _ => return Ok(ArkVtxoState::OperatorUnreachable),
@@ -342,27 +340,20 @@ impl ArkIndexerClient for HttpArkIndexer {
             let Ok(body) = resp.json::<ArkVtxosResp>().await else {
                 return Ok(ArkVtxoState::OperatorUnreachable);
             };
-            for v in body.vtxos {
-                let op = format!("{}:{}", v.outpoint.txid, v.outpoint.vout);
-                if op == target && v.is_spent {
-                    return Ok(ArkVtxoState::SpentOffchain);
-                }
-            }
-            Ok(ArkVtxoState::Unspent)
+            Ok(match body.find(&target) {
+                Some(v) if v.is_spent => ArkVtxoState::SpentOffchain,
+                _ => ArkVtxoState::Unspent,
+            })
         })
     }
 
     fn batch_expiry(&self, indexer_url: &str, outpoint: &str) -> BoxFuture<'_, Option<u64>> {
-        let url = format!("{}/v1/indexer/vtxos?outpoints={outpoint}", indexer_url.trim_end_matches('/'));
+        let url = format!("{}/v1/indexer/vtxos?outpoints={}", indexer_url.trim_end_matches('/'), outpoint.trim());
         let target = outpoint.to_string();
         Box::pin(async move {
             let resp = self.http.get(&url).timeout(Duration::from_secs(5)).send().await?;
             let body: ArkVtxosResp = resp.error_for_status()?.json().await?;
-            Ok(body
-                .vtxos
-                .iter()
-                .find(|v| format!("{}:{}", v.outpoint.txid, v.outpoint.vout).eq_ignore_ascii_case(target.trim()))
-                .and_then(|v| parse_expiry(v.expires_at.as_deref()?)))
+            Ok(body.find(&target).and_then(|v| parse_expiry(v.expires_at.as_deref()?)))
         })
     }
 }
@@ -389,5 +380,45 @@ mod tests {
         assert!(r.vtxos[1].expires_at.is_none() && r.vtxos[2].expires_at.is_none());
         assert_eq!(parse_expiry("3456789"), None, "a block height is no time");
         assert_eq!(parse_expiry("0"), None);
+    }
+
+    /// One HTTP answer per entry; returns the base url and the request lines it got.
+    fn indexer(answers: Vec<(&'static str, &'static str)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for (status, body) in answers {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(conn.try_clone().unwrap()).lines().map(|l| l.unwrap());
+                asked.push(lines.next().unwrap());
+                lines.find(|l| l.is_empty());
+                let len = body.len();
+                write!(conn, "HTTP/1.1 {status}\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{body}").unwrap();
+            }
+            asked
+        });
+        (url, server)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn asks_the_indexer_for_the_one_coin() {
+        let (url, server) = indexer(vec![
+            ("200 OK", r#"{"vtxos":[{"outpoint":{"txid":"aa","vout":0},"isSpent":true}],"page":null}"#),
+            ("200 OK", r#"{"vtxos":[{"outpoint":{"txid":"aa","vout":0},"isSpent":false}],"page":null}"#),
+            ("200 OK", r#"{"vtxos":[{"outpoint":{"txid":"aa","vout":1},"isSpent":true}],"page":null}"#),
+            ("200 OK", r#"{"vtxos":[],"page":null}"#),
+            ("429 Too Many Requests", "error code: 1015"),
+            ("200 OK", "not json"),
+        ]);
+        let client = HttpArkIndexer::new(reqwest::Client::new());
+        let mut got = Vec::new();
+        for _ in 0..6 {
+            got.push(client.check_vtxo(&url, "aa:0").await.unwrap());
+        }
+        use ArkVtxoState::*;
+        assert_eq!(got, [SpentOffchain, Unspent, Unspent, Unspent, OperatorUnreachable, OperatorUnreachable]);
+        assert_eq!(server.join().unwrap()[0], "GET /v1/indexer/vtxos?outpoints=aa:0 HTTP/1.1");
     }
 }
