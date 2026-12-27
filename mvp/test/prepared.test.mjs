@@ -246,9 +246,17 @@ const addCoin = (txid, vout, value, script) =>
   });
 const submitted = new Map();
 let onFinalize = () => {};
+// "lost": Arkade never gets it and nothing answers; "taken": it takes it and the answer is lost;
+// an Error: it refuses
+let onSubmit = () => null;
+const pendingAtArkade = new Map();
 const arkade = {
   getInfo: async () => INFO,
+  getPendingTxs: async () => [...pendingAtArkade.values()],
   submitTx: async (tx, cks) => {
+    const fault = onSubmit();
+    if (fault instanceof Error) throw fault;
+    if (fault === "lost") return new Promise(() => {});
     const parsed = decode(tx);
     const prev = Array.from({ length: parsed.inputsLength }, (_, i) => parsed.getInput(i).witnessUtxo);
     for (let i = 0; i < parsed.inputsLength; i++) {
@@ -267,10 +275,13 @@ const arkade = {
       return base64.encode(ck.toPSBT());
     });
     submitted.set(parsed.id, parsed);
-    return { arkTxid: parsed.id, finalArkTx: base64.encode(parsed.toPSBT()), signedCheckpointTxs: signed };
+    const reply = { arkTxid: parsed.id, finalArkTx: base64.encode(parsed.toPSBT()), signedCheckpointTxs: signed };
+    pendingAtArkade.set(parsed.id, reply);
+    return fault === "taken" ? new Promise(() => {}) : reply;
   },
   finalizeTx: async (txid) => {
     onFinalize(txid);
+    pendingAtArkade.delete(txid);
     const tx = submitted.get(txid);
     for (let i = 0; i < tx.outputsLength; i++) {
       const o = tx.getOutput(i);
@@ -294,16 +305,21 @@ globalThis.fetch = async (u) => {
 
 let lp;
 let sent = [];
+let lastParams = null;
+let dataDir = "";
+const startLp = () =>
+  createLpServer({
+    enableHttp: false, dataDir, lpName: "t", lpKeyHex: lpKey.privHex, relays: [],
+    manifestV7: true, manifestV8: true,
+  });
 const wallet = Object.create(W.BrowserP2pFiatWallet.prototype);
 const target = { pubkey: lpKey.pubHex, preferNip17: true, termSecs: DAY };
 test("start the LP", async () => {
-  lp = await createLpServer({
-    enableHttp: false, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "lp-prepared-")), lpName: "t", lpKeyHex: lpKey.privHex, relays: [],
-    manifestV7: true, manifestV8: true,
-  });
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "lp-prepared-"));
+  lp = await startLp();
   const lpScript = hex.encode(buildDefaultArkScript(lpKey.pubXOnly, server.pubXOnly, 2048n).pkScript);
-  for (const c of "1234") addCoin(c.repeat(64), 0, 400_000, lpScript);
-  lp.wallet.getVtxos = async () => [..."1234"].map((c) => coins.get(`${c.repeat(64)}:0`)).filter((c) => !c.isSpent);
+  for (const c of "123456789") addCoin(c.repeat(64), 0, 400_000, lpScript);
+  lp.wallet.getVtxos = async () => [..."123456789"].map((c) => coins.get(`${c.repeat(64)}:0`)).filter((c) => c && !c.isSpent);
   for (const c of "def") addCoin(c.repeat(64), 0, 60_000, hex.encode(userScript.pkScript));
   const { oracleQuorum } = await lp.handleRpc("quote", { notional: 10, currency: "USD", side: "short", termSecs: DAY });
   W.setWatchtowerPubkey(randomEvenKey().pubHex);
@@ -315,6 +331,7 @@ test("start the LP", async () => {
     wallet: { getVtxos: async () => [...coins.values()].filter((c) => !c.isSpent && c.script === hex.encode(userScript.pkScript)) },
     callLp: async (_t, method, params, { onCommitted } = {}) => {
       sent.push(method);
+      lastParams = params;
       const progress = onCommitted ? (stage) => stage === "committed" && onCommitted() : null;
       return JSON.parse(JSON.stringify(await lp.handleRpc(method, JSON.parse(JSON.stringify(params)), "", { progress })));
     },
@@ -595,6 +612,7 @@ test("the app hears that it may be closed once the LP can finish alone, before A
   const onSafeToClose = () => events.push("safe");
   try {
     let lostReply = null;
+    onSubmit = () => void events.push("submit");
     const pos = await open(null, {
       onSafeToClose: (opening) => {
         // what the wallet keeps if the app is closed right now
@@ -602,7 +620,9 @@ test("the app hears that it may be closed once the LP can finish alone, before A
         onSafeToClose();
       },
     });
-    assert.deepEqual(events, ["safe", "final"]);
+    onSubmit = () => null;
+    // an open needs nothing from the app after its one message: safe before Arkade even has it
+    assert.deepEqual(events, ["safe", "submit", "final"]);
     assert.equal(lostReply.status, "pending");
     assert.ok(lostReply.exitSuite.refund.user_sig && lostReply.exitSuite.refund.lp_sig, "the signed refund is kept already");
     // the signatures themselves differ each time they are made
@@ -624,5 +644,60 @@ test("the app hears that it may be closed once the LP can finish alone, before A
     assert.deepEqual(events, ["safe", "final"]);
   } finally {
     onFinalize = () => {};
+  }
+});
+
+// The LP stops while submitTx is out, and another instance starts on the same data.
+async function openOverRestart(fault) {
+  addCoin(crypto.randomUUID().replaceAll("-", "").padEnd(64, "0"), 0, 60_000, hex.encode(userScript.pkScript));
+  let faults = 1;
+  onSubmit = () => (faults-- > 0 ? fault : null);
+  const stored = () => lp.store.read();
+  let positionId = null;
+  const opening = open(null, { onSafeToClose: (p) => (positionId = p.positionId) });
+  while (!positionId) await new Promise((r) => setTimeout(r, 5));
+  onSubmit = () => null;
+  assert.equal(stored().pendingOpens[positionId].position.positionId, positionId, "written down before Arkade answered");
+  assert.equal(stored().positions[positionId], undefined);
+  const restarted = await startLp();
+  return { positionId, opening, restarted, params: lastParams };
+}
+
+for (const [fault, what] of [["lost", "Arkade never got"], ["taken", "Arkade holds as pending"]]) {
+  test(`a restarted LP finishes an open that ${what}`, async () => {
+    const { positionId, opening, restarted, params } = await openOverRestart(fault);
+    try {
+      // sent again meanwhile: not "unknown proposal", which would make the app open a second time
+      await assert.rejects(restarted.handleRpc("open/finalize", params), /finalize pending/);
+      await restarted.retryPendingFinalizes();
+      const after = restarted.store.read();
+      assert.equal(after.positions[positionId].status, "open");
+      assert.deepEqual(after.pendingOpens, {});
+      // the app, still waiting for a reply, finds the contract on Arkade
+      assert.equal((await opening).status, "open");
+    } finally {
+      await restarted.close();
+    }
+  });
+}
+
+test("an open that Arkade refuses is not submitted again, and is dropped later", async () => {
+  addCoin("ab".repeat(32), 0, 60_000, hex.encode(userScript.pkScript));
+  let submits = 0;
+  onSubmit = () => (submits++, new Error("VTXO_RECOVERABLE: refused"));
+  let positionId = null;
+  try {
+    await assert.rejects(open(null, { onSafeToClose: (p) => (positionId = p.positionId) }), /refused/);
+    const tries = submits;
+    assert.match(lp.store.read().pendingOpens[positionId].submitError, /refused/);
+    await lp.retryPendingFinalizes();
+    assert.equal(submits, tries);
+    lp.store.update((d) => void (d.pendingOpens[positionId].at -= 600));
+    await lp.retryPendingFinalizes();
+    assert.equal(submits, tries);
+    assert.equal(lp.store.read().pendingOpens[positionId], undefined);
+    assert.equal(lp.store.read().positions[positionId], undefined);
+  } finally {
+    onSubmit = () => null;
   }
 });
