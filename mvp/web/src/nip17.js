@@ -313,6 +313,8 @@ export class Nip17Peer {
     this._pendingAcks = new Map();
     this.seenWrapIds = new Set();
     this.pendingReqs = new Map();
+    // reqId -> { peer, onProgress }; apart from pendingReqs: a direct-lane request has none
+    this.progressListeners = new Map();
     this.subId = `nip17-${hex.encode(randomBytes(4))}`;
     this.closed = false;
     this._healthTimer = null;
@@ -725,6 +727,16 @@ export class Nip17Peer {
       return;
     }
 
+    if (msg?.type === "p2pfiat-rpc-progress" && msg.reqId) {
+      const listener = this.progressListeners.get(msg.reqId);
+      if (listener && listener.peer === unwrapped.senderPubkey) {
+        try {
+          listener.onProgress(String(msg.stage || ""));
+        } catch {}
+      }
+      return;
+    }
+
     if (msg?.type === "p2pfiat-rpc-res" && msg.reqId && this.pendingReqs.has(msg.reqId)) {
       const pend = this.pendingReqs.get(msg.reqId);
       if (pend.expectedPeer && pend.expectedPeer !== unwrapped.senderPubkey) return;
@@ -808,12 +820,28 @@ export class Nip17Peer {
     throw err;
   }
 
-  async request(recipientPubHex, method, params = {}, timeoutMs = 25_000, { retryDelaysMs = null } = {}) {
+  /**
+   * `onProgress(stage)`: asks the peer to report how far it is, before its reply (an LP says
+   * "committed" once it finishes the transaction on its own). Older peers report nothing.
+   */
+  async request(recipientPubHex, method, params = {}, timeoutMs = 25_000, { retryDelaysMs = null, onProgress = null } = {}) {
     if (this.closed) throw new Error("Nip17Peer closed");
     const reqId = `r-${hex.encode(randomBytes(6))}`;
-    const payload = JSON.stringify({ type: "p2pfiat-rpc-req", reqId, method, params });
+    if (!onProgress) return this._request(recipientPubHex, method, params, reqId, timeoutMs, retryDelaysMs, false);
+    this.progressListeners.set(reqId, { peer: recipientPubHex, onProgress });
+    try {
+      return await this._request(recipientPubHex, method, params, reqId, timeoutMs, retryDelaysMs, true);
+    } finally {
+      this.progressListeners.delete(reqId);
+    }
+  }
+
+  async _request(recipientPubHex, method, params, reqId, timeoutMs, retryDelaysMs, progress) {
+    const payload = JSON.stringify({ type: "p2pfiat-rpc-req", reqId, method, params, ...(progress ? { progress: true } : {}) });
     const direct = this.directTransport?.(recipientPubHex) || null;
     if (direct) {
+      // progress comes over Nostr, also for a request on the direct lane
+      if (progress && this._openCount() === 0) this.ensureConnected(2500).catch(() => {});
       const started = Date.now();
       try {
         return await this._requestDirect(direct, recipientPubHex, reqId, payload, Math.min(timeoutMs, 12_000));

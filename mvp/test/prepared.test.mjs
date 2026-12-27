@@ -313,9 +313,10 @@ test("start the LP", async () => {
     _approvedOracles: () => oracleQuorum.oracles.map((o) => ({ pubkey: o.pubkey })),
     checkpointStepRetryMs: [5], cachePositionUnroll: async () => {}, registerWithWatchtower: async () => {},
     wallet: { getVtxos: async () => [...coins.values()].filter((c) => !c.isSpent && c.script === hex.encode(userScript.pkScript)) },
-    callLp: async (_t, method, params) => {
+    callLp: async (_t, method, params, { onCommitted } = {}) => {
       sent.push(method);
-      return JSON.parse(JSON.stringify(await lp.handleRpc(method, JSON.parse(JSON.stringify(params)))));
+      const progress = onCommitted ? (stage) => stage === "committed" && onCommitted() : null;
+      return JSON.parse(JSON.stringify(await lp.handleRpc(method, JSON.parse(JSON.stringify(params)), "", { progress })));
     },
   });
 });
@@ -586,4 +587,42 @@ test("a failed combination holds no coins", async () => {
     await assert.rejects(wallet.combineAhead({ need: 17_000, termSecs: DAY }), /offline/);
     assert.equal(wallet._coins.size(), 0);
   });
+});
+
+test("the app hears that it may be closed once the LP can finish alone, before Arkade is done", async () => {
+  const events = [];
+  onFinalize = () => events.push("final");
+  const onSafeToClose = () => events.push("safe");
+  try {
+    let lostReply = null;
+    const pos = await open(null, {
+      onSafeToClose: (opening) => {
+        // what the wallet keeps if the app is closed right now
+        lostReply = W.loadPositions()[opening.positionId];
+        onSafeToClose();
+      },
+    });
+    assert.deepEqual(events, ["safe", "final"]);
+    assert.equal(lostReply.status, "pending");
+    assert.ok(lostReply.exitSuite.refund.user_sig && lostReply.exitSuite.refund.lp_sig, "the signed refund is kept already");
+    // the signatures themselves differ each time they are made
+    assert.equal(lostReply.exitSuite.refund.tx_hex, pos.exitSuite.refund.tx_hex);
+
+    events.length = 0;
+    const steps = [];
+    const rolled = await wallet.commitRoll(await wallet.prepareRoll(pos.positionId), {
+      onStatus: (text) => steps.push(text),
+      onSafeToClose,
+    });
+    assert.deepEqual(events, ["safe", "final"]);
+    assert.equal(rolled.rollCount, 1);
+    assert.equal(steps.length, 2);
+    for (const text of steps) assert.match(text, /Keep the app open\.$/);
+
+    events.length = 0;
+    await wallet.closePosition(pos.positionId, { nowSpot: PRICE, onSafeToClose });
+    assert.deepEqual(events, ["safe", "final"]);
+  } finally {
+    onFinalize = () => {};
+  }
 });

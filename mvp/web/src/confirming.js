@@ -2,6 +2,13 @@
 // (measured December 2026), so the app shows this state right after signing instead of waiting.
 // Pure and DOM-free so it can be unit-tested in Node.
 
+/** Shown while a signed step still needs this app. */
+export const KEEP_OPEN_TEXT = "Keep the app open.";
+/** Shown once the LP has written down what it needs to finish the transaction on its own. */
+export const SAFE_TO_CLOSE_TEXT = "You can close the app now: the LP has your signature and finishes it.";
+/** Added to it for a new contract, when a watchtower is set: only the app tells it. */
+export const WATCHTOWER_LATER_TEXT = "If you do, your watchtower hears of the new contract when you next open the app.";
+
 /** Longer than this is not normal any more: the app then shows its usual warnings again. */
 export const CONFIRM_SECS = 60;
 
