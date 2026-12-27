@@ -15,7 +15,7 @@ use kormir::OracleAttestation;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CPFP_CHILD_VBYTES: f64 = 165.0;
 /// A backup watchtower steps in this long after the primary would have.
@@ -29,6 +29,8 @@ const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 pub const UNROLL_SPENT_CONFIRMATIONS: u32 = 6;
 /// How long an unroll hop waits after Bitcoin rejected it for an input that is not onchain yet.
 pub const UNROLL_RETRY_SECS: u64 = 600;
+/// How long the last fee rate counts when the chain server gives none.
+const FEE_RATE_KEPT: Duration = Duration::from_secs(3_600);
 /// Most transactions remembered as settled onchain; at the limit the list starts over.
 const MAX_SETTLED_TXS: usize = 10_000;
 
@@ -143,14 +145,18 @@ pub struct WatchtowerService {
     oracle_seen: Mutex<HashMap<String, u64>>,
     /// Transactions with enough confirmations to stay onchain: their status is not asked again.
     settled_txs: Mutex<HashSet<Txid>>,
-    /// Answers that are the same for every contract, asked once per round.
-    round: Mutex<RoundCache>,
+    /// Answers that are the same for every contract, asked once per round. `None` between rounds:
+    /// whoever asks then gets a fresh answer.
+    round: Mutex<Option<RoundCache>>,
+    /// The last fee rate the chain server gave, and when.
+    last_fee_rate: Mutex<Option<(f64, Instant)>>,
 }
 
 #[derive(Default)]
 struct RoundCache {
     mediantime: Option<u64>,
-    fee_rate: Option<f64>,
+    /// `Some(None)`: asked, and the server had none.
+    fee_rate: Option<Option<f64>>,
 }
 
 /// What the rest of an exit costs, see [`WatchtowerService::estimate_cost`].
@@ -186,6 +192,7 @@ impl WatchtowerService {
             oracle_seen: Mutex::default(),
             settled_txs: Mutex::default(),
             round: Mutex::default(),
+            last_fee_rate: Mutex::default(),
         }
     }
 
@@ -381,30 +388,43 @@ impl WatchtowerService {
         Ok(true)
     }
 
-    /// The fee rate for the next blocks, if the chain server gives a sensible one.
+    /// The fee rate for the next blocks, if the chain server gives a sensible one. When it fails to
+    /// answer, its last rate counts for a while: without one an exit is priced at the configured
+    /// minimum, so one lost answer could start an exit that is far too expensive, and a started
+    /// exit is always finished.
     async fn fee_rate(&self) -> Option<f64> {
-        if let Some(rate) = self.round.lock().unwrap().fee_rate {
-            return Some(rate);
+        if let Some(rate) = self.round.lock().unwrap().as_ref().and_then(|r| r.fee_rate) {
+            return rate;
         }
-        let rate = self
+        let answer = self
             .chain
             .fee_rate_sat_vb(2)
             .await
             .ok()
             .flatten()
-            .filter(|r| r.is_finite() && *r > 0.0)?;
-        self.round.lock().unwrap().fee_rate = Some(rate);
-        Some(rate)
+            .filter(|r| r.is_finite() && *r > 0.0);
+        let now = Instant::now();
+        let rate = {
+            let mut last = self.last_fee_rate.lock().unwrap();
+            if let Some(rate) = answer {
+                *last = Some((rate, now));
+            }
+            recent_rate(*last, now)
+        };
+        if let Some(round) = self.round.lock().unwrap().as_mut() {
+            round.fee_rate = Some(rate);
+        }
+        rate
     }
 
-    /// The median time of the tip. It only moves forward, so an answer of this round is at most a
-    /// little early: a wait ends one round later, never too soon.
     async fn tip_mediantime(&self) -> Result<u64> {
-        if let Some(time) = self.round.lock().unwrap().mediantime {
+        if let Some(time) = self.round.lock().unwrap().as_ref().and_then(|r| r.mediantime) {
             return Ok(time);
         }
         let time = self.chain.tip_mediantime().await?;
-        self.round.lock().unwrap().mediantime = Some(time);
+        if let Some(round) = self.round.lock().unwrap().as_mut() {
+            round.mediantime = Some(time);
+        }
         Ok(time)
     }
 
@@ -457,7 +477,18 @@ impl WatchtowerService {
         if !self.has_active_contracts() {
             return Ok(());
         }
-        *self.round.lock().unwrap() = RoundCache::default();
+        *self.round.lock().unwrap() = Some(RoundCache::default());
+        let done = self.step_all(attestations, dispute_txs, now).await;
+        *self.round.lock().unwrap() = None;
+        done
+    }
+
+    async fn step_all(
+        &self,
+        attestations: &HashMap<String, OracleAttestation>,
+        dispute_txs: &HashMap<String, Transaction>,
+        now: u64,
+    ) -> Result<()> {
         let tip = self.chain.tip_height().await.context("fetch bitcoin tip height")?;
         for contract in self.storage.list() {
             if let Err(e) = self
@@ -693,7 +724,7 @@ impl WatchtowerService {
             let prev_txid = prev.txid.to_string();
             let spend = self.chain.outspend(&prev_txid, prev.vout).await?;
             if spend.spent {
-                let Some(by) = spend.txid.filter(|t| *t != hop_txid) else { continue };
+                let Some(by) = spend.txid.filter(|t| !t.eq_ignore_ascii_case(&hop_txid)) else { continue };
                 let depth = self
                     .chain
                     .tx_status(&by)
@@ -887,8 +918,9 @@ impl WatchtowerService {
                     };
                     if contract.state == WatchState::Watching {
                         log::warn!(
-                            "{}: unprofitable now (at least {} hops, est cost {est_cost} > {budget} to spend for a bounty of {}); will look again",
+                            "{}: unprofitable now ({}{} hops, est cost {est_cost} > {budget} to spend for a bounty of {}); will look again",
                             pkg.id,
+                            if cost.over_limit { "at least " } else { "" },
                             cost.hops_left,
                             pkg.bounty.amount_sats
                         );
@@ -1334,6 +1366,10 @@ impl WatchtowerService {
     }
 }
 
+fn recent_rate(last: Option<(f64, Instant)>, now: Instant) -> Option<f64> {
+    last.filter(|(_, at)| now.saturating_duration_since(*at) <= FEE_RATE_KEPT).map(|(rate, _)| rate)
+}
+
 fn confirmations(status: &TxStatus, tip: u32) -> u32 {
     match status.block_height {
         Some(h) if status.confirmed => tip.saturating_sub(h).saturating_add(1),
@@ -1413,6 +1449,14 @@ mod tests {
         fn check_vtxo(&self, _: &str, _: &str) -> BoxFuture<'_, ArkVtxoState> {
             Box::pin(async { Ok(ArkVtxoState::Unspent) })
         }
+    }
+
+    #[test]
+    fn the_last_fee_rate_counts_for_an_hour() {
+        let at = Instant::now();
+        assert_eq!(recent_rate(None, at), None);
+        assert_eq!(recent_rate(Some((20.0, at)), at + FEE_RATE_KEPT), Some(20.0));
+        assert_eq!(recent_rate(Some((20.0, at)), at + FEE_RATE_KEPT + Duration::from_secs(1)), None);
     }
 
     #[tokio::test]

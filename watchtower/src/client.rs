@@ -330,7 +330,7 @@ impl ArkIndexerClient for HttpArkIndexer {
     /// Asks for this one coin. Asking by its script also returned every earlier coin of the same
     /// user and LP, up to 94 of them.
     fn check_vtxo(&self, indexer_url: &str, outpoint: &str) -> BoxFuture<'_, ArkVtxoState> {
-        let url = format!("{}/v1/indexer/vtxos?outpoints={outpoint}", indexer_url.trim_end_matches('/'));
+        let url = format!("{}/v1/indexer/vtxos?outpoints={}", indexer_url.trim_end_matches('/'), outpoint.trim());
         let target = outpoint.to_string();
         Box::pin(async move {
             let resp = match self.http.get(&url).timeout(Duration::from_secs(5)).send().await {
@@ -348,7 +348,7 @@ impl ArkIndexerClient for HttpArkIndexer {
     }
 
     fn batch_expiry(&self, indexer_url: &str, outpoint: &str) -> BoxFuture<'_, Option<u64>> {
-        let url = format!("{}/v1/indexer/vtxos?outpoints={outpoint}", indexer_url.trim_end_matches('/'));
+        let url = format!("{}/v1/indexer/vtxos?outpoints={}", indexer_url.trim_end_matches('/'), outpoint.trim());
         let target = outpoint.to_string();
         Box::pin(async move {
             let resp = self.http.get(&url).timeout(Duration::from_secs(5)).send().await?;

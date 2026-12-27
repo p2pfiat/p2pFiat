@@ -892,7 +892,11 @@ async fn profitability_guard_refuses_loss_making_unroll() {
     let rec = svc.storage.get("fee-spike-1").unwrap();
     assert!(matches!(rec.state, WatchState::SkippedUnprofitable { .. }));
     assert_eq!(rec.cpfp_fees_spent, 0);
+    // no answer about fees is not a low fee
     chain.set_fee_rate(None);
+    svc.tick(&HashMap::new(), 1150).await.unwrap();
+    assert!(matches!(svc.storage.get("fee-spike-1").unwrap().state, WatchState::SkippedUnprofitable { .. }));
+    chain.set_fee_rate(Some(1.0));
     svc.tick(&HashMap::new(), 1200).await.unwrap();
     let rec = svc.storage.get("fee-spike-1").unwrap();
     assert!(matches!(rec.state, WatchState::Unrolling { .. }));
@@ -1003,6 +1007,46 @@ async fn a_swept_coin_that_is_too_expensive_is_no_longer_watched() {
     assert_eq!(state(), WatchState::SpentOnchain);
     assert!(svc.storage.get("swept-dear").unwrap().last_error.unwrap().contains(&"aa".repeat(32)));
     assert!(!svc.has_active_contracts());
+}
+
+/// Without any fee rate the server is still asked once per round, not once per contract: each question
+/// may take a 10 s timeout.
+#[tokio::test(flavor = "current_thread")]
+async fn a_missing_fee_rate_is_asked_for_once_per_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(1_000);
+    let t0 = 1_000_000;
+    let expires = t0 + 168 * HOUR;
+    let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::with_expiry(expires), 36 * HOUR);
+    for (i, id) in ["one", "two", "three"].into_iter().enumerate() {
+        svc.register_package(build_contract_fixture(id, spec.clone(), None, None, None, 9_000, 4 + i as u8), t0).unwrap();
+    }
+    for round in 1..=2 {
+        svc.tick(&HashMap::new(), expires - 30 * HOUR + round).await.unwrap();
+        assert_eq!(chain.state.lock().unwrap().fee_asked, round as u32);
+    }
+}
+
+/// Between rounds nothing is remembered: the dispute step runs before the round and must see the
+/// time of now, not of the round before.
+#[tokio::test(flavor = "current_thread")]
+async fn a_question_between_rounds_gets_a_fresh_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = MockChain::new(1_000);
+    let (svc, spec) = expiry_service(dir.path(), chain.clone(), MockArkIndexer::new(ArkVtxoState::Unspent), 36 * HOUR);
+    let mut pkg = build_contract_fixture("csv", spec, None, None, None, 9_000, 4);
+    pkg.exit_csv_seconds = Some(2_048);
+    let coin = pkg.vtxo_outpoint.split(':').next().unwrap().to_string();
+    chain.confirm_at(&coin, 1_000);
+    svc.register_package(pkg, 1_000).unwrap();
+    svc.storage.update("csv", |c| c.state = WatchState::VtxoConfirmed { vtxo_txid: coin.clone() }).unwrap();
+    let contract = || svc.storage.get("csv").unwrap();
+
+    svc.tick(&HashMap::new(), 1_001).await.unwrap();
+    assert!(chain.state.lock().unwrap().time_asked > 0);
+    assert!(!svc.ready_to_exit(&contract()).await.unwrap());
+    chain.advance_time(2_048);
+    assert!(svc.ready_to_exit(&contract()).await.unwrap());
 }
 
 /// The fee rate and the median time are the same for every contract: asked once per round, and again
@@ -1802,7 +1846,7 @@ async fn an_expiring_coin_waits_for_lower_fees() {
     }
     assert!(costs[0] > costs[1] && costs[1] > costs[2], "each look has the new estimate: {costs:?}");
     assert!(on_disk[0] == on_disk[1] && on_disk[1] == on_disk[2], "a moving estimate alone is not saved");
-    chain.set_fee_rate(None);
+    chain.set_fee_rate(Some(1.0));
     svc.tick(&HashMap::new(), expires - 29 * HOUR).await.unwrap();
     assert!(matches!(svc.storage.get("dear").unwrap().state, WatchState::Unrolling { .. }));
 }

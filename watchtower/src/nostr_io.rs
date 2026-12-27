@@ -665,7 +665,11 @@ pub async fn fetch_external_attestations(
     // coin that comes onchain, and each scan downloads the mailbox of three days from every relay.
     let missing_onchain = wt.storage.list().iter().any(|c| {
         matches!(c.state, WatchState::Unrolling { .. } | WatchState::VtxoConfirmed { .. })
-            && c.package.oracle_event_id.as_ref().is_some_and(|ev_id| !cache.found.contains_key(ev_id))
+            && wanted_events.iter().any(|(pk, ev_id)| {
+                c.package.oracle_event_id.as_ref() == Some(ev_id)
+                    && c.package.oracle_pubkey.as_deref().and_then(|p| PublicKey::parse(p).ok()) == Some(*pk)
+                    && !cache.found.contains_key(ev_id)
+            })
     });
     if missing_onchain && cache.wrap_scan_due(now) {
         let own_pk = wt.wallet.nostr_keys().public_key();
