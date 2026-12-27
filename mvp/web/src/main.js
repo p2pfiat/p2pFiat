@@ -123,7 +123,7 @@ import { MAX_PRICE_TOLERANCE_PCT } from "./price-negotiation.js";
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
-import { confirmingKind } from "./confirming.js";
+import { confirmingKind, stepShown, SAFE_TO_CLOSE_TEXT, WATCHTOWER_LATER_TEXT } from "./confirming.js";
 import { CLOSE_PREPARED_MAX_AGE_MS, OPEN_PREPARED_MAX_AGE_MS, createCombineAhead, createPreparer } from "./prepared.js";
 import { createRollCoordinator } from "./roll-flow.js";
 import { createAutoRecoverer } from "./auto-recover.js";
@@ -673,6 +673,10 @@ let walletTxState = { running: null, waiting: 0 };
 // Set once the running open or close is signed and sent: only Arkade still has to confirm it.
 let walletTxConfirming = false;
 const CONFIRMING_TEXT = "usually 15 to 25 seconds";
+// Set once the LP can finish the running transaction without this app (see startTxStatus)
+let walletTxSafe = false;
+const safeToClose = new Set(); // ids of the positions it is about
+const txSteps = new Map(); // position id -> step of its running roll or renewal, shown on its card
 function setWalletTxConfirming(on) {
   walletTxConfirming = on;
   document.body.classList.toggle("wallet-confirming", on);
@@ -699,15 +703,18 @@ function renderWalletBusyPill() {
     if (walletTxDetail) {
       const step = document.createElement("div");
       step.className = "wallet-busy-step";
-      step.textContent = walletTxDetail;
+      step.textContent = stepShown(walletTxDetail, waiting);
       pill.appendChild(step);
     }
-    const note = document.createElement("div");
-    note.className = "wallet-busy-note";
-    note.textContent = walletTxConfirming
-      ? "You can keep using the app; keep it open until this is done"
-      : "Other transactions wait until this one is done";
-    pill.appendChild(note);
+    // once the app may be closed the step above says so; nothing to add under it
+    if (!walletTxSafe) {
+      const note = document.createElement("div");
+      note.className = "wallet-busy-note";
+      note.textContent = walletTxConfirming
+        ? "You can keep using the app; keep it open for now"
+        : "Other transactions wait until this one is done";
+      pill.appendChild(note);
+    }
   }
   pill.hidden = !busy;
   // messages shown meanwhile go just above the pill (see .toast in style.css)
@@ -724,9 +731,12 @@ walletTx.onChange(({ running, waiting }) => {
   if (!busy || running !== walletTxState.running) {
     walletTxDetail = ""; // a new step list per transaction
     walletTxConfirming = false;
+    walletTxSafe = false;
+    safeToClose.clear();
     document.body.classList.remove("wallet-confirming");
   }
   walletTxState = { running, waiting };
+  if (walletTxSafe) queueMicrotask(renderPositions); // what the cards say depends on the queue
   // whatever was prepared may use a coin this transaction spends
   // and a price fetched now would be old by the time a queued close gets its turn
   if (busy) {
@@ -809,15 +819,18 @@ function showRestarted() {
  * Queue an open or close. Its steps are shown from the moment its turn comes: before that the
  * pill is about the transaction still running.
  */
-function runWithStatus(label, fn) {
-  return walletTx.run(label, async () => {
-    const progress = startTxStatus();
-    try {
-      return await fn(progress.set);
-    } finally {
-      progress.stop();
-    }
-  });
+function runWithStatus(label, fn, opts) {
+  return walletTx.run(label, () => withTxStatus(fn, opts));
+}
+
+/** Calls `fn(onStatus, onSafeToClose)` for the transaction that is running now. */
+async function withTxStatus(fn, opts) {
+  const progress = startTxStatus(opts);
+  try {
+    return await fn(progress.set, progress.safe);
+  } finally {
+    progress.stop();
+  }
 }
 
 /**
@@ -836,23 +849,67 @@ function showResultThenSync(pendingId) {
 
 /**
  * Steps of a running transaction in the busy pill, refreshed at least every 10 s with the time
- * elapsed, so the user sees it is still working. Returns `{ set, stop }`; pass `set` as `onStatus`.
+ * elapsed, so the user sees it is still working. With `card` (a position id) the step is shown on
+ * that position too. Returns `{ set, safe, stop }`; pass `set` as `onStatus`, and call `safe` when
+ * the LP says it finishes the transaction without this app.
  */
-function startTxStatus() {
-  const p = closeProgress((text) => setWalletTxDetail(text), { everyMs: 10_000 });
+function startTxStatus({ card = null } = {}) {
+  let over = false;
+  let safe = false;
+  const show = (text) => {
+    setWalletTxDetail(text);
+    if (!card) return;
+    if (text) txSteps.set(card, text);
+    else txSteps.delete(card);
+    renderTxSteps();
+  };
+  const p = closeProgress(show, { everyMs: 10_000 });
   return {
-    set: p.set,
+    set(text) {
+      if (!safe) p.set(text); // it stays true whatever the app still checks afterwards
+    },
+    safe(positionId, { newContract = false } = {}) {
+      if (over) return; // a late message must not speak for the next transaction
+      safe = true;
+      p.set(""); // no elapsed time behind this one
+      walletTxSafe = true;
+      safeToClose.add(positionId);
+      show(newContract && getWatchtowerPubkey() ? `${SAFE_TO_CLOSE_TEXT} ${WATCHTOWER_LATER_TEXT}` : SAFE_TO_CLOSE_TEXT);
+      renderWalletBusyPill();
+      renderPositions();
+    },
     stop() {
+      over = true;
       p.stop();
-      setWalletTxDetail("");
+      show("");
     },
   };
+}
+
+/** Fills each card's step line (see startTxStatus). */
+function renderTxSteps() {
+  document.querySelectorAll("[data-tx-step]").forEach((el) => {
+    const text = txSteps.get(el.getAttribute("data-tx-step"));
+    el.textContent = text ? stepShown(text, walletTxState.waiting) : "";
+    el.hidden = !text;
+  });
 }
 
 const rollFlow = createRollCoordinator({
   prepare: (id, opts) => appWallet.prepareRoll(id, opts),
   commit: (prepared) =>
-    runOwnPayoutOp(() => appWallet.commitRoll(prepared), (r) => r?.lastRollUserSurplusSats),
+    withTxStatus(
+      (onStatus, onSafe) =>
+        runOwnPayoutOp(
+          () =>
+            appWallet.commitRoll(prepared, {
+              onStatus,
+              onSafeToClose: () => onSafe(prepared.positionId, { newContract: true }),
+            }),
+          (r) => r?.lastRollUserSurplusSats
+        ),
+      { card: prepared.positionId }
+    ),
   runInQueue: (label, fn) => walletTx.run(label, fn),
   isBusy: () => walletTx.busy(),
 });
@@ -2780,7 +2837,11 @@ function renderPositions() {
           : "";
       const confirming = confirmingKind(p, Math.floor(Date.now() / 1000));
       const actionsHtml = confirming === "close"
-        ? `<div class="autoroll-status">⏳ Signed. Arkade is confirming the close, ${CONFIRMING_TEXT}. Keep the app open until then.</div>`
+        ? `<div class="autoroll-status">${
+            safeToClose.has(p.positionId) && walletTxState.waiting === 0
+              ? "✓ You can close the app now: the LP has your signature and Arkade is confirming the close."
+              : `⏳ Signed. Arkade is confirming the close, ${CONFIRMING_TEXT}. Keep the app open for now.`
+          }</div>`
         : isOpen
         ? policy.isL1Position
           ? `<div class="action-row">
@@ -2834,6 +2895,7 @@ function renderPositions() {
             <span class="pill ${isOpen ? (p.onchain ? "l1-pill" : "ok") : "muted-pill"}">${confirming === "close" ? "closing" : confirming === "open" ? "confirming" : isOpen && p.onchain ? "⛓ L1" : p.status}</span>
           </summary>
           <div class="pos-body">
+          <div data-tx-step="${escapeHtml(p.positionId)}" class="autoroll-status" hidden></div>
           ${isOpen && p.pendingBlindExit ? blindExitBannerHtml(p) : ""}
           <div class="pos-meta">
             ID: <code>${p.positionId}</code>${p.rollCount ? ` · <span class="accent-green">Rolled ${p.rollCount}×</span>` : ""} · ${isLong ? "Funding" : "Yield"}: <span class="${yieldBps >= 0 ? "accent-green" : "accent-red"}">${fmtYield(yieldBps)}</span><br/>
@@ -2848,7 +2910,11 @@ function renderPositions() {
                     : "")
                 : p.status === "pending"
                 ? confirming === "open"
-                  ? `<span class="muted">⏳ Signed. Arkade is confirming it, ${CONFIRMING_TEXT}. Not final yet.</span>`
+                  ? `<span class="muted">${
+                      safeToClose.has(p.positionId) && walletTxState.waiting === 0
+                        ? "✓ You can close the app now: the LP has your signature and Arkade is confirming it. Not final yet."
+                        : `⏳ Signed. Arkade is confirming it, ${CONFIRMING_TEXT}. Not final yet. Keep the app open for now.`
+                    }</span>`
                   : (() => {
                     const recSt = autoRecoverer?.getState("lock:" + p.positionId);
                     const recCtrl = !p.awaitingFinalize
@@ -2919,6 +2985,7 @@ function renderPositions() {
     closedPositionsOpen = e.target.open;
   });
   renderAutoRollStatus();
+  renderTxSteps();
 
   container.querySelectorAll("[data-copy-text]").forEach((el) => {
     el.onclick = async () => {
@@ -3419,9 +3486,16 @@ function renderPositions() {
       const steps = { onSent: showConfirming, onRestart: showRestarted };
       let syncing = false;
       try {
-        const closed = await runWithStatus(`Closing ${id}`, (onStatus) =>
+        const closed = await runWithStatus(`Closing ${id}`, (onStatus, onSafe) =>
           runOwnPayoutOp(
-            () => appWallet.closePosition(id, { onStatus, prepared, nowSpot: shownSpot(pCur), ...steps }),
+            () =>
+              appWallet.closePosition(id, {
+                onStatus,
+                prepared,
+                nowSpot: shownSpot(pCur),
+                ...steps,
+                onSafeToClose: () => onSafe(id),
+              }),
             (r) => r?.userPayoutSats
           )
         );
@@ -3440,9 +3514,15 @@ function renderPositions() {
         if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
           try {
             const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));
-            const closed = await runWithStatus(`Closing ${id}`, (onStatus) =>
+            const closed = await runWithStatus(`Closing ${id}`, (onStatus, onSafe) =>
               runOwnPayoutOp(
-                () => appWallet.closePosition(id, { maxDriftPct: overridePct, onStatus, ...steps }),
+                () =>
+                  appWallet.closePosition(id, {
+                    maxDriftPct: overridePct,
+                    onStatus,
+                    ...steps,
+                    onSafeToClose: () => onSafe(id),
+                  }),
                 (r) => r?.userPayoutSats
               )
             );
@@ -4969,8 +5049,10 @@ async function renewPositionNow(id, { auto = false, allowPaid = false, userPays 
   );
   try {
     const p = loadPositions()[id];
-    await walletTx.run(isBatchAtOpen ? `Anchoring ${id} in batch` : `${recovering ? "Recovering" : "Renewing"} ${id}`, () =>
-      appWallet.renewPosition(id, { relays: positionLpTarget(p).relays, allowPaid, userPays })
+    await runWithStatus(
+      isBatchAtOpen ? `Anchoring ${id} in batch` : `${recovering ? "Recovering" : "Renewing"} ${id}`,
+      (onStatus) => appWallet.renewPosition(id, { relays: positionLpTarget(p).relays, allowPaid, userPays, onStatus }),
+      { card: id }
     );
     noteRenewTry(id, null);
     showToast(
@@ -9104,12 +9186,13 @@ async function boot() {
     };
     let syncing = false;
     try {
-      const pos = await runWithStatus(`Locking ${fmtFiat(amt, cur)}`, (onStatus) =>
+      const pos = await runWithStatus(`Locking ${fmtFiat(amt, cur)}`, (onStatus, onSafe) =>
         appWallet.openPosition(amt, selected, selected.lpName, cur, side, {
           onStatus,
           prepared,
           nowSpot: shownSpot(cur),
           ...steps,
+          onSafeToClose: (opening) => onSafe(opening.positionId, { newContract: true }),
         })
       );
       showToast(
@@ -9125,11 +9208,12 @@ async function boot() {
       if (e?.spotMismatch && e.spotMismatch.diffPct <= 2.0 && promptSpotMismatchOverride(e.spotMismatch)) {
         try {
           const overridePct = Math.min(2.0, Number((e.spotMismatch.diffPct + 0.05).toFixed(2)));
-          const pos = await runWithStatus(`Locking ${fmtFiat(amt, cur)}`, (onStatus) =>
+          const pos = await runWithStatus(`Locking ${fmtFiat(amt, cur)}`, (onStatus, onSafe) =>
             appWallet.openPosition(amt, selected, selected.lpName, cur, side, {
               maxDriftPct: overridePct,
               onStatus,
               ...steps,
+              onSafeToClose: (opening) => onSafe(opening.positionId, { newContract: true }),
             })
           );
           showToast(

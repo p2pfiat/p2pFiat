@@ -87,6 +87,7 @@ import {
   isProposalGone,
   planOpenCoin,
 } from "./open-recovery.js";
+import { KEEP_OPEN_TEXT } from "./confirming.js";
 import {
   sanitizeP2pSpreadBps,
   priceP2pQuote,
@@ -2498,10 +2499,10 @@ export class BrowserP2pFiatWallet {
   }
 
   /** Call an LP. Its reply (or error) is shown in the page, so it must not contain markup. */
-  async callLp(targetOrUrl, method, params = {}) {
+  async callLp(targetOrUrl, method, params = {}, opts = {}) {
     let reply;
     try {
-      reply = await this._callLp(targetOrUrl, method, params);
+      reply = await this._callLp(targetOrUrl, method, params, opts);
     } catch (err) {
       const clean = new Error(stripMarkup(err?.message || err));
       if (err?.code) clean.code = err.code; // e.g. NIP17_NO_RELAY: our relays, not the LP
@@ -2511,14 +2512,17 @@ export class BrowserP2pFiatWallet {
     return reply;
   }
 
-  async _callLp(targetOrUrl, method, params = {}) {
+  async _callLp(targetOrUrl, method, params = {}, { onCommitted = null } = {}) {
     const t = this._normalizeTarget(targetOrUrl);
     const useNip17First = t.preferNip17 || (!t.url && Boolean(t.pubkey));
+    const nip17Opts = onCommitted
+      ? [undefined, { onProgress: (stage) => stage === "committed" && tellApp(onCommitted) }]
+      : [];
     if (useNip17First) {
       if (!t.pubkey) throw new Error("Missing LP pubkey for NIP-17 P2P transport");
       const peer = this.getNip17Peer();
       if (t.relays?.length) await peer.ensureRelays(t.relays);
-      return peer.request(t.pubkey, method, params);
+      return peer.request(t.pubkey, method, params, ...nip17Opts);
     }
     if (!t.url) {
       throw new Error("No LP connected yet (waiting for Nostr orderbook offers)");
@@ -2534,7 +2538,7 @@ export class BrowserP2pFiatWallet {
       if (t.pubkey) {
         const peer = this.getNip17Peer();
         if (t.relays?.length) await peer.ensureRelays(t.relays);
-        return peer.request(t.pubkey, method, params);
+        return peer.request(t.pubkey, method, params, ...nip17Opts);
       }
       throw httpErr;
     }
@@ -2964,7 +2968,7 @@ export class BrowserP2pFiatWallet {
    * would leave the contract coin locked in a pending tx. Retry a few times; stop early once the
    * tx is final (an earlier attempt went through and only its reply was lost), then return null.
    */
-  async _sendCheckpointStep(target, method, params, { delaysMs = CHECKPOINT_STEP_RETRY_MS } = {}) {
+  async _sendCheckpointStep(target, method, params, { delaysMs = CHECKPOINT_STEP_RETRY_MS, onCommitted = null } = {}) {
     let lastErr = null;
     for (const waitMs of [0, ...delaysMs]) {
       if (waitMs) {
@@ -2972,7 +2976,7 @@ export class BrowserP2pFiatWallet {
         if (await this._outpointExists(params.arkTxid, 0).catch(() => false)) return null;
       }
       try {
-        return await this.callLp(target, method, params);
+        return await this.callLp(target, method, params, { onCommitted });
       } catch (err) {
         lastErr = err;
       }
@@ -3000,6 +3004,8 @@ export class BrowserP2pFiatWallet {
     partyKeys,
     delaysMs = this.checkpointStepRetryMs || CHECKPOINT_STEP_RETRY_MS,
     step1DelaysMs = delaysMs,
+    onLastSignature = null,
+    onCommitted = null,
   }) {
     const isFinal = () => this._outpointExists(arkTx.id, 0).catch(() => false);
     const step1Params = { ...idParams, signedArkTxB64: base64.encode(arkTx.toPSBT()), ...step1Extras, twoStep: true };
@@ -3038,12 +3044,13 @@ export class BrowserP2pFiatWallet {
       deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
     });
     attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
+    tellApp(onLastSignature);
     try {
       const reply = await this._sendCheckpointStep(
         target,
         method,
         { ...idParams, arkTxid: step1.arkTxid || arkTx.id, signedCkB64: base64.encode(ck.toPSBT()) },
-        { delaysMs }
+        { delaysMs, onCommitted }
       );
       return { reply };
     } catch (err) {
@@ -3869,6 +3876,16 @@ export class BrowserP2pFiatWallet {
     pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !pendingPos.p2p;
     pendingPos.openMode = openMode;
     if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
+    // kept with the record: the app may be closed before the LP replies (a lean contract has no
+    // payouts left to sign after that)
+    if (prop.exitSuite && !prop.exitSuite.payouts?.length) {
+      const refund = prop.exitSuite.refund;
+      pendingPos.exitSuite = {
+        ...prop.exitSuite,
+        payouts: [],
+        refund: refund ? { ...refund, user_sig: preSignedRefundSigHex } : refund,
+      };
+    }
     const preMap = loadPositions();
     preMap[pendingPos.positionId] = pendingPos;
     savePositions(preMap);
@@ -3886,9 +3903,12 @@ export class BrowserP2pFiatWallet {
             signedUserCkB64: base64.encode(userCk.toPSBT()),
             userManifestSigHex: preSignedManifest?.user_manifest_sig_hex || undefined,
             userRefundSigHex: preSignedRefundSigHex || undefined,
+          }, {
+            // payouts are signed only after the reply: then the app is needed until it arrives
+            onCommitted: prop.exitSuite?.payouts?.length ? null : () => tellApp(opts.onSafeToClose, pendingPos),
           });
           tellApp(opts.onSent, pendingPos);
-          status("Waiting for Arkade, usually 15 to 25 seconds…");
+          status(`Waiting for Arkade, usually 15 to 25 seconds. ${KEEP_OPEN_TEXT}`);
           return reply;
         },
         exists: () => this._outpointExists(arkTx.id, 0),
@@ -4122,6 +4142,7 @@ export class BrowserP2pFiatWallet {
       abort,
       outputs: plan.outputs,
       onCoin: async (outpoint, _all, coinExpiresAt) => {
+        status(`In the batch: checking and signing the new contract… ${KEEP_OPEN_TEXT}`);
         const txid = outpoint.split(":")[0];
         const got = await this.callLp(t, "open/strict/coin", { openId: prop.openId, outpoint });
         papers = this._checkStrictPapers(got, { prop, q, txid, cur, posSide, notional, lpPubHex, leafHashesHex, manifestVer, coinExpiresAt });
@@ -4148,6 +4169,7 @@ export class BrowserP2pFiatWallet {
         map[pendingPos.positionId] = pendingPos;
         savePositions(map);
         handedOver = true;
+        status(`Signing your coin over to the contract, then waiting for the batch to finish… ${KEEP_OPEN_TEXT}`);
         await this.callLp(t, "open/strict/forfeit", {
           openId: prop.openId,
           userForfeitSigs: signScriptInputs(forfeits[0], this.userKey),
@@ -4159,7 +4181,7 @@ export class BrowserP2pFiatWallet {
     done.catch(() => {});
     let start = null;
     try {
-      status("Waiting for the next Arkade batch (about a minute)…");
+      status(`Waiting for the next Arkade batch (about a minute). ${KEEP_OPEN_TEXT}`);
       start = await this.callLp(t, "open/strict/start", {
         openId: prop.openId,
         userProofSigs: signScriptInputs(intent.proof, this.userKey),
@@ -4654,7 +4676,8 @@ export class BrowserP2pFiatWallet {
     };
   }
 
-  async commitRoll(prepared) {
+  async commitRoll(prepared, { onStatus = null, onSafeToClose = null } = {}) {
+    const status = (text) => tellApp(onStatus, text);
     const map = loadPositions();
     const pos = map[prepared.positionId];
     assertPreparedRollStillValid(prepared, pos);
@@ -4767,6 +4790,8 @@ export class BrowserP2pFiatWallet {
       rolled.exitSuite = { ...prop.exitSuite, payouts: signedPayouts, refund: signedRefund };
     }
 
+    status(`Signed the roll; waiting for Arkade, usually 15 to 25 seconds. ${KEEP_OPEN_TEXT}`);
+    const safe = () => tellApp(onSafeToClose, loadPositions()[positionId] || pos);
     const step1Extras = {
       userManifestSigHex: disputeManifest?.user_manifest_sig_hex,
       userRefundSigHex: preSignedRefundSigHex || undefined,
@@ -4801,6 +4826,8 @@ export class BrowserP2pFiatWallet {
           ckHash,
           settleLeafHash,
           partyKeys,
+          onLastSignature: () => status(`Arkade has signed; sending your last signature to the LP. ${KEEP_OPEN_TEXT}`),
+          onCommitted: safe,
         });
       } catch (err) {
         await this._afterTwoStepFailure(positionId, pos, err, "roll");
@@ -4852,7 +4879,9 @@ export class BrowserP2pFiatWallet {
     }
   }
 
-  async _renewPosition(positionId, { relays = [], allowPaid = false, userPays = false }, progress) {
+  async _renewPosition(positionId, { relays = [], allowPaid = false, userPays = false, onStatus = null }, progress) {
+    // a batch needs this app until its very end, so every step says so
+    const status = (text) => tellApp(onStatus, `${text} ${KEEP_OPEN_TEXT}`);
     const pos = loadPositions()[positionId];
     if (!pos || pos.status !== "open") throw new Error("Not an open position");
     if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
@@ -4903,6 +4932,7 @@ export class BrowserP2pFiatWallet {
       };
     }
     const treeKey = await newTreeKey();
+    status("Asking the LP to renew this contract…");
     const prop = await this.callLp(target, "renew/propose", {
       positionId,
       vtxoTxid: pos.vtxoTxid,
@@ -4956,6 +4986,7 @@ export class BrowserP2pFiatWallet {
       map[positionId] = { ...map[positionId], pendingRenew: { at: Math.floor(Date.now() / 1000), coin: renewed } };
       savePositions(map);
       handedOver = true;
+      status(recover ? "Signing the recovery of the contract coin…" : "Signing the old coin over to the new one…");
       await this.callLp(target, "renew/forfeit", {
         renewId: prop.renewId,
         userForfeitSigs: forfeitTx ? signScriptInputs(forfeitTx, this.userKey) : undefined,
@@ -4963,6 +4994,7 @@ export class BrowserP2pFiatWallet {
         userManifestSigHex: renewed.disputeManifest.user_manifest_sig_hex,
         userRefundSigHex: renewed.exitSuite?.refund?.user_sig || undefined,
       });
+      status("Waiting for Arkade to finish the batch…");
     };
     // the stream must be open before the LP registers the intent
     const done = followRenewBatch({
@@ -4978,6 +5010,7 @@ export class BrowserP2pFiatWallet {
       ...(outputs ? { outputs } : {}),
       extraInputs,
       onCoin: async (outpoint, _all, coinExpiresAt) => {
+        status("In the batch: checking and signing the new coin…");
         const papers = await this.callLp(target, "renew/coin", { renewId: prop.renewId, outpoint });
         renewed = this._renewedCoin(pos, outpoint, papers, { leaves, lpPubHex, coinExpiresAt });
         if (recover) await handOver(null); // before this wallet signs the batch tree
@@ -4988,6 +5021,7 @@ export class BrowserP2pFiatWallet {
     let start = null;
     try {
       progress.inBatch = true; // the LP may register it even when its answer is lost
+      status("Waiting for the next Arkade batch (about a minute)…");
       start = await this.callLp(target, "renew/start", {
         renewId: prop.renewId,
         userProofSigs: signScriptInputs(intent.proof, this.userKey),
@@ -5008,6 +5042,7 @@ export class BrowserP2pFiatWallet {
       }
       if (!handedOver) throw err;
       // the batch may have finished all the same
+      status("Checking on Arkade whether the batch went through…");
       for (const waitMs of [0, 3_000, 8_000]) {
         await new Promise((res) => setTimeout(res, waitMs));
         const { settled, position } = await this._settleRenewal(positionId);
@@ -5351,7 +5386,10 @@ export class BrowserP2pFiatWallet {
    * sees now; `onSent(position)` is called once the signed close is on its way, and `onRestart()`
    * when the LP no longer had the proposal and it starts over after that.
    */
-  async closePosition(positionId, { maxDriftPct = null, onStatus = null, prepared = null, nowSpot = 0, onSent = null, onRestart = null } = {}) {
+  async closePosition(
+    positionId,
+    { maxDriftPct = null, onStatus = null, prepared = null, nowSpot = 0, onSent = null, onRestart = null, onSafeToClose = null } = {}
+  ) {
     const status = (text) => {
       try {
         onStatus?.(text);
@@ -5488,7 +5526,8 @@ export class BrowserP2pFiatWallet {
       }
       return false;
     };
-    status("Waiting for Arkade, usually 15 to 25 seconds…");
+    status(`Waiting for Arkade, usually 15 to 25 seconds. ${KEEP_OPEN_TEXT}`);
+    const safe = () => tellApp(onSafeToClose, loadPositions()[positionId] || pos);
 
     const partyKeys = [
       String(pos.userPubHex || this.userKey.pubHex).toLowerCase(),
@@ -5522,6 +5561,8 @@ export class BrowserP2pFiatWallet {
           ckHash,
           settleLeafHash,
           partyKeys,
+          onLastSignature: () => status(`Arkade has signed; sending your last signature to the LP. ${KEEP_OPEN_TEXT}`),
+          onCommitted: safe,
         });
       } catch (err) {
         try {
@@ -5536,7 +5577,7 @@ export class BrowserP2pFiatWallet {
             savePositions(m);
           }
           tellApp(onRestart);
-          return this.closePosition(positionId, { onStatus, onSent });
+          return this.closePosition(positionId, { onStatus, onSent, onSafeToClose });
         }
       }
     } else {
@@ -5546,7 +5587,7 @@ export class BrowserP2pFiatWallet {
           positionId,
           signedArkTxB64: base64.encode(arkTx.toPSBT()),
           signedCkB64: base64.encode(ck.toPSBT()),
-        });
+        }, { onCommitted: safe });
         if (fin?.finalArkTxB64) {
           this._verifyAndStoreFinalArkTx({
             finalArkTxB64: fin.finalArkTxB64,

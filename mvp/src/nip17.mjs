@@ -716,7 +716,16 @@ export class Nip17Peer {
       }
       const promise = (async () => {
         try {
-          const result = await this.onRequest(msg.method, msg.params || {}, unwrapped.senderPubkey);
+          // only for a sender that asked: how far the request is, before its reply
+          const progress = msg.progress === true
+            ? (stage) => {
+                this.sendWrapped(
+                  unwrapped.senderPubkey,
+                  JSON.stringify({ type: "p2pfiat-rpc-progress", reqId: msg.reqId, stage })
+                ).catch(() => {});
+              }
+            : null;
+          const result = await this.onRequest(msg.method, msg.params || {}, unwrapped.senderPubkey, { progress });
           return { type: "p2pfiat-rpc-res", reqId: msg.reqId, ok: true, result };
         } catch (err) {
           return {

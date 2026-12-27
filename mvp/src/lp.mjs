@@ -18,6 +18,7 @@
  */
 
 import http from "node:http";
+import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
 import crypto from "node:crypto";
 import {
@@ -1177,6 +1178,8 @@ export async function createLpServer({
   // finalize succeeds, and a background loop keeps retrying (also after a restart).
   async function finalizeOrQueue(arkTxid, checkpoints, { kind, positionId, patch }) {
     store.update((d) => queuePendingFinalize(d, arkTxid, { kind, positionId, checkpoints, patch }));
+    // written down with every signature: finished from here on also when the user's app is gone
+    rpcProgress.getStore()?.("committed");
     let lastErr = null;
     for (const waitMs of [0, 1_000, 3_000]) {
       if (waitMs) await new Promise((r) => setTimeout(r, waitMs));
@@ -1507,8 +1510,10 @@ export async function createLpServer({
   }
 
   // Transport-agnostic LP RPC dispatcher (shared by HTTP and NIP-17 encrypted DMs)
-  async function handleRpc(method, body = {}, senderPubkey = "") {
-    return rpcResultToSend(await runRpc(method, body, senderPubkey));
+  // the running request's progress report, for a sender that asked for it
+  const rpcProgress = new AsyncLocalStorage();
+  async function handleRpc(method, body = {}, senderPubkey = "", { progress = null } = {}) {
+    return rpcProgress.run(progress, async () => rpcResultToSend(await runRpc(method, body, senderPubkey)));
   }
 
   async function runRpc(method, body, senderPubkey) {
@@ -3603,7 +3608,7 @@ export async function createLpServer({
   let initialPublish = null;
   if (relays.length > 0) {
     nip17Peer = new Nip17Peer(lpKey, relays, {
-      onRequest: (method, params, senderPubkey) => handleRpc(method, params, senderPubkey),
+      onRequest: (method, params, senderPubkey, context) => handleRpc(method, params, senderPubkey, context),
     });
     const peer = nip17Peer;
     const irohStart = enableIroh
