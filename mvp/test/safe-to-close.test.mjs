@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { randomEvenKey } from "../src/crypto.mjs";
 import { Nip17Peer as LpPeer } from "../src/nip17.mjs";
 import { Nip17Peer as WebPeer, wrapGift } from "../web/src/nip17.js";
+import { SAFE_BUT_WAITING_TEXT, SAFE_TO_CLOSE_TEXT, stepShown } from "../web/src/confirming.js";
 
 const frame = (wrap) => JSON.stringify(["EVENT", "s", wrap]);
 
@@ -71,4 +72,11 @@ test("progress from another key is ignored", async () => {
   assert.deepEqual(events, []);
   release({});
   await reply;
+});
+
+test("with another transaction waiting the app is not said to be free to close", () => {
+  const step = `${SAFE_TO_CLOSE_TEXT} More.`;
+  assert.equal(stepShown(step, 0), step);
+  assert.equal(stepShown(step, 1), `${SAFE_BUT_WAITING_TEXT} More.`);
+  assert.equal(stepShown("Signing the roll…", 1), "Signing the roll…");
 });

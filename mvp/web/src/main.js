@@ -123,7 +123,7 @@ import { MAX_PRICE_TOLERANCE_PCT } from "./price-negotiation.js";
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
-import { confirmingKind, SAFE_TO_CLOSE_TEXT, WATCHTOWER_LATER_TEXT } from "./confirming.js";
+import { confirmingKind, stepShown, SAFE_TO_CLOSE_TEXT, WATCHTOWER_LATER_TEXT } from "./confirming.js";
 import { CLOSE_PREPARED_MAX_AGE_MS, OPEN_PREPARED_MAX_AGE_MS, createCombineAhead, createPreparer } from "./prepared.js";
 import { createRollCoordinator } from "./roll-flow.js";
 import { createAutoRecoverer } from "./auto-recover.js";
@@ -703,7 +703,7 @@ function renderWalletBusyPill() {
     if (walletTxDetail) {
       const step = document.createElement("div");
       step.className = "wallet-busy-step";
-      step.textContent = walletTxDetail;
+      step.textContent = stepShown(walletTxDetail, waiting);
       pill.appendChild(step);
     }
     // once the app may be closed the step above says so; nothing to add under it
@@ -736,6 +736,7 @@ walletTx.onChange(({ running, waiting }) => {
     document.body.classList.remove("wallet-confirming");
   }
   walletTxState = { running, waiting };
+  if (walletTxSafe) queueMicrotask(renderPositions); // what the cards say depends on the queue
   // whatever was prepared may use a coin this transaction spends
   // and a price fetched now would be old by the time a queued close gets its turn
   if (busy) {
@@ -854,6 +855,7 @@ function showResultThenSync(pendingId) {
  */
 function startTxStatus({ card = null } = {}) {
   let over = false;
+  let safe = false;
   const show = (text) => {
     setWalletTxDetail(text);
     if (!card) return;
@@ -863,9 +865,12 @@ function startTxStatus({ card = null } = {}) {
   };
   const p = closeProgress(show, { everyMs: 10_000 });
   return {
-    set: p.set,
+    set(text) {
+      if (!safe) p.set(text); // it stays true whatever the app still checks afterwards
+    },
     safe(positionId, { newContract = false } = {}) {
       if (over) return; // a late message must not speak for the next transaction
+      safe = true;
       p.set(""); // no elapsed time behind this one
       walletTxSafe = true;
       safeToClose.add(positionId);
@@ -885,7 +890,7 @@ function startTxStatus({ card = null } = {}) {
 function renderTxSteps() {
   document.querySelectorAll("[data-tx-step]").forEach((el) => {
     const text = txSteps.get(el.getAttribute("data-tx-step"));
-    el.textContent = text || "";
+    el.textContent = text ? stepShown(text, walletTxState.waiting) : "";
     el.hidden = !text;
   });
 }
@@ -2833,7 +2838,7 @@ function renderPositions() {
       const confirming = confirmingKind(p, Math.floor(Date.now() / 1000));
       const actionsHtml = confirming === "close"
         ? `<div class="autoroll-status">${
-            safeToClose.has(p.positionId)
+            safeToClose.has(p.positionId) && walletTxState.waiting === 0
               ? "✓ You can close the app now: the LP has your signature and Arkade is confirming the close."
               : `⏳ Signed. Arkade is confirming the close, ${CONFIRMING_TEXT}. Keep the app open for now.`
           }</div>`
@@ -2906,7 +2911,7 @@ function renderPositions() {
                 : p.status === "pending"
                 ? confirming === "open"
                   ? `<span class="muted">${
-                      safeToClose.has(p.positionId)
+                      safeToClose.has(p.positionId) && walletTxState.waiting === 0
                         ? "✓ You can close the app now: the LP has your signature and Arkade is confirming it. Not final yet."
                         : `⏳ Signed. Arkade is confirming it, ${CONFIRMING_TEXT}. Not final yet. Keep the app open for now.`
                     }</span>`

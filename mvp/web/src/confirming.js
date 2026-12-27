@@ -9,6 +9,15 @@ export const SAFE_TO_CLOSE_TEXT = "You can close the app now: the LP has your si
 /** Added to it for a new contract, when a watchtower is set: only the app tells it. */
 export const WATCHTOWER_LATER_TEXT = "If you do, your watchtower hears of the new contract when you next open the app.";
 
+/** Instead of SAFE_TO_CLOSE_TEXT while another transaction waits its turn: closing would drop it. */
+export const SAFE_BUT_WAITING_TEXT =
+  "The LP has your signature and finishes this one. Keep the app open: another transaction is still waiting.";
+
+/** A step as it is shown with `waiting` other transactions queued behind the running one. */
+export function stepShown(text, waiting) {
+  return waiting > 0 ? String(text).replace(SAFE_TO_CLOSE_TEXT, SAFE_BUT_WAITING_TEXT) : text;
+}
+
 /** Longer than this is not normal any more: the app then shows its usual warnings again. */
 export const CONFIRM_SECS = 60;
 

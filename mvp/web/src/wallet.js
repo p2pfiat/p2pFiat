@@ -3903,7 +3903,10 @@ export class BrowserP2pFiatWallet {
             signedUserCkB64: base64.encode(userCk.toPSBT()),
             userManifestSigHex: preSignedManifest?.user_manifest_sig_hex || undefined,
             userRefundSigHex: preSignedRefundSigHex || undefined,
-          }, { onCommitted: () => tellApp(opts.onSafeToClose, pendingPos) });
+          }, {
+            // payouts are signed only after the reply: then the app is needed until it arrives
+            onCommitted: prop.exitSuite?.payouts?.length ? null : () => tellApp(opts.onSafeToClose, pendingPos),
+          });
           tellApp(opts.onSent, pendingPos);
           status(`Waiting for Arkade, usually 15 to 25 seconds. ${KEEP_OPEN_TEXT}`);
           return reply;
@@ -4837,7 +4840,7 @@ export class BrowserP2pFiatWallet {
           signedArkTxB64: base64.encode(arkTx.toPSBT()),
           signedCkB64: base64.encode(ck.toPSBT()),
           ...step1Extras,
-        }, { onCommitted: safe });
+        });
         if (fin?.finalArkTxB64) {
           this._verifyAndStoreFinalArkTx({
             finalArkTxB64: fin.finalArkTxB64,
