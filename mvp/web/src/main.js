@@ -2216,8 +2216,8 @@ function tickInterest() {
   lastPeggedFiat = peggedActive + totalInterestActive;
   $("pegged-usd").textContent = fmtFiat(peggedActive, activeCurrency);
   if ($("pegged-sats")) {
-    // without the exit reserve, so it matches the amount above it; the position card names the reserve
-    $("pegged-sats").textContent = `≈ ${(peggedSatsTotal - peggedReserveSats).toLocaleString()} sats`;
+    // with the exit reserve, like the total balance; the position card names the reserve
+    $("pegged-sats").textContent = `≈ ${peggedSatsTotal.toLocaleString()} sats`;
   }
   const sub = $("accrued-interest-total");
   if (sub) {
