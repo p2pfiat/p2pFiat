@@ -151,6 +151,8 @@ import {
   checkSpends,
   checkQuote,
   checkRefundTx,
+  checkKeptTerms,
+  dropsBounty,
   refundDelaySecs,
   refundSequence,
   checkRollRate,
@@ -4455,7 +4457,8 @@ export class BrowserP2pFiatWallet {
       ...this._manifestArkExpected(lpPubHex),
       ...(ver >= 6
         ? {
-            slotIntervalSecs: Number(manifest?.slot_interval_secs || DEFAULT_BLIND_SLOT_SECS),
+            // not the LP's choice: a long slot would delay every exit through the oracles
+            slotIntervalSecs: DEFAULT_BLIND_SLOT_SECS,
             oracleQuorumThreshold: Number(quorum?.threshold),
             oraclePubkeysHex: (quorum?.oracles || []).map((o) => o.pubkey),
             ...(Number(manifest?.early_exit_fee_bps || 0) <= 100
@@ -4754,6 +4757,12 @@ export class BrowserP2pFiatWallet {
       termSecs,
       ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, pos.oracleQuorum, coinExpiresAt),
     });
+    checkKeptTerms(prop.disputeManifest, pos, { roll: true });
+    // a click asks first (main.js); an automatic roll has nobody to ask
+    const losesBounty = dropsBounty(prop.disputeManifest, pos, { watchtowerPubHex: getWatchtowerPubkey() });
+    if (losesBounty && auto) {
+      throw new Error("LP no longer pays your watchtower in the new term — refusing to sign automatically");
+    }
     const rollEndsAt = Number(prop.disputeManifest?.ends_at || nowSecs + termSecs);
     const rollRefundLock = computeRefundLockTime({ endsAt: rollEndsAt, watchtowerStartAt: prop.disputeManifest?.watchtower_start_at });
     this._checkExitSuite(prop.exitSuite, {
@@ -4795,6 +4804,7 @@ export class BrowserP2pFiatWallet {
       baseRate,
       carried,
       auto,
+      losesBounty,
       preparedAt: proposedAt,
     };
   }
@@ -5180,6 +5190,7 @@ export class BrowserP2pFiatWallet {
         : {}),
       ...this._manifestVersionExpected(lpPubHex, pos.disputeManifest, pos.oracleQuorum, coinExpiresAt),
     });
+    checkKeptTerms(papers.disputeManifest, pos);
     const suite = papers.exitSuite;
     if (pos.exitSuite?.refund && !suite?.refund?.tx_hex) throw new Error("LP sent no refund transaction — refusing to sign");
     const renewOpenedAt = Number(pos.lastRolledAt || pos.openedAt);
