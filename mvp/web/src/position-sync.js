@@ -45,6 +45,77 @@ export function mergeRecoveredLpPositions(localMap, remotePositions, { userPubHe
 }
 
 /**
+ * The terms that decide what a coin pays, as the manifest this wallet signed has them. The wallet
+ * checks a close and a roll against these, so they are never taken from the LP's record beside the
+ * manifest. Interest carried from earlier is part of `notional_fiat` (see manifestNotional).
+ */
+export function signedTerms(m) {
+  const notional = Number(m.notional_fiat);
+  return {
+    notional,
+    notionalUsd: notional,
+    carriedInterestUsd: 0,
+    fundingRateBpsPerDay: Number(m.funding_rate_bps_per_day),
+    exitReserveSats: Number(m.exit_reserve_sats || 0),
+    totalCollateralSats: Number(m.total_collateral_sats),
+    ...(m.ends_at ? { termSecs: Number(m.ends_at) - Number(m.opened_at) } : {}),
+  };
+}
+
+/**
+ * Why the LP's record of a position this browser does not know is not this wallet's, or null: the
+ * manifest this wallet signed must name this position and this coin.
+ */
+export function recoveredRecordRefusal(remote, { userPubHex, sigValid }) {
+  const me = String(userPubHex || "").toLowerCase();
+  const m = remote?.disputeManifest;
+  const same = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
+  if (!me || !m || !sigValid(m, m.user_manifest_sig_hex, me)) return "the manifest lacks this wallet's signature";
+  if (!same(m.user_pubkey_hex, me)) return "the manifest names another user";
+  if (m.contract_id !== remote.positionId) return "the manifest names another position";
+  if (!same(m.vtxo_outpoint, `${remote.vtxoTxid}:${Number(remote.vtxoVout || 0)}`)) return "the manifest names another coin";
+  if (!same(m.vtxo_pk_script_hex, remote.contractPkScriptHex)) return "the manifest names another contract script";
+  if (Number(m.total_collateral_sats) !== Number(remote.totalCollateralSats)) return "the manifest names another amount";
+  return null;
+}
+
+/** Why Arkade's coin `coin` is not the one of manifest `m`, or null when it is. */
+export function recoveredCoinRefusal(m, coin) {
+  if (!coin) return "Arkade does not show the coin";
+  // unrolled: the contract lives on Bitcoin now, and it is still this wallet's
+  if (coin.isSpent && !coin.isUnrolled) return "the coin is spent";
+  const script = String(coin.script || "").toLowerCase();
+  if (Number(coin.value) !== Number(m.total_collateral_sats) || script !== String(m.vtxo_pk_script_hex).toLowerCase()) {
+    return "Arkade does not show the coin as the manifest says";
+  }
+  return null;
+}
+
+/**
+ * The position to store for a record that passed both checks: the LP's, without anything that is
+ * this app's own state or choice, and with everything that decides a payout from the manifest.
+ */
+export function recoveredRecord(remote) {
+  const m = remote.disputeManifest;
+  const side = m.side === "long" ? "long" : "short";
+  const currency = String(m.currency || "USD").toUpperCase();
+  const rolled = Number(remote.rollCount) > 0 || Number(remote.lastRolledAt) > 0;
+  const record = { ...remote };
+  for (const k of APP_FIELDS) delete record[k];
+  return {
+    ...record,
+    ...signedTerms(m),
+    side,
+    currency,
+    pair: `BTC-${currency}`,
+    leverage: side === "long" ? 2 : 1,
+    lpPubHex: m.lp_pubkey_hex,
+    openedAt: Number(m.opened_at),
+    ...(rolled ? { lastRolledAt: Number(m.opened_at) } : {}),
+  };
+}
+
+/**
  * Build a local `status: "pending"` position checkpoint BEFORE sending `open/finalize`
  * so the user's browser already holds `vtxoTxid` (`arkTx.id`), contract scripts, and
  * the 2-party signed `disputeManifest` even if the LP reply times out or the tab closes.
@@ -167,6 +238,12 @@ export const COIN_FIELDS = [
 /** Work in flight on the local coin: its own recovery finds out how that ended. */
 const IN_FLIGHT = ["pendingRenew", "pendingClose", "pendingPayout", "pendingDispute", "pendingBlindExit", "pendingExit"];
 
+/** What only this app writes, or chooses: never taken from an LP's record. */
+const APP_FIELDS = [
+  "autoRoll", "agreedRateBps", "lastRolledAt", "spentCoins", "onchain", "l1Exit", "checkpointInFlight",
+  "pendingClose", "pendingDispute", "lastDisputeTxHex", "disputeBroadcastTxid", "awaitingFinalize", "inputOutpoint",
+];
+
 /**
  * The LP holds this position with another coin: renewed or rolled on another device, or after a
  * reply this browser missed. Returns `{ patch }` to take that coin over, or `{ why }` when it may
@@ -217,5 +294,16 @@ export function lpCoinPatch(local, remote, { userPubHex, sigValid }) {
   }
   const patch = { prevVtxoTxid: local.vtxoTxid };
   for (const k of COIN_FIELDS) if (remote[k] !== undefined) patch[k] = remote[k];
+  Object.assign(patch, signedTerms(m));
+  // the amount of a position never changes: what the manifest has on top of it is carried interest
+  const kept = Number(local.notional ?? local.notionalUsd);
+  if (kept > 0) {
+    const extra = Number(m.notional_fiat) - kept;
+    patch.notional = patch.notionalUsd = kept;
+    patch.carriedInterestUsd = Math.round((m.side === "long" ? -extra : extra) * 1e6) / 1e6;
+  }
+  // when the terms of this coin started: a roll elsewhere moved it, a renewal may not have
+  delete patch.lastRolledAt;
+  if (Number(m.opened_at) > Number(local.openedAt || 0)) patch.lastRolledAt = Number(m.opened_at);
   return { patch };
 }

@@ -56,6 +56,9 @@ import { computeKormirOutcomePoint, fetchSlotAttestationProofs, oraclesAnswering
 import {
   mergeRecoveredLpPositions,
   lpCoinPatch,
+  recoveredRecordRefusal,
+  recoveredCoinRefusal,
+  recoveredRecord,
   buildPendingPosition,
   reconcilePendingPosition,
   spentByTx,
@@ -2582,11 +2585,20 @@ export class BrowserP2pFiatWallet {
       if (!Number.isInteger(res?.nextOffset) || res.nextOffset <= offset) break;
       offset = res.nextOffset;
     }
-    // for a position this browser does not know, the LP's word is not enough: Arkade must show its coin
+    // for a position this browser does not know, the LP's word is not enough
     const known = loadPositions();
     const real = [];
     for (const r of remote) {
-      if (known[r?.positionId] || (await this._outpointExists(r?.vtxoTxid, r?.vtxoVout).catch(() => false))) real.push(r);
+      if (!known[r?.positionId]) {
+        const why = await this._recoveryRefusal(r).catch((err) => `not looked up: ${err?.message || err}`);
+        if (why) {
+          console.warn(`[recover] ${r?.positionId}: not taken over from the LP: ${why}`);
+          continue;
+        }
+        real.push(recoveredRecord(r));
+        continue;
+      }
+      real.push(r);
     }
     const { merged, recoveredCount, recoveredIds } = mergeRecoveredLpPositions(
       loadPositions(),
@@ -2614,6 +2626,16 @@ export class BrowserP2pFiatWallet {
       if (done) closedIds.push(p.positionId);
     }
     return { recoveredCount, recoveredIds, closedIds, adoptedIds };
+  }
+
+  /** Why the LP's record of an unknown position is not taken over, or null when it is. */
+  async _recoveryRefusal(remote) {
+    // the signature first: nothing is asked of the indexer for a record that is not this wallet's
+    const why = recoveredRecordRefusal(remote, { userPubHex: this.userKey.pubHex, sigValid: manifestSigValid });
+    if (why) return why;
+    const outpoint = { txid: String(remote.vtxoTxid).toLowerCase(), vout: Number(remote.vtxoVout || 0) };
+    const coin = (await this.indexerProvider.getVtxos({ outpoints: [outpoint] }))?.vtxos?.[0];
+    return recoveredCoinRefusal(remote.disputeManifest, coin);
   }
 
   /**
