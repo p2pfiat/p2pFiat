@@ -18,7 +18,7 @@ import * as sdk from "@arkade-os/sdk";
 import { hex, base64 } from "@scure/base";
 import { attachTapscriptSig, randomEvenKey, schnorrSign, tapLeafHash, tapscriptSighash } from "../src/crypto.mjs";
 import { buildDefaultArkScript } from "../src/contract.mjs";
-import { createLpServer } from "../src/lp.mjs";
+import { createLpServer, queuePendingFinalize } from "../src/lp.mjs";
 import { OPEN_TTL_MS } from "../src/proposals.mjs";
 import { CONFIRM_SECS, confirmingKind } from "../web/src/confirming.js";
 import { CLOSE_PREPARED_MAX_AGE_MS, COMBINE_DELAY_MS, OPEN_PREPARED_MAX_AGE_MS, createCombineAhead, createPreparer } from "../web/src/prepared.js";
@@ -247,7 +247,7 @@ const addCoin = (txid, vout, value, script) =>
 const submitted = new Map();
 let onFinalize = () => {};
 // "lost": Arkade never gets it and nothing answers; "taken": it takes it and the answer is lost;
-// an Error: it refuses
+// an Error: it refuses; a function: it takes it and answers when the function's argument is called
 let onSubmit = () => null;
 const pendingAtArkade = new Map();
 const arkade = {
@@ -277,11 +277,12 @@ const arkade = {
     submitted.set(parsed.id, parsed);
     const reply = { arkTxid: parsed.id, finalArkTx: base64.encode(parsed.toPSBT()), signedCheckpointTxs: signed };
     pendingAtArkade.set(parsed.id, reply);
+    if (typeof fault === "function") return new Promise((resolve) => fault(() => resolve(reply)));
     return fault === "taken" ? new Promise(() => {}) : reply;
   },
   finalizeTx: async (txid) => {
     onFinalize(txid);
-    pendingAtArkade.delete(txid);
+    if (!pendingAtArkade.delete(txid)) throw new Error("already finalized");
     const tx = submitted.get(txid);
     for (let i = 0; i < tx.outputsLength; i++) {
       const o = tx.getOutput(i);
@@ -328,7 +329,10 @@ test("start the LP", async () => {
     arkProvider: arkade, indexerProvider: indexer, _coins: createCoinReservations(), _spotGuard: async () => PRICE,
     _approvedOracles: () => oracleQuorum.oracles.map((o) => ({ pubkey: o.pubkey })),
     checkpointStepRetryMs: [5], cachePositionUnroll: async () => {}, registerWithWatchtower: async () => {},
-    wallet: { getVtxos: async () => [...coins.values()].filter((c) => !c.isSpent && c.script === hex.encode(userScript.pkScript)) },
+    wallet: {
+      getVtxos: async () => [...coins.values()].filter((c) => !c.isSpent && c.script === hex.encode(userScript.pkScript)),
+      makeGetPendingTxIntentSignature: async () => ({}),
+    },
     callLp: async (_t, method, params, { onCommitted } = {}) => {
       sent.push(method);
       lastParams = params;
@@ -700,4 +704,42 @@ test("an open that Arkade refuses is not submitted again, and is dropped later",
   } finally {
     onSubmit = () => null;
   }
+});
+
+/** An open whose submit Arkade has taken but not answered yet; `answer()` lets the answer through. */
+async function openWithSubmitHeld(coinTxid) {
+  addCoin(coinTxid, 0, 60_000, hex.encode(userScript.pkScript));
+  let answer = null;
+  let held = 1;
+  onSubmit = () => (held-- > 0 ? (release) => (answer = release) : null);
+  let positionId = null;
+  const opening = open(null, { onSafeToClose: (p) => (positionId = p.positionId) });
+  while (!answer) await new Promise((r) => setTimeout(r, 5));
+  onSubmit = () => null;
+  return { positionId, opening, answer };
+}
+
+test("an open the app finishes itself while the LP waits for Arkade stays open", async () => {
+  const { positionId, opening, answer } = await openWithSubmitHeld("cd".repeat(32));
+  assert.equal((await wallet.recoverStuckLock(positionId)).status, "recovered");
+  assert.equal(lp.store.read().positions[positionId].status, "open");
+  answer();
+  assert.equal((await opening).status, "open");
+  await new Promise((r) => setTimeout(r, 50));
+  const after = lp.store.read();
+  assert.equal(after.positions[positionId].status, "open");
+  assert.equal(after.pendingOpens[positionId], undefined);
+  assert.equal(after.pendingFinalizes[after.positions[positionId].vtxoTxid], undefined);
+});
+
+test("finalize/recover of a queued finalize without a position record does not fail", async () => {
+  const { positionId, opening } = await openWithSubmitHeld("ef".repeat(32));
+  const { arkTxid } = lp.store.read().pendingOpens[positionId];
+  lp.store.update((d) => {
+    delete d.pendingOpens[positionId];
+    queuePendingFinalize(d, arkTxid, { kind: "refund", positionId: undefined, checkpoints: [], patch: {} });
+  });
+  assert.equal((await wallet.recoverStuckLock(positionId)).status, "recovered");
+  assert.equal(lp.store.read().pendingFinalizes[arkTxid], undefined);
+  await opening;
 });

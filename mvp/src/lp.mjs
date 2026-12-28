@@ -1273,12 +1273,17 @@ export async function createLpServer({
     const finalize = { kind: "open", positionId, checkpoints, patch: { status: "open" } };
     // Persist right after submitTx (as "submitted", with the signed checkpoints), so the
     // position is never lost and never reported as open before Arkade has finalized it.
-    store.update((d) => {
+    const finished = store.update((d) => {
+      delete d.pendingOpens?.[positionId];
+      const there = d.positions[positionId];
+      // finished meanwhile through finalize/recover: do not set it back
+      if (there && there.status !== "submitted") return there;
       d.positions[positionId] = position;
       queuePendingFinalize(d, sub.arkTxid, finalize);
-      delete d.pendingOpens?.[positionId];
+      return null;
     });
     unsettledOpens.delete(positionId);
+    if (finished) return finished;
     const opened = await finalizeOrQueue(sub.arkTxid, checkpoints, finalize);
     Object.assign(position, opened || { status: "open" });
     console.log(
@@ -1323,7 +1328,8 @@ export async function createLpServer({
         }
         return;
       }
-      if (coin.settledBy || (coin.arkTxId && coin.arkTxId !== rec.arkTxid)) {
+      const heldBy = String(coin.arkTxId || "").toLowerCase();
+      if (coin.settledBy || (heldBy ? heldBy !== rec.arkTxid : coin.isSwept || coin.isUnrolled)) {
         dropPendingOpen(positionId); // the LP's coin went elsewhere: this open cannot happen
         console.log(`  LP open        : ${positionId} was never opened (its coin was spent otherwise)`);
         return;
@@ -1332,7 +1338,7 @@ export async function createLpServer({
       const intent = await wallet.makeGetPendingTxIntentSignature([
         { ...coin, forfeitTapLeafScript: lpDefaultSettleLeaf, proofTapLeafScript: lpDefaultSettleLeaf, tapTree: lpArkScript.encode() },
       ]);
-      const pend = ((await arkProvider.getPendingTxs(intent)) || []).find((p) => p.arkTxid === rec.arkTxid);
+      const pend = ((await arkProvider.getPendingTxs(intent)) || []).find((p) => String(p.arkTxid).toLowerCase() === rec.arkTxid);
       if (pend) {
         console.log(`  LP open        : ${positionId} finishing the transaction Arkade holds as pending`);
         await completeOpen(positionId, rec, pend);
@@ -3562,7 +3568,8 @@ export async function createLpServer({
         if (p && p.status === "submitted") p.status = "open";
         return p || { arkTxid, finalized: true, recorded: false };
       });
-      if (recovered.positionId) unsettledOpens.delete(recovered.positionId);
+      // null: a queued finalize without a position record
+      if (recovered?.positionId) unsettledOpens.delete(recovered.positionId);
       return recovered;
     }
 
