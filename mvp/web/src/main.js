@@ -3547,6 +3547,7 @@ function renderPositions() {
             e = retryErr;
           }
         }
+        safeToClose.delete(id); // it did not happen: no "you can close the app"
         closeRefusedMap.set(id, { at: Date.now(), reason: e?.message || "Close failed" });
         openExitDrawers.add(id);
         showToast(
@@ -5562,9 +5563,22 @@ async function resumeHalfDoneSteps(nowMs) {
 }
 
 /** Move the coin of an open that did not happen, so the LP's copy of the signature is worthless. */
+/** What to say after an open; `pending` when Arkade does not show the contract yet. */
+function openedText(pos, side, cur) {
+  const amount = fmtFiat(pos.notional ?? pos.notionalUsd, cur);
+  if (pos.status === "pending") {
+    return `⏳ Not confirmed on Arkade yet: ${side === "long" ? `the 2× Long of ${amount}` : `${amount} ${cur}`} via ${pos.lpName} is not active until it is.`;
+  }
+  return side === "long" ? `Opened 2× Long BTC (${amount} margin) via ${pos.lpName}` : `Locked ${amount} ${cur} via ${pos.lpName}`;
+}
+
+let securingCoins = false;
 async function secureSignedCoins() {
-  if (!appWallet || !arkOnlineState || walletTx.busy() || !appWallet.signedCoinsDue().length) return;
+  if (!appWallet || securingCoins || !arkOnlineState || walletTx.busy() || !appWallet.signedCoinsDue().length) return;
+  securingCoins = true;
   try {
+    // looked up first: nothing is greyed out when there is nothing to move
+    if (!(await appWallet.movableSignedCoins()).length || walletTx.busy()) return;
     const moved = await walletTx.run("Securing your coin", () => appWallet.voidSignedCoins());
     if (!moved) return;
     showToast(
@@ -5574,6 +5588,8 @@ async function secureSignedCoins() {
     await refresh();
   } catch (err) {
     reportCaught(err, "secureSignedCoins");
+  } finally {
+    securingCoins = false;
   }
 }
 
@@ -9232,11 +9248,7 @@ async function boot() {
           onSafeToClose: (opening) => onSafe(opening.positionId, { newContract: true }),
         })
       );
-      showToast(
-        side === "long"
-          ? `Opened 2× Long BTC (${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} margin) via ${pos.lpName}`
-          : `Locked ${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} ${cur} via ${pos.lpName}`
-      );
+      showToast(openedText(pos, side, cur));
       scheduleBatchAtOpen(pos);
       syncing = true;
       showResultThenSync(pendingId);
@@ -9253,11 +9265,7 @@ async function boot() {
               onSafeToClose: (opening) => onSafe(opening.positionId, { newContract: true }),
             })
           );
-          showToast(
-            side === "long"
-              ? `Opened 2× Long BTC (${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} margin) via ${pos.lpName}`
-              : `Locked ${fmtFiat(pos.notional ?? pos.notionalUsd, cur)} ${cur} via ${pos.lpName}`
-          );
+          showToast(openedText(pos, side, cur));
           scheduleBatchAtOpen(pos);
           syncing = true;
           showResultThenSync(pendingId);
@@ -9273,6 +9281,8 @@ async function boot() {
         e?.openOutcomeUnknown ? 12_000 : 6500
       );
       if (e?.openOutcomeUnknown) refresh().catch(() => {}); // shows it once Arkade has it
+      // refused: move the coin now, not at the next round (after this transaction has ended)
+      else setTimeout(secureSignedCoins, 1_000);
     } finally {
       if (!syncing) {
         pendingDeltas.remove(pendingId);

@@ -24,9 +24,12 @@ function save(list, storage) {
   } catch {}
 }
 
-/** `at`: when the signature went out (unix seconds). The latest signature of a coin counts. */
-export function rememberSignedCoin({ txid, vout, positionId, at }, storage = globalThis.localStorage) {
-  const coin = { txid: String(txid).toLowerCase(), vout: Number(vout), positionId, at: Number(at) || 0 };
+/**
+ * `at`: when the signature went out (unix seconds). `owner` and `ark`: the account and the Arkade
+ * server the coin belongs to, the only ones that can move it. The latest signature of a coin counts.
+ */
+export function rememberSignedCoin({ txid, vout, positionId, at, owner, ark }, storage = globalThis.localStorage) {
+  const coin = { txid: String(txid).toLowerCase(), vout: Number(vout), positionId, at: Number(at) || 0, owner, ark };
   save([...loadSignedCoins(storage).filter((c) => keyOf(c) !== keyOf(coin)), coin], storage);
 }
 

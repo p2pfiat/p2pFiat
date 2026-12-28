@@ -22,6 +22,7 @@ import { createLpServer, queuePendingFinalize } from "../src/lp.mjs";
 import { OPEN_TTL_MS } from "../src/proposals.mjs";
 import { CONFIRM_SECS, confirmingKind, stuckStep } from "../web/src/confirming.js";
 import { loadSignedCoins, rememberSignedCoin } from "../web/src/signed-coins.js";
+import { positionsToResume } from "../web/src/close-recovery.js";
 import { CLOSE_PREPARED_MAX_AGE_MS, COMBINE_DELAY_MS, OPEN_PREPARED_MAX_AGE_MS, createCombineAhead, createPreparer } from "../web/src/prepared.js";
 import { isProposalGone } from "../web/src/open-recovery.js";
 import { positionSummary } from "../web/src/simple-view.js";
@@ -809,7 +810,14 @@ test("an open that may still finish keeps its coin for ten minutes", async () =>
   const m = W.loadPositions();
   m.waiting = { positionId: "waiting", status: "pending", pendingSince: now, vtxoTxid: "66".repeat(32), inputOutpoint: coin };
   W.savePositions(m);
-  rememberSignedCoin({ ...coin, positionId: "waiting", at: now });
+  const mine = { ...coin, positionId: "waiting", at: now, owner: wallet.userKey.pubHex, ark: W.getArkUrl() };
+  // another account's or server's coin is not this wallet's to move
+  for (const other of [{ owner: "ab".repeat(32) }, { ark: "https://elsewhere.example" }]) {
+    rememberSignedCoin({ ...mine, ...other });
+    assert.ok(!wallet.signedCoinsDue(now + 601).some((c) => c.positionId === "waiting"));
+    assert.ok(signed().includes(key(coin)), "and it is kept for its owner");
+  }
+  rememberSignedCoin(mine);
   await withSend(async (sends) => {
     await wallet.voidSignedCoins(now + 60);
     assert.ok(!sends.includes(key(coin)));
@@ -850,13 +858,42 @@ test("a close the LP says it finished is not closed until Arkade shows it", asyn
   assert.equal(rec.status, "open");
   assert.equal(rec.checkpointInFlight.kind, "close");
   const soon = rec.checkpointInFlight.startedAt;
-  assert.equal(stuckStep(rec, soon + 5), null, "at first it is only being confirmed");
-  assert.equal(stuckStep(rec, soon + 61), "close");
+  // it failed, so it is shown at once, not after a minute of "confirming"
+  assert.equal(stuckStep(rec, soon + 5), "close");
+  assert.equal(confirmingKind(rec, soon + 5), null);
+  const slow = { ...rec, checkpointInFlight: { ...rec.checkpointInFlight, failed: undefined } };
+  assert.equal(stuckStep(slow, soon + 5), null, "a slow one is only being confirmed at first");
+  assert.equal(confirmingKind(slow, soon + 5), "close");
+  assert.equal(positionSummary({ a: rec }, { nowSecs: soon + 5 }).attention, 1, "the simple view warns too");
   // once the user leaves through Bitcoin, nothing more is signed for the LP
   sent = [];
   W.savePositions({ ...W.loadPositions(), [pos.positionId]: { ...rec, l1Exit: { stage: "unrolling" } } });
   assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId, { nowSpot: PRICE }), null);
   assert.deepEqual(sent, []);
+  assert.deepEqual(positionsToResume(W.loadPositions(), soon + 600).filter((p) => p.positionId === pos.positionId), []);
+  // already on Bitcoin: a transaction Arkade shows later does not overwrite the position
+  W.savePositions({ ...W.loadPositions(), [pos.positionId]: { ...rec, onchain: true } });
+  addCoin(rec.checkpointInFlight.arkTxid, 0, 1_000, hex.encode(userScript.pkScript));
+  assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId, { nowSpot: PRICE }), null);
+  assert.equal(W.loadPositions()[pos.positionId].status, "open");
+  coins.delete(`${rec.checkpointInFlight.arkTxid}:0`);
+});
+
+test("a position only the LP knows is taken over when Arkade shows its coin", async () => {
+  const real = { txid: "c1".repeat(32), vout: 0 };
+  addCoin(real.txid, 0, 30_000, "51");
+  const mine = (positionId, vtxoTxid) => ({
+    positionId, status: "open", userPubHex: wallet.userKey.pubHex, vtxoTxid, vtxoVout: 0, totalCollateralSats: 30_000,
+  });
+  await withLp(
+    () => ({ positions: [mine("told-real", real.txid), mine("told-made-up", "c2".repeat(32))] }),
+    () => wallet.syncPositionsFromLp(target)
+  );
+  const after = W.loadPositions();
+  assert.equal(after["told-real"]?.status, "open");
+  assert.equal(after["told-made-up"], undefined);
+  delete after["told-real"];
+  W.savePositions(after);
 });
 
 test("an LP that wants both signatures at once gets none", async () => {

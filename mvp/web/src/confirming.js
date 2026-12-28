@@ -29,7 +29,8 @@ export const CONFIRM_SECS = 60;
 export function stuckStep(p, nowSecs) {
   const fl = p?.checkpointInFlight;
   if (p?.status !== "open" || p.onchain || !fl?.arkTxid) return null;
-  return nowSecs - Number(fl.startedAt || 0) >= CONFIRM_SECS ? fl.kind : null;
+  // `failed`: it did not merely take long, so it is shown at once
+  return fl.failed || nowSecs - Number(fl.startedAt || 0) >= CONFIRM_SECS ? fl.kind : null;
 }
 
 /**
@@ -41,7 +42,7 @@ export function confirmingKind(p, nowSecs) {
   const young = (since) => Number(since) > 0 && nowSecs - Number(since) < CONFIRM_SECS;
   // a strict open waits for a batch and says so itself
   if (p?.status === "pending") return p.openMode !== "strict" && !p.openRefused && young(p.pendingSince) ? "open" : null;
-  if (p?.status === "open" && p.checkpointInFlight?.kind === "close") {
+  if (p?.status === "open" && p.checkpointInFlight?.kind === "close" && !p.checkpointInFlight.failed) {
     return young(p.checkpointInFlight.startedAt) ? "close" : null;
   }
   return null;
