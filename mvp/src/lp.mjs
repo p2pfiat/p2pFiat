@@ -498,6 +498,24 @@ export function applyPendingFinalize(data, arkTxid) {
   return p || null;
 }
 
+/** An unanswered open is submitted again (after a restart) only this long: its price is old then. */
+export const OPEN_RESUBMIT_SECS = 120;
+/** How long an open that Arkade holds as pending is kept while its transaction cannot be fetched. */
+export const OPEN_PENDING_KEEP_SECS = 7 * 86_400;
+
+/**
+ * The contract of an open written down before submitTx (`pendingOpens`) is final, e.g. finished by
+ * the user's app through `finalize/recover`: keep it as an open position. Returns it, or null.
+ */
+export function adoptPendingOpen(data, arkTxid) {
+  const found = Object.entries(data.pendingOpens || {}).find(([, r]) => r.arkTxid === arkTxid);
+  if (!found) return null;
+  const [positionId, rec] = found;
+  data.positions[positionId] = { ...rec.position, status: "open" };
+  delete data.pendingOpens[positionId];
+  return data.positions[positionId];
+}
+
 /** Submitted positions whose tx is no longer queued in `pendingFinalizes` (e.g. legacy/crash gap). */
 export function findOrphanSubmittedPositions(data) {
   const queuedIds = new Set(Object.values(data?.pendingFinalizes || {}).map((r) => r?.positionId).filter(Boolean));
@@ -780,10 +798,16 @@ export async function createLpServer({
   const lpDefaultLeafHash = tapLeafHash(lpDefaultLeafScript);
 
   const pendingOpen = new Map();
+  // Opens written down before submitTx (`pendingOpens` in the store) and not settled yet
+  const unsettledOpens = new Map(
+    Object.entries(store.read().pendingOpens || {}).map(([id, r]) => [id, { lpOutpoint: r.lpOutpoint, at: r.at }])
+  );
+  const opensInFlight = new Set();
   // An open that was proposed but never finished must not block the LP's upkeep
   const opensInProgress = () => {
     for (const [id, p] of pendingOpen) if (!p.submitting && Date.now() - p.at > OPEN_TTL_MS) pendingOpen.delete(id);
-    return pendingOpen.size;
+    const recent = [...unsettledOpens].filter(([, o]) => Date.now() / 1000 - o.at < 600).map(([id]) => id);
+    return new Set([...pendingOpen.keys(), ...recent]).size;
   };
   let settling = false;
   const pendingRoll = createProposals({ what: "roll" });
@@ -1014,6 +1038,7 @@ export async function createLpServer({
   const reservedLpOutpoints = () =>
     new Set([
       ...[...pendingOpen.values()].map((p) => p.lpOutpoint),
+      ...[...unsettledOpens.values()].map((o) => o.lpOutpoint),
       ...[...renewals.values()].map((r) => r.lpFeeOutpoint).filter(Boolean),
       ...[...strictOpens.values()].map((o) => o.lpOutpoint),
       ...strictHolds,
@@ -1199,6 +1224,142 @@ export async function createLpServer({
     throw new RpcError(503, `Arkade finalize pending for ${arkTxid} (${msg}); the LP keeps retrying`);
   }
 
+  function dropPendingOpen(positionId) {
+    store.update((d) => void delete d.pendingOpens?.[positionId]);
+    unsettledOpens.delete(positionId);
+  }
+
+  const submitOpen = (rec) => arkProvider.submitTx(rec.arkTxB64, [rec.userCkUnsignedB64, rec.lpCkUnsignedB64]);
+
+  /** Arkade signed the open: check what it returned, keep the position and finalize it. */
+  async function completeOpen(positionId, rec, sub) {
+    const tx = (b64) => Transaction.fromPSBT(base64.decode(b64));
+    const localUserCk = tx(rec.userCkUnsignedB64);
+    const localLpCk = tx(rec.lpCkUnsignedB64);
+    let serverCk0;
+    let serverCk1;
+    try {
+      verifyFinalArkTx({
+        finalArkTxB64: sub.finalArkTx,
+        reportedArkTxid: sub.arkTxid,
+        localArkTx: tx(rec.arkTxB64),
+        localCheckpoints: [localUserCk, localLpCk],
+        requiredSignersByInput: [[rec.position.userPubHex], [lpKey.pubHex]],
+        serverXOnly,
+        deprecatedServerPubkeys,
+      });
+      ({ serverCk: serverCk0 } = verifyServerSignedCheckpoint({
+        serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, localUserCk, 0),
+        localCk: localUserCk,
+        serverXOnly,
+        deprecatedServerPubkeys,
+      }));
+      ({ serverCk: serverCk1 } = verifyServerSignedCheckpoint({
+        serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, localLpCk, 1),
+        localCk: localLpCk,
+        serverXOnly,
+        deprecatedServerPubkeys,
+      }));
+    } catch (err) {
+      dropPendingOpen(positionId); // the LP does not sign this: the app can still recover the coin
+      throw new RpcError(502, `Arkade open verification failed: ${err?.message || err}`);
+    }
+
+    const position = { ...rec.position, finalArkTxB64: sub.finalArkTx };
+    const checkpoints = [
+      base64.encode(combineTapscriptSigs(tx(rec.userCkSignedB64), serverCk0).toPSBT()),
+      base64.encode(combineTapscriptSigs(tx(rec.lpCkSignedB64), serverCk1).toPSBT()),
+    ];
+    const finalize = { kind: "open", positionId, checkpoints, patch: { status: "open" } };
+    // Persist right after submitTx (as "submitted", with the signed checkpoints), so the
+    // position is never lost and never reported as open before Arkade has finalized it.
+    const finished = store.update((d) => {
+      delete d.pendingOpens?.[positionId];
+      const there = d.positions[positionId];
+      // finished meanwhile through finalize/recover: do not set it back
+      if (there && there.status !== "submitted") return there;
+      d.positions[positionId] = position;
+      queuePendingFinalize(d, sub.arkTxid, finalize);
+      return null;
+    });
+    unsettledOpens.delete(positionId);
+    if (finished) return finished;
+    const opened = await finalizeOrQueue(sub.arkTxid, checkpoints, finalize);
+    Object.assign(position, opened || { status: "open" });
+    console.log(
+      `  LP open        : ${positionId} (${position.currency} ${position.notional}, ${position.totalCollateralSats} sats, vtxo ${sub.arkTxid.slice(0, 14)}…)`
+    );
+    return position;
+  }
+
+  // An open whose submitTx gave no answer: the LP restarted while it was out, or the call failed
+  // after Arkade may have taken it. Only the first is submitted again: in the second the user's app
+  // was told that it failed.
+  async function settleOpen(positionId, rec) {
+    if (opensInFlight.has(positionId)) return;
+    opensInFlight.add(positionId);
+    try {
+      const [txid, v] = String(rec.lpOutpoint).split(":");
+      const lpOutpoint = { txid, vout: Number(v) };
+      const r = await indexerProvider.getVtxos({ outpoints: [{ txid: rec.arkTxid, vout: 0 }, lpOutpoint] });
+      const coins = r?.vtxos || [];
+      const age = Date.now() / 1000 - rec.at;
+      if (coins.some((c) => c.txid === rec.arkTxid && Number(c.vout) === 0)) {
+        store.update((d) => adoptPendingOpen(d, rec.arkTxid));
+        unsettledOpens.delete(positionId);
+        cachePositionUnroll(positionId).catch(() => {});
+        console.log(`  LP open        : ${positionId} is final on Arkade`);
+        return;
+      }
+      const coin = coins.find((c) => c.txid === txid && Number(c.vout) === lpOutpoint.vout);
+      if (!coin) return; // next time
+      if (!coin.isSpent) {
+        if (age > OPEN_RESUBMIT_SECS) {
+          dropPendingOpen(positionId);
+          console.log(`  LP open        : ${positionId} was never opened (Arkade did not take it)`);
+        } else if (!rec.submitError) {
+          console.log(`  LP open        : ${positionId} submitting again (no answer from Arkade before a restart)`);
+          try {
+            await completeOpen(positionId, rec, await submitOpen(rec));
+          } catch (err) {
+            noteSubmitError(positionId, err);
+            throw err;
+          }
+        }
+        return;
+      }
+      const heldBy = String(coin.arkTxId || "").toLowerCase();
+      if (coin.settledBy || (heldBy ? heldBy !== rec.arkTxid : coin.isSwept || coin.isUnrolled)) {
+        dropPendingOpen(positionId); // the LP's coin went elsewhere: this open cannot happen
+        console.log(`  LP open        : ${positionId} was never opened (its coin was spent otherwise)`);
+        return;
+      }
+      // Arkade holds it as pending: fetch what it signed, with a proof over the LP's coin
+      const intent = await wallet.makeGetPendingTxIntentSignature([
+        { ...coin, forfeitTapLeafScript: lpDefaultSettleLeaf, proofTapLeafScript: lpDefaultSettleLeaf, tapTree: lpArkScript.encode() },
+      ]);
+      const pend = ((await arkProvider.getPendingTxs(intent)) || []).find((p) => String(p.arkTxid).toLowerCase() === rec.arkTxid);
+      if (pend) {
+        console.log(`  LP open        : ${positionId} finishing the transaction Arkade holds as pending`);
+        await completeOpen(positionId, rec, pend);
+      } else if (age > OPEN_PENDING_KEEP_SECS) {
+        dropPendingOpen(positionId);
+        console.log(`  LP open        : ${positionId} given up (Arkade no longer has its transaction)`);
+      }
+    } catch (err) {
+      console.warn(`  LP open        : ${positionId} not settled yet (${err?.message || err})`);
+    } finally {
+      opensInFlight.delete(positionId);
+    }
+  }
+
+  function noteSubmitError(positionId, err) {
+    store.update((d) => {
+      const r = d.pendingOpens?.[positionId];
+      if (r) r.submitError = String(err?.message || err);
+    });
+  }
+
   async function cachePositionUnroll(positionId) {
     if (!positionId) return null;
     const pos = store.read().positions?.[positionId];
@@ -1242,6 +1403,8 @@ export async function createLpServer({
     try {
       // The file is megabytes and this runs every 30 s: read it again only after a change
       let data = store.read();
+      for (const [positionId, rec] of Object.entries(data.pendingOpens || {})) await settleOpen(positionId, rec);
+      data = store.read();
       const pending = Object.entries(data.pendingFinalizes || {});
       for (const [arkTxid, rec] of pending) {
         if (rec.kind === "renew") {
@@ -1513,7 +1676,13 @@ export async function createLpServer({
   // the running request's progress report, for a sender that asked for it
   const rpcProgress = new AsyncLocalStorage();
   async function handleRpc(method, body = {}, senderPubkey = "", { progress = null } = {}) {
-    return rpcProgress.run(progress, async () => rpcResultToSend(await runRpc(method, body, senderPubkey)));
+    let told = false; // an open reports before submitTx, and finalizeOrQueue reports again
+    const once = progress && ((stage) => {
+      if (told) return;
+      told = true;
+      progress(stage);
+    });
+    return rpcProgress.run(once, async () => rpcResultToSend(await runRpc(method, body, senderPubkey)));
   }
 
   async function runRpc(method, body, senderPubkey) {
@@ -1937,6 +2106,9 @@ export async function createLpServer({
     if (method === "open/finalize") {
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(body.signedArkTxB64 || "")));
       const userCkSigned = Transaction.fromPSBT(base64.decode(String(body.signedUserCkB64 || "")));
+      // Sent again while the LP is finishing it (e.g. over a restart): "unknown proposal" would make
+      // the app open a second time, so say that this one is still on its way.
+      if (unsettledOpens.has(body.positionId)) throw new RpcError(503, "finalize pending: the LP is still finishing this open");
       let pend;
       try {
         pend = checkOpenProposal(pendingOpen.get(body.positionId), signedArkTx.id);
@@ -1954,49 +2126,6 @@ export async function createLpServer({
       });
       attachTapscriptSig(signedArkTx, 1, lpKey.pubXOnly, lpDefaultLeafHash, pend.lpArkSig);
 
-      pend.submitting = true; // its coin stays promised meanwhile
-      const sub = await arkProvider
-        .submitTx(base64.encode(signedArkTx.toPSBT()), [pend.userCkUnsignedB64, pend.lpCkUnsignedB64])
-        .catch((err) => {
-          pend.submitting = false;
-          throw err;
-        });
-
-      const localArkTx = Transaction.fromPSBT(base64.decode(pend.arkTxB64));
-      const localUserCk = Transaction.fromPSBT(base64.decode(pend.userCkUnsignedB64));
-      const localLpCk = Transaction.fromPSBT(base64.decode(pend.lpCkUnsignedB64));
-      let serverCk0;
-      let serverCk1;
-      try {
-        verifyFinalArkTx({
-          finalArkTxB64: sub.finalArkTx,
-          reportedArkTxid: sub.arkTxid,
-          localArkTx,
-          localCheckpoints: [localUserCk, localLpCk],
-          requiredSignersByInput: [[pend.userPubHex], [lpKey.pubHex]],
-          serverXOnly,
-          deprecatedServerPubkeys,
-        });
-        ({ serverCk: serverCk0 } = verifyServerSignedCheckpoint({
-          serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, localUserCk, 0),
-          localCk: localUserCk,
-          serverXOnly,
-          deprecatedServerPubkeys,
-        }));
-        ({ serverCk: serverCk1 } = verifyServerSignedCheckpoint({
-          serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, localLpCk, 1),
-          localCk: localLpCk,
-          serverXOnly,
-          deprecatedServerPubkeys,
-        }));
-      } catch (err) {
-        pend.submitting = false;
-        throw new RpcError(502, `Arkade open verification failed: ${err?.message || err}`);
-      }
-
-      const finalCk0 = combineTapscriptSigs(userCkSigned, serverCk0);
-      const finalCk1 = combineTapscriptSigs(pend.lpCkSigned, serverCk1);
-
       const position = {
         positionId: body.positionId,
         status: "submitted",
@@ -2006,7 +2135,7 @@ export async function createLpServer({
         currency: pend.quote.currency || "USD",
         pair: pend.quote.pair || `BTC-${pend.quote.currency || "USD"}`,
         openedAt: pend.openedAt || Math.floor(Date.now() / 1000),
-        vtxoTxid: sub.arkTxid,
+        vtxoTxid: signedArkTx.id,
         vtxoVout: 0,
         notional: pend.quote.notional ?? pend.quote.notionalUsd,
         notionalUsd: pend.quote.notional ?? pend.quote.notionalUsd,
@@ -2040,25 +2169,39 @@ export async function createLpServer({
         disputeManifest,
         exitSuite,
         exitDelaySecs: Number(exitDelaySecs),
-        finalArkTxB64: sub.finalArkTx,
       };
-      // Persist right after submitTx (as "submitted", with the signed checkpoints), so the
-      // position is never lost and never reported as open before Arkade has finalized it.
-      store.update((d) => {
-        d.positions[position.positionId] = position;
-      });
-      const ckPayloads = [base64.encode(finalCk0.toPSBT()), base64.encode(finalCk1.toPSBT())];
-      pendingOpen.delete(body.positionId);
-      const opened = await finalizeOrQueue(sub.arkTxid, ckPayloads, {
-        kind: "open",
-        positionId: position.positionId,
-        patch: { status: "open" },
-      });
-      Object.assign(position, opened || { status: "open" });
-      console.log(
-        `  LP open        : ${position.positionId} (${position.currency} ${position.notional}, ${position.totalCollateralSats} sats, vtxo ${sub.arkTxid.slice(0, 14)}…)`
-      );
-      return position;
+      // Written down with every signature before anything is submitted: from here on the LP finishes
+      // the open without the user's app, after a restart too (see settleOpen).
+      const record = {
+        at: Math.floor(Date.now() / 1000),
+        arkTxid: signedArkTx.id,
+        arkTxB64: base64.encode(signedArkTx.toPSBT()),
+        userCkUnsignedB64: pend.userCkUnsignedB64,
+        lpCkUnsignedB64: pend.lpCkUnsignedB64,
+        userCkSignedB64: base64.encode(userCkSigned.toPSBT()),
+        lpCkSignedB64: base64.encode(pend.lpCkSigned.toPSBT()),
+        lpOutpoint: pend.lpOutpoint,
+        position,
+      };
+      opensInFlight.add(body.positionId);
+      try {
+        store.update((d) => void ((d.pendingOpens = d.pendingOpens || {})[body.positionId] = record));
+        unsettledOpens.set(body.positionId, { lpOutpoint: record.lpOutpoint, at: record.at });
+        pend.submitting = true; // its coin stays promised meanwhile
+        rpcProgress.getStore()?.("committed");
+        let sub;
+        try {
+          sub = await submitOpen(record);
+        } catch (err) {
+          pend.submitting = false;
+          noteSubmitError(body.positionId, err);
+          throw err;
+        }
+        pendingOpen.delete(body.positionId);
+        return await completeOpen(body.positionId, record, sub);
+      } finally {
+        opensInFlight.delete(body.positionId);
+      }
     }
 
     // Strict open: the user's coin and the LP's coin go into one batch intent, so the contract coin
@@ -3389,7 +3532,8 @@ export async function createLpServer({
       const pos = data.positions?.[body.positionId];
       const known =
         (pos && String(pos.vtxoTxid || "").toLowerCase() === arkTxid) ||
-        (body.positionId && data.pendingFinalizes?.[arkTxid]?.positionId === body.positionId);
+        (body.positionId && data.pendingFinalizes?.[arkTxid]?.positionId === body.positionId) ||
+        Object.values(data.pendingOpens || {}).some((r) => r.arkTxid === arkTxid);
 
       const { arkTx: pendingArkTx, checkpoints } = parsePendingTx({
         arkTxid,
@@ -3416,12 +3560,17 @@ export async function createLpServer({
       console.log(
         `  LP recover     : finalized stuck tx ${arkTxid.slice(0, 14)}... ${body.positionId ? `for ${body.positionId}` : "(no position record; refund follows)"}`
       );
-      return store.update((d) => {
+      const recovered = store.update((d) => {
         if (d.pendingFinalizes?.[arkTxid]) return applyPendingFinalize(d, arkTxid);
+        const adopted = adoptPendingOpen(d, arkTxid);
+        if (adopted) return adopted;
         const p = body.positionId ? d.positions[body.positionId] : null;
         if (p && p.status === "submitted") p.status = "open";
         return p || { arkTxid, finalized: true, recorded: false };
       });
+      // null: a queued finalize without a position record
+      if (recovered?.positionId) unsettledOpens.delete(recovered.positionId);
+      return recovered;
     }
 
     if (method === "refund/propose") {
@@ -3728,7 +3877,8 @@ export async function createLpServer({
   }, 30_000);
   finalizeRetryTimer.unref?.();
   const bootFinalizeTimer = setTimeout(() => {
-    const n = Object.keys(store.read().pendingFinalizes || {}).length;
+    const d = store.read();
+    const n = Object.keys(d.pendingFinalizes || {}).length + Object.keys(d.pendingOpens || {}).length;
     if (n > 0) console.log(`  LP finalize    : ${n} submitted tx(s) awaiting Arkade finalization; retrying`);
     retryPendingFinalizes().catch(() => {});
   }, 5_000);
@@ -3913,6 +4063,7 @@ export async function createLpServer({
     compactLpVtxos,
     forcedExits,
     handleRpc,
+    retryPendingFinalizes,
     close: async () => {
       if (publishTimer) clearInterval(publishTimer);
       clearInterval(onboardTimer);
