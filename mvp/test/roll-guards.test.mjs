@@ -13,7 +13,7 @@ import { hex, base64 } from "@scure/base";
 import { attachTapscriptSig, randomEvenKey, schnorrSign, tapLeafHash } from "../src/crypto.mjs";
 import { buildDefaultArkScript } from "../src/contract.mjs";
 import { createLpServer } from "../src/lp.mjs";
-import { checkKeptTerms } from "../web/src/contract-check.js";
+import { checkKeptTerms, dropsBounty } from "../web/src/contract-check.js";
 import { checkRollSplit, coverPrice, coverWarning } from "../web/src/settle-check.js";
 import { createRollCoordinator } from "../web/src/roll-flow.js";
 import { formatRollReason, worseRateText } from "../web/src/autoroll.js";
@@ -87,6 +87,25 @@ test("a roll or renewal keeps the terms of the position", () => {
   }
 });
 
+test("a renewal keeps an opening fee, a new term has none", () => {
+  const pos = { disputeManifest: { ...agreed, opening_fee_bps: 10 } };
+  checkKeptTerms({ ...agreed, opening_fee_bps: 10 }, pos);
+  assert.throws(() => checkKeptTerms({ ...agreed, opening_fee_bps: 0 }, pos), /opening fee/);
+  checkKeptTerms({ ...agreed, opening_fee_bps: 0 }, pos, { roll: true });
+  assert.throws(() => checkKeptTerms({ ...agreed, opening_fee_bps: 10 }, pos, { roll: true }), /opening fee/);
+});
+
+test("a roll that stops paying the watchtower is noticed", () => {
+  const pos = { disputeManifest: { ...agreed, watchtower_bounty_sats: 3_000 } };
+  const wt = { watchtowerPubHex: "ab".repeat(32) };
+  const next = { ...agreed, manifest_version: 7, total_collateral_sats: 333_334 };
+  assert.equal(dropsBounty(next, pos, wt), true);
+  assert.equal(dropsBounty({ ...next, watchtower_bounty_sats: 3_000 }, pos, wt), false);
+  assert.equal(dropsBounty(next, pos, { watchtowerPubHex: null }), false, "no watchtower to pay");
+  assert.equal(dropsBounty(next, { disputeManifest: agreed }, wt), false, "there was none");
+  assert.equal(dropsBounty({ ...next, total_collateral_sats: 2_000 }, pos, wt), false, "too small a pool");
+});
+
 test("a roll of an older contract takes no new fee or reserve", () => {
   const pos = { disputeManifest: { manifest_version: 4 } };
   checkKeptTerms({ ...agreed, exit_reserve_sats: 0, oracle_fee_sats: 0 }, pos, { roll: true });
@@ -120,6 +139,14 @@ test("a click at a worse rate asks first, and no means nothing is signed", async
   assert.equal(await flow.run("pos-1", { confirm: () => false }), null);
   assert.equal(committed, 0);
   assert.equal(await flow.run("pos-1", { confirm: () => true }), 1);
+  // while the user is asked, the position still counts as being prepared
+  await flow.run("pos-1", {
+    confirm: async () => {
+      assert.equal(flow.isPreparing("pos-1"), true);
+      return false;
+    },
+  });
+  assert.equal(flow.isPreparing("pos-1"), false);
 });
 
 // ── The real LP's roll, against a stand-in Arkade ────────────────────────────

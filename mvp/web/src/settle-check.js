@@ -207,7 +207,7 @@ export function coverWarning(pos, spot, sym = "$") {
       ? `⚠ BTC is below ${at}: your margin is used up`
       : `⚠ BTC is below ${at}: this contract no longer covers your full amount`;
   }
-  const drop = `${Math.floor(c.dropPct)}% below now`;
+  const drop = `${c.dropPct < 1 ? "less than 1" : Math.floor(c.dropPct)}% below now`;
   return isLong
     ? `⚠ Your margin lasts down to BTC ${at} (${drop})`
     : `⚠ Covered in full down to BTC ${at} (${drop}), a new contract covers 50%. Rolling adds no collateral; closing and locking again does.`;

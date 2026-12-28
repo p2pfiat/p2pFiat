@@ -42,11 +42,12 @@ export function createRollCoordinator({ prepare, commit, runInQueue, isBusy = ()
       let prepared;
       try {
         prepared = await prepare(positionId, opts);
+        // still "preparing" while the user is asked: no second roll may start meanwhile
+        if (confirm && !(await confirm(prepared))) return null;
       } finally {
         preparing.delete(positionId);
       }
 
-      if (confirm && !(await confirm(prepared))) return null;
       if (skipIfBusyBeforeCommit && isBusy()) return null;
 
       return await runInQueue(label, () => {

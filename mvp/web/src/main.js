@@ -51,6 +51,7 @@ import {
   formatRollReason,
   setAutoRollNewPositions,
   worseRateText,
+  LOST_BOUNTY_TEXT,
   spotFromHealth,
 } from "./autoroll.js";
 import {
@@ -3066,10 +3067,11 @@ function renderPositions() {
         const rolled = await rollFlow.run(id, {
           label: `Rolling ${id}`,
           opts: { relays: curPos ? positionLpTarget(curPos).relays : [] },
-          // a click may accept a somewhat worse rate, but not unseen
+          // a click may accept a somewhat worse rate or lose the bounty, but not unseen
           confirm: (prepared) =>
-            prepared.newRate >= prepared.baseRate ||
-            window.confirm(worseRateText(prepared.baseRate, prepared.newRate)),
+            (prepared.newRate >= prepared.baseRate ||
+              window.confirm(worseRateText(prepared.baseRate, prepared.newRate))) &&
+            (!prepared.losesBounty || window.confirm(LOST_BOUNTY_TEXT)),
           onCommitStart: () => {
             btn.textContent = "Rolling…";
             const rCur = (curPos?.currency || activeCurrency || "USD").toUpperCase();

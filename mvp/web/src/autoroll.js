@@ -159,6 +159,10 @@ export function worseRateText(oldBps, newBps) {
   return `The LP's rate for the new term is worse: ${apr(newBps)}, now ${apr(oldBps)}.\n\nRoll anyway?`;
 }
 
+/** Asked before a click rolls into a contract that no longer pays the watchtower. */
+export const LOST_BOUNTY_TEXT =
+  "The LP no longer pays your watchtower in the new term: a watchtower that protects this position while you are offline may get nothing for it.\n\nRoll anyway?";
+
 export function fmtShortDuration(secs) {
   const s = Math.max(0, Math.round(Number(secs) || 0));
   if (s < 60) return `${s}s`;
@@ -279,8 +283,6 @@ export function formatRollReason(pos, liveOffers = [], nowSecs = Math.floor(Date
   return {
     urgent: false,
     good: false,
-    text: isLong
-      ? `Expires in ${fmtTimeLeftShort(secsLeft)} · Roll extends ${termLabel}`
-      : `Expires in ${fmtTimeLeftShort(secsLeft)} · Roll extends ${termLabel}`,
+    text: `Expires in ${fmtTimeLeftShort(secsLeft)} · Roll extends ${termLabel}`,
   };
 }

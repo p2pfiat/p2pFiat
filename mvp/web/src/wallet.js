@@ -152,6 +152,7 @@ import {
   checkQuote,
   checkRefundTx,
   checkKeptTerms,
+  dropsBounty,
   refundDelaySecs,
   refundSequence,
   checkRollRate,
@@ -4757,6 +4758,11 @@ export class BrowserP2pFiatWallet {
       ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, pos.oracleQuorum, coinExpiresAt),
     });
     checkKeptTerms(prop.disputeManifest, pos, { roll: true });
+    // a click asks first (main.js); an automatic roll has nobody to ask
+    const losesBounty = dropsBounty(prop.disputeManifest, pos, { watchtowerPubHex: getWatchtowerPubkey() });
+    if (losesBounty && auto) {
+      throw new Error("LP no longer pays your watchtower in the new term — refusing to sign automatically");
+    }
     const rollEndsAt = Number(prop.disputeManifest?.ends_at || nowSecs + termSecs);
     const rollRefundLock = computeRefundLockTime({ endsAt: rollEndsAt, watchtowerStartAt: prop.disputeManifest?.watchtower_start_at });
     this._checkExitSuite(prop.exitSuite, {
@@ -4798,6 +4804,7 @@ export class BrowserP2pFiatWallet {
       baseRate,
       carried,
       auto,
+      losesBounty,
       preparedAt: proposedAt,
     };
   }

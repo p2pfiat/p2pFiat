@@ -568,7 +568,7 @@ export function checkKeptTerms(m, pos, { roll = false } = {}) {
   const prev = pos?.disputeManifest || {};
   const prevVer = Number(prev.manifest_version || 0);
   const ver = Number(m?.manifest_version || 0);
-  // v8 adds only the watchtower bounty, which an LP may stop paying; older versions drop protection
+  // v8 adds only the watchtower bounty (see dropsBounty); older versions drop more protection
   if (ver < Math.min(prevVer, 7)) refuse("contract version", ver, `at least ${Math.min(prevVer, 7)}`);
   if (ver >= 6) {
     const early = Number(m.early_exit_fee_bps || 0);
@@ -597,6 +597,20 @@ export function checkKeptTerms(m, pos, { roll = false } = {}) {
   if (Number(m.oracle_fee_sats || 0) > 0 && prev.oracle_payout_scripts?.length) {
     same("oracle payout scripts", scripts(m.oracle_payout_scripts), scripts(prev.oracle_payout_scripts));
   }
+}
+
+/**
+ * Whether a roll stops paying the watchtower in disputes: the position's contract did, the user
+ * still has a watchtower, a pool of this size carries a bounty, and the new manifest has none.
+ * An LP may do that (one that turned v8 off), but not without the user knowing.
+ */
+export function dropsBounty(m, pos, { watchtowerPubHex = "" } = {}) {
+  return (
+    Boolean(watchtowerPubHex) &&
+    Number(pos?.disputeManifest?.watchtower_bounty_sats || 0) > 0 &&
+    !(Number(m?.watchtower_bounty_sats || 0) > 0) &&
+    bountyForCollateral(Number(m?.total_collateral_sats || 0)) > 0n
+  );
 }
 
 /**
