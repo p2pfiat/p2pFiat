@@ -73,7 +73,8 @@ export function buildNostracleDisputeLeaf(
   parties = null,
   serverXOnly = null,
   blindOracleV6 = false,
-  manifestV7 = false
+  manifestV7 = false,
+  longLock = null
 ) {
   if (!Array.isArray(oraclePubsHex) || oraclePubsHex.length < 2) {
     throw new Error("Dispute quorum requires at least 2 oracles");
@@ -82,7 +83,7 @@ export function buildNostracleDisputeLeaf(
   if (!Number.isInteger(k) || k < 2 || k > oraclePubsHex.length) {
     throw new Error(`Invalid quorum threshold ${k} for ${oraclePubsHex.length} oracles`);
   }
-  return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties, serverXOnly, blindOracleV6, manifestV7);
+  return buildDisputeLeaves(oraclePubsHex, k, exitDelaySecs, parties, serverXOnly, blindOracleV6, manifestV7, longLock);
 }
 
 /**
@@ -111,6 +112,7 @@ export function defaultOraclePayoutScripts(oraclePubsHex, serverXOnly, exitDelay
  * onchain takes user + LP, user + k oracles or LP + k oracles. `partyLeaves: false` rebuilds
  * contracts from before that, whose dispute leaves hold oracle keys only. When `offchainDisputeV5`,
  * `blindOracleV6`, or `manifestV7` is true, also adds offchain Ark dispute leaves (`party + k oracles + serverXOnly`).
+ * `longLock` makes it v9: the long side's dispute leaves stay shut until the end of the term.
  */
 export function buildDlcContractScript(
   userPubXOnly,
@@ -118,7 +120,7 @@ export function buildDlcContractScript(
   serverXOnly,
   exitDelaySecs,
   oracleQuorum = null,
-  { partyLeaves = true, offchainDisputeV5 = false, blindOracleV6 = false, manifestV7 = false } = {}
+  { partyLeaves = true, offchainDisputeV5 = false, blindOracleV6 = false, manifestV7 = false, longLock = null } = {}
 ) {
   const settleClosure = MultisigTapscript.encode({
     pubkeys: [userPubXOnly, lpPubXOnly, serverXOnly],
@@ -137,7 +139,8 @@ export function buildDlcContractScript(
       partyLeaves ? [userPubXOnly, lpPubXOnly] : null,
       offchainDisputeV5 || blindOracleV6 || manifestV7 ? serverXOnly : null,
       blindOracleV6 || manifestV7,
-      manifestV7
+      manifestV7,
+      longLock
     );
     for (const leaf of disputeClosure.allLeaves) {
       leaves.push(leaf.script);
@@ -179,9 +182,11 @@ export function buildDisputeManifest({
   oraclePayoutScripts = null,
   wipeoutThresholdBps = DEFAULT_WIPEOUT_THRESHOLD_BPS,
   watchtowerBounty = null, // `watchtowerBountyTerms(...)` makes a v7 manifest v8; the leaves are the same
+  longExitDelaySecs = null, // v9: the onchain delay the long side's leaves were built with
 }) {
   const leafVersion = endsAt ? disputeClosure.version : 2;
   const version = leafVersion === 7 && watchtowerBounty ? 8 : leafVersion;
+  if (version >= 9 && (!watchtowerBounty || !longExitDelaySecs)) throw new Error("a v9 manifest needs its bounty terms and long lock");
   const sortedOracles = [...(oraclePubkeysHex || disputeClosure.allOraclePubsHex || [])]
     .map((p) => String(p).trim().toLowerCase())
     .sort();
@@ -202,7 +207,7 @@ export function buildDisputeManifest({
     // dispute (p2pfiat/p2pFiat#20). dispute_script_hex stays as the primary leaf.
     // v3 adds the end of the term, v4 adds party keys, v5 adds Ark offchain dispute leaves,
     // v6 adds Blind Oracle slot parameters and quorum pubkeys, v7 adds vesting fee, exit reserve, and oracle fees,
-    // v8 adds the watchtower bounty.
+    // v8 adds the watchtower bounty, v9 the lock of the long side.
     manifest_version: version,
     ...(endsAt ? { ends_at: Number(endsAt) } : {}),
     ...(version >= 5
@@ -231,6 +236,7 @@ export function buildDisputeManifest({
         }
       : {}),
     ...(version >= 8 ? watchtowerBounty : {}),
+    ...(version >= 9 ? { long_exit_delay_secs: Number(longExitDelaySecs) } : {}),
     dispute_script_hex: disputeClosure.scriptHex,
     dispute_leaf_hashes_hex: disputeClosure.leafHashesHex,
     user_payout_script_hex: payoutScriptHex(userPubHex),
@@ -396,6 +402,7 @@ export function buildLpExitSuite({
   watchtowerPubHex,
   watchtowerBackupPubs = [],
   refundLockTime,
+  disputeDelaySecs = null, // v9: how long the slowest dispute leaf waits (`lastDisputeDelaySecs`)
   carriedInterestUsd = 0,
   fundingRateBpsPerDay = 0,
   termSecs = 0,
@@ -514,7 +521,7 @@ export function buildLpExitSuite({
       bountyPkScript,
       bountyAmtSats: bountyAmt,
       lockTime: refundLockTime,
-      sequence: refundSequence(exitDelaySecs),
+      sequence: refundSequence(disputeDelaySecs ?? exitDelaySecs),
     });
     exitCtrlHex = refBuilt.exitCtrlHex;
     refund = {
@@ -625,7 +632,7 @@ export function buildOnDemandDisputeTx({
   const lDest = btc.p2tr(lpPubXOnly, undefined, btc.TEST_NETWORK).script;
 
   const tx = new btc.Transaction({ version: 2, lockTime: 0 });
-  tx.addInput({ txid: vtxoTxid, index: vtxoVout, sequence: disputeClosure.csvSequence });
+  tx.addInput({ txid: vtxoTxid, index: vtxoVout, sequence: leaf.csvSequence ?? disputeClosure.csvSequence });
   tx.addOutput({ script: uDest, amount: userAmt });
   tx.addOutput({ script: lDest, amount: lpAmt });
   if (bounty > 0n && bountyPkScript) {

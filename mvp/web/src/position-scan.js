@@ -1,7 +1,9 @@
 // Find contract coins of this wallet that are missing from localStorage and from the Nostr
 // positions backup. A contract's script depends only on keys (user, LP or P2P peer, oracle
 // quorum, Arkade server) and the server's exit delay, never on its terms. So the wallet can
-// rebuild the scripts of every contract it could have opened and look them up:
+// rebuild the scripts of every contract it could have opened and look them up. Not those of v9: they
+// hold the end of the term and the coin's own delay, so a lost one comes back only from the Nostr
+// backup or the LP's record.
 //  - route "spent-coins": follow this wallet's own spent coins to the Ark txs that spent them,
 //    and match those txs' outputs against the candidate scripts. An output that matches no
 //    candidate may still be a contract with a counterparty the wallet does not know any more
@@ -50,6 +52,7 @@ export function buildContractScript({
   offchainDisputeV5 = false,
   blindOracleV6 = false,
   manifestV7 = false,
+  longLock = null,
   partyLeaves = true,
 }) {
   const settleClosure = MultisigTapscript.encode({ pubkeys: [userPubXOnly, lpPubXOnly, serverXOnly] });
@@ -68,7 +71,8 @@ export function buildContractScript({
           partyLeaves ? [userPubXOnly, lpPubXOnly] : null,
           partyLeaves && (offchainDisputeV5 || blindOracleV6 || manifestV7) ? serverXOnly : null,
           blindOracleV6 || manifestV7,
-          manifestV7
+          manifestV7,
+          longLock
         )
       : null;
   const leaves = [settleClosure.script, exitClosure.script];

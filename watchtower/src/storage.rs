@@ -138,6 +138,10 @@ pub struct DisputeManifest {
     /// v8: from when (unix seconds) the coin may go onchain for that bounty.
     #[serde(default)]
     pub watchtower_start_at: u64,
+    /// v9: how long the long side's onchain leaves wait (seconds): the rest of the term when the coin
+    /// was made. Offchain they open at `ends_at`.
+    #[serde(default)]
+    pub long_exit_delay_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

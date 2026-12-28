@@ -397,7 +397,8 @@ export function buildDisputeTx(
 
   const [txid, vout] = String(manifest.vtxo_outpoint).split(":");
   const tx = new btc.Transaction({ version: 2, lockTime: 0 });
-  tx.addInput({ txid, index: Number(vout || 0), sequence: csvSequence });
+  // v9: the leaves of the two sides wait for different times
+  tx.addInput({ txid, index: Number(vout || 0), sequence: leaf?.csvSequence ?? csvSequence });
   tx.addOutput({ script: hex.decode(manifest.user_payout_script_hex), amount: userSats });
   tx.addOutput({ script: hex.decode(manifest.lp_payout_script_hex), amount: lpSats });
   if (bountySats > 0n) {

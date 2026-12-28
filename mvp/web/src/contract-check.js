@@ -16,6 +16,7 @@ import {
   computeDisputeManifestHash,
   MAX_MANIFEST_VERSION,
 } from "./dispute-manifest.js";
+import { longExitDelaySecs } from "./long-lock.js";
 import { bountyForCollateral, bountyScriptOf, bountySpecFor, watchtowerStartAt } from "./watchtower-bounty.js";
 
 /** A manifest or refund may be dated at most this far from the wallet's clock. */
@@ -43,9 +44,14 @@ const DUST = 350n;
 
 const low = (v) => String(v ?? "").trim().toLowerCase();
 
-/** Input sequence of the refund: the contract's exit delay plus the extra wait, in BIP68 units of 512 s. */
+/**
+ * Input sequence of the refund: how long the dispute leaves wait (`lastDisputeDelaySecs`) plus the
+ * extra wait, in BIP68 units of 512 s.
+ */
 export function refundSequence(exitDelaySecs) {
-  return (1 << 22) | (Math.floor(Number(exitDelaySecs) / 512) + Math.ceil(REFUND_EXTRA_DELAY_SECS / 512));
+  const steps = Math.floor(Number(exitDelaySecs) / 512) + Math.ceil(REFUND_EXTRA_DELAY_SECS / 512);
+  if (steps > 0xffff) throw new Error("the term is too long: the refund after it cannot be locked");
+  return (1 << 22) | steps;
 }
 
 /** Seconds a refund waits after its coin confirmed, read from the signed transaction; 0 without a time lock. */
@@ -225,7 +231,8 @@ export function manifestSigValid(manifest, sigHex, pubHex) {
  * `expected`: { contractId, outpoint, currency, side, totalSats, notional, notionalTolerance,
  * fundingBps, userPubHex, lpPubHex, pkScriptHex, leafHashesHex, nowSecs, and the end of the term:
  * termSecs (from the manifest's own opening time) or endsAt, and version: 4 unless it is the
- * manifest of an older contract's renewed coin }. Without an end it must be v2.
+ * manifest of an older contract's renewed coin }. Without an end it must be v2. For v9 also
+ * exitDelaySecs, and longExitDelaySecs for a renewed coin: without it, the whole term must be locked.
  */
 export function checkManifest(m, expected) {
   const refuse = (what, got, want) => {
@@ -377,6 +384,13 @@ export function checkManifest(m, expected) {
       refuse("watchtower start", m.watchtower_start_at, 0);
     }
   }
+  if (version >= 9) {
+    // the leaves above were rebuilt with this delay; here that it is the agreed one
+    const want =
+      expected.longExitDelaySecs ??
+      longExitDelaySecs({ endsAt: m.ends_at, madeAt: m.opened_at, exitDelaySecs: expected.exitDelaySecs });
+    if (Number(m.long_exit_delay_secs) !== Number(want)) refuse("lock of the long side", m.long_exit_delay_secs, want);
+  }
   if (!manifestSigValid(m, m.lp_manifest_sig_hex, expected.lpPubHex)) {
     throw new Error("LP dispute manifest signature is invalid — refusing to sign");
   }
@@ -504,7 +518,7 @@ export function checkOpenOutputs(tx, expected) {
 }
 
 /** Throws unless a quote's collateral matches its notional, price, and any v7 fee/reserve bounds. */
-export function checkQuote(q, { notional, side, currency, termSecs }) {
+export function checkQuote(q, { notional, side, currency, termSecs, longLock = false }) {
   const refuse = (what) => {
     throw new Error(`LP quote has the wrong ${what} — refusing`);
   };
@@ -514,6 +528,8 @@ export function checkQuote(q, { notional, side, currency, termSecs }) {
   if (String(q.side || "short") !== side) refuse("side");
   if (String(q.currency || "USD").toUpperCase() !== currency) refuse("currency");
   if (termSecs && q.termSecs && Number(q.termSecs) !== Number(termSecs)) refuse("term");
+  // the long side cannot leave during a locked term: only when that was asked for, and always then
+  if (Boolean(q.longLock) !== Boolean(longLock)) refuse(longLock ? "term: it does not lock the long side" : "term: it locks the long side");
   const spot = Number(q.spotPrice ?? q.spotUsd);
   const fair = Math.max(1_000, (Number(notional) / spot) * 1e8);
   const openFeeBps = Number(q.openingFeeBps || 0);
@@ -570,6 +586,11 @@ export function checkKeptTerms(m, pos, { roll = false } = {}) {
   const ver = Number(m?.manifest_version || 0);
   // v8 adds only the watchtower bounty (see dropsBounty); older versions drop more protection
   if (ver < Math.min(prevVer, 7)) refuse("contract version", ver, `at least ${Math.min(prevVer, 7)}`);
+  // v9 locks the long side: neither dropped nor added without a new agreement
+  if (ver >= 9 !== prevVer >= 9) refuse("contract version", ver, prevVer);
+  if (roll && ver >= 9 && low(m.side) !== "long" && Number(m.ends_at) < Number(prev.ends_at)) {
+    refuse("lock of the long side", m.ends_at, `until ${prev.ends_at}`);
+  }
   if (ver >= 6) {
     const early = Number(m.early_exit_fee_bps || 0);
     const agreed = Number(prev.early_exit_fee_bps || 0);

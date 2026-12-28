@@ -19,6 +19,7 @@ import {
   disputeLeavesFromTapTree,
   manifestBountyFields,
 } from "../web/src/dispute-manifest.js";
+import { lockedUntil } from "../web/src/long-lock.js";
 import { fetchSlotAttestationProofs } from "./nostracle-client.mjs";
 import { COINS_PER_REQ, fetchBlindExitRequests, fetchBlindExitRequestsByCoin, parseBlindExitRequests } from "./dispute-record.mjs";
 
@@ -228,6 +229,8 @@ export function createBlindExitWatcher({
       // An oracle signs one payout per coin. An offchain one for a coin that is onchain is useless,
       // and would keep the real payout from being signed.
       if (lock.disputeMode === "l1" || (await isOnchain(pos))) return { status: "onchain", lock };
+      // v9: while the LP is long, only the user's own leaves can settle before the end of the term
+      if (lockedUntil(manifest, lpKey.pubHex, now)) return { status: "locked", lock };
       const oraclePubsHex = manifest.oracle_pubkeys_hex?.length
         ? manifest.oracle_pubkeys_hex
         : oracles.map((o) => o.pubkey);

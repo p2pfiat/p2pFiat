@@ -189,7 +189,7 @@ test("the wallet signs only its own watchtower's bounty, and none only when none
   assert.throws(() => checkManifest(none.resign({ ...none.manifest, watchtower_start_at: 1 }), none.expected), /watchtower start/);
   assert.throws(() => checkManifest(c.manifest, { ...c.expected, coinExpiresAt: null }), /watchtower bounty/);
   // a version this code does not know
-  assert.throws(() => checkManifest(c.resign({ ...c.manifest, manifest_version: 9 }), { ...c.expected, version: 9 }), /wrong version/);
+  assert.throws(() => checkManifest(c.resign({ ...c.manifest, manifest_version: 10 }), { ...c.expected, version: 10 }), /wrong version/);
 });
 
 test("a payout someone else had signed is finished with the bounty it really pays", () => {
