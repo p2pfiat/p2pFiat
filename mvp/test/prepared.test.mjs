@@ -20,7 +20,8 @@ import { attachTapscriptSig, randomEvenKey, schnorrSign, tapLeafHash, tapscriptS
 import { buildDefaultArkScript } from "../src/contract.mjs";
 import { createLpServer, queuePendingFinalize } from "../src/lp.mjs";
 import { OPEN_TTL_MS } from "../src/proposals.mjs";
-import { CONFIRM_SECS, confirmingKind } from "../web/src/confirming.js";
+import { CONFIRM_SECS, confirmingKind, stuckStep } from "../web/src/confirming.js";
+import { loadSignedCoins, rememberSignedCoin } from "../web/src/signed-coins.js";
 import { CLOSE_PREPARED_MAX_AGE_MS, COMBINE_DELAY_MS, OPEN_PREPARED_MAX_AGE_MS, createCombineAhead, createPreparer } from "../web/src/prepared.js";
 import { isProposalGone } from "../web/src/open-recovery.js";
 import { positionSummary } from "../web/src/simple-view.js";
@@ -742,4 +743,132 @@ test("finalize/recover of a queued finalize without a position record does not f
   assert.equal((await wallet.recoverStuckLock(positionId)).status, "recovered");
   assert.equal(lp.store.read().pendingFinalizes[arkTxid], undefined);
   await opening;
+});
+
+// ------------------------------------------------------------------------ an LP that does not play fair
+const ownCoin = () => addCoin(crypto.randomUUID().replaceAll("-", "").padEnd(64, "0"), 0, 60_000, hex.encode(userScript.pkScript));
+/** The wallet with a send that spends the coins given, and what was sent. */
+async function withSend(fn) {
+  const sends = [];
+  const real = wallet.wallet;
+  wallet.wallet = {
+    ...real,
+    getAddress: async () => "tark1me",
+    send: async ({ selectedVtxos }) => {
+      for (const c of selectedVtxos) Object.assign(c, { isSpent: true, arkTxId: "77".repeat(32) });
+      sends.push(...selectedVtxos.map((c) => `${c.txid}:${c.vout}`));
+    },
+  };
+  try {
+    await fn(sends);
+  } finally {
+    wallet.wallet = real;
+  }
+}
+/** `answer(method, params, pass)` stands in for the LP. */
+async function withLp(answer, fn) {
+  const call = wallet.callLp;
+  wallet.callLp = async (t, method, params, opts) => answer(method, params, () => call(t, method, params, opts));
+  try {
+    await fn();
+  } finally {
+    wallet.callLp = call;
+  }
+}
+const key = (o) => `${o.txid}:${o.vout}`;
+const signed = () => loadSignedCoins().map(key);
+
+test("the coin of a refused open is moved, so the signature the LP kept is worthless", async () => {
+  ownCoin();
+  let positionId = null;
+  await withLp(
+    (method, params, pass) => {
+      if (method === "open/finalize") {
+        positionId = params.positionId;
+        throw new Error("no, thank you");
+      }
+      if (method === "positions") return { positions: [] };
+      return pass();
+    },
+    () => assert.rejects(open(null), /no, thank you/)
+  );
+  const coin = key(W.loadPositions()[positionId].inputOutpoint);
+  assert.ok(signed().includes(coin));
+  await withSend(async (sends) => {
+    await wallet.voidSignedCoins();
+    assert.ok(sends.includes(coin), "sent to itself");
+    assert.ok(!signed().includes(coin), "and done with");
+  });
+});
+
+test("an open that may still finish keeps its coin for ten minutes", async () => {
+  ownCoin();
+  const coin = { txid: "5".repeat(64), vout: 0 };
+  addCoin(coin.txid, 0, 60_000, hex.encode(userScript.pkScript));
+  const now = Math.floor(Date.now() / 1000);
+  const m = W.loadPositions();
+  m.waiting = { positionId: "waiting", status: "pending", pendingSince: now, vtxoTxid: "66".repeat(32), inputOutpoint: coin };
+  W.savePositions(m);
+  rememberSignedCoin({ ...coin, positionId: "waiting", at: now });
+  await withSend(async (sends) => {
+    await wallet.voidSignedCoins(now + 60);
+    assert.ok(!sends.includes(key(coin)));
+    await wallet.voidSignedCoins(now + 601);
+    assert.ok(sends.includes(key(coin)));
+  });
+  const after = W.loadPositions();
+  delete after.waiting;
+  W.savePositions(after);
+});
+
+test("an LP cannot call an open that Arkade does not have", async () => {
+  ownCoin();
+  let pos = null;
+  await withLp(
+    (method, params, pass) => (method === "open/finalize" ? { positionId: params.positionId, status: "open" } : pass()),
+    async () => (pos = await open(null))
+  );
+  assert.equal(pos.status, "pending");
+  assert.ok(signed().includes(key(pos.inputOutpoint)), "its coin will be moved");
+});
+
+test("a close the LP says it finished is not closed until Arkade shows it", async () => {
+  ownCoin();
+  const pos = await open(null);
+  assert.ok(!wallet.signedCoinsDue().some((c) => c.positionId === pos.positionId), "an open that happened leaves nothing to move");
+  wallet.closeConfirmIntervalMs = 1;
+  try {
+    await withLp(
+      // step 2 is answered without finalizing anything
+      (method, params, pass) => (method === "close/finalize" && params.signedCkB64 ? {} : pass()),
+      () => assert.rejects(wallet.closePosition(pos.positionId, { nowSpot: PRICE }), (e) => e.code === "CHECKPOINT_IN_FLIGHT" && /has not happened/.test(e.message))
+    );
+  } finally {
+    delete wallet.closeConfirmIntervalMs;
+  }
+  const rec = W.loadPositions()[pos.positionId];
+  assert.equal(rec.status, "open");
+  assert.equal(rec.checkpointInFlight.kind, "close");
+  const soon = rec.checkpointInFlight.startedAt;
+  assert.equal(stuckStep(rec, soon + 5), null, "at first it is only being confirmed");
+  assert.equal(stuckStep(rec, soon + 61), "close");
+  // once the user leaves through Bitcoin, nothing more is signed for the LP
+  sent = [];
+  W.savePositions({ ...W.loadPositions(), [pos.positionId]: { ...rec, l1Exit: { stage: "unrolling" } } });
+  assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId, { nowSpot: PRICE }), null);
+  assert.deepEqual(sent, []);
+});
+
+test("an LP that wants both signatures at once gets none", async () => {
+  // any position still open and not half way
+  const pos = Object.values(W.loadPositions()).find((p) => p.status === "open" && !p.checkpointInFlight);
+  sent = [];
+  await withLp(
+    async (method, params, pass) => ({ ...(await pass()), checkpointTwoStep: false }),
+    () => assert.rejects(wallet.closePosition(pos.positionId, { nowSpot: PRICE }), /Nothing was signed/)
+  );
+  assert.deepEqual(sent, ["close/propose"]);
+  const rec = W.loadPositions()[pos.positionId];
+  assert.equal(rec.pendingClose, undefined);
+  assert.equal(rec.checkpointInFlight, undefined);
 });

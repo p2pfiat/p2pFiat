@@ -88,6 +88,7 @@ import {
   planOpenCoin,
 } from "./open-recovery.js";
 import { KEEP_OPEN_TEXT } from "./confirming.js";
+import { forgetSignedCoin, loadSignedCoins, rememberSignedCoin, signedCoinDue } from "./signed-coins.js";
 import {
   sanitizeP2pSpreadBps,
   priceP2pQuote,
@@ -1002,6 +1003,18 @@ async function postJson(url, body) {
 
 // Waits before each retry of a two-step checkpoint call (see _sendCheckpointStep).
 export const CHECKPOINT_STEP_RETRY_MS = [2_000, 5_000, 10_000];
+
+/**
+ * A one-step roll or close hands the LP both signatures before Arkade has accepted anything, so it
+ * could keep them and send them at a price of its choosing.
+ */
+const ONE_STEP_TEXT =
+  "This LP asks for both signatures at once, so it could hold them back and use them later. Nothing was signed. Exit through the Nostracles instead (⚡ Emergency / L1).";
+
+/** Said when the LP did not finish a roll or close. */
+const notDoneText = (what, why) =>
+  `The ${what} has not happened: ${why}. Your position is still open and its coin is locked. ` +
+  `The app keeps trying; you can also leave through the Nostracles yourself (⚡ Emergency / L1).`;
 
 /** Tell the app how far an open or close is; a problem on screen must not stop the wallet. */
 function tellApp(callback, ...args) {
@@ -3108,10 +3121,20 @@ export class BrowserP2pFiatWallet {
       this._setCheckpointInFlight(positionId, null);
       throw err;
     }
-    const e = new Error(
-      `The ${what} reached Arkade but its last step did not reach the LP (${err?.message || err}). ` +
-        `The app finishes it automatically in a few minutes; nothing else is needed.`
-    );
+    const e = new Error(notDoneText(what, `the LP did not finish it (${err?.message || err})`));
+    e.code = "CHECKPOINT_IN_FLIGHT";
+    throw e;
+  }
+
+  /** The LP saying that it finished is not enough: Arkade must show the coin of `arkTxid`. */
+  async _assertWentThrough(arkTxid, what, status = () => {}) {
+    for (let i = 1; i <= CLOSE_CONFIRM_TRIES; i++) {
+      if (await this._outpointExists(arkTxid, 0).catch(() => false)) return;
+      if (i === CLOSE_CONFIRM_TRIES) break;
+      status(`Checking on Arkade whether the ${what} went through (${i} of ${CLOSE_CONFIRM_TRIES})…`);
+      await new Promise((r) => setTimeout(r, this.closeConfirmIntervalMs ?? CLOSE_CONFIRM_INTERVAL_MS));
+    }
+    const e = new Error(notDoneText(what, "Arkade does not show it"));
     e.code = "CHECKPOINT_IN_FLIGHT";
     throw e;
   }
@@ -3171,6 +3194,8 @@ export class BrowserP2pFiatWallet {
       this._setCheckpointInFlight(positionId, null);
       return "cleared";
     }
+    // the user is leaving through Bitcoin: hand the LP nothing more
+    if (pos.onchain || pos.l1Exit?.stage) return null;
     if (nowMs - Number(fl.startedAt || 0) * 1000 > STALE_FINISH_AFTER_MS) {
       const refusal = staleFinishRefusal({
         party: "user",
@@ -3286,10 +3311,15 @@ export class BrowserP2pFiatWallet {
         }
         const decision = reconcilePendingPosition(p, { vtxoExistsOnArkade: exists, nowSecs });
         if (decision.action === "promote") {
+          if (p.inputOutpoint?.txid) forgetSignedCoin(p.inputOutpoint);
           map[p.positionId] = decision.position;
           promotedCount++;
           changed = true;
         } else if (decision.action === "drop") {
+          // the LP may still hold the signature; a strict open's is bound to its batch
+          if (p.inputOutpoint?.txid && p.openMode !== "strict") {
+            rememberSignedCoin({ ...p.inputOutpoint, positionId: p.positionId, at: 0 });
+          }
           delete map[p.positionId];
           droppedCount++;
           changed = true;
@@ -3299,6 +3329,47 @@ export class BrowserP2pFiatWallet {
 
     if (changed) savePositions(map);
     return { promotedCount, droppedCount };
+  }
+
+  /** The signed coins whose open is not going to happen any more (see signed-coins.js). */
+  signedCoinsDue(nowSecs = Math.floor(Date.now() / 1000)) {
+    const positions = loadPositions();
+    return loadSignedCoins().filter((c) => signedCoinDue(c, positions[c.positionId], nowSecs));
+  }
+
+  /**
+   * Move the coins of opens that did not happen to a new coin of this wallet, so that the
+   * signature the LP still has is worthless. Returns how many coins were moved.
+   */
+  async voidSignedCoins(nowSecs = Math.floor(Date.now() / 1000)) {
+    if (!this.wallet || this.arkOnline === false) return 0;
+    let moved = 0;
+    for (const due of this.signedCoinsDue(nowSecs)) {
+      const same = (v) => v.txid === due.txid && Number(v.vout) === due.vout;
+      try {
+        const seen = (await this.indexerProvider.getVtxos({ outpoints: [{ txid: due.txid, vout: due.vout }] }))?.vtxos?.find(same);
+        if (!seen) continue; // not known right now: next time
+        if (seen.isSpent || seen.isSwept || seen.isUnrolled) {
+          forgetSignedCoin(due);
+          continue;
+        }
+        const coin = (await this.wallet.getVtxos()).find(same);
+        if (!coin || !isLiveCoin(coin) || this._coins.isReserved(coin)) continue;
+        this._coins.reserve(coin);
+        try {
+          const address = await this.wallet.getAddress();
+          // whole and without change: nothing is left for an operator to keep
+          await this.wallet.send({ recipients: [{ address, amount: Number(coin.value) }], selectedVtxos: [coin], maxChangeFee: 0 });
+        } finally {
+          this._coins.release(coin);
+        }
+        forgetSignedCoin(due);
+        moved++;
+      } catch (err) {
+        console.warn(`[signed coin] ${due.txid.slice(0, 12)}… not moved yet: ${err?.message || err}`);
+      }
+    }
+    return moved;
   }
 
   async requestQuote(
@@ -3889,13 +3960,16 @@ export class BrowserP2pFiatWallet {
     const preMap = loadPositions();
     preMap[pendingPos.positionId] = pendingPos;
     savePositions(preMap);
+    // the LP gets every signature now: if the open does not happen, the coin is moved
+    rememberSignedCoin({ ...pendingPos.inputOutpoint, positionId: pendingPos.positionId, at: Math.floor(Date.now() / 1000) });
 
     let pos;
+    let done = null;
     try {
       // Trustless: the contract is open once its coin (output 0) is live on Arkade, also when the
       // LP's reply never arrives. A known but unfinalized tx (submitted, never finalized) has no
       // outputs and does not count.
-      const done = await finalizeOrFound({
+      done = await finalizeOrFound({
         send: () => {
           const reply = this.callLp(t, "open/finalize", {
             positionId: prop.positionId,
@@ -3946,9 +4020,12 @@ export class BrowserP2pFiatWallet {
         throw finErr;
       }
     }
-    // The terms come from what was checked and signed; from the reply only whether it is open yet
+    // The terms come from what was checked and signed. Whether it is open only Arkade can say: an
+    // LP that claims so without submitting would keep the signed transaction for later.
+    const live = done?.found || (await this._outpointExists(arkTx.id, 0).catch(() => false));
     const { pendingSince, inputOutpoint, ...agreed } = pendingPos;
-    pos = { ...pos, ...agreed, status: pos.status === "submitted" ? "pending" : pos.status || "open" };
+    pos = { ...pos, ...agreed, status: live ? "open" : "pending" };
+    if (live) forgetSignedCoin(inputOutpoint); // the open spent it
     if (pos.status === "pending") Object.assign(pos, { pendingSince, inputOutpoint });
     pos.lpUrl = t.url || "";
     pos.lpPubkey = t.pubkey || q.lpPubkey || pos.lpPubHex || null;
@@ -4682,6 +4759,7 @@ export class BrowserP2pFiatWallet {
     const pos = map[prepared.positionId];
     assertPreparedRollStillValid(prepared, pos);
     await this._assertNoHalfDoneStep(prepared.positionId);
+    if (prepared.prop.checkpointTwoStep !== true) throw new Error(ONE_STEP_TEXT);
 
     const {
       positionId,
@@ -4797,63 +4875,41 @@ export class BrowserP2pFiatWallet {
       userRefundSigHex: preSignedRefundSigHex || undefined,
     };
 
-    if (prop.checkpointTwoStep === true) {
-      // Saved before step 1: if the reply or step 2 is lost, resumeCheckpointInFlight finishes it
-      this._setCheckpointInFlight(
-        positionId,
-        checkpointInFlightRecord({
-          kind: "roll",
-          method: "roll/finalize",
-          target,
-          arkTxid: arkTx.id,
-          signedArkTxB64: base64.encode(arkTx.toPSBT()),
-          ckB64: base64.encode(ck.toPSBT()),
-          partyKeys,
-          agreedSpot: Number(prop.rollSpotUsd),
-          step1Extras,
-          rolled,
-          nowSecs: Math.floor(Date.now() / 1000),
-        })
-      );
-      try {
-        await this._twoStepFinalize({
-          target,
-          method: "roll/finalize",
-          idParams: { positionId },
-          step1Extras,
-          arkTx,
-          ck,
-          ckHash,
-          settleLeafHash,
-          partyKeys,
-          onLastSignature: () => status(`Arkade has signed; sending your last signature to the LP. ${KEEP_OPEN_TEXT}`),
-          onCommitted: safe,
-        });
-      } catch (err) {
-        await this._afterTwoStepFailure(positionId, pos, err, "roll");
-      }
-    } else {
-      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
-      try {
-        const fin = await this.callLp(target, "roll/finalize", {
-          positionId,
-          signedArkTxB64: base64.encode(arkTx.toPSBT()),
-          signedCkB64: base64.encode(ck.toPSBT()),
-          ...step1Extras,
-        });
-        if (fin?.finalArkTxB64) {
-          this._verifyAndStoreFinalArkTx({
-            finalArkTxB64: fin.finalArkTxB64,
-            localArkTx: arkTx,
-            localCheckpoints: [ck],
-            requiredSignersByInput: [partyKeys],
-          });
-        }
-      } catch (err) {
-        // the reply may be lost while the roll went through
-        if (!(await this._outpointExists(arkTx.id, 0).catch(() => false))) throw err;
-      }
+    // Saved before step 1: if the reply or step 2 is lost, resumeCheckpointInFlight finishes it
+    this._setCheckpointInFlight(
+      positionId,
+      checkpointInFlightRecord({
+        kind: "roll",
+        method: "roll/finalize",
+        target,
+        arkTxid: arkTx.id,
+        signedArkTxB64: base64.encode(arkTx.toPSBT()),
+        ckB64: base64.encode(ck.toPSBT()),
+        partyKeys,
+        agreedSpot: Number(prop.rollSpotUsd),
+        step1Extras,
+        rolled,
+        nowSecs: Math.floor(Date.now() / 1000),
+      })
+    );
+    try {
+      await this._twoStepFinalize({
+        target,
+        method: "roll/finalize",
+        idParams: { positionId },
+        step1Extras,
+        arkTx,
+        ck,
+        ckHash,
+        settleLeafHash,
+        partyKeys,
+        onLastSignature: () => status(`Arkade has signed; sending your last signature to the LP. ${KEEP_OPEN_TEXT}`),
+        onCommitted: safe,
+      });
+    } catch (err) {
+      await this._afterTwoStepFailure(positionId, pos, err, "roll");
     }
+    await this._assertWentThrough(arkTx.id, "roll", status);
     return this._saveRolled(rolled);
   }
 
@@ -5452,6 +5508,7 @@ export class BrowserP2pFiatWallet {
       }
       throw err;
     }
+    if (prop.checkpointTwoStep !== true) throw new Error(ONE_STEP_TEXT);
     status("Checking the LP's close price against your own price…");
     const allowedPct =
       maxDriftPct != null && Number.isFinite(Number(maxDriftPct)) && Number(maxDriftPct) >= 0
@@ -5517,15 +5574,6 @@ export class BrowserP2pFiatWallet {
         savePositions(m);
       }
     }
-    // A lost reply: check Arkade a few times before giving up, telling the user each time
-    const closeWentThrough = async () => {
-      for (let i = 1; i <= CLOSE_CONFIRM_TRIES; i++) {
-        status(`No answer from the LP — checking on Arkade whether the close went through (${i} of ${CLOSE_CONFIRM_TRIES})…`);
-        if (await this._outpointExists(arkTx.id, 0).catch(() => false)) return true;
-        if (i < CLOSE_CONFIRM_TRIES) await new Promise((r) => setTimeout(r, CLOSE_CONFIRM_INTERVAL_MS));
-      }
-      return false;
-    };
     status(`Waiting for Arkade, usually 15 to 25 seconds. ${KEEP_OPEN_TEXT}`);
     const safe = () => tellApp(onSafeToClose, loadPositions()[positionId] || pos);
 
@@ -5534,73 +5582,52 @@ export class BrowserP2pFiatWallet {
       String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase(),
     ].filter(Boolean);
 
-    if (prop.checkpointTwoStep === true) {
-      // Saved before step 1: if the reply or step 2 is lost, resumeCheckpointInFlight finishes it
-      this._setCheckpointInFlight(
-        positionId,
-        checkpointInFlightRecord({
-          kind: "close",
-          method: "close/finalize",
-          target,
-          arkTxid: arkTx.id,
-          signedArkTxB64: base64.encode(arkTx.toPSBT()),
-          ckB64: base64.encode(ck.toPSBT()),
-          partyKeys,
-          agreedSpot: Number(prop.closeSpotUsd),
-          nowSecs: Math.floor(Date.now() / 1000),
-        })
-      );
-      tellApp(onSent, loadPositions()[positionId]);
+    // Saved before step 1: if the reply or step 2 is lost, resumeCheckpointInFlight finishes it
+    this._setCheckpointInFlight(
+      positionId,
+      checkpointInFlightRecord({
+        kind: "close",
+        method: "close/finalize",
+        target,
+        arkTxid: arkTx.id,
+        signedArkTxB64: base64.encode(arkTx.toPSBT()),
+        ckB64: base64.encode(ck.toPSBT()),
+        partyKeys,
+        agreedSpot: Number(prop.closeSpotUsd),
+        nowSecs: Math.floor(Date.now() / 1000),
+      })
+    );
+    tellApp(onSent, loadPositions()[positionId]);
+    try {
+      await this._twoStepFinalize({
+        target,
+        method: "close/finalize",
+        idParams: { positionId },
+        arkTx,
+        ck,
+        ckHash,
+        settleLeafHash,
+        partyKeys,
+        onLastSignature: () => status(`Arkade has signed; sending your last signature to the LP. ${KEEP_OPEN_TEXT}`),
+        onCommitted: safe,
+      });
+    } catch (err) {
       try {
-        await this._twoStepFinalize({
-          target,
-          method: "close/finalize",
-          idParams: { positionId },
-          arkTx,
-          ck,
-          ckHash,
-          settleLeafHash,
-          partyKeys,
-          onLastSignature: () => status(`Arkade has signed; sending your last signature to the LP. ${KEEP_OPEN_TEXT}`),
-          onCommitted: safe,
-        });
-      } catch (err) {
-        try {
-          await this._afterTwoStepFailure(positionId, pos, err, "close");
-        } catch (failure) {
-          // the LP no longer had what was prepared, and nothing was submitted: start over
-          if (!ready || failure !== err || !isProposalGone(err)) throw failure;
-          // it never reached Arkade, so there is no earlier close left to look for
-          const m = loadPositions();
-          if (m[positionId]?.pendingClose?.closeTxid === arkTx.id) {
-            delete m[positionId].pendingClose;
-            savePositions(m);
-          }
-          tellApp(onRestart);
-          return this.closePosition(positionId, { onStatus, onSent, onSafeToClose });
+        await this._afterTwoStepFailure(positionId, pos, err, "close");
+      } catch (failure) {
+        // the LP no longer had what was prepared, and nothing was submitted: start over
+        if (!ready || failure !== err || !isProposalGone(err)) throw failure;
+        // it never reached Arkade, so there is no earlier close left to look for
+        const m = loadPositions();
+        if (m[positionId]?.pendingClose?.closeTxid === arkTx.id) {
+          delete m[positionId].pendingClose;
+          savePositions(m);
         }
-      }
-    } else {
-      attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
-      try {
-        const fin = await this.callLp(target, "close/finalize", {
-          positionId,
-          signedArkTxB64: base64.encode(arkTx.toPSBT()),
-          signedCkB64: base64.encode(ck.toPSBT()),
-        }, { onCommitted: safe });
-        if (fin?.finalArkTxB64) {
-          this._verifyAndStoreFinalArkTx({
-            finalArkTxB64: fin.finalArkTxB64,
-            localArkTx: arkTx,
-            localCheckpoints: [ck],
-            requiredSignersByInput: [partyKeys],
-          });
-        }
-      } catch (err) {
-        // the reply may be lost while the close went through
-        if (!(await closeWentThrough())) throw err;
+        tellApp(onRestart);
+        return this.closePosition(positionId, { onStatus, onSent, onSafeToClose });
       }
     }
+    await this._assertWentThrough(arkTx.id, "close", status);
     // The record is built from what was checked and signed, not from the LP's reply
     const closedAt = Math.floor(Date.now() / 1000);
     const closed = closedPositionFrom(loadPositions()[positionId] || pos, {

@@ -5,13 +5,14 @@
 /** Shown while a signed step still needs this app. */
 export const KEEP_OPEN_TEXT = "Keep the app open.";
 /** Shown once the LP has written down what it needs to finish the transaction on its own. */
-export const SAFE_TO_CLOSE_TEXT = "You can close the app now: the LP has your signature and finishes it.";
+export const SAFE_TO_CLOSE_TEXT =
+  "You can close the app now: the LP has your signature. The app checks on Arkade that it went through when you next open it.";
 /** Added to it for a new contract, when a watchtower is set: only the app tells it. */
 export const WATCHTOWER_LATER_TEXT = "If you do, your watchtower hears of the new contract when you next open the app.";
 
 /** Instead of SAFE_TO_CLOSE_TEXT while another transaction waits its turn: closing would drop it. */
 export const SAFE_BUT_WAITING_TEXT =
-  "The LP has your signature and finishes this one. Keep the app open: another transaction is still waiting.";
+  "The LP has your signature for this one. Keep the app open: another transaction is still waiting.";
 
 /** A step as it is shown with `waiting` other transactions queued behind the running one. */
 export function stepShown(text, waiting) {
@@ -20,6 +21,16 @@ export function stepShown(text, waiting) {
 
 /** Longer than this is not normal any more: the app then shows its usual warnings again. */
 export const CONFIRM_SECS = 60;
+
+/**
+ * "close" or "roll" when the LP did not finish that step and the coin is still locked by it, else
+ * null. The user may then leave through the Nostracles, which starts with an exit to Bitcoin.
+ */
+export function stuckStep(p, nowSecs) {
+  const fl = p?.checkpointInFlight;
+  if (p?.status !== "open" || p.onchain || !fl?.arkTxid) return null;
+  return nowSecs - Number(fl.startedAt || 0) >= CONFIRM_SECS ? fl.kind : null;
+}
 
 /**
  * "open" or "close" while position `p` is being confirmed, else null. An open counts from the

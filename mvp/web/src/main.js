@@ -123,7 +123,7 @@ import { MAX_PRICE_TOLERANCE_PCT } from "./price-negotiation.js";
 import { hasLegacyDisputeLeaf, LEGACY_POSITION_TEXT } from "./dispute-witness.js";
 import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
-import { confirmingKind, stepShown, SAFE_TO_CLOSE_TEXT, WATCHTOWER_LATER_TEXT } from "./confirming.js";
+import { confirmingKind, stepShown, stuckStep, SAFE_TO_CLOSE_TEXT, WATCHTOWER_LATER_TEXT } from "./confirming.js";
 import { CLOSE_PREPARED_MAX_AGE_MS, OPEN_PREPARED_MAX_AGE_MS, createCombineAhead, createPreparer } from "./prepared.js";
 import { createRollCoordinator } from "./roll-flow.js";
 import { createAutoRecoverer } from "./auto-recover.js";
@@ -2727,6 +2727,7 @@ function renderPositions() {
             arkOnline: arkOnlineState,
             lpState,
             closeRefused: closeRefusedMap.has(p.positionId),
+            stepStuck: Boolean(stuckStep(p, Math.floor(Date.now() / 1000))),
             legacy,
             csvReady: Boolean(csvSt?.ready),
             exitDelaySecs: Number(appWallet?.exitDelaySecs || 0) || null,
@@ -2818,7 +2819,9 @@ function renderPositions() {
                     </div>
                     <div class="muted" style="margin-bottom:4px">
                       ${
-                        !policy.requiresArkExitFirst
+                        stuckStep(p, Math.floor(Date.now() / 1000))
+                          ? "The Nostracles settle it on Bitcoin L1, after step 1 confirms and the L1 exit delay passes."
+                          : !policy.requiresArkExitFirst
                           ? "Contract v5 settles offchain directly on Ark (0 L1 fee, outputs stay in Spending BTC)."
                           : "V4 Nostracle disputes settle on Bitcoin L1 after Step 1 confirms and the L1 exit delay passes."
                       }
@@ -2836,6 +2839,14 @@ function renderPositions() {
             })()
           : "";
       const confirming = confirmingKind(p, Math.floor(Date.now() / 1000));
+      const stuck = stuckStep(p, Math.floor(Date.now() / 1000));
+      const stuckHtml = stuck
+        ? `<div class="autoroll-status warn">⚠ Your ${stuck} has not happened: the LP has not finished it. Your position is still open and its coin is locked. ${
+            p.l1Exit?.stage
+              ? "You started the exit, so the app signs nothing more for it."
+              : "The app keeps trying. You can also leave through the Nostracles yourself: ⚡ Emergency / L1 below."
+          }</div>`
+        : "";
       const actionsHtml = confirming === "close"
         ? `<div class="autoroll-status">${
             safeToClose.has(p.positionId) && walletTxState.waiting === 0
@@ -2944,6 +2955,7 @@ function renderPositions() {
               ? `<div class="autoroll-status warn">⚠ ${LEGACY_POSITION_TEXT}</div>`
               : ""
           }
+          ${stuckHtml}
           ${actionsHtml}
           </div>
         </details>`;
@@ -3540,7 +3552,9 @@ function renderPositions() {
         showToast(
           e?.spotMismatch
             ? `Cancelled: price differs by ${e.spotMismatch.diffPct.toFixed(2)}% (> ${e.spotMismatch.limitPct}% warning threshold) — adjust in Settings or use Force Exit.`
-            : `Close refused/failed (${e.message}) — ⚡ Force Exit DLC is now unlocked in Emergency / L1.`,
+            : e?.code === "CHECKPOINT_IN_FLIGHT"
+              ? e.message
+              : `Close refused/failed (${e.message}) — ⚡ Force Exit DLC is now unlocked in Emergency / L1.`,
           6500
         );
         renderPositions();
@@ -5525,6 +5539,11 @@ async function resumeHalfDoneSteps(nowMs) {
         return appWallet.resumeCheckpointInFlight(p.positionId, { nowSpot, nowMs: at });
       });
       checkpointResumeLastAttempt.delete(p.positionId);
+      if (r === "cleared") {
+        const what = p.checkpointInFlight.kind === "roll" ? "roll" : "close";
+        showToast(`⚠ Your ${what} of ${p.positionId} did not happen: it never reached Arkade. The position is still open.`, 9000);
+        await refresh();
+      }
       if (r === "final" || r === "finished") {
         const what = p.checkpointInFlight.kind === "roll" ? "roll" : "close";
         showToast(`✓ Finished the ${what} of ${p.positionId} that was left half done`, 6000);
@@ -5537,7 +5556,24 @@ async function resumeHalfDoneSteps(nowMs) {
       } else {
         reportCaught(err, "resumeHalfDoneSteps");
       }
+      renderPositions(); // shows that it has not happened
     }
+  }
+}
+
+/** Move the coin of an open that did not happen, so the LP's copy of the signature is worthless. */
+async function secureSignedCoins() {
+  if (!appWallet || !arkOnlineState || walletTx.busy() || !appWallet.signedCoinsDue().length) return;
+  try {
+    const moved = await walletTx.run("Securing your coin", () => appWallet.voidSignedCoins());
+    if (!moved) return;
+    showToast(
+      "A position was not opened. Your coin was moved to a new one, so the signature the LP still has is worthless.",
+      9000
+    );
+    await refresh();
+  } catch (err) {
+    reportCaught(err, "secureSignedCoins");
   }
 }
 
@@ -6205,6 +6241,7 @@ async function refresh() {
     refreshContractExpiry();
     autoSyncWatchtower();
     triggerAutoRecovery();
+    secureSignedCoins();
     // lpOk is the check this refresh waited for; a newer one may have answered since
     $("open-btn").disabled = !(lpOk || selectedLpAnswered()) || !arkOnlineState;
     if (!$("spending-l1-exit-panel")?.classList.contains("hidden")) {
@@ -9994,6 +10031,7 @@ async function boot() {
     if (document.visibilityState === "visible") refreshNostracleReputation();
   }, 10 * 60_000);
   setInterval(checkAutoRolls, 60_000);
+  setInterval(secureSignedCoins, 60_000);
   setTimeout(checkRenewals, 20_000);
   renderFiatSendPending(); // an unfinished send is shown at once
   setTimeout(finishFiatSend, 15_000);
