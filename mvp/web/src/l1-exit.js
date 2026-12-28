@@ -112,6 +112,7 @@ export function evaluatePositionExitPolicy({
   exitDelaySecs = null,
   csvUnlockAt = null,
   tipMedianTime = null,
+  stepStuck = false,
 }) {
   const isL1Position = Boolean(pos?.onchain);
   const hasDispute = Boolean(pos?.disputeScriptHex);
@@ -121,7 +122,8 @@ export function evaluatePositionExitPolicy({
   const canCoopCloseOnArk = !isL1Position && !legacy && arkOnline !== false;
   const canRollOrRenew = !isL1Position && !legacy;
 
-  const lpAllowsForce = Boolean(legacy) || lpState === "offline" || Boolean(closeRefused);
+  // a close or roll the LP left unfinished: it may say it is online, the user need not wait for it
+  const lpAllowsForce = Boolean(legacy) || lpState === "offline" || Boolean(closeRefused) || Boolean(stepStuck);
   const ref = pos?.exitSuite?.refund;
   const hasSignedRefund = Boolean(ref?.tx_hex && ref?.user_sig && ref?.lp_sig);
   const refundUnlockAt = Number(ref?.refund_height || 0);
@@ -180,7 +182,8 @@ export function evaluatePositionExitPolicy({
     };
   }
 
-  const canForceExitDlcOnArk = hasDispute && hasOffchainDispute && arkOnline !== false && lpAllowsForce;
+  // the unfinished step holds the coin on Arkade: only the exit through Bitcoin can spend it
+  const canForceExitDlcOnArk = hasDispute && hasOffchainDispute && arkOnline !== false && lpAllowsForce && !stepStuck;
   return {
     isL1Position,
     canExitArk,
@@ -188,18 +191,20 @@ export function evaluatePositionExitPolicy({
     canCoopCloseOnArk,
     canCoopCloseOnL1: false,
     canRollOrRenew,
-    canForceExitDlc: hasDispute && lpAllowsForce,
+    canForceExitDlc: hasDispute && lpAllowsForce && !stepStuck,
     canForceExitDlcOnArk,
     hasSignedRefund,
     refundUnlockAt,
     refundUnlocked,
     canBroadcastL1Refund: false,
     refundBlockReason: null,
-    requiresArkExitFirst: !hasOffchainDispute || arkOnline === false,
+    requiresArkExitFirst: Boolean(stepStuck) || !hasOffchainDispute || arkOnline === false,
     requiresCsvWait: false,
     phase2Note: false,
     blockReason: !hasDispute
       ? "Legacy position has no Nostracle dispute path."
+      : stepStuck
+        ? "The unfinished step holds this coin on Arkade: first do step 1 (Exit from Ark), then this button opens."
       : !lpAllowsForce
         ? "LP is online — use Close at Spot first. Force Exit unlocks automatically if Close fails or LP goes offline."
         : null,

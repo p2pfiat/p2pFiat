@@ -133,6 +133,9 @@ export function positionsToResume(positions, nowSecs) {
   return Object.values(positions || {}).filter(
     (p) =>
       p?.status === "open" &&
+      // leaving through Bitcoin: nothing more is signed, and the chain says how it ends
+      !p.onchain &&
+      !p.l1Exit?.stage &&
       p.checkpointInFlight?.arkTxid &&
       nowSecs - Number(p.checkpointInFlight.startedAt || 0) >= CHECKPOINT_RESUME_AFTER_SECS
   );

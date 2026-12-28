@@ -1065,7 +1065,7 @@ test("a roll left half done is finished later from what the wallet saved", async
   wallet.checkpointStepRetryMs = [10, 10];
   try {
     // every step-1 reply is lost: the roll reached Arkade, its last step did not
-    await assert.rejects(roll(pos, lostReply(99)), /finishes it automatically/);
+    await assert.rejects(roll(pos, lostReply(99)), /has not happened: the LP did not finish it/);
     const half = mine(pos.positionId);
     assert.equal(half.vtxoTxid, pos.vtxoTxid, "the old record stays until it is final");
     assert.equal(half.checkpointInFlight.kind, "roll");

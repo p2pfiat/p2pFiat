@@ -1,7 +1,7 @@
 // The simple view of the wallet: the fiat balance. Everything else is under "Advanced".
 // Pure and DOM-free so it can be unit-tested in Node.
 
-import { confirmingKind } from "./confirming.js";
+import { confirmingKind, stuckStep } from "./confirming.js";
 
 /** "↑ To USD" makes sense once the rest is shown and there is bitcoin to lock. */
 export function showToFiat({ advanced, spendingSats, vaultSats }) {
@@ -32,6 +32,7 @@ export function positionSummary(
     const hasProblem =
       blockedIds.includes(p.positionId) ||
       sweptIds.includes(p.positionId) ||
+      Boolean(stuckStep(p, nowSecs)) ||
       (expired && !p.autoRoll);
     const willRefresh = expiringIds.includes(p.positionId) || (expired && p.autoRoll === true);
     if (hasProblem) attention++;
