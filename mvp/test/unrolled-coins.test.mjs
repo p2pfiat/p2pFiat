@@ -24,12 +24,16 @@ function harness(coins) {
   return { wallet, listed };
 }
 
-async function withSpends(spent, run) {
+async function withSpends(spent, run, { status = 200 } = {}) {
   const real = globalThis.fetch;
-  globalThis.fetch = async (url) => ({
-    ok: true,
-    json: async () => ({ spent: spent.has(String(url).split("/tx/")[1].split("/")[0]) }),
-  });
+  globalThis.fetch = async (url) => {
+    if (!status) throw new Error("explorer unreachable");
+    return {
+      ok: status === 200,
+      status,
+      json: async () => ({ spent: spent.has(String(url).split("/tx/")[1].split("/")[0]) }),
+    };
+  };
   try {
     await run();
   } finally {
@@ -74,4 +78,47 @@ test("a coin list that cannot be read drops nothing from the cache", async () =>
   fail = true;
   await wallet.cacheUnrollDataForWallet();
   assert.equal(listed().length, 1);
+});
+
+test("an explorer that does not answer decides nothing, and nothing cached is dropped", async () => {
+  for (const status of [429, 503, 0]) {
+    let coins = [{ txid: TX("d1"), vout: 0, value: 4000 }];
+    const { wallet, listed } = harness(() => coins);
+    await wallet.cacheUnrollDataForWallet();
+    coins = [{ ...coins[0], isUnrolled: true }];
+    await withSpends(new Set(), () => wallet.cacheUnrollDataForWallet(), { status });
+    const op = `${TX("d1")}:0`;
+    assert.equal(wallet.unrollStore.getSpendingExit(op), null, `not judged on HTTP ${status}`);
+    assert.equal(wallet.unrollStore.getSpending(op)?.value, 4000, "still cached");
+    // it was claimed elsewhere: learnt once the explorer answers
+    await withSpends(new Set([TX("d1")]), () => wallet.cacheUnrollDataForWallet());
+    assert.equal(wallet.unrollStore.getSpendingExit(op).stage, "claimed");
+    assert.equal(listed().length, 0);
+  }
+});
+
+test("a coin whose exit chain cannot be fetched is listed with its value all the same", async () => {
+  const coins = [{ txid: TX("e1"), vout: 0, value: 8000, isUnrolled: true }];
+  const { wallet, listed } = harness(() => coins);
+  wallet._fetchChainAndPsbts = async () => {
+    throw new Error("no virtual txs");
+  };
+  let result;
+  await withSpends(new Set(), async () => (result = await wallet.cacheUnrollDataForWallet()));
+  assert.equal(result.listed, 1);
+  assert.deepEqual(listed().map((v) => [v.value, v.exitState.stage]), [[8000, "waiting_csv"]]);
+  // the panel asks for the chain later: the value stays
+  wallet._fetchChainAndPsbts = async (txid) => ({ chain: [{ txid }], psbtsByTxid: {} });
+  await wallet._resolveUnrollChain(`${TX("e1")}:0`, "spending");
+  assert.equal(listed()[0].value, 8000);
+});
+
+test("a coin spent through a later transaction is not looked up", async () => {
+  const coins = [
+    { txid: TX("f1"), vout: 0, value: 1000, isUnrolled: true, spentBy: TX("aa") },
+    { txid: TX("f2"), vout: 0, value: 1000, isUnrolled: true, settledBy: TX("bb") },
+  ];
+  const { wallet, listed } = harness(() => coins);
+  await withSpends(new Set(), () => wallet.cacheUnrollDataForWallet(), { status: 0 });
+  assert.equal(listed().length, 0);
 });
