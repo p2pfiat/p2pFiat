@@ -1826,6 +1826,39 @@ test("v9: an LP that changes the lock gets no signature, at the opening and at a
   }
 });
 
+test("v9: the LP quotes a lock only for a term it offers and can lock, and only when it is switched on", async () => {
+  const start = (manifestV9) =>
+    createLpServer({
+      enableHttp: false, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "lp-v9-quote-")), lpName: "v9-quote", lpKeyHex: lpKey.privHex,
+      relays: [], manifestV7: true, manifestV8: true, manifestV9, offerTiers: [28, 300, 340].map((d) => ({ termSecs: d * DAY, fundingRateBpsPerDay: 1, spreadBps: 5 })),
+    });
+  const ask = (server, days, extra = {}) =>
+    server.handleRpc("quote", { notional: 10, currency: "USD", side: "short", termSecs: days * DAY, longLock: true, maxManifestVersion: 9, ...extra });
+  const mocked = globalThis.fetch;
+  globalThis.fetch = async (u, o) => {
+    const url = String(u?.url || u);
+    if (/coinbase\.com/.test(url)) return Response.json({ data: { amount: "60000" } });
+    if (/bitstamp/.test(url)) return Response.json({ last: "60000" });
+    return mocked(u, o);
+  };
+  const on = await start(true);
+  const off = await start(false);
+  try {
+    assert.equal((await ask(on, 28)).longLock, true);
+    assert.equal((await ask(on, 300)).longLock, true);
+    assert.equal((await ask(on, 28, { longLock: undefined })).longLock, undefined, "never unasked");
+    await assert.rejects(ask(on, 27), /does not offer this term/);
+    await assert.rejects(ask(on, 340), /too long to lock/);
+    await ask(on, 340, { longLock: undefined });
+    await assert.rejects(ask(on, 28, { maxManifestVersion: 8 }), /no terms that lock/);
+    await assert.rejects(ask(off, 28), /no terms that lock/);
+  } finally {
+    globalThis.fetch = mocked;
+    await on.close?.();
+    await off.close?.();
+  }
+});
+
 test("v9: the LP lets a locked long not out, and a short at any time", async () => {
   const long = await openLocked("long");
   const id = long.positionId;

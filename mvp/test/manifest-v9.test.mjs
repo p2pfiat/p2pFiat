@@ -216,6 +216,10 @@ test("the delay of a renewed coin is the rest of the term, by this wallet's own 
   for (const bad of [want - 2_048, want + 2_048, want + 1, EXIT, 0, NaN, undefined, "x"]) {
     assert.throws(() => checkRenewedDelay(bad, at(NOW + 20 * DAY)), /refusing to sign/, String(bad));
   }
+  // within the clock tolerance of the longest lock, but more than a relative delay can hold
+  const longest = { endsAt: NOW + MAX_LONG_LOCK_SECS, exitDelaySecs: EXIT, nowSecs: NOW };
+  assert.equal(checkRenewedDelay(MAX_LONG_LOCK_SECS, longest), MAX_LONG_LOCK_SECS);
+  assert.throws(() => checkRenewedDelay(MAX_LONG_LOCK_SECS + 512, longest), /refusing to sign/);
   // after the term only the contract's own exit delay is left
   assert.equal(checkRenewedDelay(EXIT, at(NOW + TERM + DAY)), EXIT);
   assert.throws(() => checkRenewedDelay(DAY - (DAY % 512), at(NOW + TERM + DAY)), /refusing to sign/);

@@ -43,6 +43,7 @@ export function parseDisputeLeaf(disputeScript) {
   if (ops[1] !== "CHECKSEQUENCEVERIFY" || ops[2] !== "DROP") throw unrecognised();
   const { pubkeysHex, sigOps } = parseKeySigList(ops, 3, 2, unrecognised);
   const csvSequence = scriptNum(ops[0]);
+  if (csvSequence === null) throw unrecognised();
   const last = ops.length - 1;
   if (sigOps.includes("CHECKSIGADD")) {
     // <pk_1> CHECKSIG <pk_i> CHECKSIGADD ... <k> GREATERTHANOREQUAL

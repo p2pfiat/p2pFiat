@@ -97,7 +97,7 @@ export function checkRenewedDelay(delaySecs, { endsAt, exitDelaySecs, nowSecs })
   const got = Number(delaySecs);
   const want = longExitDelaySecs({ endsAt, madeAt: nowSecs, exitDelaySecs });
   const whole = Number.isInteger(got) && (got % CSV_STEP_SECS === 0 || got === Number(exitDelaySecs));
-  if (!whole || got < Number(exitDelaySecs) || Math.abs(got - want) > CLOCK_TOLERANCE_SECS + CSV_STEP_SECS) {
+  if (!whole || got < Number(exitDelaySecs) || got > MAX_LONG_LOCK_SECS || Math.abs(got - want) > CLOCK_TOLERANCE_SECS + CSV_STEP_SECS) {
     throw new Error(`the renewed coin locks the long side for ${delaySecs} s, expected about ${want} s — refusing to sign`);
   }
   return got;

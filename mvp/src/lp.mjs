@@ -97,6 +97,7 @@ import {
   computeRefundLockTime,
   manifestNotional,
   manifestSigValid,
+  refundSequence,
   refundSigValid,
   watchtowerBountyTerms,
 } from "../web/src/contract-check.js";
@@ -1883,6 +1884,14 @@ export async function createLpServer({
       const longLock = body.longLock === true && manifestV9 && useV7Server && Number(body.maxManifestVersion) >= 9;
       if (body.longLock === true && !longLock) throw new RpcError(400, "this LP offers no terms that lock the long side");
       if (longLock && tier.termSecs !== termSecs) throw new RpcError(400, "this LP does not offer this term");
+      if (longLock) {
+        const now = Math.floor(Date.now() / 1000);
+        try {
+          refundSequence(longExitDelaySecs({ endsAt: now + termSecs, madeAt: now, exitDelaySecs: Number(exitDelaySecs) }));
+        } catch {
+          throw new RpcError(400, "this term is too long to lock the long side");
+        }
+      }
       const spot = await requireSpot(currency);
       const minUsd = await effectiveMinNotional(spot.price);
       if (notional < minUsd) throw new RpcError(400, `at least ${minUsd} ${currency} per position`);
