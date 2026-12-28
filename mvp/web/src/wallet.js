@@ -6626,30 +6626,19 @@ export class BrowserP2pFiatWallet {
     this._cacheSyncInFlight = true;
     let cached = 0;
     try {
-      const liveCoins = (await this.wallet.getVtxos().catch(() => []))
-        .filter((v) => v && !v.isSpent && !v.isSwept && !v.isUnrolled);
-      const liveOps = [];
-      for (const coin of liveCoins) {
-        const op = `${coin.txid}:${Number(coin.vout || 0)}`;
-        liveOps.push(op);
-        const existing = this.unrollStore.getSpending(op);
-        if (existing?.chain?.length) continue;
-        try {
-          const { chain, psbtsByTxid } = await this._fetchChainAndPsbts(coin.txid, coin.vout);
-          this.unrollStore.upsertSpending({
-            outpoint: op,
-            txid: coin.txid,
-            vout: Number(coin.vout || 0),
-            value: Number(coin.value || 0),
-            kind: "spending",
-            chain,
-            psbtsByTxid,
-            cachedAt: Date.now(),
-          });
-          cached++;
-        } catch {}
+      // null: the coins could not be listed, so nothing cached is judged spent
+      const coins = await this.wallet.getVtxos({ withUnrolled: true }).catch(() => null);
+      if (coins) {
+        const liveOps = [];
+        for (const coin of coins.filter((v) => v && !v.isSpent && !v.isSwept && !v.isUnrolled)) {
+          const op = `${coin.txid}:${Number(coin.vout || 0)}`;
+          liveOps.push(op);
+          if (this.unrollStore.getSpending(op)?.chain?.length) continue;
+          if (await this._cacheSpendingCoin(coin).catch(() => false)) cached++;
+        }
+        await this._keepUnrolledCoins(coins.filter((v) => v?.isUnrolled && !v.isSpent && !v.isSwept));
+        this.unrollStore.pruneSpending(liveOps);
       }
-      this.unrollStore.pruneSpending(liveOps);
 
       const openPos = Object.values(loadPositions()).filter((p) => p?.status === "open" && p.vtxoTxid);
       const openOps = [];
@@ -6681,6 +6670,48 @@ export class BrowserP2pFiatWallet {
       return { cached };
     } finally {
       this._cacheSyncInFlight = false;
+    }
+  }
+
+  /** Write down what the L1 exit of a Spending coin needs. */
+  async _cacheSpendingCoin(coin) {
+    const vout = Number(coin.vout || 0);
+    const { chain, psbtsByTxid } = await this._fetchChainAndPsbts(coin.txid, coin.vout);
+    this.unrollStore.upsertSpending({
+      outpoint: `${coin.txid}:${vout}`,
+      txid: coin.txid,
+      vout,
+      value: Number(coin.value || 0),
+      kind: "spending",
+      chain,
+      psbtsByTxid,
+      cachedAt: Date.now(),
+    });
+    return true;
+  }
+
+  /**
+   * Unrolling a contract broadcasts whole transactions, so a coin of this wallet can end up on
+   * Bitcoin without being asked to (the change of the open). It stays listed until it is claimed.
+   */
+  async _keepUnrolledCoins(coins) {
+    for (const coin of coins) {
+      const vout = Number(coin.vout || 0);
+      const op = `${coin.txid}:${vout}`;
+      if (this.unrollStore.getSpendingExit(op)) continue; // being exited, or claimed already
+      try {
+        // claimed on another device: nothing left to list
+        const res = await fetch(`${this.esploraUrl || getEsploraUrl()}/tx/${coin.txid}/outspend/${vout}`);
+        const spend = res.ok ? await res.json() : null;
+        if (spend?.spent) {
+          this.unrollStore.setSpendingExit(op, { stage: "claimed", claimTxid: spend.txid || null });
+          continue;
+        }
+        if (!this.unrollStore.getSpending(op)?.chain?.length) await this._cacheSpendingCoin(coin);
+        this.unrollStore.setSpendingExit(op, { stage: "waiting_csv", vtxo: this.unrollStore.getSpending(op) });
+      } catch (err) {
+        console.warn(`[exit] ${op.slice(0, 12)}…: onchain coin not listed yet: ${err?.message || err}`);
+      }
     }
   }
 
