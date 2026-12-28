@@ -135,8 +135,19 @@ export function carriedAfterRoll(pos, { newTotalSats, userPaidSats, nowSecs }) {
 }
 
 /**
+ * The collateral each side has in a new term at `spot`, without the exit reserve: the position's
+ * fiat value in sats (as the LP computes it).
+ */
+function termCollateralSats(pos, spot) {
+  return Math.max(1_000, Math.round((Number(pos.notional ?? pos.notionalUsd) / spot) * 1e8));
+}
+
+/**
  * Throws unless a roll leaves the user with the same value at `spot`: sats paid out now plus the
  * share of the new contract. Interest not paid out yet stays in the contract.
+ * And each side may take out of the contract only what it holds above the collateral of a new term:
+ * the value check alone would let the LP take its own collateral away, which leaves the user
+ * without protection against the next price move.
  */
 export function checkRollSplit(pos, { spot, newTotalSats, userPaidSats, nowSecs, newExitReserveSats = null }) {
   const total = Number(pos.totalCollateralSats);
@@ -155,4 +166,49 @@ export function checkRollSplit(pos, { spot, newTotalSats, userPaidSats, nowSecs,
   if (paid + kept < due - tolerance(pos)) {
     throw new Error(`LP roll leaves ${paid + kept} sats of value, the position is worth ${due} — refusing to sign`);
   }
+  const needed = termCollateralSats(pos, Number(spot)) + oldRes;
+  const freeLp = Math.max(0, total - due - needed);
+  if (lpPaid > freeLp + tolerance(pos)) {
+    throw new Error(`LP roll takes ${lpPaid} sats of collateral out of the contract, ${freeLp} are free — refusing to sign`);
+  }
+  const freeUser = Math.max(0, due - needed);
+  if (paid > freeUser + tolerance(pos)) {
+    throw new Error(`LP roll pays out ${paid} sats of your own collateral, ${freeUser} are free — refusing to sign`);
+  }
+}
+
+/**
+ * The price down to which (a stable position) or from which (a 2x long) the contract pool still
+ * pays the other side in full, and how far that is from `spot`. Null without the numbers for it.
+ */
+export function coverPrice(pos, spot) {
+  const base = Number(pos?.totalCollateralSats) - 2 * exitReserveOf(pos);
+  const notional = Number(pos?.notional ?? pos?.notionalUsd);
+  if (!(base > 2 * DUST) || !(notional > 0) || !(Number(spot) > 0)) return null;
+  const isLong = pos.side === "long";
+  const carried = Number(pos.carriedInterestUsd || 0);
+  // the fiat side is the user's on a stable position and the LP's on a 2x long
+  const fiat = isLong ? notional - carried : notional + carried;
+  const price = (Math.max(0.01, fiat) / (base - DUST)) * 1e8;
+  return { price, dropPct: (1 - price / Number(spot)) * 100 };
+}
+
+/** Under this distance the pool covers noticeably less than the 50% fall of a new contract. */
+export const COVER_WARN_PCT = 40;
+
+/** The warning on a position card when the pool has less room left than that; null otherwise. */
+export function coverWarning(pos, spot, sym = "$") {
+  const c = coverPrice(pos, spot);
+  if (!c || c.dropPct >= COVER_WARN_PCT) return null;
+  const at = `${sym}${Math.round(c.price).toLocaleString("en-US")}`;
+  const isLong = pos.side === "long";
+  if (c.dropPct <= 0) {
+    return isLong
+      ? `⚠ BTC is below ${at}: your margin is used up`
+      : `⚠ BTC is below ${at}: this contract no longer covers your full amount`;
+  }
+  const drop = `${Math.floor(c.dropPct)}% below now`;
+  return isLong
+    ? `⚠ Your margin lasts down to BTC ${at} (${drop})`
+    : `⚠ Covered in full down to BTC ${at} (${drop}), a new contract covers 50%. Rolling adds no collateral; closing and locking again does.`;
 }

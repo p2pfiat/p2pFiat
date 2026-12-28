@@ -50,6 +50,7 @@ import {
   NO_INDEPENDENT_SPOT_TEXT,
   formatRollReason,
   setAutoRollNewPositions,
+  worseRateText,
   spotFromHealth,
 } from "./autoroll.js";
 import {
@@ -127,7 +128,7 @@ import { confirmingKind, stepShown, stuckStep, SAFE_TO_CLOSE_TEXT, WATCHTOWER_LA
 import { CLOSE_PREPARED_MAX_AGE_MS, OPEN_PREPARED_MAX_AGE_MS, createCombineAhead, createPreparer } from "./prepared.js";
 import { createRollCoordinator } from "./roll-flow.js";
 import { createAutoRecoverer } from "./auto-recover.js";
-import { estimatedPayoutSats, exitReserveOf, longPnl, marginSats, payoutText, userEquitySats } from "./settle-check.js";
+import { coverPrice, coverWarning, estimatedPayoutSats, exitReserveOf, longPnl, marginSats, payoutText, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
 import { autoRenewal, isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
@@ -2700,7 +2701,9 @@ function renderPositions() {
       const estSats = isOpen
         ? estimatePositionSats(p, pSpot)
         : p.userPayoutSats || p.userCollateralSats;
-      const liqPrice = isLong ? Math.round(Number(p.liquidationPrice || Number(p.openSpotPrice ?? p.openSpotUsd) * 0.5)) : 0;
+      // from what is in the pool: a roll after a price drop adds no collateral
+      const liqPrice = isLong ? Math.round(coverPrice(p, pSpot)?.price || Number(p.liquidationPrice || Number(p.openSpotPrice ?? p.openSpotUsd) * 0.5)) : 0;
+      const coverWarn = isOpen && !p.onchain ? coverWarning(p, pSpot, pSym) : null;
       const { fiat: longPnlFiat, pct: longPnlPct } =
         isLong && isOpen ? longPnl(p, pSpot, nowSecs) : { fiat: 0, pct: 0 };
       const longPnlSign = longPnlFiat >= 0 ? "+" : "-";
@@ -2948,6 +2951,7 @@ function renderPositions() {
             }
             ${positionTxLinksHtml(p)}${isOpen ? positionOraclesHtml(p) + contractExpiryHtml(p) : ""}
           </div>
+          ${coverWarn ? `<div class="roll-hint">${escapeHtml(coverWarn)}</div>` : ""}
           ${
             isOpen && !p.onchain && rollHint
               ? `<div class="roll-hint ${rollHint.good ? "good" : ""}">${rollHint.text}</div>`
@@ -3062,6 +3066,10 @@ function renderPositions() {
         const rolled = await rollFlow.run(id, {
           label: `Rolling ${id}`,
           opts: { relays: curPos ? positionLpTarget(curPos).relays : [] },
+          // a click may accept a somewhat worse rate, but not unseen
+          confirm: (prepared) =>
+            prepared.newRate >= prepared.baseRate ||
+            window.confirm(worseRateText(prepared.baseRate, prepared.newRate)),
           onCommitStart: () => {
             btn.textContent = "Rolling…";
             const rCur = (curPos?.currency || activeCurrency || "USD").toUpperCase();
@@ -3080,6 +3088,11 @@ function renderPositions() {
             }
           },
         });
+        if (!rolled) {
+          showToast("Not rolled: your position is unchanged", 3500);
+          renderPositions();
+          return;
+        }
         const rCur = (rolled.currency || "USD").toUpperCase();
         const rSym = curSym(rCur);
         const paidSats = Number(rolled.lastRollUserSurplusSats || 0);

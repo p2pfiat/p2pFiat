@@ -153,6 +153,12 @@ export function describeAutoRollError(err) {
   return { kind: "lp", text: msg };
 }
 
+/** Asked before a click rolls at a worse rate. Rates are the user's: negative is what they pay. */
+export function worseRateText(oldBps, newBps) {
+  const apr = (bps) => `${bps >= 0 ? "+" : ""}${((bps * 365) / 100).toFixed(1)}% a year`;
+  return `The LP's rate for the new term is worse: ${apr(newBps)}, now ${apr(oldBps)}.\n\nRoll anyway?`;
+}
+
 export function fmtShortDuration(secs) {
   const s = Math.max(0, Math.round(Number(secs) || 0));
   if (s < 60) return `${s}s`;
@@ -274,7 +280,7 @@ export function formatRollReason(pos, liveOffers = [], nowSecs = Math.floor(Date
     urgent: false,
     good: false,
     text: isLong
-      ? `Expires in ${fmtTimeLeftShort(secsLeft)} · Roll resets margin & extends ${termLabel}`
-      : `Expires in ${fmtTimeLeftShort(secsLeft)} · Roll re-centers peg & extends ${termLabel}`,
+      ? `Expires in ${fmtTimeLeftShort(secsLeft)} · Roll extends ${termLabel}`
+      : `Expires in ${fmtTimeLeftShort(secsLeft)} · Roll extends ${termLabel}`,
   };
 }

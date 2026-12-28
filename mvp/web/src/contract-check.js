@@ -556,6 +556,50 @@ export function checkQuote(q, { notional, side, currency, termSecs }) {
 }
 
 /**
+ * Throws unless the manifest of a rolled or renewed coin keeps the terms the user agreed to for
+ * this position. The LP builds the new manifest, so checking it against itself says nothing.
+ * `pos` is the position as it is now; a term its contract did not have yet (an older manifest
+ * version) is left to the bounds of `checkManifest`. `roll`: a new term, so no opening fee is due.
+ */
+export function checkKeptTerms(m, pos, { roll = false } = {}) {
+  const refuse = (what, got, want) => {
+    throw new Error(`LP changes the ${what} of this position (${got}, agreed ${want}) — refusing to sign`);
+  };
+  const prev = pos?.disputeManifest || {};
+  const prevVer = Number(prev.manifest_version || 0);
+  const ver = Number(m?.manifest_version || 0);
+  // v8 adds only the watchtower bounty, which an LP may stop paying; older versions drop protection
+  if (ver < Math.min(prevVer, 7)) refuse("contract version", ver, `at least ${Math.min(prevVer, 7)}`);
+  if (ver >= 6) {
+    const early = Number(m.early_exit_fee_bps || 0);
+    const agreed = Number(prev.early_exit_fee_bps || 0);
+    if (early > agreed) refuse("early exit fee bps", early, agreed);
+  }
+  if (ver < 7) return;
+  const same = (what, got, want) => {
+    if (got !== want) refuse(what, got, want);
+  };
+  same("exit reserve sats", Number(m.exit_reserve_sats || 0), Number(prev.exit_reserve_sats ?? pos?.exitReserveSats ?? 0));
+  const openFee = Number(m.opening_fee_bps || 0);
+  same("opening fee bps", openFee, roll ? 0 : Number(prev.opening_fee_bps ?? pos?.openingFeeBps ?? 0));
+  const wipeout = prevVer >= 7 ? prev.wipeout_threshold_bps : pos?.wipeoutThresholdBps;
+  if (wipeout !== undefined && wipeout !== null) {
+    same("wipeout threshold bps", Number(m.wipeout_threshold_bps ?? DEFAULT_WIPEOUT_THRESHOLD_BPS), Number(wipeout));
+  }
+  if (prevVer < 7) return;
+  same("fee payer role", low(m.fee_payer_role || "user"), low(prev.fee_payer_role || "user"));
+  same("oracle fee sats", Number(m.oracle_fee_sats || 0), Number(prev.oracle_fee_sats || 0));
+  const scripts = (list) =>
+    (list || [])
+      .map((s) => `${low(s?.pubkey_hex)}:${low(s?.l1_script_hex)}:${low(s?.ark_script_hex)}`)
+      .sort()
+      .join(",");
+  if (Number(m.oracle_fee_sats || 0) > 0 && prev.oracle_payout_scripts?.length) {
+    same("oracle payout scripts", scripts(m.oracle_payout_scripts), scripts(prev.oracle_payout_scripts));
+  }
+}
+
+/**
  * The rate a roll is compared with. A click accepts up to 10 bps/day worse than now; automatic rolls
  * together accept no more than that below what the user last agreed to, or they could step it down
  * without end.

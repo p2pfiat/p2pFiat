@@ -31,7 +31,7 @@ export function createRollCoordinator({ prepare, commit, runInQueue, isBusy = ()
   return {
     isPreparing: (positionId) => preparing.has(positionId),
 
-    async run(positionId, { label, opts, skipIfBusyBeforeCommit = false, onCommitStart = () => {} } = {}) {
+    async run(positionId, { label, opts, skipIfBusyBeforeCommit = false, confirm = null, onCommitStart = () => {} } = {}) {
       if (preparing.has(positionId)) {
         const err = new Error("Already checking roll for this position");
         err.code = "already-preparing";
@@ -46,6 +46,7 @@ export function createRollCoordinator({ prepare, commit, runInQueue, isBusy = ()
         preparing.delete(positionId);
       }
 
+      if (confirm && !(await confirm(prepared))) return null;
       if (skipIfBusyBeforeCommit && isBusy()) return null;
 
       return await runInQueue(label, () => {
