@@ -6166,7 +6166,14 @@ async function refresh() {
     }
     updateArkStatusUi(arkSt?.online);
     if (arkSt?.online) {
-      appWallet.cacheUnrollDataForWallet().catch(() => {});
+      appWallet
+        .cacheUnrollDataForWallet()
+        .then((r) => {
+          if (!r?.listed) return; // else a coin turned out to be onchain: show its claim button now
+          updateArkStatusUi(arkOnlineState);
+          if (!$("spending-l1-exit-panel")?.classList.contains("hidden")) return renderSpendingL1Panel();
+        })
+        .catch(() => {});
     }
     const activity = loadActivity();
     if (recordPositions(activity, loadPositions())) saveActivity(activity);
