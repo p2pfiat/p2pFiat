@@ -879,21 +879,42 @@ test("a close the LP says it finished is not closed until Arkade shows it", asyn
   coins.delete(`${rec.checkpointInFlight.arkTxid}:0`);
 });
 
-test("a position only the LP knows is taken over when Arkade shows its coin", async () => {
-  const real = { txid: "c1".repeat(32), vout: 0 };
-  addCoin(real.txid, 0, 30_000, "51");
-  const mine = (positionId, vtxoTxid) => ({
-    positionId, status: "open", userPubHex: wallet.userKey.pubHex, vtxoTxid, vtxoVout: 0, totalCollateralSats: 30_000,
-  });
-  await withLp(
-    () => ({ positions: [mine("told-real", real.txid), mine("told-made-up", "c2".repeat(32))] }),
-    () => wallet.syncPositionsFromLp(target)
-  );
-  const after = W.loadPositions();
-  assert.equal(after["told-real"]?.status, "open");
-  assert.equal(after["told-made-up"], undefined);
-  delete after["told-real"];
-  W.savePositions(after);
+test("a position only the LP knows needs this wallet's signature and its coin", async () => {
+  const before = W.loadPositions();
+  const mine = Object.values(before).find((p) => p.status === "open" && p.disputeManifest?.user_manifest_sig_hex && !p.checkpointInFlight);
+  const key = `${mine.vtxoTxid}:${Number(mine.vtxoVout || 0)}`;
+  assert.ok(coins.get(key), "its coin is on Arkade");
+  const forget = () => {
+    const map = W.loadPositions();
+    delete map[mine.positionId];
+    W.savePositions(map);
+  };
+  const sync = async (record) => {
+    forget();
+    await withLp(() => ({ positions: [record] }), () => wallet.syncPositionsFromLp(target));
+    return W.loadPositions();
+  };
+  const other = "c1".repeat(32);
+  addCoin(other, 0, mine.totalCollateralSats, mine.contractPkScriptHex);
+  // another coin of the same script and amount, a made-up amount, no signature, another id
+  for (const bad of [
+    { vtxoTxid: other },
+    { totalCollateralSats: mine.totalCollateralSats + 1 },
+    { disputeManifest: { ...mine.disputeManifest, user_manifest_sig_hex: undefined } },
+    { positionId: "made-up" },
+  ]) {
+    const after = await sync({ ...mine, ...bad });
+    assert.equal(after[bad.positionId || mine.positionId], undefined, JSON.stringify(Object.keys(bad)));
+  }
+  coins.delete(`${other}:0`);
+  const coin = coins.get(key);
+  coins.set(key, { ...coin, isSpent: true });
+  assert.equal((await sync(mine))[mine.positionId], undefined, "a spent coin is not a position");
+  coins.set(key, { ...coin, isSpent: true, isUnrolled: true });
+  assert.equal((await sync(mine))[mine.positionId]?.status, "open", "unrolled to Bitcoin, still this wallet's");
+  coins.set(key, coin);
+  assert.equal((await sync(mine))[mine.positionId]?.status, "open");
+  W.savePositions(before);
 });
 
 test("an LP that wants both signatures at once gets none", async () => {

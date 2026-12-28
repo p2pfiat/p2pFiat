@@ -56,6 +56,7 @@ import { computeKormirOutcomePoint, fetchSlotAttestationProofs, oraclesAnswering
 import {
   mergeRecoveredLpPositions,
   lpCoinPatch,
+  recoveredPositionRefusal,
   buildPendingPosition,
   reconcilePendingPosition,
   spentByTx,
@@ -2582,11 +2583,18 @@ export class BrowserP2pFiatWallet {
       if (!Number.isInteger(res?.nextOffset) || res.nextOffset <= offset) break;
       offset = res.nextOffset;
     }
-    // for a position this browser does not know, the LP's word is not enough: Arkade must show its coin
+    // for a position this browser does not know, the LP's word is not enough
     const known = loadPositions();
     const real = [];
     for (const r of remote) {
-      if (known[r?.positionId] || (await this._outpointExists(r?.vtxoTxid, r?.vtxoVout).catch(() => false))) real.push(r);
+      if (!known[r?.positionId]) {
+        const why = await this._recoveryRefusal(r).catch((err) => `not looked up: ${err?.message || err}`);
+        if (why) {
+          console.warn(`[recover] ${r?.positionId}: not taken over from the LP: ${why}`);
+          continue;
+        }
+      }
+      real.push(r);
     }
     const { merged, recoveredCount, recoveredIds } = mergeRecoveredLpPositions(
       loadPositions(),
@@ -2614,6 +2622,13 @@ export class BrowserP2pFiatWallet {
       if (done) closedIds.push(p.positionId);
     }
     return { recoveredCount, recoveredIds, closedIds, adoptedIds };
+  }
+
+  /** See recoveredPositionRefusal: null when the LP's record may be taken over. */
+  async _recoveryRefusal(remote) {
+    const outpoint = { txid: remote?.vtxoTxid, vout: Number(remote?.vtxoVout || 0) };
+    const coin = outpoint.txid ? (await this.indexerProvider.getVtxos({ outpoints: [outpoint] }))?.vtxos?.[0] : null;
+    return recoveredPositionRefusal(remote, coin, { userPubHex: this.userKey.pubHex, sigValid: manifestSigValid });
   }
 
   /**

@@ -45,6 +45,33 @@ export function mergeRecoveredLpPositions(localMap, remotePositions, { userPubHe
 }
 
 /**
+ * Why a position this browser does not know is not taken over from the LP, or null when it is.
+ * The record is the LP's own, so what counts is the manifest this wallet signed: it names this
+ * position and this coin, and Arkade shows that coin unspent, as the manifest says.
+ * `coin`: what the indexer has at the record's outpoint.
+ */
+export function recoveredPositionRefusal(remote, coin, { userPubHex, sigValid }) {
+  const me = String(userPubHex || "").toLowerCase();
+  const m = remote?.disputeManifest;
+  const same = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
+  if (!me || !m || !sigValid(m, m.user_manifest_sig_hex, me)) return "the manifest lacks this wallet's signature";
+  if (!same(m.user_pubkey_hex, me)) return "the manifest names another user";
+  if (m.contract_id !== remote.positionId) return "the manifest names another position";
+  if (!same(m.vtxo_outpoint, `${remote.vtxoTxid}:${Number(remote.vtxoVout || 0)}`)) return "the manifest names another coin";
+  if (!same(m.vtxo_pk_script_hex, remote.contractPkScriptHex)) return "the manifest names another contract script";
+  if (Number(m.total_collateral_sats) !== Number(remote.totalCollateralSats)) return "the manifest names another amount";
+  if (remote.side && !same(m.side, remote.side)) return "the manifest has another side";
+  if (remote.currency && !same(m.currency, remote.currency)) return "the manifest has another currency";
+  if (!coin) return "Arkade does not show the coin";
+  // unrolled: the contract lives on Bitcoin now, and it is still this wallet's
+  if (coin.isSpent && !coin.isUnrolled) return "the coin is spent";
+  if (Number(coin.value) !== Number(m.total_collateral_sats) || !same(coin.script, m.vtxo_pk_script_hex)) {
+    return "Arkade does not show the coin as the manifest says";
+  }
+  return null;
+}
+
+/**
  * Build a local `status: "pending"` position checkpoint BEFORE sending `open/finalize`
  * so the user's browser already holds `vtxoTxid` (`arkTx.id`), contract scripts, and
  * the 2-party signed `disputeManifest` even if the LP reply times out or the tab closes.
