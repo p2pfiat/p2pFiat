@@ -1307,6 +1307,9 @@ function updateArkStatusUi(online) {
   const toggleBtn = $("spending-l1-exit-toggle");
   if (toggleBtn) {
     toggleBtn.classList.toggle("hidden", arkOnlineState && !hasActiveSpendingExit);
+    toggleBtn.textContent = hasActiveSpendingExit
+      ? "⛓ Unfinished exit to L1 — open →"
+      : "⛓ Ark offline? Exit to Vault (L1) →";
   }
   renderEmergencyL1Summary();
 }
@@ -6627,9 +6630,7 @@ async function boot() {
 
   function updateVaultPanelUi() {
     const isToArk = vaultDirection === "vault-to-ark";
-    $("vault-to-ark-btn").className = `btn ${isToArk ? "primary" : "secondary"} small`;
-    $("ark-to-vault-btn").className = `btn ${!isToArk ? "primary" : "secondary"} small`;
-    $("vault-dir-pill").textContent = isToArk ? "Vault → Spending" : "Spending → Vault";
+    $("vault-heading").textContent = isToArk ? "Vault (L1) → Spending" : "Spending → Vault (L1)";
     $("vault-dir-note").textContent = isToArk
       ? `Available in Vault (L1): ${lastVaultSats.toLocaleString()} sats. Moves to Arkade Spending (auto-credited after 1 block).`
       : `Available in Spending (Arkade): ${lastAvailSats.toLocaleString()} sats. Offboards to your pure L1 Bitcoin Vault (0 timelock).`;
@@ -6756,18 +6757,6 @@ async function boot() {
   $("btn-vault-up").onclick = () => openVaultPanel("vault-to-ark");
   $("btn-vault-down").onclick = () => openVaultPanel("ark-to-vault");
   $("vault-cancel-btn").onclick = () => $("vault-panel").classList.add("hidden");
-  $("vault-to-ark-btn").onclick = () => {
-    vaultDirection = "vault-to-ark";
-    vaultIsMax = false;
-    $("vault-sats-input").value = "";
-    updateVaultPanelUi();
-  };
-  $("ark-to-vault-btn").onclick = () => {
-    vaultDirection = "ark-to-vault";
-    vaultIsMax = false;
-    $("vault-sats-input").value = "";
-    updateVaultPanelUi();
-  };
   $("vault-sats-input").oninput = () => {
     vaultIsMax = false;
     updateVaultPanelUi();

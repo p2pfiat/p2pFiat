@@ -162,9 +162,9 @@
             <div class="mini-actions">
               <button id="deposit-toggle" class="arrow-pill">Receive</button>
               <button id="send-toggle" class="arrow-pill">Send</button>
-              <button id="spending-l1-exit-toggle" class="arrow-pill warn hidden" title="Ark offline or unilateral exit from Ark to Bitcoin Vault (L1)">⛓ Exit Ark (L1)</button>
             </div>
           </div>
+          <button id="spending-l1-exit-toggle" class="link-btn warn tier-exit-link hidden"></button>
         </div>
 
         <div id="spending-drawer-slot" class="drawer-slot"></div>
@@ -261,15 +261,10 @@
 
       <section id="vault-panel" class="card hidden">
         <div class="card-head">
-          <h2>Transfer: Vault (L1) ↔ Spending</h2>
+          <h2 id="vault-heading">Vault (L1) → Spending</h2>
           <div class="head-right">
-            <span id="vault-dir-pill" class="pill ok">Vault → Spending</span>
             <button class="close-x" data-close-panel="vault-panel" aria-label="Close">✕</button>
           </div>
-        </div>
-        <div class="action-row" style="margin-bottom:12px">
-          <button id="vault-to-ark-btn" class="btn primary small">↑ Vault (L1) → Spending</button>
-          <button id="ark-to-vault-btn" class="btn secondary small">↓ Spending → Vault (L1)</button>
         </div>
         <div id="vault-dir-note" class="muted" style="margin-bottom:10px;font-size:0.78rem">
           Moves a chosen amount from your pure onchain Bitcoin Vault (0 timelock) into Arkade Spending (auto-credited after 1 block).
