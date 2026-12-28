@@ -45,6 +45,15 @@ Nostracles refuse the bounty for a coin that went onchain earlier. The pre-signe
 the watchtower, is not valid before that time either. Set `MANIFEST_V8` only when all
 Nostracles of the quorum know manifest v8.
 
+**Locking the long side for a term (manifest v9).** With `MANIFEST_V7=1` and `MANIFEST_V9=1`, the LP also
+quotes contracts whose long side cannot leave before the end of the term, whoever helps it: only long and
+short together can end it earlier. The short side can leave at any time. The lock is in the script: offchain
+the long's leaves open at the end of the term, onchain they wait for the rest of the term, counted from
+when the coin goes onchain. So a long whose coin goes onchain can wait up to one coin lifetime longer.
+Only an app that asks for the lock (`longLock: true` in the quote) gets such a contract; there is no
+button for it yet. Set `MANIFEST_V9` only when all Nostracles of the quorum and the watchtower know
+manifest v9.
+
 ## Tests
 
 ```bash

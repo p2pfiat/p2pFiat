@@ -17,7 +17,11 @@
 // v7 (`p2pfiat/dispute-manifest/v7`) adds: Measure #2 oracle fee outputs inside the settlement payout,
 // Measure #3 maker-set vesting opening fee + symmetrical long/short early exit + dynamic minimum size,
 // and Measure #8 symmetric exit reserve returned on cooperation and charged to the refuser otherwise.
-import { CSVMultisigTapscript, MultisigTapscript, VtxoScript } from "@arkade-os/sdk";
+// v8 (`p2pfiat/dispute-manifest/v8`) adds the watchtower bounty.
+// v9 (`p2pfiat/dispute-manifest/v9`) locks the long side's dispute leaves until `ends_at` and adds
+// `long_exit_delay_secs`, how long those leaves wait onchain (see long-lock.js).
+import { csvSequenceOf } from "./long-lock.js";
+import { CLTVMultisigTapscript, CSVMultisigTapscript, MultisigTapscript, VtxoScript } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
 import { hex } from "@scure/base";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -31,8 +35,9 @@ export const MANIFEST_TAG_V5 = "p2pfiat/dispute-manifest/v5";
 export const MANIFEST_TAG_V6 = "p2pfiat/dispute-manifest/v6";
 export const MANIFEST_TAG_V7 = "p2pfiat/dispute-manifest/v7";
 export const MANIFEST_TAG_V8 = "p2pfiat/dispute-manifest/v8";
+export const MANIFEST_TAG_V9 = "p2pfiat/dispute-manifest/v9";
 /** The newest manifest this code knows; a newer one cannot be checked and must not be signed. */
-export const MAX_MANIFEST_VERSION = 8;
+export const MAX_MANIFEST_VERSION = 9;
 export const EXIT_CONSENT_TAG = "p2pfiat/exit-consent/v1";
 export const EXIT_REQUEST_TAG_V6 = "p2pfiat/exit-request/v6";
 export const DEFAULT_BLIND_SLOT_SECS = 600;
@@ -162,12 +167,12 @@ export function computeOpenCollateralSplit({
 }
 
 /**
- * Deterministic BIP-340 tagged hash of a Contract Manifest. `manifest_version: 2` to `8` commit
+ * Deterministic BIP-340 tagged hash of a Contract Manifest. `manifest_version: 2` to `9` commit
  * to `dispute_leaf_hashes_hex` (sorted, comma-joined) in place of `dispute_script_hex`, `>= 3`
  * also to `ends_at`, `>= 5` to Ark scripts/server key, `>= 6` to Blind Oracle parameters,
  * `>= 7` to vesting opening fee, exit reserve, oracle fee & payout scripts, and wipe-out threshold,
- * and `8` to the watchtower bounty, its output script, the watchtower's fee wallet and from when it
- * may put the coin onchain.
+ * `>= 8` to the watchtower bounty, its output script, the watchtower's fee wallet and from when it
+ * may put the coin onchain, and `9` to the onchain delay of the long side's leaves.
  */
 export function computeDisputeManifestHash(m) {
   const version = Number(m.manifest_version);
@@ -221,6 +226,7 @@ export function computeDisputeManifestHash(m) {
           String(Number(m.watchtower_start_at || 0)),
         ]
       : []),
+    ...(version >= 9 ? [String(Number(m.long_exit_delay_secs || 0))] : []),
   ].join("|");
   const tag =
     {
@@ -231,11 +237,12 @@ export function computeDisputeManifestHash(m) {
       6: MANIFEST_TAG_V6,
       7: MANIFEST_TAG_V7,
       8: MANIFEST_TAG_V8,
+      9: MANIFEST_TAG_V9,
     }[version] || MANIFEST_TAG_V1;
   return taggedHash(tag, enc.encode(canonical));
 }
 
-/** The v8 fields of a manifest, for the requests to the oracles; nothing for an older one. */
+/** The v8 and v9 fields of a manifest, for the requests to the oracles; nothing for an older one. */
 export function manifestBountyFields(m) {
   if (!(Number(m?.manifest_version) >= 8)) return {};
   return {
@@ -243,6 +250,7 @@ export function manifestBountyFields(m) {
     watchtower_bounty_script_hex: String(m.watchtower_bounty_script_hex || ""),
     watchtower_fee_script_hex: String(m.watchtower_fee_script_hex || ""),
     watchtower_start_at: Number(m.watchtower_start_at || 0),
+    ...(Number(m.manifest_version) >= 9 ? { long_exit_delay_secs: Number(m.long_exit_delay_secs || 0) } : {}),
   };
 }
 
@@ -312,7 +320,8 @@ function kCombinations(items, k, start = 0) {
  * The dispute leaves of a contract: one `CSVMultisigTapscript` per group of k oracles (arkd takes
  * no OP_CHECKSIGADD). With `parties` (the user's and the LP's x-only keys) each group gets one leaf
  * per party, with that key first: the oracles alone cannot spend the contract. Without, the older
- * leaves with oracle keys only.
+ * leaves with oracle keys only. `longLock` ({ longPubHex, endsAt, delaySecs }, see long-lock.js) makes
+ * it a v9 contract: the leaves of that party open at `endsAt` offchain and after `delaySecs` onchain.
  */
 export function buildDisputeLeaves(
   oraclePubsHex,
@@ -321,26 +330,46 @@ export function buildDisputeLeaves(
   parties = null,
   serverXOnly = null,
   blindOracleV6 = false,
-  manifestV7 = false
+  manifestV7 = false,
+  longLock = null
 ) {
   const normalized = oraclePubsHex.map((p) => p.trim().toLowerCase());
   const partyKeys = parties ? parties.map((p) => hex.encode(p)) : [null];
+  const lockedParty = longLock ? String(longLock.longPubHex).trim().toLowerCase() : null;
+  if (longLock) {
+    if (!manifestV7 || !serverXOnly || partyKeys.filter((p) => p === lockedParty).length !== 1) {
+      throw new Error("a contract that locks the long side needs v7 leaves and the long side's key");
+    }
+    // below 500,000,000 a lock time counts blocks
+    if (!Number.isInteger(longLock.endsAt) || longLock.endsAt < 500_000_000) throw new Error("bad end of the long lock");
+    if (!(Number(longLock.delaySecs) >= Number(exitDelaySecs))) throw new Error("the long lock is shorter than the exit delay");
+  }
   const l1Leaves = partyKeys.flatMap((party) =>
     kCombinations(normalized, threshold).map((oracles) => {
+      const delay = BigInt(lockedParty && party === lockedParty ? longLock.delaySecs : exitDelaySecs);
       const { script } = CSVMultisigTapscript.encode({
-        timelock: { type: "seconds", value: BigInt(exitDelaySecs) },
+        timelock: { type: "seconds", value: delay },
         pubkeys: [...(party ? [party] : []), ...oracles].map((p) => hex.decode(p)),
       });
-      return { mode: "l1", script, scriptHex: hex.encode(script), oraclePubsHex: oracles, partyPubHex: party };
+      return {
+        mode: "l1",
+        script,
+        scriptHex: hex.encode(script),
+        oraclePubsHex: oracles,
+        partyPubHex: party,
+        csvSequence: csvSequenceOf(delay),
+      };
     })
   );
   const serverPubHex = parties && serverXOnly ? hex.encode(serverXOnly) : null;
   const arkLeaves = serverPubHex
     ? partyKeys.flatMap((party) =>
         kCombinations(normalized, threshold).map((oracles) => {
-          const { script } = MultisigTapscript.encode({
-            pubkeys: [party, ...oracles, serverPubHex].map((p) => hex.decode(p)),
-          });
+          const pubkeys = [party, ...oracles, serverPubHex].map((p) => hex.decode(p));
+          const { script } =
+            lockedParty && party === lockedParty
+              ? CLTVMultisigTapscript.encode({ absoluteTimelock: BigInt(longLock.endsAt), pubkeys })
+              : MultisigTapscript.encode({ pubkeys });
           return {
             mode: "ark",
             script,
@@ -364,15 +393,17 @@ export function buildDisputeLeaves(
     /** Sorted BIP-341 leaf hashes of every leaf: the manifest's commitment. */
     leafHashesHex: disputeLeafHashesHex(allLeaves.map((l) => l.script)),
     threshold,
-    csvSequence: (1 << 22) | Number(BigInt(exitDelaySecs) / 512n),
-    version: parties ? (serverPubHex ? (manifestV7 ? 7 : blindOracleV6 ? 6 : 5) : 4) : 3,
+    /** The sequence of the primary leaf; each onchain leaf has its own. */
+    csvSequence: primary.csvSequence,
+    version: longLock ? 9 : parties ? (serverPubHex ? (manifestV7 ? 7 : blindOracleV6 ? 6 : 5) : 4) : 3,
   };
 }
 
 /**
  * Read the contract's real dispute leaves from its encoded taptree:
  *  - L1 CSVMultisig leaves (`mode: "l1"`): `k` oracles, preceded by at most 1 party key (v4/v5);
- *  - Ark offchain Multisig leaves (`mode: "ark"`): `[party, ...k oracles, server]` (v5).
+ *  - Ark offchain Multisig leaves (`mode: "ark"`): `[party, ...k oracles, server]` (v5), in v9
+ *    behind a lock time (`opensAt`) for the long side.
  * The tree must produce `pkScriptHex`, so a stored tree that does not match the contract is refused.
  */
 export function disputeLeavesFromTapTree({ tapTreeHex, pkScriptHex, oracleQuorum, serverPubHex = null }) {
@@ -400,6 +431,7 @@ export function disputeLeavesFromTapTree({ tapTreeHex, pkScriptHex, oracleQuorum
           scriptHex: hex.encode(script),
           pubkeysHex: keys,
           partyPubHex,
+          csvSequence: parsedL1.csvSequence,
           controlBlockHex: hex.encode(btc.TaprootControlBlock.encode(ctrl)),
           leafHashHex: disputeLeafHashHex(script),
         });
@@ -425,6 +457,7 @@ export function disputeLeavesFromTapTree({ tapTreeHex, pkScriptHex, oracleQuorum
       pubkeysHex: keys,
       partyPubHex,
       serverPubHex: parsedArk.serverPubHex,
+      ...(parsedArk.opensAt ? { opensAt: parsedArk.opensAt } : {}),
       controlBlockHex: hex.encode(btc.TaprootControlBlock.encode(ctrl)),
       leafHashHex: disputeLeafHashHex(script),
     });

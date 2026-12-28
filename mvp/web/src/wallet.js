@@ -166,6 +166,15 @@ import {
   MAX_CLOCK_SKEW_SECS,
 } from "./contract-check.js";
 import {
+  LOCKED_AUTO_ROLL_TEXT,
+  checkRenewedDelay,
+  csvSequenceOf,
+  lastDisputeDelaySecs,
+  lockedUntil,
+  longLockOf,
+  partyExitDelaySecs,
+} from "./long-lock.js";
+import {
   RENEW_INTENT_SECS,
   attachSigs,
   buildBatchIntent,
@@ -2511,6 +2520,7 @@ export class BrowserP2pFiatWallet {
         offerQuorum: targetOrUrl.offer?.oracleQuorum || null,
         acceptOracles: Boolean(targetOrUrl.acceptOracles),
         ...(Number.isFinite(termSecs) && termSecs > 0 ? { termSecs } : {}),
+        ...(targetOrUrl.longLock === true ? { longLock: true } : {}),
       };
     }
     return { url: getLpUrl(), pubkey: null, preferNip17: false, relays: [] };
@@ -3420,12 +3430,15 @@ export class BrowserP2pFiatWallet {
     side = "short"
   ) {
     const t = this._normalizeTarget(target);
+    if (t.longLock && !t.termSecs) throw new Error("a term that locks the long side needs its length");
     return this.callLp(t, "quote", {
       currency: String(currency || "USD").toUpperCase(),
       side: side === "long" ? "long" : "short",
       notional,
       notionalUsd: notional,
       ...(t.termSecs ? { termSecs: t.termSecs } : {}),
+      // v9: the long side cannot leave before the end of the term (see long-lock.js)
+      ...(t.longLock ? { longLock: true, maxManifestVersion: MAX_MANIFEST_VERSION } : {}),
     });
   }
 
@@ -3469,7 +3482,7 @@ export class BrowserP2pFiatWallet {
       };
       throw err;
     }
-    checkQuote(q, { notional, side: posSide, currency: cur, termSecs: t.termSecs });
+    checkQuote(q, { notional, side: posSide, currency: cur, termSecs: t.termSecs, longLock: Boolean(t.longLock) });
     checkQuoteOracles({
       quoteQuorum: q.oracleQuorum,
       offerQuorum: t.offerQuorum,
@@ -3850,11 +3863,12 @@ export class BrowserP2pFiatWallet {
     const isV7 = manifestVer >= 7;
     const isV6 = manifestVer >= 6;
     const isV5 = manifestVer >= 5;
+    this._checkLockAgreed(q, manifestVer);
     const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
       this.userKey.pubXOnly,
       hex.decode(lpPubHex),
       q.oracleQuorum,
-      { offchainDisputeV5: isV5, blindOracleV6: isV6, manifestV7: isV7 }
+      { offchainDisputeV5: isV5, blindOracleV6: isV6, manifestV7: isV7, longLock: this._longLock(prop.disputeManifest, posSide, lpPubHex) }
     );
     const contractPkHex = hex.encode(contractScript.pkScript);
     for (const [what, got, want] of [
@@ -3951,6 +3965,7 @@ export class BrowserP2pFiatWallet {
       carriedInterest: 0,
       fundingBps: Number(q.fundingRateBpsPerDay ?? 0),
       termSecs: Number(q.termSecs || 86_400),
+      disputeDelaySecs: lastDisputeDelaySecs(prop.disputeManifest, this.exitDelaySecs),
       minLockTime: openRefundLock - MAX_CLOCK_SKEW_SECS,
       maxLockTime: openRefundLock + MAX_CLOCK_SKEW_SECS,
       exitReserveSats: Number(prop.disputeManifest?.exit_reserve_sats ?? q.exitReserveSats ?? 0),
@@ -4198,11 +4213,17 @@ export class BrowserP2pFiatWallet {
     const lpPubHex = String(prop.lpPubHex || "").toLowerCase();
     const manifestVer = Number(prop.disputeManifest?.manifest_version || 4);
     if (q.manifestV7 && manifestVer < 7) throw new Error("LP proposed an older manifest than its quote — refusing to sign");
+    this._checkLockAgreed(q, manifestVer);
     const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
       this.userKey.pubXOnly,
       hex.decode(lpPubHex),
       q.oracleQuorum,
-      { offchainDisputeV5: manifestVer >= 5, blindOracleV6: manifestVer >= 6, manifestV7: manifestVer >= 7 }
+      {
+        offchainDisputeV5: manifestVer >= 5,
+        blindOracleV6: manifestVer >= 6,
+        manifestV7: manifestVer >= 7,
+        longLock: this._longLock(prop.disputeManifest, posSide, lpPubHex),
+      }
     );
     if (!disputeClosure) throw new Error("A strict open needs a contract with dispute leaves");
     const contractPkHex = hex.encode(contractScript.pkScript);
@@ -4385,6 +4406,7 @@ export class BrowserP2pFiatWallet {
       carriedInterest: 0,
       fundingBps: Number(q.fundingRateBpsPerDay ?? 0),
       termSecs: Number(q.termSecs || 86_400),
+      disputeDelaySecs: lastDisputeDelaySecs(manifest, this.exitDelaySecs),
       minLockTime: refundLock - MAX_CLOCK_SKEW_SECS,
       maxLockTime: refundLock + MAX_CLOCK_SKEW_SECS,
       exitReserveSats: Number(manifest?.exit_reserve_sats ?? q.exitReserveSats ?? 0),
@@ -4478,7 +4500,27 @@ export class BrowserP2pFiatWallet {
       ...(ver >= 8
         ? { watchtowerPubHex: getWatchtowerPubkey() || null, watchtowerBackupPubs: getWatchtowerBackups(), coinExpiresAt }
         : {}),
+      // v9: `checkManifest` works out the delay itself; a renewal passes the one it agreed to
+      ...(ver >= 9 ? { exitDelaySecs: Number(this.exitDelaySecs) } : {}),
     };
+  }
+
+  /** The lock of a v9 contract from the LP's manifest, for the keys and side this wallet knows itself. */
+  _longLock(manifest, side, lpPubHex) {
+    return longLockOf(manifest && { ...manifest, side, user_pubkey_hex: this.userKey.pubHex, lp_pubkey_hex: lpPubHex });
+  }
+
+  /** The long side is locked only when the quote says so, and then always. */
+  _checkLockAgreed(q, manifestVer) {
+    if (Boolean(q.longLock) !== manifestVer >= 9) {
+      throw new Error(`LP contract ${q.longLock ? "does not lock" : "locks"} the long side, unlike its quote — refusing to sign`);
+    }
+  }
+
+  /** Throws while this wallet's long is locked: no way out exists before the end of its term. */
+  _refuseWhileLocked(pos) {
+    const until = lockedUntil(pos?.disputeManifest, this.userKey.pubHex);
+    if (until) throw new Error(`This long is locked until ${new Date(until * 1000).toLocaleString()}; it can be closed after that`);
   }
 
   /** When a contract coin made offchain from `outpoints` expires; null when Arkade does not say. */
@@ -4492,7 +4534,7 @@ export class BrowserP2pFiatWallet {
     userPubXOnly,
     lpPubXOnly,
     quorum,
-    { offchainDisputeV5 = false, blindOracleV6 = false, manifestV7 = false } = {}
+    { offchainDisputeV5 = false, blindOracleV6 = false, manifestV7 = false, longLock = null } = {}
   ) {
     return buildContractScript({
       userPubXOnly,
@@ -4503,6 +4545,7 @@ export class BrowserP2pFiatWallet {
       offchainDisputeV5,
       blindOracleV6,
       manifestV7,
+      longLock,
     });
   }
 
@@ -4622,6 +4665,7 @@ export class BrowserP2pFiatWallet {
       fundingBps = 0,
       termSecs = 0,
       exitReserveSats = 0,
+      disputeDelaySecs = this.exitDelaySecs, // v9: `lastDisputeDelaySecs`
       minLockTime,
       maxLockTime,
       contractPkScriptHex = "",
@@ -4639,7 +4683,7 @@ export class BrowserP2pFiatWallet {
       maxBountySats: bountyForCollateral(totalSats),
       userPubHex: this.userKey.pubHex,
       lpPubHex,
-      exitDelaySecs: this.exitDelaySecs,
+      exitDelaySecs: disputeDelaySecs,
       minLockTime: minLockTime ?? defaultMinLock,
       ...(maxLockTime != null ? { maxLockTime } : {}),
       ...(exitReserveSats ? { exitReserveSats } : {}),
@@ -4661,6 +4705,8 @@ export class BrowserP2pFiatWallet {
     if (!pos) throw new Error("Unknown position");
     if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
     if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
+    // a new term locks a long again: only on the user's own tap
+    if (auto && longLockOf(pos.disputeManifest) && pos.side === "long") throw new Error(LOCKED_AUTO_ROLL_TEXT);
     const target = {
       url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
       pubkey: pos.lpPubkey || pos.lpPubHex || null,
@@ -4707,6 +4753,7 @@ export class BrowserP2pFiatWallet {
       offchainDisputeV5: isV5,
       blindOracleV6: isV6,
       manifestV7: isV7,
+      longLock: this._longLock(prop.disputeManifest, pos.side === "long" ? "long" : "short", lpPubHex),
     });
     if (!next.disputeClosure) throw new Error("This contract has no oracles; close it and lock again");
     const newPkScriptHex = hex.encode(next.contractScript.pkScript);
@@ -4776,6 +4823,7 @@ export class BrowserP2pFiatWallet {
       carriedInterest: carried,
       fundingBps: newRate,
       termSecs,
+      disputeDelaySecs: lastDisputeDelaySecs(prop.disputeManifest, this.exitDelaySecs),
       minLockTime: rollRefundLock - MAX_CLOCK_SKEW_SECS,
       maxLockTime: rollRefundLock + MAX_CLOCK_SKEW_SECS,
       exitReserveSats: rollExitReserve,
@@ -4805,6 +4853,7 @@ export class BrowserP2pFiatWallet {
       carried,
       auto,
       losesBounty,
+      locksLongUntil: isLong && longLockOf(prop.disputeManifest) ? rollEndsAt : 0,
       preparedAt: proposedAt,
     };
   }
@@ -5024,7 +5073,8 @@ export class BrowserP2pFiatWallet {
     };
 
     // Next batch: this wallet anchors a fresh contract coin and pays the fee with a coin of its own
-    const contractOut = { scriptHex: String(pos.contractPkScriptHex).toLowerCase(), amount: Number(pos.totalCollateralSats) };
+    // (v9: the fee depends on the size of the output, not on its script, which the LP's delay completes)
+    let contractOut = { scriptHex: String(pos.contractPkScriptHex).toLowerCase(), amount: Number(pos.totalCollateralSats) };
     const changeScriptHex = hex.encode(this.userArkScript.pkScript);
     let feeRec = null;
     if (userPays && allowPaid && !recover && baseFee > 0) {
@@ -5056,6 +5106,8 @@ export class BrowserP2pFiatWallet {
     });
     if (recover && prop.recover !== true) throw new Error("This LP cannot recover swept contracts yet");
     if (!recover && prop.recover === true) throw new Error("The LP sees another state of the contract coin; try again in a minute");
+    const next = this._renewedContract(pos, prop.longExitDelaySecs, lpPubHex);
+    contractOut = { ...contractOut, scriptHex: next.contractPkScriptHex };
     const lpTreeKey = String(prop.lpTreeKeyHex || "").toLowerCase();
     if (!/^0[23][0-9a-f]{64}$/.test(lpTreeKey) || lpTreeKey === treeKey.pubHex) throw new Error("LP sent a bad batch key");
     const nowSecs = Math.floor(Date.now() / 1000);
@@ -5079,6 +5131,7 @@ export class BrowserP2pFiatWallet {
       ({ outputs, extraInputs, feeSats } = validateRenewFeePayer(pos, info, oldCoin, prop.feePayer, this.userKey.pubXOnly, {
         allowPaid,
         recover,
+        contractScriptHex: next.contractPkScriptHex,
       }));
     }
     const cosigners = [treeKey.pubHex, lpTreeKey];
@@ -5124,7 +5177,7 @@ export class BrowserP2pFiatWallet {
       onCoin: async (outpoint, _all, coinExpiresAt) => {
         status("In the batch: checking and signing the new coin…");
         const papers = await this.callLp(target, "renew/coin", { renewId: prop.renewId, outpoint });
-        renewed = this._renewedCoin(pos, outpoint, papers, { leaves, lpPubHex, coinExpiresAt });
+        renewed = this._renewedCoin(pos, outpoint, papers, { next, lpPubHex, coinExpiresAt });
         if (recover) await handOver(null); // before this wallet signs the batch tree
       },
       onForfeit: (tx, _outpoint, extraForfeits) => handOver(tx, extraForfeits),
@@ -5166,8 +5219,56 @@ export class BrowserP2pFiatWallet {
     return this._afterRenewal(positionId);
   }
 
-  /** The fields of the renewed coin, after checking what the LP signed for it. */
-  _renewedCoin(pos, outpoint, papers, { leaves, lpPubHex, coinExpiresAt = null }) {
+  /**
+   * The contract the next coin of `pos` gets, with only the fields that change: the same script,
+   * except in v9. There the onchain wait of the long side counts from the coin's making, so the LP
+   * proposes what is left of the term (`delaySecs`), and this wallet checks it with its own clock.
+   */
+  _renewedContract(pos, delaySecs, lpPubHex) {
+    const same = {
+      contractPkScriptHex: String(pos.contractPkScriptHex).toLowerCase(),
+      exitScriptHex: pos.exitScriptHex,
+      leafHashesHex: this._disputeLeavesOf(pos).map((l) => l.leafHashHex),
+      fields: {},
+    };
+    const m = pos.disputeManifest;
+    if (!longLockOf(m)) return same;
+    checkRenewedDelay(delaySecs, {
+      endsAt: Number(m.ends_at),
+      exitDelaySecs: Number(this.exitDelaySecs),
+      nowSecs: Math.floor(Date.now() / 1000),
+    });
+    const side = pos.side === "long" ? "long" : "short";
+    const longLock = this._longLock({ ...m, long_exit_delay_secs: Number(delaySecs) }, side, lpPubHex);
+    const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
+      this.userKey.pubXOnly,
+      hex.decode(lpPubHex),
+      pos.oracleQuorum,
+      { offchainDisputeV5: true, blindOracleV6: true, manifestV7: true, longLock }
+    );
+    const fields = {
+      contractPkScriptHex: hex.encode(contractScript.pkScript),
+      contractTapTreeHex: hex.encode(contractScript.encode()),
+      settleScriptHex: hex.encode(settleClosure.script),
+      exitScriptHex: hex.encode(exitClosure.script),
+      disputeScriptHex: disputeClosure.scriptHex,
+      disputeControlBlockHex: hex.encode(
+        btc.TaprootControlBlock.encode(contractScript.findLeaf(disputeClosure.scriptHex)[0])
+      ),
+      disputeCsvSequence: disputeClosure.csvSequence,
+      exitDelaySecs: Number(this.exitDelaySecs),
+    };
+    return {
+      contractPkScriptHex: fields.contractPkScriptHex,
+      exitScriptHex: fields.exitScriptHex,
+      leafHashesHex: disputeClosure.leafHashesHex,
+      longExitDelaySecs: Number(delaySecs),
+      fields,
+    };
+  }
+
+  /** The fields of the renewed coin, after checking what the LP signed for it. `next`: its contract. */
+  _renewedCoin(pos, outpoint, papers, { next, lpPubHex, coinExpiresAt = null }) {
     const isLong = pos.side === "long";
     const txid = outpoint.split(":")[0];
     const notional = Number(pos.notional ?? pos.notionalUsd);
@@ -5182,9 +5283,10 @@ export class BrowserP2pFiatWallet {
       fundingBps: Number(pos.fundingRateBpsPerDay ?? (isLong ? -3 : 3)),
       userPubHex: this.userKey.pubHex,
       lpPubHex,
-      pkScriptHex: pos.contractPkScriptHex,
-      leafHashesHex: leaves.map((l) => l.leafHashHex),
+      pkScriptHex: next.contractPkScriptHex,
+      leafHashesHex: next.leafHashesHex,
       nowSecs: Number(pos.lastRolledAt || pos.openedAt), // the term goes on
+      ...(next.longExitDelaySecs ? { longExitDelaySecs: next.longExitDelaySecs } : {}),
       ...(Number(pos.disputeManifest?.manifest_version) >= 3
         ? { endsAt: Number(pos.disputeManifest.ends_at), version: Number(pos.disputeManifest.manifest_version) }
         : {}),
@@ -5211,19 +5313,20 @@ export class BrowserP2pFiatWallet {
       carriedInterest: Number(pos.carriedInterestUsd || 0),
       fundingBps: Number(pos.fundingRateBpsPerDay ?? (isLong ? -3 : 3)),
       termSecs: Math.max(0, renewEndsAt - renewOpenedAt),
+      disputeDelaySecs: lastDisputeDelaySecs(papers.disputeManifest, this.exitDelaySecs),
       minLockTime: renewRefundLock - MAX_CLOCK_SKEW_SECS,
       maxLockTime: renewRefundLock + MAX_CLOCK_SKEW_SECS,
       exitReserveSats: Number(papers.disputeManifest?.exit_reserve_sats ?? pos.exitReserveSats ?? 0),
-      contractPkScriptHex: pos.contractPkScriptHex,
-      exitScriptHex: pos.exitScriptHex,
+      contractPkScriptHex: next.contractPkScriptHex,
+      exitScriptHex: next.exitScriptHex,
     });
     let refund = suite?.refund || null;
     if (refund) {
       const hash = exitTxSighash(
         refund.tx_hex,
-        hex.decode(pos.contractPkScriptHex),
+        hex.decode(next.contractPkScriptHex),
         pos.totalCollateralSats,
-        hex.decode(pos.exitScriptHex)
+        hex.decode(next.exitScriptHex)
       );
       refund = { ...refund, user_sig: hex.encode(schnorrSign(this.userKey, hash)) };
     }
@@ -5231,6 +5334,7 @@ export class BrowserP2pFiatWallet {
       prevVtxoTxid: pos.vtxoTxid,
       vtxoTxid: txid,
       vtxoVout: 0,
+      ...next.fields,
       disputeManifest: {
         ...papers.disputeManifest,
         user_manifest_sig_hex: hex.encode(
@@ -6241,6 +6345,7 @@ export class BrowserP2pFiatWallet {
     if (!pos.disputeScriptHex || !pos.disputeControlBlockHex || !pos.oracleQuorum?.oracles?.length) {
       throw new Error("This position was opened before Leaf 2 On-Demand Dispute was enabled");
     }
+    this._refuseWhileLocked(pos);
 
     const manifest = pos.disputeManifest;
     if (!manifest?.user_manifest_sig_hex || !manifest?.lp_manifest_sig_hex) {
@@ -6299,7 +6404,10 @@ export class BrowserP2pFiatWallet {
       buildDisputeTx(manifest, {
         disputeTimestamp,
         spot: liveSpot,
-        csvSequence: Number(pos.disputeCsvSequence) || ((1 << 22) | Math.floor(Number(pos.exitDelaySecs || 512) / 512)),
+        // v9: the leaves of the two sides wait for different times
+        csvSequence: longLockOf(manifest)
+          ? csvSequenceOf(partyExitDelaySecs(manifest, this.userKey.pubHex, pos.exitDelaySecs || this.exitDelaySecs))
+          : Number(pos.disputeCsvSequence) || ((1 << 22) | Math.floor(Number(pos.exitDelaySecs || 512) / 512)),
         minerFeeSats,
         leaf: leafObj,
         forcingParty: this.userKey.pubHex,
@@ -6395,6 +6503,7 @@ export class BrowserP2pFiatWallet {
     if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
     if (pos.onchain) throw new Error("Position is already on Bitcoin L1 — use L1 close instead");
     if (this.arkOnline === false) throw new Error("Arkade server is offline — exit from Ark to L1 first");
+    this._refuseWhileLocked(pos);
     const manifest = pos.disputeManifest;
     if (Number(manifest?.manifest_version) < 5) {
       throw new Error("This contract is v4 or older — Nostracle disputes settle on L1 after Exit from Ark");

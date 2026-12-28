@@ -495,6 +495,7 @@ test("start the LP", async () => {
     lpKeyHex: lpKey.privHex,
     relays: [],
     manifestV8: true,
+    manifestV9: true,
     batchAtOpen: true, // opt-in (LP_BATCH_AT_OPEN=1): the batch-at-open tests need it
   });
 });
@@ -1726,6 +1727,191 @@ test("the bounty names the backup watchtowers, in the refund and the v8 manifest
     W.setDiscoveredWatchtowers([]);
     W.setWatchtowerPubkey(before);
   }
+});
+
+// ---- v9: the long side is locked for the term
+
+const LOCK_TERM = 28 * DAY;
+/** Open a v9 contract through the real wallet and LP, offchain. */
+async function openLocked(side, { change, quote = {}, days = 40 } = {}) {
+  const long = side === "long";
+  const q = strictQuote({
+    side, termSecs: LOCK_TERM, longLock: true, manifestV7: true, openingFeeBps: 10, feePayerRole: "user", exitReserveSats: 400, oracleFeeSats: 0,
+    wipeoutThresholdBps: 1_000, fundingRateBpsPerDay: long ? -3 : 3, ...quote,
+  });
+  const userCoin = plainCoin(user, 30_000, { days });
+  sent = [];
+  tamper = change || ((_m, r) => r);
+  const w = Object.create(wallet);
+  Object.assign(w, {
+    wallet: { getVtxos: async () => [userCoin] },
+    _coins: { isReserved: () => false, reserve: () => {}, release: () => {}, pick: ([c]) => c },
+    _pickOpenCoin: async () => userCoin,
+    checkedQuote: async () => q,
+  });
+  const realCoins = lp.wallet.getVtxos;
+  lp.wallet.getVtxos = async () => [plainCoin(lpKey, 50_000, { days })];
+  try {
+    return await w.openPosition(10, { pubkey: lpKey.pubHex, preferNip17: true, longLock: true }, "test", "USD", side, { openMode: "fast" });
+  } finally {
+    lp.wallet.getVtxos = realCoins;
+    tamper = (_m, r) => r;
+  }
+}
+const sameScripts = (id) => {
+  for (const k of ["vtxoTxid", "contractPkScriptHex", "contractTapTreeHex", "settleScriptHex", "exitScriptHex", "disputeScriptHex", "disputeControlBlockHex", "disputeCsvSequence"]) {
+    assert.deepEqual(atLp(id)[k], mine(id)[k], k);
+  }
+  assert.equal(hex.encode(sdk.VtxoScript.decode(hex.decode(mine(id).contractTapTreeHex)).pkScript), mine(id).contractPkScriptHex);
+  assert.equal(mine(id).disputeManifest.vtxo_pk_script_hex, mine(id).contractPkScriptHex);
+  assert.deepEqual(atLp(id).disputeManifest, mine(id).disputeManifest);
+};
+const at = async (secs, f) => {
+  const real = Date.now;
+  Date.now = () => real() + secs * 1000;
+  try {
+    return await f();
+  } finally {
+    Date.now = real;
+  }
+};
+
+test("v9: a locked position opens, renews with a shorter wait, and stays locked", async () => {
+  for (const side of ["long", "short"]) {
+    const pos = await openLocked(side);
+    const m = pos.disputeManifest;
+    assert.equal(m.manifest_version, 9);
+    assert.equal(m.ends_at - m.opened_at, LOCK_TERM);
+    assert.ok(m.long_exit_delay_secs >= LOCK_TERM && m.long_exit_delay_secs < LOCK_TERM + 512);
+    sameScripts(pos.positionId);
+
+    // ten days later the coin is renewed: the new one waits for the 18 days that are left
+    const renewed = await at(10 * DAY, () => {
+      ark.coins.get(`${pos.vtxoTxid}:0`).expiresAt = new Date(Date.now() + 2 * DAY * 1000);
+      return renew(pos);
+    });
+    assert.notEqual(renewed.contractPkScriptHex, pos.contractPkScriptHex);
+    assert.equal(renewed.disputeManifest.ends_at, m.ends_at);
+    const left = renewed.disputeManifest.long_exit_delay_secs;
+    assert.ok(Math.abs(left - 18 * DAY) <= 1_024, `${left}`);
+    sameScripts(pos.positionId);
+
+    // and after the term it is an ordinary contract
+    const over = await at(LOCK_TERM + DAY, () => {
+      ark.coins.get(`${renewed.vtxoTxid}:0`).expiresAt = new Date(Date.now() + 2 * DAY * 1000);
+      return renew(renewed);
+    });
+    assert.equal(over.disputeManifest.long_exit_delay_secs, Number(INFO.unilateralExitDelay));
+    sameScripts(pos.positionId);
+  }
+});
+
+test("v9: an LP that changes the lock gets no signature, at the opening and at a renewal", async () => {
+  const lockOf = (method, f) => (m, r) => (m === method ? f(structuredClone(r)) : r);
+  const manifest = (edit) => lockOf("open/propose", (r) => (edit(r.disputeManifest), r));
+  for (const side of ["long", "short"]) {
+    await assert.rejects(openLocked(side, { change: manifest((m) => (m.long_exit_delay_secs += 512)) }), /wrong|refus/i);
+    await assert.rejects(openLocked(side, { change: manifest((m) => (m.long_exit_delay_secs = 2_048)) }), /wrong|refus/i);
+    await assert.rejects(openLocked(side, { change: manifest((m) => (m.ends_at += DAY)) }), /wrong|refus/i);
+    await assert.rejects(openLocked(side, { change: manifest((m) => (m.manifest_version = 8)) }), /does not lock/);
+    assert.ok(!sent.includes("open/finalize"));
+
+    const pos = await openLocked(side);
+    ark.coins.get(`${pos.vtxoTxid}:0`).expiresAt = new Date(Date.now() + 2 * DAY * 1000);
+    for (const longExitDelaySecs of [2_048, LOCK_TERM - 10 * DAY, LOCK_TERM + 10 * DAY, undefined]) {
+      const change = lockOf("renew/propose", (r) => ({ ...r, longExitDelaySecs }));
+      await assert.rejects(renew(pos, { change }), /refusing to sign/, `${side} ${longExitDelaySecs}`);
+      unchanged(pos);
+    }
+  }
+});
+
+test("v9: the LP quotes a lock only for a term it offers and can lock, and only when it is switched on", async () => {
+  const start = (manifestV9) =>
+    createLpServer({
+      enableHttp: false, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "lp-v9-quote-")), lpName: "v9-quote", lpKeyHex: lpKey.privHex,
+      relays: [], manifestV7: true, manifestV8: true, manifestV9, offerTiers: [28, 300, 340].map((d) => ({ termSecs: d * DAY, fundingRateBpsPerDay: 1, spreadBps: 5 })),
+    });
+  const ask = (server, days, extra = {}) =>
+    server.handleRpc("quote", { notional: 10, currency: "USD", side: "short", termSecs: days * DAY, longLock: true, maxManifestVersion: 9, ...extra });
+  const mocked = globalThis.fetch;
+  globalThis.fetch = async (u, o) => {
+    const url = String(u?.url || u);
+    if (/coinbase\.com/.test(url)) return Response.json({ data: { amount: "60000" } });
+    if (/bitstamp/.test(url)) return Response.json({ last: "60000" });
+    return mocked(u, o);
+  };
+  const on = await start(true);
+  const off = await start(false);
+  try {
+    assert.equal((await ask(on, 28)).longLock, true);
+    assert.equal((await ask(on, 300)).longLock, true);
+    assert.equal((await ask(on, 28, { longLock: undefined })).longLock, undefined, "never unasked");
+    await assert.rejects(ask(on, 27), /does not offer this term/);
+    await assert.rejects(ask(on, 340), /too long to lock/);
+    await ask(on, 340, { longLock: undefined });
+    await assert.rejects(ask(on, 28, { maxManifestVersion: 8 }), /no terms that lock/);
+    await assert.rejects(ask(off, 28), /no terms that lock/);
+  } finally {
+    globalThis.fetch = mocked;
+    await on.close?.();
+    await off.close?.();
+  }
+});
+
+test("v9: the LP lets a locked long not out, and a short at any time", async () => {
+  const long = await openLocked("long");
+  const id = long.positionId;
+  const ask = (method, positionId) => lp.handleRpc(method, { positionId, vtxoTxid: atLp(positionId).vtxoTxid, userPubHex: user.pubHex, manifestVersion: 4, maxManifestVersion: 9 });
+  for (const method of ["close/propose", "close_l1/propose"]) await assert.rejects(ask(method, id), /this long is locked until/, method);
+  await assert.rejects(wallet.forceOffchainDisputeExit(id, 90_000), /locked until/);
+  await assert.rejects(wallet.forceDisputeExit(id, 90_000), /locked until/);
+  // the end of the term: nothing about the lock is left
+  // (whether the LP has a price at that moment depends on the tests before this one)
+  const free = (method, positionId) => ask(method, positionId).catch((e) => assert.doesNotMatch(e.message, /locked/, method));
+  await at(LOCK_TERM + 60, () => free("close/propose", id));
+
+  const short = await openLocked("short");
+  for (const method of ["close/propose", "close_l1/propose"]) {
+    await free(method, short.positionId);
+  }
+});
+
+test("v9: a roll keeps the lock, only on the user's own tap when it is long", async () => {
+  const at90 = { spotPrice: PRICE, spotUsd: PRICE, userCollateralSats: 16_700, lpCollateralSats: 16_700, totalCollateralSats: 33_400, termSecs: DAY };
+  const { fetch } = globalThis;
+  for (const side of ["long", "short"]) {
+    const pos = await openLocked(side, { quote: at90 });
+    globalThis.fetch = priceFeeds;
+    try {
+      if (side === "long") await assert.rejects(wallet.prepareRoll(pos.positionId, { auto: true, expectedSpot: PRICE }), /locks this long again/);
+      // an app that does not know v9 cannot roll it into a contract without the lock
+      const old = { positionId: pos.positionId, manifestVersion: 4, maxManifestVersion: 8, termSecs: DAY };
+      await assert.rejects(lp.handleRpc("roll/propose", old), /refresh the app/);
+      // nor can the LP
+      const drop = (m, r) => (m === "roll/propose" ? { ...r, disputeManifest: { ...r.disputeManifest, manifest_version: 8 } } : r);
+      await assert.rejects(roll(pos, drop), /refus|wrong/i);
+      const shorter = (m, r) => (m === "roll/propose" ? { ...r, disputeManifest: { ...r.disputeManifest, long_exit_delay_secs: 2_048 } } : r);
+      await assert.rejects(roll(pos, shorter), /refus|wrong/i);
+    } finally {
+      globalThis.fetch = fetch;
+    }
+    const rolled = await at(3_600, () => roll(pos));
+    assert.equal(rolled.disputeManifest.manifest_version, 9);
+    assert.ok(rolled.disputeManifest.ends_at > pos.disputeManifest.ends_at);
+    assert.ok(rolled.disputeManifest.long_exit_delay_secs >= DAY);
+    sameScripts(pos.positionId);
+  }
+});
+
+test("v9: the wallet opens no lock that it did not ask for", async () => {
+  const q = strictQuote({ manifestV7: true, openingFeeBps: 10, feePayerRole: "user", exitReserveSats: 400, oracleFeeSats: 0, wipeoutThresholdBps: 1_000, longLock: true });
+  assert.throws(() => wallet._checkLockAgreed({ ...q, longLock: undefined }, 9), /locks the long side/);
+  assert.throws(() => wallet._checkLockAgreed(q, 8), /does not lock/);
+  const locked = await openStrict(q, plainCoin(user, 30_000, { days: 3 }), {}).catch((e) => e);
+  // a strict open makes the same contract as an instant one
+  assert.equal(locked.disputeManifest?.manifest_version, 9, locked.message);
+  sameScripts(locked.positionId);
 });
 
 // ---- A coin renewed where this browser did not see it (another device, a lost reply)

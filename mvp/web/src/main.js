@@ -54,6 +54,7 @@ import {
   LOST_BOUNTY_TEXT,
   spotFromHealth,
 } from "./autoroll.js";
+import { lockAgainText, lockedUntil, partyExitDelaySecs } from "./long-lock.js";
 import {
   BrowserP2pFiatWallet,
   ARK_SERVER_PRESETS,
@@ -2522,6 +2523,9 @@ const positionLpInFlight = new Set();
 let positionLpCheckTimer = null;
 
 /** Whether Close at Spot is possible for `p` now, and if not why (see position-lp-check.js). */
+/** How long this user waits onchain before settling alone: longer for a long in a v9 contract. */
+const ownExitDelaySecs = (p) => partyExitDelaySecs(p.disputeManifest, p.userPubHex, p.exitDelaySecs);
+
 function positionCloseVerdict(p, check = positionLpChecks.get(p.positionId)) {
   const cur = (p.currency || "USD").toUpperCase();
   return closeAtSpotVerdict(check, liveSpot.getSpot(cur), {
@@ -2723,7 +2727,12 @@ function renderPositions() {
           : `${p.watchtower?.outpoint === `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}` ? `<span class="muted">🛡 Sent to Watchtower, not confirmed yet</span> ` : ""}<button class="link-btn" data-wt-nip17="${p.positionId}">🛡 Sync to Watchtower</button>`
         : `<button class="link-btn warn" data-setup-wt="1">⚠ No Watchtower — Set up in Settings →</button>`;
       const legacy = hasLegacyDisputeLeaf(p);
-      const closeVerdict = isOpen && !p.onchain ? positionCloseVerdict(p) : null;
+      const lockEnd = isOpen ? lockedUntil(p.disputeManifest, p.userPubHex, nowSecs) : 0;
+      const closeVerdict = lockEnd
+        ? { ok: false, text: `Locked until ${new Date(lockEnd * 1000).toLocaleString()}`, title: "This long cannot be closed before the end of its term" }
+        : isOpen && !p.onchain
+          ? positionCloseVerdict(p)
+          : null;
       const expanded =
         expandedPositions.has(p.positionId) || openExitDrawers.has(p.positionId) || Boolean(isOpen && p.pendingBlindExit);
       const csvSt = p.onchain ? l1CsvCache.get(p.vtxoTxid) : null;
@@ -3071,7 +3080,8 @@ function renderPositions() {
           confirm: (prepared) =>
             (prepared.newRate >= prepared.baseRate ||
               window.confirm(worseRateText(prepared.baseRate, prepared.newRate))) &&
-            (!prepared.losesBounty || window.confirm(LOST_BOUNTY_TEXT)),
+            (!prepared.losesBounty || window.confirm(LOST_BOUNTY_TEXT)) &&
+            (!prepared.locksLongUntil || window.confirm(lockAgainText(prepared.locksLongUntil))),
           onCommitStart: () => {
             btn.textContent = "Rolling…";
             const rCur = (curPos?.currency || activeCurrency || "USD").toUpperCase();
@@ -3203,7 +3213,7 @@ function renderPositions() {
         const res = await appWallet.executeUnrollStep({ outpoint: op, kind: "position", positionId: id });
         await ensureUnrollPlan(op, "position", id, true);
         if (res.done) {
-          const csv = await appWallet.getCsvStatus(pos.vtxoTxid, pos.exitDelaySecs).catch(() => null);
+          const csv = await appWallet.getCsvStatus(pos.vtxoTxid, ownExitDelaySecs(pos)).catch(() => null);
           if (csv) l1CsvCache.set(pos.vtxoTxid, csv);
           showToast(`⛓ ${id} is now confirmed on Bitcoin L1 (L1 Position).`, 6500);
         } else if (res.waitingConfirm) {
@@ -3279,7 +3289,7 @@ function renderPositions() {
       if (!pos) return;
       btn.disabled = true;
       await appWallet.checkOnchainContracts().catch(() => {});
-      const csv = await appWallet.getCsvStatus(pos.vtxoTxid, pos.exitDelaySecs).catch(() => null);
+      const csv = await appWallet.getCsvStatus(pos.vtxoTxid, ownExitDelaySecs(pos)).catch(() => null);
       if (csv) l1CsvCache.set(pos.vtxoTxid, csv);
       renderPositions();
     };
@@ -4961,7 +4971,7 @@ async function refreshContractExpiry() {
     const updatedOpen = Object.values(loadPositions()).filter((p) => p.status === "open" && p.onchain && p.vtxoTxid);
     await Promise.all(
       updatedOpen.map(async (p) => {
-        const csv = await appWallet.getCsvStatus(p.vtxoTxid, p.exitDelaySecs).catch(() => null);
+        const csv = await appWallet.getCsvStatus(p.vtxoTxid, ownExitDelaySecs(p)).catch(() => null);
         if (csv) l1CsvCache.set(p.vtxoTxid, csv);
       })
     );

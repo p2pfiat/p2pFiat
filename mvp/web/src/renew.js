@@ -221,14 +221,15 @@ export function extraCoinInput(inp) {
  * Verify LP-proposed `feePayer` when anchoring a fresh contract coin in a batch:
  * preserves full `totalCollateralSats`, rejects user-key references in `feeInput`, and caps fees.
  */
-export function validateRenewFeePayer(pos, info, oldCoin, feePayer, userPubXOnly, { allowPaid = false, recover = false } = {}) {
-  const baseOut = { scriptHex: low(pos.contractPkScriptHex), amount: Number(pos.totalCollateralSats) };
+export function validateRenewFeePayer(pos, info, oldCoin, feePayer, userPubXOnly, { allowPaid = false, recover = false, contractScriptHex = null } = {}) {
+  const baseOut = { scriptHex: low(contractScriptHex || pos.contractPkScriptHex), amount: Number(pos.totalCollateralSats) };
   const baseFee = recover ? 0 : estimateRenewIntentFeeSats(info, oldCoin, [], [baseOut]);
   if (!feePayer) {
     if (!recover && baseFee > 0) {
       throw new Error("LP did not sponsor the batch intent fee for this fresh contract");
     }
-    return { outputs: null, extraInputs: [], feeSats: 0 };
+    // v9: the new coin's contract differs from the old one
+    return { outputs: baseOut.scriptHex === low(pos.contractPkScriptHex) ? null : [baseOut], extraInputs: [], feeSats: 0 };
   }
   if (recover || !allowPaid) {
     throw new Error("unexpected fee payer in renewal proposal");

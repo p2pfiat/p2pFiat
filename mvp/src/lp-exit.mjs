@@ -13,6 +13,7 @@ import * as btc from "@scure/btc-signer";
 import { base64, hex } from "@scure/base";
 import { secsLeft } from "../web/src/vtxo-refresh.js";
 import { manifestSigValid, refundDelaySecs } from "../web/src/contract-check.js";
+import { csvSequenceOf, lockedUntil, longLockOf, partyExitDelaySecs } from "../web/src/long-lock.js";
 import { oraclesAnswering } from "../web/src/nostracle-client.js";
 import { nonCommitmentTxids } from "../web/src/l1-exit.js";
 import { finalizeRefundTx } from "../web/src/l1-close.js";
@@ -638,6 +639,12 @@ export function createForcedExits({
     return null;
   }
 
+  /** The input sequence of a payout through one of the LP's own leaves; v9 has its own when it is long. */
+  const ownSequence = (pos) =>
+    longLockOf(pos.disputeManifest)
+      ? csvSequenceOf(partyExitDelaySecs(pos.disputeManifest, lpPubHex, pos.exitDelaySecs))
+      : Number(pos.disputeCsvSequence);
+
   async function sign(pos) {
     const id = pos.positionId;
     if (await closeIfSpent(pos)) return;
@@ -646,7 +653,9 @@ export function createForcedExits({
     const tip = await esplora(`/block/${await esplora("/blocks/tip/hash")}`);
     const tipMediantime = Number(tip.mediantime);
     const refundInstead = (why) => tryRefundFallback(pos, tipMediantime, Number(st.block_time), why);
-    if (tipMediantime < Number(st.block_time) + Number(pos.exitDelaySecs) + CSV_MARGIN_SECS) return;
+    // v9: a long LP cannot settle before the end of the term, and not before its own leaves open
+    const delaySecs = partyExitDelaySecs(pos.disputeManifest, lpPubHex, pos.exitDelaySecs);
+    if (tipMediantime < Number(st.block_time) + delaySecs + CSV_MARGIN_SECS || lockedUntil(pos.disputeManifest, lpPubHex, nowSecs())) return;
 
     // the first attempt's time, price and fee are kept: an oracle that signed is bound to that tx
     const manifest = pos.disputeManifest;
@@ -710,7 +719,7 @@ export function createForcedExits({
       disputeTimestamp = Number(targetSlotEpoch);
       const bound = await boundPayout(pos, fetched, needOracles, {
         disputeTimestamp,
-        csvSequence: Number(pos.disputeCsvSequence),
+        csvSequence: ownSequence(pos),
         forcingParty: pos.forcedExit.slotRequester || lpPubHex,
         payBounty: await watchtowerBountyDue(manifest, esplora),
       });
@@ -755,7 +764,7 @@ export function createForcedExits({
     const built = buildDisputeTx(manifest, {
       disputeTimestamp,
       spot,
-      csvSequence: Number(pos.disputeCsvSequence),
+      csvSequence: ownSequence(pos),
       minerFeeSats,
       forcingParty,
       payBounty,
@@ -790,7 +799,7 @@ export function createForcedExits({
               buildDisputeTx(manifest, {
                 disputeTimestamp,
                 spot,
-                csvSequence: Number(pos.disputeCsvSequence),
+                csvSequence: ownSequence(pos),
                 minerFeeSats,
                 leaf: leafObj,
                 forcingParty,
@@ -840,7 +849,10 @@ export function createForcedExits({
     // v4: with the signature the user published, or else the LP's own for the same transaction
     const tries = boundTransactions(ask.manifest, parseDisputeRecords(events, outpoint, oracles), requestSig).flatMap((b) => [
       { ...b, partyPubHex: ask.manifest.user_pubkey_hex, signParty: b.partySig },
-      { ...b, partyPubHex: lpPubHex, signParty: signAsLp },
+      // v9: the user's transaction waits for another time than the LP's leaves
+      ...(longLockOf(ask.manifest) && b.built.tx.getInput(0).sequence !== ownSequence(pos)
+        ? []
+        : [{ ...b, partyPubHex: lpPubHex, signParty: signAsLp }]),
     ]);
     for (const { built, ...by } of tries) {
       let txHex;
@@ -1015,7 +1027,11 @@ export function createForcedExits({
       const scan = requestExpiring(open).catch((err) => log.log(`  LP exit        : expiry check failed: ${err?.message || err}`));
       let running = false;
       for (const pos of open.filter(active)) {
-        if (!pos.forcedExit.auto) running = true; // an automatic one has its coin onchain: no fees to share
+        // An automatic one has its coin onchain: no fees to share. So does one that waits for the end
+        // of the term of a long LP (v9), which can take weeks.
+        const waitsLong =
+          pos.forcedExit.stage === "waiting" && partyExitDelaySecs(pos.disputeManifest, lpPubHex, pos.exitDelaySecs) > Number(pos.exitDelaySecs);
+        if (!pos.forcedExit.auto && !waitsLong) running = true;
         try {
           if (pos.forcedExit.stage === "unrolling") await unroll(pos);
           else if (pos.forcedExit.stage === "waiting") await sign(pos);

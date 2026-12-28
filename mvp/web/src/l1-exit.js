@@ -4,6 +4,7 @@ import { DefaultVtxo, SingleKey, Transaction, timelockToSequence } from "@arkade
 import * as btc from "@scure/btc-signer";
 import { hex, base64 } from "@scure/base";
 import { refundDelaySecs } from "./contract-check.js";
+import { lockedUntil, partyExitDelaySecs } from "./long-lock.js";
 
 export const EXIT_STEP_VBYTES = 350;
 export const CSV_MARGIN_SECS = 600;
@@ -119,7 +120,11 @@ export function evaluatePositionExitPolicy({
   const hasOffchainDispute = Number(pos?.disputeManifest?.manifest_version || 0) >= 5;
   const canExitArk = !isL1Position;
   const arkOnlineWarning = canExitArk && arkOnline !== false;
-  const canCoopCloseOnArk = !isL1Position && !legacy && arkOnline !== false;
+  const chainNow = Number(tipMedianTime || Math.floor(Date.now() / 1000));
+  // v9: while this user's long is locked, nothing but moving the coin to Bitcoin is possible
+  const locked = lockedUntil(pos?.disputeManifest, pos?.userPubHex, chainNow);
+  const lockText = locked ? `This long is locked until ${new Date(locked * 1000).toLocaleString()}; it can be closed after that.` : null;
+  const canCoopCloseOnArk = !isL1Position && !locked && !legacy && arkOnline !== false;
   const canRollOrRenew = !isL1Position && !legacy;
 
   // a close or roll the LP left unfinished: it may say it is online, the user need not wait for it
@@ -127,17 +132,19 @@ export function evaluatePositionExitPolicy({
   const ref = pos?.exitSuite?.refund;
   const hasSignedRefund = Boolean(ref?.tx_hex && ref?.user_sig && ref?.lp_sig);
   const refundUnlockAt = Number(ref?.refund_height || 0);
-  const chainNow = Number(tipMedianTime || Math.floor(Date.now() / 1000));
   const refundUnlocked = hasSignedRefund && chainNow > refundUnlockAt;
 
   if (isL1Position) {
     const requiresCsvWait = !csvReady;
-    const canCoopCloseOnL1 = !legacy && Boolean(pos?.exitScriptHex) && Boolean(pos?.contractPkScriptHex);
+    const canCoopCloseOnL1 = !legacy && !locked && Boolean(pos?.exitScriptHex) && Boolean(pos?.contractPkScriptHex);
     // the refund waits longer onchain than the dispute leaves; older refunds do not
     let extraWait = 0;
     let refundReadable = true;
     try {
-      if (hasSignedRefund) extraWait = Math.max(0, refundDelaySecs(ref.tx_hex) - Number(pos.exitDelaySecs || exitDelaySecs || 512));
+      if (hasSignedRefund) {
+        const own = partyExitDelaySecs(pos.disputeManifest, pos.userPubHex, pos.exitDelaySecs || exitDelaySecs || 512);
+        extraWait = Math.max(0, refundDelaySecs(ref.tx_hex) - own);
+      }
     } catch {
       refundReadable = false; // a damaged record must not break the list of positions
     }
@@ -152,7 +159,7 @@ export function evaluatePositionExitPolicy({
       canCoopCloseOnL1,
       canRollOrRenew,
       // onchain the refund's clock runs: the user must not have to wait for the LP to refuse a close
-      canForceExitDlc: hasDispute,
+      canForceExitDlc: hasDispute && !locked,
       canForceExitDlcOnArk: false,
       hasSignedRefund,
       refundUnlockAt: refundOpensAt || refundUnlockAt,
@@ -174,6 +181,8 @@ export function evaluatePositionExitPolicy({
       phase2Note: false,
       blockReason: !hasDispute
         ? "Legacy position has no Nostracle dispute path."
+        : locked
+          ? lockText
         : requiresCsvWait
           ? "Waiting for L1 exit delay (CSV) before the L1 close tx can confirm."
           : !lpAllowsForce
@@ -183,7 +192,7 @@ export function evaluatePositionExitPolicy({
   }
 
   // the unfinished step holds the coin on Arkade: only the exit through Bitcoin can spend it
-  const canForceExitDlcOnArk = hasDispute && hasOffchainDispute && arkOnline !== false && lpAllowsForce && !stepStuck;
+  const canForceExitDlcOnArk = hasDispute && !locked && hasOffchainDispute && arkOnline !== false && lpAllowsForce && !stepStuck;
   return {
     isL1Position,
     canExitArk,
@@ -191,7 +200,7 @@ export function evaluatePositionExitPolicy({
     canCoopCloseOnArk,
     canCoopCloseOnL1: false,
     canRollOrRenew,
-    canForceExitDlc: hasDispute && lpAllowsForce && !stepStuck,
+    canForceExitDlc: hasDispute && !locked && lpAllowsForce && !stepStuck,
     canForceExitDlcOnArk,
     hasSignedRefund,
     refundUnlockAt,
@@ -203,6 +212,8 @@ export function evaluatePositionExitPolicy({
     phase2Note: false,
     blockReason: !hasDispute
       ? "Legacy position has no Nostracle dispute path."
+      : locked
+        ? lockText
       : stepStuck
         ? "The unfinished step holds this coin on Arkade: first do step 1 (Exit from Ark), then this button opens."
       : !lpAllowsForce

@@ -30,32 +30,47 @@ function parseKeySigList(ops, startIdx, minKeys, unrecognised) {
   return { pubkeysHex, sigOps };
 }
 
+/** The number a script pushes, as scure decodes it: a small number, or little-endian bytes. */
+function scriptNum(op) {
+  if (typeof op === "number") return op;
+  if (op instanceof Uint8Array && op.length > 0 && op.length <= 5) return Number(btc.ScriptNum(5).decode(op));
+  return null;
+}
+
 export function parseDisputeLeaf(disputeScript) {
   const ops = btc.Script.decode(disputeScript);
   const unrecognised = () => new Error("Unrecognised dispute leaf script");
   if (ops[1] !== "CHECKSEQUENCEVERIFY" || ops[2] !== "DROP") throw unrecognised();
   const { pubkeysHex, sigOps } = parseKeySigList(ops, 3, 2, unrecognised);
+  const csvSequence = scriptNum(ops[0]);
+  if (csvSequence === null) throw unrecognised();
   const last = ops.length - 1;
   if (sigOps.includes("CHECKSIGADD")) {
     // <pk_1> CHECKSIG <pk_i> CHECKSIGADD ... <k> GREATERTHANOREQUAL
     if (sigOps[0] !== "CHECKSIG" || sigOps.slice(1).some((op) => op !== "CHECKSIGADD")) throw unrecognised();
     if (ops[last] !== "GREATERTHANOREQUAL" || last !== 3 + 2 * pubkeysHex.length + 1) throw unrecognised();
-    return { kind: "checksigadd", pubkeysHex };
+    return { kind: "checksigadd", pubkeysHex, csvSequence };
   }
   // <pk_1> CHECKSIGVERIFY ... <pk_k> CHECKSIG, nothing after
   if (sigOps.slice(0, -1).some((op) => op !== "CHECKSIGVERIFY") || sigOps.at(-1) !== "CHECKSIG") throw unrecognised();
   if (last !== 3 + 2 * pubkeysHex.length - 1) throw unrecognised();
-  return { kind: "csvmultisig", pubkeysHex };
+  return { kind: "csvmultisig", pubkeysHex, csvSequence };
 }
 
 /**
  * Parse a v5 offchain Ark dispute leaf (`<party> CHECKSIGVERIFY <O_1> CHECKSIGVERIFY ... <O_k> CHECKSIGVERIFY <server> CHECKSIG`)
- * with no CSV timelock. Throws unless syntax, key count (>= 4), and optional trailing `expectedServerPubHex` match.
+ * with no CSV timelock, in v9 behind `<ends_at> CLTV DROP` for the long side (`opensAt`, else 0). Throws unless syntax, key count (>= 4), and optional trailing `expectedServerPubHex` match.
  */
 export function parseOffchainDisputeLeaf(disputeScript, expectedServerPubHex = null) {
   const ops = btc.Script.decode(disputeScript);
   const unrecognised = () => new Error("Unrecognised offchain Ark dispute leaf script");
   if (ops.includes("CHECKSEQUENCEVERIFY") || ops.includes("CHECKSIGADD")) throw unrecognised();
+  let opensAt = 0;
+  if (ops[1] === "CHECKLOCKTIMEVERIFY") {
+    opensAt = scriptNum(ops[0]);
+    if (ops[2] !== "DROP" || !(opensAt >= 500_000_000)) throw unrecognised();
+    ops.splice(0, 3);
+  }
   const { pubkeysHex, sigOps } = parseKeySigList(ops, 0, 4, unrecognised);
   if (sigOps.slice(0, -1).some((op) => op !== "CHECKSIGVERIFY") || sigOps.at(-1) !== "CHECKSIG") throw unrecognised();
   if (ops.length !== 2 * pubkeysHex.length) throw unrecognised();
@@ -63,7 +78,7 @@ export function parseOffchainDisputeLeaf(disputeScript, expectedServerPubHex = n
   if (expectedServerPubHex && serverPubHex !== String(expectedServerPubHex).trim().toLowerCase()) {
     throw new Error("Offchain dispute leaf does not end with expected Arkade server pubkey");
   }
-  return { kind: "arkmultisig", pubkeysHex, serverPubHex };
+  return { kind: "arkmultisig", pubkeysHex, serverPubHex, opensAt };
 }
 
 /**

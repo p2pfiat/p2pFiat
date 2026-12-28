@@ -92,10 +92,12 @@ import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { FREE_REFRESH_SECS, chainHops, outlivesTerm, refreshPlan, secsLeft } from "../web/src/vtxo-refresh.js";
 import { batchExpiresAt, firstExpiry, setBountyNetwork, watchtowerStartAt } from "../web/src/watchtower-bounty.js";
+import { lastDisputeDelaySecs, lockedUntil, longExitDelaySecs, longLockOf, longPubHex } from "../web/src/long-lock.js";
 import {
   computeRefundLockTime,
   manifestNotional,
   manifestSigValid,
+  refundSequence,
   refundSigValid,
   watchtowerBountyTerms,
 } from "../web/src/contract-check.js";
@@ -605,6 +607,9 @@ export async function createLpServer({
   // v8: pay the user's watchtower, half of it by the LP, when it put the coin onchain in the time
   // both signed and a party settles it. Only once every oracle of the quorum knows v8.
   manifestV8 = process.env.MANIFEST_V8 === "1",
+  // v9: offer terms during which the long side cannot leave, to an app that asks for one. Only once
+  // every oracle of the quorum and the watchtower know v9.
+  manifestV9 = process.env.MANIFEST_V9 === "1",
   // opt-in: Arkade charges 0.2% of a fresh coin, which the LP pays for every batch-at-open
   batchAtOpen = process.env.LP_BATCH_AT_OPEN === "1",
 } = {}) {
@@ -624,10 +629,23 @@ export async function createLpServer({
     );
   };
   /** The same for a new contract, or null for a v7 one: the app must know v8 and a bounty be due. */
-  const newBountyTerms = (body, totalSats, times) => {
+  const newBountyTerms = (body, totalSats, times, longLock = null) => {
+    // v9 always has these fields; they may say that there is no bounty
+    if (longLock) return bountyTermsFor(body.watchtowerPubHex, totalSats, times, body.watchtowerBackupPubs);
     if (!manifestV8 || !(Number(body?.maxManifestVersion) >= 8)) return null;
     const terms = bountyTermsFor(body.watchtowerPubHex, totalSats, times, body.watchtowerBackupPubs);
     return terms.watchtower_bounty_sats > 0 ? terms : null;
+  };
+  /** v9: the lock of the long side in a contract made at `openedAt`. */
+  const newLongLock = ({ side, userPubHex, openedAt, endsAt }) => ({
+    longPubHex: longPubHex({ side, userPubHex, lpPubHex: lpKey.pubHex }),
+    endsAt,
+    delaySecs: longExitDelaySecs({ endsAt, madeAt: openedAt, exitDelaySecs: Number(exitDelaySecs) }),
+  });
+  /** The lock is the short side's protection: while the LP is short it does not let the user leave. */
+  const refuseWhileLocked = (pos) => {
+    const until = lockedUntil(pos.disputeManifest, pos.userPubHex);
+    if (until) throw new RpcError(400, `this long is locked until ${new Date(until * 1000).toISOString().slice(0, 16)}Z`);
   };
   const useV5Server = ENABLE_OFFCHAIN_DISPUTE_V5 || useV6Server;
   const activeOpeningFeeBps =
@@ -1510,7 +1528,7 @@ export async function createLpServer({
   }
 
   /** The dispute manifest of a new position's coin `txid`: the terms of its quote. */
-  function openManifestFor({ positionId, txid, quote, userPubHex, contractScript, disputeClosure, posQuorum, openedAt, endsAt, useV5, useV6, useV7, watchtowerBounty = null }) {
+  function openManifestFor({ positionId, txid, quote, userPubHex, contractScript, disputeClosure, posQuorum, openedAt, endsAt, useV5, useV6, useV7, watchtowerBounty = null, longLock = null }) {
     const cur = (quote.currency || "USD").toUpperCase();
     const userArkScript = buildDefaultArkScript(hex.decode(userPubHex), serverXOnly, exitDelaySecs);
     return buildDisputeManifest({
@@ -1551,9 +1569,42 @@ export async function createLpServer({
                     : [],
                 wipeoutThresholdBps: Number(quote.wipeoutThresholdBps ?? activeWipeoutBps),
                 watchtowerBounty,
+                longExitDelaySecs: longLock?.delaySecs,
               }
             : {}),
         });
+  }
+
+  /**
+   * `pos` with the contract its next coin gets. The same one, except in v9: there the onchain wait of
+   * the long side counts from the coin's making, so a new coin gets what is left of the term.
+   */
+  function renewedContract(pos, nowSecs = Math.floor(Date.now() / 1000)) {
+    const m = pos.disputeManifest;
+    if (!longLockOf(m)) return pos;
+    const delaySecs = longExitDelaySecs({ endsAt: m.ends_at, madeAt: nowSecs, exitDelaySecs: Number(exitDelaySecs) });
+    const disputeManifest = { ...m, long_exit_delay_secs: delaySecs };
+    const quorum = pos.oracleQuorum || oracleQuorum;
+    const { vtxoScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
+      hex.decode(pos.userPubHex),
+      lpKey.pubXOnly,
+      serverXOnly,
+      exitDelaySecs,
+      quorum,
+      { offchainDisputeV5: true, blindOracleV6: true, manifestV7: true, longLock: longLockOf(disputeManifest) }
+    );
+    return {
+      ...pos,
+      disputeManifest,
+      contractPkScriptHex: hex.encode(vtxoScript.pkScript),
+      contractTapTreeHex: hex.encode(vtxoScript.encode()),
+      settleScriptHex: hex.encode(settleClosure.script),
+      exitScriptHex: hex.encode(exitClosure.script),
+      disputeScriptHex: disputeClosure.scriptHex,
+      disputeControlBlockHex: buildDisputeSpec(vtxoScript, disputeClosure, quorum).control_block_hex,
+      disputeCsvSequence: disputeClosure.csvSequence,
+      exitDelaySecs: Number(exitDelaySecs),
+    };
   }
 
   /** The dispute manifest and exit suite of a position's renewed coin: the terms do not change. */
@@ -1578,6 +1629,7 @@ export async function createLpServer({
         offchainDisputeV5: isV5,
         blindOracleV6: isV6,
         manifestV7: isV7,
+        longLock: longLockOf(pos.disputeManifest),
       }
     );
     if (!disputeClosure || hex.encode(vtxoScript.pkScript) !== hex.encode(contractScript.pkScript)) {
@@ -1621,6 +1673,7 @@ export async function createLpServer({
             oracleFeeSats: Number(pos.disputeManifest?.oracle_fee_sats ?? pos.oracleFeeSats ?? 0),
             oraclePayoutScripts: pos.disputeManifest?.oracle_payout_scripts || [],
             wipeoutThresholdBps: Number(pos.disputeManifest?.wipeout_threshold_bps ?? pos.wipeoutThresholdBps ?? DEFAULT_WIPEOUT_BPS),
+            longExitDelaySecs: pos.disputeManifest?.long_exit_delay_secs,
             // the version does not change; the bounty follows the watchtower and the new coin
             watchtowerBounty:
               Number(pos.disputeManifest?.manifest_version) >= 8
@@ -1662,6 +1715,7 @@ export async function createLpServer({
       watchtowerPubHex: watchtowerPubHex || lpKey.pubHex,
       watchtowerBackupPubs: watchtowerPubHex ? watchtowerBackupPubs : [],
       refundLockTime,
+      disputeDelaySecs: lastDisputeDelaySecs(disputeManifest, exitDelaySecs),
       carriedInterestUsd: Number(pos.carriedInterestUsd || 0),
       fundingRateBpsPerDay: Number(pos.fundingRateBpsPerDay ?? defaultSideFunding),
       termSecs: Math.max(0, endsAt - openedAt),
@@ -1826,6 +1880,18 @@ export async function createLpServer({
       }
       if (notional > maxNotional) throw new RpcError(400, `at most ${maxNotional} ${currency} per position`);
       const tier = findTierForTerm(termSecs);
+      // only for a term on offer: a lock at the rate of another term is not what the LP priced
+      const longLock = body.longLock === true && manifestV9 && useV7Server && Number(body.maxManifestVersion) >= 9;
+      if (body.longLock === true && !longLock) throw new RpcError(400, "this LP offers no terms that lock the long side");
+      if (longLock && tier.termSecs !== termSecs) throw new RpcError(400, "this LP does not offer this term");
+      if (longLock) {
+        const now = Math.floor(Date.now() / 1000);
+        try {
+          refundSequence(longExitDelaySecs({ endsAt: now + termSecs, madeAt: now, exitDelaySecs: Number(exitDelaySecs) }));
+        } catch {
+          throw new RpcError(400, "this term is too long to lock the long side");
+        }
+      }
       const spot = await requireSpot(currency);
       const minUsd = await effectiveMinNotional(spot.price);
       if (notional < minUsd) throw new RpcError(400, `at least ${minUsd} ${currency} per position`);
@@ -1862,6 +1928,7 @@ export async function createLpServer({
         effectiveSpotUsd: effectiveSpot,
         spreadBps: tier.spreadBps,
         termSecs,
+        ...(longLock ? { longLock: true } : {}),
         fundingRateBpsPerDay: sideFundingBps,
         userCollateralSats,
         lpCollateralSats,
@@ -1906,13 +1973,17 @@ export async function createLpServer({
       const useV7 = Boolean(quote.manifestV7 ?? useV7Server);
       const useV6 = useV6Server || useV7;
       const useV5 = useV5Server || useV6;
+      const openedAt = Math.floor(Date.now() / 1000);
+      const endsAt = openedAt + Number(quote.termSecs || tiers[0].termSecs);
+      if (quote.longLock && !(Number(body.maxManifestVersion) >= 9)) throw new RpcError(400, "refresh the app: it does not know this contract");
+      const longLock = quote.longLock ? newLongLock({ side: quote.side, userPubHex: body.userPubHex, openedAt, endsAt }) : null;
       const { vtxoScript: contractScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
         lpKey.pubXOnly,
         serverXOnly,
         exitDelaySecs,
         posQuorum,
-        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7 }
+        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7, longLock }
       );
       const disputeControlBlockHex = disputeClosure
         ? hex.encode(
@@ -1989,11 +2060,9 @@ export async function createLpServer({
       attachTapscriptSig(lpCkSigned, 0, lpKey.pubXOnly, lpDefaultLeafHash, schnorrSign(lpKey, lpCkHash));
 
       const positionId = `pos-${crypto.randomBytes(6).toString("hex")}`;
-      const openedAt = Math.floor(Date.now() / 1000);
       const primaryOracle = (quote.oracleQuorum || oracleQuorum)?.oracles?.[0];
       const cur = (quote.currency || "USD").toUpperCase();
       const openTermSecs = Number(quote.termSecs || tiers[0].termSecs);
-      const endsAt = openedAt + openTermSecs;
       const oracleEventId = `btc${cur.toLowerCase()}-${endsAt}`;
       const useLeanDisputeMode = Boolean(disputeClosure);
       let disputeManifest = null;
@@ -2011,11 +2080,12 @@ export async function createLpServer({
           useV5,
           useV6,
           useV7,
+          longLock,
           watchtowerBounty: newBountyTerms(body, quote.totalCollateralSats, {
             expiresAt: firstExpiry([userCoin, lpVtxo]),
             endsAt,
             openedAt,
-          }),
+          }, longLock),
         });
       }
       const liveAnn =
@@ -2046,6 +2116,7 @@ export async function createLpServer({
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
             watchtowerBackupPubs: body.watchtowerPubHex ? body.watchtowerBackupPubs : [],
             refundLockTime: computeRefundLockTime({ endsAt, watchtowerStartAt: disputeManifest?.watchtower_start_at }),
+            disputeDelaySecs: lastDisputeDelaySecs(disputeManifest, exitDelaySecs),
             carriedInterestUsd: 0,
             fundingRateBpsPerDay: quote.fundingRateBpsPerDay,
             termSecs: openTermSecs,
@@ -2220,13 +2291,17 @@ export async function createLpServer({
       const useV7 = Boolean(quote.manifestV7 ?? useV7Server);
       const useV6 = useV6Server || useV7;
       const useV5 = useV5Server || useV6;
+      const openedAt = Math.floor(Date.now() / 1000);
+      const endsAt = openedAt + Number(quote.termSecs || tiers[0].termSecs);
+      if (quote.longLock && !(Number(body.maxManifestVersion) >= 9)) throw new RpcError(400, "refresh the app: it does not know this contract");
+      const longLock = quote.longLock ? newLongLock({ side: quote.side, userPubHex: body.userPubHex, openedAt, endsAt }) : null;
       const { vtxoScript: contractScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
         lpKey.pubXOnly,
         serverXOnly,
         exitDelaySecs,
         posQuorum,
-        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7 }
+        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7, longLock }
       );
       if (!disputeClosure) throw new RpcError(400, "a strict open needs a contract with dispute leaves");
       const ui = body.userInput || {};
@@ -2307,9 +2382,7 @@ export async function createLpServer({
         }
 
         const positionId = `pos-${crypto.randomBytes(6).toString("hex")}`;
-        const openedAt = Math.floor(Date.now() / 1000);
         const termSecs = Number(quote.termSecs || tiers[0].termSecs);
-        const endsAt = openedAt + termSecs;
         const disputeControlBlockHex = hex.encode(
           btc.TaprootControlBlock.encode(contractScript.findLeaf(disputeClosure.scriptHex)[0])
         );
@@ -2327,12 +2400,13 @@ export async function createLpServer({
           useV5,
           useV6,
           useV7,
+          longLock,
           // a stand-in, like the coin: the batch tells when it expires
           watchtowerBounty: newBountyTerms(body, quote.totalCollateralSats, {
             expiresAt: openedAt + BATCH_LIFE_SECS,
             endsAt,
             openedAt,
-          }),
+          }, longLock),
         });
         const position = {
           positionId,
@@ -2564,13 +2638,19 @@ export async function createLpServer({
       if (body.vtxoTxid !== pos.vtxoTxid) throw new RpcError(409, "the position's coin is another one at the LP");
       const userTreeKey = String(body.userTreeKeyHex || "").toLowerCase();
       if (!/^0[23][0-9a-f]{64}$/.test(userTreeKey)) throw new RpcError(400, "userTreeKeyHex must be a compressed key");
-      if (!payout) renewedPapers(pos, "00".repeat(32)); // refuse here what could not be signed later
+      if (payout) refuseWhileLocked(pos); // a payout ends the position; renewing the coin does not
+      const next = renewedContract(pos);
+      if (!payout) {
+        // refuse here what could not be signed later
+        renewedPapers(pos, "00".repeat(32));
+        renewedPapers(next, "00".repeat(32));
+      }
       const [info, r] = await Promise.all([
         arkProvider.getInfo(),
         indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] }),
       ]);
       const oldCoin = (r?.vtxos || [])[0];
-      const contractOut = { scriptHex: pos.contractPkScriptHex, amount: Number(pos.totalCollateralSats) };
+      const contractOut = { scriptHex: next.contractPkScriptHex, amount: Number(pos.totalCollateralSats) };
       const baseFee = payout ? 0 : estimateRenewIntentFeeSats(info, oldCoin, [], [contractOut]);
       const blocked = renewBlocked(oldCoin, pos.totalCollateralSats, undefined, {
         // a paid batch only anchors a coin that is not in a batch yet
@@ -2584,7 +2664,7 @@ export async function createLpServer({
       for (const [id, x] of renewals) if (!x.started && Date.now() - x.at > RENEW_PROPOSAL_MS) renewals.delete(id);
       if (renewals.size >= MAX_RENEW_PROPOSALS) throw new RpcError(503, "too many renewals in progress; try again later");
 
-      let outputs = null;
+      let outputs = next === pos ? null : [contractOut];
       let terms = {};
       let extraInputs = [];
       let feeSats = 0;
@@ -2696,6 +2776,7 @@ export async function createLpServer({
       const expireAt = Math.floor(Date.now() / 1000) + RENEW_INTENT_SECS;
       renewals.set(renewId, {
         pos,
+        next,
         treeKey,
         cosigners: [userTreeKey, treeKey.pubHex],
         expireAt,
@@ -2719,6 +2800,8 @@ export async function createLpServer({
         lpTreeKeyHex: treeKey.pubHex,
         expireAt,
         recover,
+        // v9: the app checks it against its own clock and builds the same contract
+        ...(next === pos ? {} : { longExitDelaySecs: next.disputeManifest.long_exit_delay_secs }),
         ...(feePayer ? { feePayer } : {}),
         ...(payout ? { ...terms, lpScriptHex: outputs[1].scriptHex } : {}),
       };
@@ -2794,7 +2877,7 @@ export async function createLpServer({
               return;
             }
             s.outpoint = outpoint;
-            s.papers = renewedPapers(pos, outpoint.split(":")[0], s.watchtowerPubHex, expiresAt, s.watchtowerBackupPubs);
+            s.papers = renewedPapers(s.next, outpoint.split(":")[0], s.watchtowerPubHex, expiresAt, s.watchtowerBackupPubs);
             s.coin.resolve(s.papers);
             // nothing is signed away afterwards, so the tree is signed only with both signatures
             if (s.recover) await within(s.signed.promise, 25_000, "the user's signature");
@@ -2842,9 +2925,9 @@ export async function createLpServer({
       if (!body.userManifestSigHex) throw new RpcError(400, "the manifest signature is missing");
       const disputeManifest = withUserSig(s.papers.disputeManifest, body.userManifestSigHex);
       const exitSuite = withUserRefundSig(s.papers.exitSuite, body.userRefundSigHex, {
-        contractPkScriptHex: s.pos.contractPkScriptHex,
+        contractPkScriptHex: s.next.contractPkScriptHex,
         totalCollateralSats: s.pos.totalCollateralSats,
-        exitScriptHex: s.pos.exitScriptHex,
+        exitScriptHex: s.next.exitScriptHex,
         userPubHex: s.pos.userPubHex,
       });
       if (s.forfeited) throw new RpcError(409, "already done");
@@ -2878,6 +2961,13 @@ export async function createLpServer({
             prevVtxoTxid: s.pos.vtxoTxid,
             vtxoTxid: txid,
             vtxoVout: 0,
+            ...(s.next === s.pos
+              ? {}
+              : Object.fromEntries(
+                  ["contractPkScriptHex", "contractTapTreeHex", "settleScriptHex", "exitScriptHex", "disputeScriptHex", "disputeControlBlockHex", "disputeCsvSequence", "exitDelaySecs"].map(
+                    (k) => [k, s.next[k]]
+                  )
+                )),
             disputeManifest,
             exitSuite,
             renewedTxid: txid,
@@ -2961,6 +3051,19 @@ export async function createLpServer({
       const useV7 = useV7Server || Number(pos.disputeManifest?.manifest_version) >= 7;
       const useV6 = useV6Server || useV7;
       const useV5 = useV5Server || useV6;
+      const termSecs = Number(body.termSecs || pos.termSecs || tiers[0].termSecs);
+      const rolledAt = Math.floor(Date.now() / 1000);
+      // a v9 contract stays one: the new term locks the long side again
+      let longLock = null;
+      if (longLockOf(pos.disputeManifest)) {
+        if (!(Number(body.maxManifestVersion) >= 9)) throw new RpcError(400, "refresh the app: it does not know this contract");
+        // the LP is locked itself when it is long: only for a term it offers
+        if (findTierForTerm(termSecs).termSecs !== termSecs) throw new RpcError(400, "this LP does not offer this term");
+        if (side === "long" && rolledAt + termSecs < Number(pos.disputeManifest.ends_at)) {
+          throw new RpcError(400, "a new term cannot end before the one this long is locked for");
+        }
+        longLock = newLongLock({ side, userPubHex: pos.userPubHex, openedAt: rolledAt, endsAt: rolledAt + termSecs });
+      }
       // the new term's contract: a roll moves an older one to the rule of two out of three parties
       const { vtxoScript: newScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
@@ -2968,7 +3071,7 @@ export async function createLpServer({
         serverXOnly,
         exitDelaySecs,
         posQuorum,
-        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7 }
+        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7, longLock }
       );
       if (!disputeClosure) throw new RpcError(400, "this contract has no oracles; close it and lock again");
 
@@ -2998,7 +3101,6 @@ export async function createLpServer({
       const ckUnsignedB64 = base64.encode(ck.toPSBT());
       const lpCkSig = schnorrSign(lpKey, ckHash);
 
-      const termSecs = Number(body.termSecs || pos.termSecs || tiers[0].termSecs);
       // The LP cannot force an exit before the new term ends: the coin must outlive it
       const rollCoin = (
         await indexerProvider
@@ -3011,7 +3113,6 @@ export async function createLpServer({
       const rollTier = findTierForTerm(termSecs);
       const newFundingRateBpsPerDay =
         side === "long" ? -rollTier.fundingRateBpsPerDay : rollTier.fundingRateBpsPerDay;
-      const rolledAt = Math.floor(Date.now() / 1000);
       // The rolled coin is a new coin: without its own manifest no dispute can be signed for it
       const disputeManifest = buildDisputeManifest({
         contractId: pos.positionId,
@@ -3056,7 +3157,8 @@ export async function createLpServer({
                 expiresAt: batchExpiresAt(rollCoin),
                 endsAt: rolledAt + termSecs,
                 openedAt: rolledAt,
-              }),
+              }, longLock),
+              longExitDelaySecs: longLock?.delaySecs,
             }
           : {}),
       });
@@ -3085,6 +3187,7 @@ export async function createLpServer({
             watchtowerPubHex: body.watchtowerPubHex || lpKey.pubHex,
             watchtowerBackupPubs: body.watchtowerPubHex ? body.watchtowerBackupPubs : [],
             refundLockTime,
+            disputeDelaySecs: lastDisputeDelaySecs(disputeManifest, exitDelaySecs),
             carriedInterestUsd: newCarriedInterestUsd,
             fundingRateBpsPerDay: newFundingRateBpsPerDay,
             termSecs,
@@ -3249,6 +3352,7 @@ export async function createLpServer({
       if (await blindWatcher.hasActiveBlindExit(pos)) {
         throw new RpcError(409, "Blind Oracle exit already requested for this contract — settle at slot price");
       }
+      refuseWhileLocked(pos);
 
       const { closeSpotUsd, accruedInterestUsd, userPayout, lpPayout } = await priceClosePosition(
         pos,
@@ -3372,6 +3476,7 @@ export async function createLpServer({
       const pos = data.positions[body.positionId];
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
+      refuseWhileLocked(pos);
       if (!pos.contractTapTreeHex || !pos.exitScriptHex) {
         throw new RpcError(400, "position lacks Leaf 1 script data for cooperative L1 close");
       }
