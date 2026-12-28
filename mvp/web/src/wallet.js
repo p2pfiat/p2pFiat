@@ -56,7 +56,9 @@ import { computeKormirOutcomePoint, fetchSlotAttestationProofs, oraclesAnswering
 import {
   mergeRecoveredLpPositions,
   lpCoinPatch,
-  recoveredPositionRefusal,
+  recoveredRecordRefusal,
+  recoveredCoinRefusal,
+  recoveredRecord,
   buildPendingPosition,
   reconcilePendingPosition,
   spentByTx,
@@ -2593,6 +2595,8 @@ export class BrowserP2pFiatWallet {
           console.warn(`[recover] ${r?.positionId}: not taken over from the LP: ${why}`);
           continue;
         }
+        real.push(recoveredRecord(r));
+        continue;
       }
       real.push(r);
     }
@@ -2624,11 +2628,14 @@ export class BrowserP2pFiatWallet {
     return { recoveredCount, recoveredIds, closedIds, adoptedIds };
   }
 
-  /** See recoveredPositionRefusal: null when the LP's record may be taken over. */
+  /** Why the LP's record of an unknown position is not taken over, or null when it is. */
   async _recoveryRefusal(remote) {
-    const outpoint = { txid: remote?.vtxoTxid, vout: Number(remote?.vtxoVout || 0) };
-    const coin = outpoint.txid ? (await this.indexerProvider.getVtxos({ outpoints: [outpoint] }))?.vtxos?.[0] : null;
-    return recoveredPositionRefusal(remote, coin, { userPubHex: this.userKey.pubHex, sigValid: manifestSigValid });
+    // the signature first: nothing is asked of the indexer for a record that is not this wallet's
+    const why = recoveredRecordRefusal(remote, { userPubHex: this.userKey.pubHex, sigValid: manifestSigValid });
+    if (why) return why;
+    const outpoint = { txid: String(remote.vtxoTxid).toLowerCase(), vout: Number(remote.vtxoVout || 0) };
+    const coin = (await this.indexerProvider.getVtxos({ outpoints: [outpoint] }))?.vtxos?.[0];
+    return recoveredCoinRefusal(remote.disputeManifest, coin);
   }
 
   /**

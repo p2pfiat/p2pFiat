@@ -280,6 +280,7 @@ test("lpCoinPatch: what makes the LP's coin one to take over", () => {
   const manifest = {
     vtxo_outpoint: `${TX_2}:0`, user_pubkey_hex: USER_A, lp_pubkey_hex: LP_PUB, vtxo_pk_script_hex: "51202222",
     total_collateral_sats: 10_000, dispute_script_hex: "abcd", user_manifest_sig_hex: "us", lp_manifest_sig_hex: "ls",
+    notional_fiat: 5.01, funding_rate_bps_per_day: 3, opened_at: 2_000, ends_at: 88_400,
   };
   const remote = {
     ...local, autoRoll: false, lpUrl: "http://elsewhere", vtxoTxid: TX_2, contractPkScriptHex: "51202222",
@@ -288,7 +289,17 @@ test("lpCoinPatch: what makes the LP's coin one to take over", () => {
   const sigValid = (_m, sig, pub) => (sig === "us" && pub === USER_A) || (sig === "ls" && pub === LP_PUB);
   const check = (l, r) => lpCoinPatch(l, r, { userPubHex: USER_A, sigValid });
 
-  const { patch } = check(local, remote);
+  // the terms beside the manifest do not count
+  const { patch } = check(local, { ...remote, notional: 0.01, carriedInterestUsd: -99, fundingRateBpsPerDay: -50_000 });
+  assert.equal(patch.notional, 5.01);
+  assert.equal(patch.carriedInterestUsd, 0);
+  assert.equal(patch.fundingRateBpsPerDay, 3);
+  assert.equal(patch.termSecs, 86_400);
+  assert.equal(patch.lastRolledAt, 2_000);
+  // an amount this app knows stays: what the manifest has on top of it is carried interest
+  const known = check({ ...local, notional: 5 }, { ...remote, notional: 0.01 }).patch;
+  assert.equal(known.notional, 5);
+  assert.equal(known.carriedInterestUsd, 0.01);
   assert.equal(patch.vtxoTxid, TX_2);
   assert.equal(patch.prevVtxoTxid, TX_1);
   assert.equal(patch.renewCount, 1);

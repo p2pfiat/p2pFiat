@@ -913,7 +913,25 @@ test("a position only the LP knows needs this wallet's signature and its coin", 
   coins.set(key, { ...coin, isSpent: true, isUnrolled: true });
   assert.equal((await sync(mine))[mine.positionId]?.status, "open", "unrolled to Bitcoin, still this wallet's");
   coins.set(key, coin);
-  assert.equal((await sync(mine))[mine.positionId]?.status, "open");
+  // a true manifest with made-up terms beside it: a close is checked against the signed ones
+  const got = (
+    await sync({
+      ...mine,
+      notional: 0.01, notionalUsd: 0.01, carriedInterestUsd: -99, fundingRateBpsPerDay: -50_000,
+      exitReserveSats: 1, side: undefined, lpPubHex: "ab".repeat(32), openedAt: 1, autoRoll: true, onchain: true,
+    })
+  )[mine.positionId];
+  const signed = mine.disputeManifest;
+  assert.equal(got?.status, "open");
+  assert.equal(got.notional, signed.notional_fiat);
+  assert.equal(got.carriedInterestUsd, 0);
+  assert.equal(got.fundingRateBpsPerDay, signed.funding_rate_bps_per_day);
+  assert.equal(got.exitReserveSats, Number(signed.exit_reserve_sats || 0));
+  assert.equal(got.side, signed.side);
+  assert.equal(got.lpPubHex, signed.lp_pubkey_hex);
+  assert.equal(got.openedAt, signed.opened_at);
+  assert.equal(got.autoRoll, undefined);
+  assert.equal(got.onchain, undefined);
   W.savePositions(before);
 });
 
