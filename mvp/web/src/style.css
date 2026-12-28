@@ -1194,10 +1194,6 @@ body.wallet-busy [data-recover-tx] {
   color: var(--accent);
   border: 1px solid rgba(247, 147, 26, 0.4);
 }
-.arrow-pill.warn {
-  border-color: rgba(247, 147, 26, 0.45);
-  color: var(--accent);
-}
 .lp-state-tag {
   font-size: 0.71rem;
   font-weight: 600;
