@@ -20,7 +20,7 @@ const boarding = btc.p2tr(randomEvenKey().pubXOnly, undefined, NET).address;
 const txid = (n) => String(n).padStart(64, "0");
 
 /** A chain with the LP's coins on it: [n, sats, where, { age, confirmed, arkade }]. */
-function lpOn(coins, { feesInUse = false, feeRate = 2 } = {}) {
+function lpOn(coins, { feesInUse = false, feeRate = 2, refuse = false } = {}) {
   const at = { pool: addressOf(scripts[0].pkScript), former: addressOf(scripts[1].pkScript), fees: fee.address, boarding };
   const utxos = (address) =>
     coins
@@ -39,6 +39,7 @@ function lpOn(coins, { feesInUse = false, feeRate = 2 } = {}) {
       if (m) return utxos(m[1]);
       if (path === "/blocks/tip/hash") return "tip";
       if (path === "/block/tip") return { mediantime: TIP };
+      if (path === "/tx" && refuse) throw new Error("refused");
       if (path === "/tx" && body) return state.sent.push(body), "ok";
       throw new Error(`unexpected ${path}`);
     },
@@ -110,9 +111,22 @@ test("the fee address is used last, and not while an exit needs it", async () =>
   assert.ok(schnorr.verify(sig, hash, fee.script.slice(2)));
 
   state.feesInUse = true;
+  state.now = 600_000; // long after the first one
   await assert.rejects(lp.move({ amountSats: 80_000, maxFee: 1_000 }), /not enough on Bitcoin: 30000 sats can be used/);
   assert.equal((await lp.plan({ amountSats: "max" })).coins.length, 1);
   assert.equal(state.sent.length, 1);
+});
+
+test("a coin just used is not offered again, also when the explorer still shows it", async () => {
+  const { lp, state } = lpOn([[1, 30_000, "pool"], [10, 20_000, "fees"]]);
+  await lp.move({ amountSats: 25_000, maxFee: 1_000 });
+  assert.equal((await lp.summary()).readySats, 20_000);
+  await assert.rejects(lp.move({ amountSats: 25_000, maxFee: 1_000 }), /not enough on Bitcoin: 20000/);
+  assert.equal(state.sent.length, 1);
+  // refused by the explorer: the coin stays
+  const other = lpOn([[1, 30_000, "pool"]], { refuse: true });
+  await assert.rejects(other.lp.move({ amountSats: 25_000, maxFee: 1_000 }), /refused/);
+  assert.equal((await other.lp.summary()).readySats, 30_000);
 });
 
 test("amounts and fees that cannot be are refused, and nothing is sent", async () => {

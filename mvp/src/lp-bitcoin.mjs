@@ -16,6 +16,7 @@ export const MIN_TO_ARKADE_SATS = 1_000;
 const DUST = 546;
 const VBYTES = { base: 11, out: 43, pool: SPENDING_SWEEP_VBYTES_PER_IN, fees: 58 };
 const KEEP_MS = 60_000;
+const SENT_MS = 10 * 60_000;
 
 const sum = (coins) => coins.reduce((n, c) => n + c.value, 0);
 
@@ -73,6 +74,7 @@ export async function buildToArkadeTx({ coins, amountSats, changeSats, lpKey, ex
  * reads the chain and sends; `feesInUse()` is true while a forced exit needs the fee address.
  */
 export function createLpBitcoin({ scripts, exitDelaySecs, lpKey, feeAddress, getBoardingAddress, network, esplora, indexerProvider, getFeeRate, feesInUse = () => false, now = Date.now }) {
+  const sent = new Map(); // coins used a moment ago; the explorer may still show them
   const feeScript = btc.OutScript.encode(btc.Address(network).decode(feeAddress));
 
   async function poolCoins() {
@@ -99,12 +101,13 @@ export function createLpBitcoin({ scripts, exitDelaySecs, lpKey, feeAddress, get
   }
 
   async function coins() {
+    for (const [id, at] of sent) if (now() - at >= SENT_MS) sent.delete(id);
     const [pool, fees] = await Promise.all([poolCoins(), esplora(`/address/${feeAddress}/utxo`)]);
     const busy = feesInUse();
     return [
       ...pool,
       ...fees.map((u) => ({ kind: "fees", txid: u.txid, vout: u.vout, value: Number(u.value), script: feeScript, ready: Boolean(u.status?.confirmed) && !busy, readyAt: null })),
-    ];
+    ].filter((c) => !sent.has(`${c.txid}:${c.vout}`));
   }
 
   async function plan({ amountSats }) {
@@ -145,6 +148,7 @@ export function createLpBitcoin({ scripts, exitDelaySecs, lpKey, feeAddress, get
       const boardingAddress = await getBoardingAddress();
       const { txid, rawHex } = await buildToArkadeTx({ ...p, lpKey, exitDelaySecs, boardingAddress, feeAddress, network });
       await esplora("/tx", rawHex);
+      for (const c of p.coins) sent.set(`${c.txid}:${c.vout}`, now());
       kept = null;
       return { ...shown(p), txid };
     },
