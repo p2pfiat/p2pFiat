@@ -54,6 +54,7 @@ test("an order of another user fits only the side it asks for, an LP both", () =
     assert.equal(offerFitsSide({ makerType: "p2p", takerSide: side }, side === "long" ? "short" : "long"), false);
     assert.equal(offerFitsSide({ makerType: "p2p" }, side), false);
     assert.equal(offerFitsSide({}, side), true);
+    assert.equal(offerFitsSide(null, side), true);
   }
 });
 

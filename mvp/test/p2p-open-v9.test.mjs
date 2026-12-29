@@ -646,6 +646,9 @@ test("the amount of an order fits the amount field: sats for a long, else fiat",
     if (side === "short") assert.equal(Number(((Number(input) / 1e8) * SPOT).toFixed(2)), notional);
     assert.equal(orderAmountInput({ ...o, makerType: "lp" }), null);
     assert.equal(orderAmountInput({ ...o, exactNotional: undefined }), null);
+    for (const spotPrice of [undefined, 0, -1, NaN, Infinity]) {
+      assert.equal(orderAmountInput({ ...o, spotPrice }), side === "short" ? null : input, String(spotPrice));
+    }
   }
   assert.equal(orderAmountInput(null), null);
 });

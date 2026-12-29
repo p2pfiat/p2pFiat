@@ -56,7 +56,7 @@ import {
 } from "./autoroll.js";
 import { l1CloseLabel, l1CloseTimes, l1PositionText } from "./l1-position.js";
 import { lockAgainText, ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
-import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, lockLongText, openFeeText, orderAmountInput } from "./p2p-open.js";
+import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, lockLongText, openFeeText } from "./p2p-open.js";
 import {
   BrowserP2pFiatWallet,
   ARK_SERVER_PRESETS,
@@ -154,6 +154,7 @@ import {
   withFiatSendLock,
 } from "./fiat-send.js";
 import { positionSummary, showToFiat, simpleViewHint } from "./simple-view.js";
+import { createOfferPick } from "./offer-pick.js";
 import { offerFitsSide, pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
 import { collectScanInputs } from "./position-scan.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
@@ -989,11 +990,7 @@ let vaultIsMax = false;
 const orderBook = new LocalOrderBook();
 orderBook.lockedOrders = LOCKED_P2P_ORDERS;
 let relaySub = null;
-let manualOfferKey = null;
-// The fixed amount of the picked order of another user: { offerKey, side, input, notional }. While
-// the amount field still says `input`, that is the amount, whatever the price does meanwhile.
-let pickedOrderAmount = null;
-let manualOfferQuorum = null;
+const offerPick = createOfferPick();
 const syncedLpKeys = new Set();
 const lpStatusFeedCache = new Map();
 
@@ -1664,8 +1661,8 @@ function closedToastText(id, closed) {
 }
 
 function getActiveTradeNotionalFiat() {
-  const p = pickedOrderAmount;
-  if (p && p.offerKey === manualOfferKey && p.side === activeSide && p.input === $("usd-input")?.value) return p.notional;
+  const ofOrder = offerPick.notional($("usd-input")?.value, activeSide, orderBook.offers);
+  if (ofOrder) return ofOrder; // exactly that, whatever the price does meanwhile
   const raw = Number($("usd-input")?.value || 0);
   if (activeSide === "long") {
     const sp = spots[activeCurrency] || spots.USD || 60000;
@@ -1683,14 +1680,14 @@ function getSelectedLp({ unattended = false } = {}) {
   const offers = orderBook
     .getOffers({ pair: activePair(), notionalFiat: amt })
     .filter((o) => (unattended ? o.makerType !== "p2p" : offerFitsSide(o, activeSide)));
-  const picked = manualOfferKey ? offers.find((o) => offerKeyOf(o) === manualOfferKey) : null;
+  const picked = offerPick.key ? offers.find((o) => offerKeyOf(o) === offerPick.key) : null;
   const chosen = picked || pickAutoOffer(offers, getEffectiveNostraclePool());
   if (!chosen) {
     return { url: getLpUrl(), lpName: "Fallback LP", pubkey: null, fromOrderbook: false };
   }
   return {
     // picking an offer accepts the oracles shown at that moment, not what it says later
-    acceptOracles: Boolean(picked) && sameQuorum(manualOfferQuorum, picked.oracleQuorum),
+    acceptOracles: Boolean(picked) && sameQuorum(offerPick.quorum, picked.oracleQuorum),
     url: chosen.endpointUrl || "",
     lpName: chosen.lpName || chosen.pubkey.slice(0, 10),
     pubkey: chosen.pubkey,
@@ -2003,6 +2000,7 @@ function renderNostracles() {
 }
 
 function renderOrderBook() {
+  if (offerPick.dropIfGone(orderBook.offers)) fetchQuoteUi(); // the quote shown is of that order
   const amt = getActiveTradeNotionalFiat();
   const pair = activePair();
   const sym = curSym();
@@ -2027,7 +2025,7 @@ function renderOrderBook() {
   }
 
   const best = pickAutoOffer(offers.filter((o) => offerFitsSide(o, activeSide)), getEffectiveNostraclePool());
-  $("ob-auto-btn").textContent = manualOfferKey ? "Switch to Auto Best" : "Auto Best ✓";
+  $("ob-auto-btn").textContent = offerPick.key ? "Switch to Auto Best" : "Auto Best ✓";
 
   const obToggle = $("ob-toggle-btn");
   if (obToggle) {
@@ -2102,15 +2100,12 @@ function renderOrderBook() {
         showToast("This is your own live P2P order — waiting for a peer to match it");
         return;
       }
-      manualOfferKey = oKey;
-      manualOfferQuorum = clicked?.oracleQuorum || null;
+      const input = offerPick.choose(oKey, clicked);
       if (clicked?.makerType === "p2p") {
         activeSide = clicked.takerSide === "long" ? "long" : "short";
-        const input = orderAmountInput(clicked);
         if (input) {
           clearAmountChips(); // or the next applyCurrencyUi puts their amount back
           $("usd-input").value = input;
-          pickedOrderAmount = { offerKey: oKey, side: activeSide, input, notional: Number(clicked.exactNotional) };
         }
         applyCurrencyUi();
       }
@@ -8950,7 +8945,7 @@ async function boot() {
     fetchQuoteUi();
   };
   $("ob-auto-btn").onclick = () => {
-    manualOfferKey = null;
+    offerPick.clear();
     renderOrderBook();
     refresh();
     fetchQuoteUi();
@@ -9011,6 +9006,7 @@ async function boot() {
     chip.onclick = () => {
       clearAmountChips();
       chip.classList.add("active");
+      offerPick.amountOrSideChanged();
       $("usd-input").value =
         activeSide === "long" ? chip.getAttribute("data-sats") || "5000" : chip.getAttribute("data-usd");
       renderOrderBook();
@@ -9021,6 +9017,7 @@ async function boot() {
   // while typing already: the click on the button may follow at once
   $("usd-input").oninput = () => {
     clearAmountChips();
+    offerPick.amountOrSideChanged();
     prepareOpenSoon();
   };
   $("usd-input").onchange = () => {
@@ -9031,7 +9028,7 @@ async function boot() {
   document.querySelectorAll(".cur-btn").forEach((btn) => {
     btn.onclick = () => {
       activeCurrency = btn.getAttribute("data-cur") || "USD";
-      manualOfferKey = null;
+      offerPick.clear();
       applyCurrencyUi();
       applyLiveSpot(activeCurrency);
       renderHistory(lastHistory);
@@ -9290,6 +9287,7 @@ async function boot() {
     btn.onclick = () => {
       const next = btn.getAttribute("data-side") === "long" ? "long" : "short";
       if (next !== activeSide) {
+        offerPick.amountOrSideChanged();
         const sp = spots[activeCurrency] || spots.USD || 60000;
         const curVal = Number($("usd-input").value || 0);
         if (next === "long") {

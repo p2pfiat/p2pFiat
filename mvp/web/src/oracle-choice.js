@@ -44,7 +44,7 @@ export function reviewQuorum(q, approved = []) {
 }
 
 /** Whether `offer` can be taken as `side`: an LP takes both, an order of another user only one. */
-export const offerFitsSide = (offer, side) => offer.makerType !== "p2p" || offer.takerSide === side;
+export const offerFitsSide = (offer, side) => offer?.makerType !== "p2p" || offer.takerSide === side;
 
 /** The offer to use when the user picked none: the best one whose oracles are all approved. */
 export function pickAutoOffer(offers, approved) {
