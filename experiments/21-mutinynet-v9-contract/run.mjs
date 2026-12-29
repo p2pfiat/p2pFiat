@@ -67,24 +67,28 @@ function keyOf(name) {
 }
 const identity = (name) => SingleKey.fromPrivateKey(keyOf(name).privBytes);
 
-const arkProvider = new RestArkProvider(ARK_URL);
-const indexer = new RestIndexerProvider(ARK_URL);
-const onchain = new EsploraProvider(ESPLORA_URL);
-const info = await arkProvider.getInfo();
-const serverXOnly = toXOnly(hex.decode(info.signerPubkey));
-const EXIT = Number(info.unilateralExitDelay);
-const checkpointTapscript = CSVMultisigTapscript.decode(hex.decode(info.checkpointTapscript));
-
-async function retry(fn, times = 5) {
+const NETWORK = /fetch failed|network request failed|timed? ?out|ECONN|ENOTFOUND|EAI_AGAIN|socket|\b(429|502|503|504)\b/i;
+/** For reads only. The default outlasts a network outage of about 15 minutes. */
+async function retry(fn, times = 35) {
   for (let i = 1; ; i++) {
     try {
       return await fn();
     } catch (e) {
       if (i >= times) throw e;
-      await sleep(3_000 * i);
+      if (i === 5) say(`still trying: ${String(e?.message || e).slice(0, 160)}`);
+      await sleep(Math.min(30_000, 3_000 * i));
     }
   }
 }
+
+const arkProvider = new RestArkProvider(ARK_URL);
+const indexer = new RestIndexerProvider(ARK_URL);
+const onchain = new EsploraProvider(ESPLORA_URL);
+const info = await retry(() => arkProvider.getInfo());
+const serverXOnly = toXOnly(hex.decode(info.signerPubkey));
+const EXIT = Number(info.unilateralExitDelay);
+const checkpointTapscript = CSVMultisigTapscript.decode(hex.decode(info.checkpointTapscript));
+
 const esplora = (p) =>
   retry(async () => {
     const res = await fetch(`${ESPLORA_URL}${p}`);
@@ -122,13 +126,19 @@ async function accepted(test, fn) {
   }
 }
 /** Refused, and for the reason we want: a refusal for another reason proves nothing. */
-async function refused(test, why, fn) {
+async function refused(test, why, fn, tries = 6) {
+  let res;
   try {
-    return await record(test, false, "accepted", await fn());
+    res = await fn();
   } catch (e) {
     const msg = String(e?.message || e);
+    if (!why.test(msg) && NETWORK.test(msg) && tries > 1) {
+      await sleep(10_000);
+      return refused(test, why, fn, tries - 1);
+    }
     return record(test, why.test(msg), why.test(msg) ? "refused" : "refused for another reason", msg);
   }
+  return record(test, false, "accepted", res);
 }
 const passed = (test) => fs.existsSync(RESULTS) && fs.readFileSync(RESULTS, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).some((r) => r.test === test && r.ok);
 /** Runs a test once: a restarted run skips what already passed. */
@@ -416,7 +426,7 @@ const memoryStorage = () => ({ walletRepository: new InMemoryWalletRepository(),
 const walletOf = (name) =>
   Wallet.create({ identity: identity(name), arkProvider, indexerProvider: indexer, onchainProvider: onchain, settlementConfig: false, storage: memoryStorage() });
 const feeWallet = () => OnchainWallet.create(identity("fees"), "mutinynet", onchain);
-const confirmed = async (address) => (await onchain.getCoins(address)).filter((c) => c.status.confirmed);
+const confirmed = async (address) => (await retry(() => onchain.getCoins(address))).filter((c) => c.status.confirmed);
 const spotPrice = () =>
   retry(async () => {
     const usd = Number((await (await fetch("https://api.coinbase.com/v2/prices/BTC-USD/spot")).json()).data.amount);
@@ -503,7 +513,7 @@ async function fund() {
     say(`boarding with ${load().boarded}`);
   }
   if (!load().settled) {
-    const mine = async () => (await offchain.getBoardingUtxos()).filter((u) => u.txid === load().boarded && u.status.confirmed);
+    const mine = async () => (await retry(() => offchain.getBoardingUtxos())).filter((u) => u.txid === load().boarded && u.status.confirmed);
     let inputs;
     while (!(inputs = await mine()).length) await sleep(10_000);
     // two coins of their own, so that the unroll does not touch the coins that stay offchain
