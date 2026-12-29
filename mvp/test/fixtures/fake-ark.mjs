@@ -62,6 +62,7 @@ export class FakeArk {
     if (cutoff && Date.now() / 1000 > cutoff) throw new Error("INVALID_VTXO_SCRIPT: deprecated key");
   }
   submitTx = async (tx, cks) => {
+    if (this.fault.submit) throw new Error("refused");
     const ark = decode(tx);
     for (let i = 0; i < ark.inputsLength; i++) {
       sdk.verifyTapscriptSignatures(ark, i, this.expectedPubsForInput(ark, i));
@@ -75,9 +76,10 @@ export class FakeArk {
       const key = this.signerFor(leaf);
       attachTapscriptSig(ark, i, key.pubXOnly, tapLeafHash(leaf), schnorrSign(key, sh));
     }
-    const coins = [...this.coins.values()].find((x) => x.txid === low(decode(cks[0]).getInput(0).txid));
-    coins.isSpent = true;
-    const made = { txid: ark.id, vout: 0, value: Number(ark.getOutput(0).amount), isSpent: false, expiresAt: coins.expiresAt };
+    const spent = cks.map((b64) => [...this.coins.values()].find((x) => x.txid === low(decode(b64).getInput(0).txid)));
+    for (const c of spent) c.isSpent = true;
+    const expiresAt = spent.map((c) => c.expiresAt).sort((x, y) => x - y)[0]; // with the first of them
+    const made = { txid: ark.id, vout: 0, value: Number(ark.getOutput(0).amount), isSpent: false, expiresAt };
     // like Arkade: with holdUntilFinalize the new coin exists only once the tx is finalized
     if (this.fault.holdUntilFinalize) this.held.set(ark.id, made);
     else this.coins.set(`${ark.id}:0`, made);
@@ -97,6 +99,7 @@ export class FakeArk {
     };
   };
   finalizeTx = async (arkTxid) => {
+    if (this.fault.finalize) throw new Error("connection lost");
     this.finalized.push(arkTxid);
     const made = this.held.get(arkTxid);
     if (made) {

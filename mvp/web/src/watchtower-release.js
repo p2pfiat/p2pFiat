@@ -5,7 +5,8 @@ import { hex } from "@scure/base";
 /**
  * What the user signs to tell the watchtower that a coin was spent offchain, for example by a
  * cooperative close. The watchtower believes the operator's "spent" only with such a proof.
- * Must match `release_digest` in `watchtower/src/service.rs`.
+ * Must match `release_digest` in `watchtower/src/service.rs`. Only the contract's user key counts there, so
+ * between two users the app that took the order also releases the other user's watchtower.
  */
 export function watchtowerReleaseDigest(vtxoOutpoint, releasedAt) {
   const msg = `p2pfiat/watchtower-release/v1:${String(vtxoOutpoint).trim().toLowerCase()}:${Number(releasedAt)}`;

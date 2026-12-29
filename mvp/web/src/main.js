@@ -55,7 +55,8 @@ import {
   spotFromHealth,
 } from "./autoroll.js";
 import { l1CloseLabel, l1CloseTimes, l1PositionText } from "./l1-position.js";
-import { lockAgainText, lockedUntil, partyExitDelaySecs } from "./long-lock.js";
+import { lockAgainText, ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
+import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, lockLongText } from "./p2p-open.js";
 import {
   BrowserP2pFiatWallet,
   ARK_SERVER_PRESETS,
@@ -986,6 +987,7 @@ async function runOwnPayoutOp(fn, payoutOf) {
 let vaultDirection = "vault-to-ark"; // "vault-to-ark" | "ark-to-vault"
 let vaultIsMax = false;
 const orderBook = new LocalOrderBook();
+orderBook.lockedOrders = LOCKED_P2P_ORDERS;
 let relaySub = null;
 let manualOfferKey = null;
 let manualOfferQuorum = null;
@@ -1670,11 +1672,11 @@ function getActiveTradeNotionalFiat() {
 function getSelectedLp() {
   const amt = getActiveTradeNotionalFiat();
   const offers = orderBook.getOffers({ pair: activePair(), notionalFiat: amt });
-  if (offers.length === 0) {
-    return { url: getLpUrl(), lpName: "Fallback LP", pubkey: null, fromOrderbook: false };
-  }
   const picked = manualOfferKey ? offers.find((o) => offerKeyOf(o) === manualOfferKey) : null;
   const chosen = picked || pickAutoOffer(offers, getEffectiveNostraclePool());
+  if (!chosen) {
+    return { url: getLpUrl(), lpName: "Fallback LP", pubkey: null, fromOrderbook: false };
+  }
   return {
     // picking an offer accepts the oracles shown at that moment, not what it says later
     acceptOracles: Boolean(picked) && sameQuorum(manualOfferQuorum, picked.oracleQuorum),
@@ -1683,6 +1685,7 @@ function getSelectedLp() {
     pubkey: chosen.pubkey,
     offerKey: offerKeyOf(chosen),
     termSecs: Number(chosen.termSecs || 86_400),
+    longLock: chosen.longLock === true,
     preferNip17: !chosen.endpointUrl,
     relays: Array.isArray(chosen.nip17Relays) ? chosen.nip17Relays : [],
     fromOrderbook: true,
@@ -2060,7 +2063,7 @@ function renderOrderBook() {
       const termTxt = fmtTermShort(o.termSecs);
       const feeTxt = Number(o.spreadBps || 0) > 0 ? ` · Fee ${(Number(o.spreadBps) / 100).toFixed(2)}%` : "";
       const metaLine = isP2p
-        ? `Exact ${fmtFiat(o.exactNotional ?? o.minNotionalUsd, o.currency)} · Term <strong>${termTxt}</strong> · Match → <strong>${takerSideLabel}</strong> · ${fmtYield(-Number(o.fundingRateBpsPerDay || 0))}${feeTxt}`
+        ? `Exact ${fmtFiat(o.exactNotional ?? o.minNotionalUsd, o.currency)} · Term <strong>${termTxt}</strong> · Match → <strong>${takerSideLabel}</strong> · ${fmtYield(-Number(o.fundingRateBpsPerDay || 0))}${feeTxt}${o.longLock ? " · 🔒 the long side cannot close before the end of the term" : ""}`
         : `Entry <strong>${sym}${entryPrice.toLocaleString()}</strong> · Term <strong>${termTxt}</strong> · <span class="${shownRate >= 0 ? "accent-green" : "accent-red"}">${rateLabel} ${fmtYield(shownRate)}</span> · ${o.pofVerified ? `Max VTXO ${Number(o.maxVtxoSats).toLocaleString()} sats` : `Claimed ${Number(o.availableLiquiditySats).toLocaleString()} sats`}`;
       return `
         <div class="ob-row ${isSelected ? "selected" : ""}" data-offer-key="${escapeHtml(oKey)}">
@@ -2526,9 +2529,6 @@ const positionLpInFlight = new Set();
 let positionLpCheckTimer = null;
 
 /** Whether Close at Spot is possible for `p` now, and if not why (see position-lp-check.js). */
-/** How long this user waits onchain before settling alone: longer for a long in a v9 contract. */
-const ownExitDelaySecs = (p) => partyExitDelaySecs(p.disputeManifest, p.userPubHex, p.exitDelaySecs);
-
 function positionCloseVerdict(p, check = positionLpChecks.get(p.positionId)) {
   const cur = (p.currency || "USD").toUpperCase();
   return closeAtSpotVerdict(check, liveSpot.getSpot(cur), {
@@ -2732,7 +2732,7 @@ function renderPositions() {
           : `${p.watchtower?.outpoint === `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}` ? `<span class="muted">🛡 Sent to Watchtower, not confirmed yet</span> ` : ""}<button class="link-btn" data-wt-nip17="${p.positionId}">🛡 Sync to Watchtower</button>`
         : `<button class="link-btn warn" data-setup-wt="1">⚠ No Watchtower — Set up in Settings →</button>`;
       const legacy = hasLegacyDisputeLeaf(p);
-      const lockEnd = isOpen ? lockedUntil(p.disputeManifest, p.userPubHex, nowSecs) : 0;
+      const lockEnd = isOpen ? ownLockedUntil(p, nowSecs) : 0;
       const closeVerdict = lockEnd
         ? { ok: false, text: `Locked until ${new Date(lockEnd * 1000).toLocaleString()}`, title: "This long cannot be closed before the end of its term" }
         : keyClosed
@@ -6551,6 +6551,7 @@ async function fetchQuoteUi() {
       : "";
     $("quote-box").innerHTML = `
       LP: <strong>${escapeHtml(q.lpName || selected.lpName)}</strong> · Entry: <strong>${sym}${effEntry.toLocaleString()}</strong> · Term: <strong>${termLabel}</strong>${liqLine}<br/>
+      ${q.longLock ? `<span class="warn">🔒 ${side === "long" ? `You cannot close this long for ${termLabel}; the other side can close at any time.` : `The other side is locked for ${termLabel}; you can close at any time.`}</span><br/>` : ""}
       Entry fee: <strong>${fmtSmallFiat(entryFeeFiat)}</strong> (${spreadPct}%) · <span class="${funding >= 0 ? "accent-green" : "accent-red"}"><strong>${fmtYield(funding)}</strong></span><br/>
       ${termLabel} ${side === "long" ? "funding" : "yield"}: <strong class="${termYieldFiat >= 0 ? "accent-green" : "accent-red"}">${termYieldFiat >= 0 ? "+" : ""}${fmtSmallFiat(termYieldFiat)}</strong> · ${netHint}<br/>
       <span class="muted">Your margin: ${q.userCollateralSats.toLocaleString()} sats · LP matches: ${q.lpCollateralSats.toLocaleString()} sats</span>${v7FeeHtml}${mismatchBanner}
@@ -9115,6 +9116,17 @@ async function boot() {
     }
   }
 
+  // terms that lock the long side: in this build or not (see p2p-open.js)
+  if (LOCKED_P2P_ORDERS) {
+    const names = { 28: "4 weeks", 90: "3 months", 180: "6 months" };
+    for (const days of LOCKED_TERM_DAYS) {
+      const opt = new Option(`🔒 ${names[days]}, locked`, String(days));
+      opt.dataset.locks = "1";
+      $("p2p-term-select").add(opt);
+    }
+  }
+  const p2pTermLocks = () => $("p2p-term-select")?.selectedOptions?.[0]?.dataset.locks === "1";
+
   function applyP2pSideUi() {
     const cur = activeCurrency;
     const sp = spots[cur] || spots.USD || 60000;
@@ -9137,6 +9149,11 @@ async function boot() {
     $("p2p-side-explain").innerHTML = isLong
       ? `<strong>🚀 2× Long BTC (Leveraged):</strong> Put up BTC sats as margin for 2× upside (liq. ~50% below entry). Matched with a BTC-backed ${cur} peer.`
       : `<strong>🛡 ${cur} backed by BTC (1× Short BTC):</strong> Lock fixed ${cur} value &amp; earn yield regardless of BTC price. Matched with a 2× Long BTC peer.`;
+    if (p2pTermLocks()) {
+      $("p2p-side-explain").innerHTML += isLong
+        ? `<br/><strong>🔒 You cannot close before the end of this term.</strong> The other side can close at any time.`
+        : `<br/><strong>🔒 The other side cannot close before the end of this term.</strong> You can close at any time.`;
+    }
   }
 
   function applyP2pPreset(preset) {
@@ -9240,7 +9257,7 @@ async function boot() {
         `🟡 <strong>In line with best market offer</strong> (${escapeHtml(mkt.lpName)}) — fair market price.<br/>` +
         `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel}${feeTxt})</span>`;
     }
-    return { makerBpsPerDay, spreadBps, termSecs: termDays * 86_400, spot: mkt.spot };
+    return { makerBpsPerDay, spreadBps, termSecs: termDays * 86_400, longLock: p2pTermLocks(), spot: mkt.spot };
   }
 
   document.querySelectorAll(".side-btn[data-side]").forEach((btn) => {
@@ -9311,6 +9328,7 @@ async function boot() {
       showToast(p2pSide === "long" ? "Enter a valid margin in sats" : "Enter a valid fiat amount");
       return;
     }
+    if (pricing.longLock && p2pSide === "long" && !window.confirm(lockLongText(pricing.termSecs))) return;
     const btn = $("p2p-publish-btn");
     btn.disabled = true;
     btn.textContent = "Publishing to Order Book…";
@@ -9323,6 +9341,7 @@ async function boot() {
         spreadBps: pricing.spreadBps,
         fundingRateBpsPerDay: Number(pricing.makerBpsPerDay.toFixed(2)),
         termSecs: pricing.termSecs,
+        longLock: pricing.longLock,
         expirySecs,
         displayName: nostrProfile?.name || "",
         onOrderFilled: async (pos) => {
@@ -9380,6 +9399,7 @@ async function boot() {
       applyCurrencyUi();
     };
     const selected = getSelectedLp();
+    if (selected.longLock && activeSide === "long" && !window.confirm(lockLongText(selected.termSecs))) return resetOpenBtn();
     const prepared = openPreparer.take(openPrepareKey(selected));
     combiner.reset(); // the user may well be done after this one: only for a new choice
     const cur = activeCurrency;

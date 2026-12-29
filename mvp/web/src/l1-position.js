@@ -2,7 +2,7 @@
 // watchtower): who can close it, and from when. Pure and DOM-free so it can be unit-tested in Node.
 import { accrualEnd } from "./dispute-manifest.js";
 import { csvMaturityStatus } from "./l1-exit.js";
-import { lockedUntil } from "./long-lock.js";
+import { ownLockedUntil } from "./long-lock.js";
 
 /** Send a closing transaction that waits for a block again after this long. */
 export const RESEND_CLOSE_MS = 5 * 60_000;
@@ -27,7 +27,7 @@ export function l1CloseTimes(pos, csv, nowSecs = Math.floor(Date.now() / 1000)) 
     tipMedianTime: csv.tipMedianTime,
     exitDelaySecs: Number(pos?.exitDelaySecs || 512),
   });
-  const lock = lockedUntil(pos?.disputeManifest, pos?.userPubHex, nowSecs);
+  const lock = ownLockedUntil(pos, nowSecs);
   const together = !lock && shared.ready;
   return {
     stage: lock ? "locked" : together ? "open" : "waiting",

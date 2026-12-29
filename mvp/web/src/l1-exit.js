@@ -4,7 +4,7 @@ import { DefaultVtxo, SingleKey, Transaction, timelockToSequence } from "@arkade
 import * as btc from "@scure/btc-signer";
 import { hex, base64 } from "@scure/base";
 import { refundDelaySecs } from "./contract-check.js";
-import { lockedUntil, partyExitDelaySecs } from "./long-lock.js";
+import { ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
 
 export const EXIT_STEP_VBYTES = 350;
 export const CSV_MARGIN_SECS = 600;
@@ -128,7 +128,7 @@ export function evaluatePositionExitPolicy({
   // v9: while this user's long is locked, nothing but moving the coin to Bitcoin is possible
   // Onchain the lock is a delay that the CSV status checks, so the end of the term is read off the
   // same clock as the LP and the card do; the offchain leaves follow Bitcoin's own time.
-  const locked = lockedUntil(pos?.disputeManifest, pos?.userPubHex, isL1Position ? nowSecs : chainNow);
+  const locked = ownLockedUntil(pos, isL1Position ? nowSecs : chainNow);
   const lockText = locked ? `This long is locked until ${new Date(locked * 1000).toLocaleString()}; it can be closed after that.` : null;
   const canCoopCloseOnArk = !isL1Position && !locked && !legacy && arkOnline !== false && !keyClosed;
   const canRollOrRenew = !isL1Position && !legacy && !keyClosed;
@@ -149,7 +149,7 @@ export function evaluatePositionExitPolicy({
     let refundReadable = true;
     try {
       if (hasSignedRefund) {
-        const own = partyExitDelaySecs(pos.disputeManifest, pos.userPubHex, pos.exitDelaySecs || exitDelaySecs || 512);
+        const own = ownExitDelaySecs(pos, pos.exitDelaySecs || exitDelaySecs || 512);
         extraWait = Math.max(0, refundDelaySecs(ref.tx_hex) - own);
       }
     } catch {

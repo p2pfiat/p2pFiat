@@ -80,6 +80,21 @@ export function lockedUntil(manifest, partyPubHex, nowSecs = Math.floor(Date.now
   return nowSecs < lock.endsAt ? lock.endsAt : 0;
 }
 
+/**
+ * The same two for a position record of the app. Which side the app's user is on follows from `side`:
+ * the record is always their own, also when they posted the order and have the LP's place in the
+ * contract (then the manifest names the other user's side, and `userPubHex` is the other user).
+ */
+export function ownLockedUntil(pos, nowSecs = Math.floor(Date.now() / 1000)) {
+  const lock = pos?.side === "long" ? longLockOf(pos.disputeManifest) : null;
+  return lock && nowSecs < lock.endsAt ? lock.endsAt : 0;
+}
+
+export function ownExitDelaySecs(pos, exitDelaySecs = pos?.exitDelaySecs) {
+  const lock = pos?.side === "long" ? longLockOf(pos.disputeManifest) : null;
+  return lock ? lock.delaySecs : Number(exitDelaySecs);
+}
+
 /** Why a locked long does not roll by itself: a new term locks it again. */
 export const LOCKED_AUTO_ROLL_TEXT = "a new term locks this long again; roll it yourself if you want that";
 

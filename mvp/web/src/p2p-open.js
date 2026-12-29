@@ -1,0 +1,200 @@
+// Opens between two users with a locked term (contract v9): the long side cannot leave before the end
+// of the term, the short side always can. The app of the user who posted the order (the maker) makes
+// the contract and its papers with the same code as an LP (contract-papers.js); the app that takes the
+// order checks them exactly as it checks an LP's. Neither trusts the other: the lock is in the script.
+// Pure and DOM-free.
+import { DefaultVtxo } from "@arkade-os/sdk";
+import { hex } from "@scure/base";
+import { computeRefundLockTime } from "./contract-check.js";
+import { bountyTermsOf, buildDisputeManifest, buildDisputeSpec, buildRefundSuite, watchtowerKeyOf } from "./contract-papers.js";
+import { DEFAULT_WIPEOUT_THRESHOLD_BPS, computeOpenCollateralSplit } from "./dispute-manifest.js";
+import { lastDisputeDelaySecs, longExitDelaySecs, longPubHex } from "./long-lock.js";
+import { priceP2pQuote } from "./p2p-close.js";
+import { buildContractScript } from "./position-scan.js";
+import { coinTermSecs, outlivesTerm } from "./vtxo-refresh.js";
+import { WATCHTOWER_MIN_BOUNTY_SATS, backupWatchtowers, bountyForCollateral, firstExpiry } from "./watchtower-bounty.js";
+
+const DAY = 86_400;
+/** The terms that lock the long side: 4 weeks, 3 months, 6 months. */
+export const LOCKED_TERM_DAYS = [28, 90, 180];
+/** Kept by each side for the costs of a forced exit; paid back at a normal close. The LP's default. */
+export const P2P_EXIT_RESERVE_BPS = 200;
+
+/** Whether this build offers and shows orders with a locked term. Off unless the build says so. */
+export const LOCKED_P2P_ORDERS = import.meta.env?.VITE_P2P_LOCKED_TERMS === "1";
+
+export function isLockedTerm(termSecs) {
+  return LOCKED_TERM_DAYS.includes(Number(termSecs) / DAY);
+}
+
+/** `priceP2pQuote` for an order with a locked term: also with the exit reserve of both sides. */
+export function priceLockedP2pQuote(order) {
+  const priced = priceP2pQuote(order);
+  const { userCollateralSats, lpCollateralSats, totalCollateralSats, exitReserveSats } = computeOpenCollateralSplit({
+    notional: order.notional,
+    effectiveSpot: priced.effectiveSpot,
+    exitReserveBps: P2P_EXIT_RESERVE_BPS,
+  });
+  return { ...priced, userCollateralSats, lpCollateralSats, totalCollateralSats, exitReserveSats };
+}
+
+/** The fields of a quote that make it one for a v9 contract. */
+export function lockedQuoteFields(priced) {
+  return {
+    longLock: true,
+    manifestV7: true, // it has the fees and reserve that came with v7
+    openingFeeBps: 0,
+    openingFeeSats: 0,
+    feePayerRole: "user",
+    exitReserveBps: P2P_EXIT_RESERVE_BPS,
+    exitReserveSats: priced.exitReserveSats,
+    oracleFeeSats: 0,
+    wipeoutThresholdBps: DEFAULT_WIPEOUT_THRESHOLD_BPS,
+  };
+}
+
+/**
+ * The backup watchtowers in the bounty of a contract between two users. The paid one is the taker's,
+ * so the maker's own comes first among the backups: a watchtower only guards a coin whose bounty names
+ * it, and the maker may not depend on the one the taker chose. Both apps compute this list.
+ */
+export function p2pBackupWatchtowers(primary, backups = [], makerWatchtower = null) {
+  const own = watchtowerKeyOf(makerWatchtower);
+  return backupWatchtowers(primary, own ? [own, ...(backups || [])] : backups || []);
+}
+
+/** Why this user cannot post an order with a locked term, or null. */
+export function lockedOrderRefusal({ termSecs, totalCollateralSats, watchtowerPubHex }) {
+  if (!isLockedTerm(termSecs)) return "A term that locks the long side is 4 weeks, 3 months or 6 months";
+  if (!watchtowerKeyOf(watchtowerPubHex)) return "A term this long needs a watchtower: set one in Settings first";
+  if (Number(bountyForCollateral(totalCollateralSats)) < WATCHTOWER_MIN_BOUNTY_SATS) {
+    return "This amount is too small for a term this long: it cannot pay a watchtower";
+  }
+  return null;
+}
+
+/**
+ * Throws unless the coin of the taker is as they say and lives long enough. `coin`: as Arkade has it,
+ * `input`: what the taker sent. A contract coin expires with the first of the coins it is made of.
+ */
+export function checkTakerCoin(coin, input, quote) {
+  if (!coin) throw new Error("Arkade does not know your coin; try again in a minute");
+  if (coin.isSpent || coin.isSwept || coin.isUnrolled) throw new Error("Your coin cannot be spent on Arkade any more");
+  if (Number(coin.value) !== Number(input?.value)) throw new Error("Your coin has another amount on Arkade");
+  if (!firstExpiry([coin])) throw new Error("Arkade does not say when your coin expires; try again in a minute");
+  if (!outlivesTerm(coin, coinTermSecs(quote))) throw new Error("Your coin expires on Arkade too soon for this term; renew your coins first");
+}
+
+/** The v9 contract of a new position, opened at `openedAt`: its scripts and the lock in them. */
+export function lockedContract({ quote, quorum, userPubXOnly, lpPubXOnly, serverXOnly, exitDelaySecs, openedAt }) {
+  const endsAt = openedAt + Number(quote.termSecs);
+  const longLock = {
+    longPubHex: longPubHex({ side: quote.side, userPubHex: hex.encode(userPubXOnly), lpPubHex: hex.encode(lpPubXOnly) }),
+    endsAt,
+    delaySecs: longExitDelaySecs({ endsAt, madeAt: openedAt, exitDelaySecs: Number(exitDelaySecs) }),
+  };
+  const contract = buildContractScript({
+    userPubXOnly,
+    lpPubXOnly,
+    quorum,
+    serverXOnly,
+    exitDelaySecs,
+    offchainDisputeV5: true,
+    blindOracleV6: true,
+    manifestV7: true,
+    longLock,
+  });
+  if (!contract.disputeClosure) throw new Error("A term that locks the long side needs oracles");
+  return { ...contract, longLock };
+}
+
+/**
+ * What the maker signs for the new coin `txid`: the dispute manifest, and the refund for after the term.
+ * `coins`: the coins the contract is made of, as Arkade has them.
+ */
+export function lockedOpenPapers({
+  positionId,
+  txid,
+  quote,
+  quorum,
+  contract,
+  openedAt,
+  userPubHex,
+  lpKey,
+  serverXOnly,
+  exitDelaySecs,
+  watchtowerPubHex,
+  watchtowerBackupPubs = [],
+  coins,
+}) {
+  const watchtower = watchtowerKeyOf(watchtowerPubHex);
+  if (!watchtower) throw new Error("A term this long needs a watchtower: set one in Settings first");
+  const { contractScript, exitClosure, disputeClosure, longLock } = contract;
+  const { endsAt } = longLock;
+  const userPubXOnly = hex.decode(userPubHex);
+  const currency = String(quote.currency || "USD").toUpperCase();
+  const arkScriptHex = (pubKey) =>
+    hex.encode(
+      new DefaultVtxo.Script({ pubKey, serverPubKey: serverXOnly, csvTimelock: { type: "seconds", value: BigInt(exitDelaySecs) } }).pkScript
+    );
+  const disputeManifest = buildDisputeManifest({
+    contractId: positionId,
+    txid,
+    currency,
+    side: quote.side,
+    totalSats: quote.totalCollateralSats,
+    notional: quote.notional,
+    openedAt,
+    fundingBps: quote.fundingRateBpsPerDay,
+    userPubHex,
+    lpKey,
+    contractScript,
+    disputeClosure,
+    endsAt,
+    userArkScriptHex: arkScriptHex(userPubXOnly),
+    lpArkScriptHex: arkScriptHex(lpKey.pubXOnly),
+    arkServerPubkeyHex: hex.encode(serverXOnly),
+    openingFeeBps: quote.openingFeeBps,
+    feePayerRole: quote.feePayerRole,
+    exitReserveSats: quote.exitReserveSats,
+    oracleFeeSats: quote.oracleFeeSats,
+    wipeoutThresholdBps: quote.wipeoutThresholdBps,
+    watchtowerBounty: bountyTermsOf(
+      watchtower,
+      quote.totalCollateralSats,
+      { expiresAt: firstExpiry(coins), endsAt, openedAt },
+      watchtowerBackupPubs
+    ),
+    longExitDelaySecs: longLock.delaySecs,
+  });
+  // the taker's app refuses it as well
+  if (!(disputeManifest.watchtower_bounty_sats > 0)) throw new Error("This contract cannot pay a watchtower, which a term this long needs");
+  const exitSuite = buildRefundSuite({
+    vtxoTxid: txid,
+    totalCollateralSats: quote.totalCollateralSats,
+    notionalUsd: quote.notional,
+    openSpotUsd: quote.spotPrice,
+    side: quote.side,
+    contractScript,
+    exitClosure,
+    exitDelaySecs,
+    userPubXOnly,
+    lpKey,
+    oraclePubHex: quorum.oracles[0].pubkey,
+    oracleEventId: `btc${currency.toLowerCase()}-${endsAt}`,
+    watchtowerPubHex: watchtower,
+    watchtowerBackupPubs,
+    refundLockTime: computeRefundLockTime({ endsAt, watchtowerStartAt: disputeManifest.watchtower_start_at }),
+    disputeDelaySecs: lastDisputeDelaySecs(disputeManifest, exitDelaySecs),
+    fundingRateBpsPerDay: quote.fundingRateBpsPerDay,
+    termSecs: Number(quote.termSecs),
+    exitReserveSats: quote.exitReserveSats,
+    disputeSpec: buildDisputeSpec(contractScript, disputeClosure, quorum),
+  });
+  return { disputeManifest, exitSuite };
+}
+
+/** Asked before a long is locked for a term. `termSecs` from now. */
+export function lockLongText(termSecs, nowMs = Date.now()) {
+  return `You will be long and locked until about ${new Date(nowMs + Number(termSecs) * 1000).toLocaleString()}: you cannot close before that. The other side can close at any time.\n\nGo on?`;
+}

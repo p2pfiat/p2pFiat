@@ -1,0 +1,546 @@
+// Opening a contract with a locked term (v9) between two users: two real wallets, the one that posted
+// the order (the maker) and the one that takes it, against a simulated Arkade operator. Also what
+// happens when one of the two apps cheats.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
+
+// each wallet runs in its own context and sees only its own storage
+const who = new AsyncLocalStorage();
+const stores = { taker: new Map(), maker: new Map() };
+const mem = () => stores[who.getStore() || "taker"];
+globalThis.localStorage = {
+  getItem: (k) => mem().get(k) ?? null,
+  setItem: (k, v) => mem().set(k, String(v)),
+  removeItem: (k) => mem().delete(k),
+};
+// relays that accept every order
+globalThis.WebSocket = class {
+  constructor() {
+    setTimeout(() => this.onopen?.(), 0);
+  }
+  send(text) {
+    const [, event] = JSON.parse(text);
+    published.push(event);
+    setTimeout(() => this.onmessage?.({ data: JSON.stringify(["OK", event.id, true]) }), 0);
+  }
+  close() {}
+};
+const published = [];
+globalThis.fetch = async () => new Response("{}", { status: 503 });
+
+import { hex } from "@scure/base";
+import * as btc from "@scure/btc-signer";
+import { VtxoScript } from "@arkade-os/sdk";
+import { randomEvenKey, schnorrSign } from "../src/crypto.mjs";
+import { buildDefaultArkScript } from "../src/contract.mjs";
+import { manifestSigValid, refundSigValid } from "../web/src/contract-check.js";
+import { CONTRACT_FIELDS } from "../web/src/contract-papers.js";
+import { computeDisputeManifestHash, disputeLeavesFromTapTree } from "../web/src/dispute-manifest.js";
+import { evaluatePositionExitPolicy } from "../web/src/l1-exit.js";
+import { l1CloseTimes } from "../web/src/l1-position.js";
+import { longLockOf, ownExitDelaySecs, ownLockedUntil } from "../web/src/long-lock.js";
+import { LocalOrderBook, verifyOfferEvent } from "../web/src/offerbook.js";
+import { pickAutoOffer } from "../web/src/oracle-choice.js";
+import { LOCKED_P2P_ORDERS, checkTakerCoin, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
+import { buildQuorumForPreset } from "../web/src/offerbook.js";
+import { setServerKeys } from "../web/src/server-key.js";
+import { createCoinReservations } from "../web/src/tx-queue.js";
+import { bountyScriptOf } from "../web/src/watchtower-bounty.js";
+import * as W from "../web/src/wallet.js";
+import { FakeArk, INFO, server } from "./fixtures/fake-ark.mjs";
+
+const DAY = 86_400;
+const TERM = 28 * DAY;
+const SPOT = 90_000;
+const EXIT_DELAY = Number(INFO.unilateralExitDelay);
+const LS_POSITIONS = "p2pfiat_user_positions";
+const other = (name) => (name === "taker" ? "maker" : "taker");
+
+const ark = new FakeArk();
+const keys = { taker: randomEvenKey(), maker: randomEvenKey() };
+const nostr = { taker: randomEvenKey(), maker: randomEvenKey() };
+const watchtowers = { taker: randomEvenKey().pubHex, maker: randomEvenKey().pubHex };
+ark.parties = Object.values(keys);
+
+let tamper = (_method, reply) => reply; // what the asking app receives
+let forge = (_method, params) => params; // what the answering app receives
+const wrapped = []; // sent to a watchtower
+const registered = [];
+let txid = 0;
+const wallets = {};
+for (const name of ["taker", "maker"]) {
+  const key = keys[name];
+  const script = buildDefaultArkScript(key.pubXOnly, server.pubXOnly, BigInt(EXIT_DELAY));
+  wallets[name] = Object.assign(Object.create(W.BrowserP2pFiatWallet.prototype), {
+    userKey: W.keyFromHex(key.privHex),
+    nostrKey: W.keyFromHex(nostr[name].privHex),
+    serverXOnly: server.pubXOnly,
+    exitDelaySecs: BigInt(EXIT_DELAY),
+    info: INFO,
+    userArkScript: script,
+    arkProvider: ark,
+    indexerProvider: ark,
+    wallet: { getVtxos: async () => [...ark.coins.values()].filter((c) => c.owner === name && !c.isSpent) },
+    _coins: createCoinReservations(),
+    _spotGuard: async () => SPOT,
+    _approvedOracles: () => buildQuorumForPreset(W.getQuorumPreset()).oracles.map((o) => ({ pubkey: o.pubkey })),
+    refreshCoins: async () => null,
+    getNip17Peer: () => ({ connect: async () => 1, sockets: new Map([[1, 1]]), sendWrapped: async (to, text) => void wrapped.push([name, to, JSON.parse(text)]) }),
+    ensureP2pCloseListener: () => {},
+    cachePositionUnroll: async () => {},
+    callLp: async (target, method, params) => {
+      assert.equal(target.pubkey, nostr[other(name)].pubHex, "asked the other side");
+      const body = forge(method, JSON.parse(JSON.stringify(params)));
+      const reply = await who.run(other(name), () => wallets[other(name)]._handleP2pMakerRpc(method, body, nostr[name].pubHex));
+      return tamper(method, JSON.parse(JSON.stringify(reply)));
+    },
+    registerWithWatchtower: async (id, watchtower) => void registered.push([name, id, watchtower]),
+  });
+}
+test.after(() => {
+  setTimeout(() => process.exit(process.exitCode || 0), 200).unref(); // the time limits of proposals still run
+});
+
+const as = (name, fn) => who.run(name, () => fn(wallets[name]));
+const records = (name) => JSON.parse(stores[name].get(LS_POSITIONS) || "{}");
+
+/** Two wallets with one coin each and no positions. */
+function fresh({ sats = 200_000, life = { taker: 6 * DAY, maker: 5 * DAY } } = {}) {
+  ark.coins.clear();
+  ark.finalized = [];
+  ark.fault = {};
+  registered.length = wrapped.length = published.length = 0;
+  tamper = (_m, r) => r;
+  forge = (_m, p) => p;
+  setServerKeys(INFO);
+  for (const name of ["taker", "maker"]) {
+    stores[name].clear();
+    stores[name].set("p2pfiat_watchtower_pubkey", watchtowers[name]);
+    const w = wallets[name];
+    w._coins = createCoinReservations();
+    w.activeP2pOrder = null;
+    w._p2pOpening = false;
+    w._answerer = undefined;
+    const id = (++txid).toString(16).padStart(64, "0");
+    ark.coins.set(`${id}:0`, {
+      txid: id, vout: 0, value: sats, owner: name, isSpent: false, script: hex.encode(w.userArkScript.pkScript),
+      expiresAt: new Date(Date.now() + life[name] * 1000),
+    });
+  }
+}
+const post = (over = {}) =>
+  as("maker", (w) =>
+    w.postP2pOrder({ side: "long", notional: 50, spotPrice: SPOT, fundingRateBpsPerDay: -2, termSecs: TERM, longLock: true, lockedOrders: true, ...over })
+  );
+const offer = () => verifyOfferEvent(published.findLast((e) => e.kind === 38384 && JSON.parse(e.content).availableLiquiditySats > 0));
+/** Take the order as the app does: from the offer in the order book. */
+const take = (over = {}, notional = 50) => {
+  const o = offer();
+  const target = { pubkey: o.pubkey, preferNip17: true, offer: o, termSecs: o.termSecs, longLock: o.longLock === true, ...over };
+  return as("taker", (w) => w.openPosition(notional, target, o.lpName, "USD", o.takerSide, { openMode: "fast" }));
+};
+async function open(over = {}) {
+  await post(over);
+  const pos = await take();
+  return { id: pos.positionId, t: records("taker")[pos.positionId] || pos, m: records("maker")[pos.positionId], pos };
+}
+/** Nothing was sent to Arkade, and the coins of both are free again. */
+function nothingHappened() {
+  assert.ok([...ark.coins.values()].every((c) => !c.isSpent));
+  assert.deepEqual(records("maker"), {});
+}
+
+test("an open between two users locks the long side, whichever of the two that is", async () => {
+  for (const makerSide of ["long", "short"]) {
+    fresh();
+    const { id, pos, m } = await open({ side: makerSide, fundingRateBpsPerDay: makerSide === "long" ? -2 : 2 });
+    const takerSide = makerSide === "long" ? "short" : "long";
+    assert.equal(pos.status, "open");
+    assert.equal(m.status, "open");
+    assert.equal(m.pendingSince, undefined);
+    assert.equal(m.inputOutpoint, undefined);
+    assert.equal(m.vtxoTxid, pos.vtxoTxid);
+    assert.deepEqual([pos.side, m.side], [takerSide, makerSide]);
+    assert.deepEqual([pos.termSecs, m.termSecs], [TERM, TERM]);
+    // all that a forced exit needs, also in the app that got the contract from the other side
+    for (const f of CONTRACT_FIELDS) assert.ok(pos[f], f);
+    for (const f of CONTRACT_FIELDS) assert.equal(pos[f], m[f], f);
+
+    const manifest = m.disputeManifest;
+    assert.deepEqual(manifest, pos.disputeManifest);
+    assert.equal(manifest.manifest_version, 9);
+    assert.equal(manifest.ends_at, manifest.opened_at + TERM);
+    assert.equal(manifest.exit_reserve_sats, m.exitReserveSats);
+    assert.ok(manifest.exit_reserve_sats > 0);
+    const long = keys[makerSide === "long" ? "maker" : "taker"].pubHex;
+    assert.equal(longLockOf(manifest).longPubHex, long);
+
+    // the lock is in the contract's script: each leaf of the long waits for the end of the term
+    const leaves = disputeLeavesFromTapTree({ tapTreeHex: m.contractTapTreeHex, pkScriptHex: m.contractPkScriptHex, oracleQuorum: m.oracleQuorum, serverPubHex: server.pubHex });
+    assert.ok(leaves.length > 0);
+    assert.equal(hex.encode(VtxoScript.decode(hex.decode(m.contractTapTreeHex)).pkScript), m.contractPkScriptHex);
+
+    // both can go to the oracles or use the refund alone: each holds both signatures
+    for (const r of [m, pos]) {
+      assert.ok(manifestSigValid(manifest, r.disputeManifest.user_manifest_sig_hex, keys.taker.pubHex));
+      assert.ok(manifestSigValid(manifest, r.disputeManifest.lp_manifest_sig_hex, keys.maker.pubHex));
+      for (const [pubHex, sigHex] of [[keys.taker.pubHex, r.exitSuite.refund.user_sig], [keys.maker.pubHex, r.exitSuite.refund.lp_sig]]) {
+        assert.ok(refundSigValid({ txHex: r.exitSuite.refund.tx_hex, contractPkScriptHex: r.contractPkScriptHex, totalSats: r.totalCollateralSats, exitScriptHex: r.exitScriptHex, pubHex, sigHex }));
+      }
+    }
+
+    // both watchtowers are named, the taker's as the paid one
+    const bounty = m.exitSuite.bounty;
+    assert.equal(bounty.primary_pubkey, watchtowers.taker);
+    assert.equal(bounty.backup_pubkeys[0], watchtowers.maker);
+    assert.equal(manifest.watchtower_bounty_script_hex, bountyScriptOf(bounty).pkScriptHex);
+    assert.ok(manifest.watchtower_start_at > 0);
+    assert.ok(registered.some((r) => r[0] === "maker" && r[1] === id && r[2] === watchtowers.maker));
+
+    // each app knows its own side of the lock
+    const end = manifest.ends_at;
+    const want = { taker: takerSide === "long" ? end : 0, maker: makerSide === "long" ? end : 0 };
+    for (const [name, r] of [["taker", pos], ["maker", m]]) {
+      assert.equal(ownLockedUntil(r), want[name], name);
+      assert.equal(ownLockedUntil(r, end), 0);
+      assert.equal(ownExitDelaySecs(r), want[name] ? manifest.long_exit_delay_secs : EXIT_DELAY, name);
+      const policy = evaluatePositionExitPolicy({ pos: r, arkOnline: true, lpState: "offline", csvReady: false });
+      assert.equal(policy.canCoopCloseOnArk, !want[name], name);
+      const onchain = l1CloseTimes({ ...r, onchain: true }, { stage: "ready", ready: true, remainingSecs: 0, blockTime: 1, tipMedianTime: end - 60 }, end - 60);
+      assert.equal(onchain.stage === "locked", Boolean(want[name]), name);
+    }
+  }
+});
+
+test("the long cannot close through the other app, the short can, and that releases both watchtowers", async () => {
+  for (const makerSide of ["long", "short"]) {
+    fresh();
+    const { id } = await open({ side: makerSide, fundingRateBpsPerDay: makerSide === "long" ? -2 : 2 });
+    const long = makerSide === "long" ? "maker" : "taker";
+    await assert.rejects(as(long, (w) => w.closePosition(id)), /locked until/);
+    await assert.rejects(as(long, (w) => w.callLp({ pubkey: nostr[other(long)].pubHex }, "close/propose", { positionId: id })), /locked until/);
+    await assert.rejects(as(long, (w) => w.forceDisputeExit(id)), /locked until/);
+    const closed = await as(other(long), (w) => w.closePosition(id));
+    assert.equal(closed.status, "closed");
+    assert.equal(records("maker")[id].status, "closed");
+    // only the taker's key can release a watchtower, so its app does that for both
+    assert.equal(await as("taker", (w) => w.releaseClosedCoins()), 1);
+    assert.deepEqual(wrapped.map(([from, to]) => [from, to]), [["taker", watchtowers.taker], ["taker", watchtowers.maker]]);
+    assert.ok(wrapped.every(([, , m]) => m.type === "release_coin" && m.vtxo_outpoint === `${closed.vtxoTxid}:0`));
+    assert.equal(await as("maker", (w) => w.releaseClosedCoins()), 0);
+  }
+});
+
+test("a renewal keeps the lock and both watchtowers", async () => {
+  for (const makerSide of ["long", "short"]) {
+    fresh();
+    const { id, m } = await open({ side: makerSide, fundingRateBpsPerDay: makerSide === "long" ? -2 : 2 });
+    ark.coins.get(`${m.vtxoTxid}:0`).expiresAt = new Date(Date.now() + 2 * DAY * 1000);
+    await as("taker", (w) => w.renewPosition(id));
+    await new Promise((r) => setTimeout(r, 100));
+    const [a, b] = [records("taker")[id], records("maker")[id]];
+    assert.notEqual(a.vtxoTxid, m.vtxoTxid);
+    assert.equal(b.vtxoTxid, a.vtxoTxid);
+    assert.deepEqual(b.disputeManifest, a.disputeManifest);
+    assert.equal(a.disputeManifest.ends_at, m.disputeManifest.ends_at);
+    assert.equal(a.exitSuite.bounty.backup_pubkeys[0], watchtowers.maker);
+    assert.equal(a.disputeManifest.watchtower_bounty_script_hex, bountyScriptOf(a.exitSuite.bounty).pkScriptHex);
+  }
+});
+
+test("such orders are off: not posted, not shown, never picked by the app itself", async () => {
+  assert.equal(LOCKED_P2P_ORDERS, false);
+  fresh();
+  await assert.rejects(post({ lockedOrders: undefined }), /not available yet/);
+  assert.equal(published.length, 0);
+  await post();
+  const o = offer();
+  assert.equal(o.longLock, true);
+  assert.equal(o.termSecs, TERM);
+  const book = new LocalOrderBook();
+  assert.ok(book.ingest(published[0]));
+  assert.equal(book.getOffers().length, 0);
+  book.lockedOrders = true;
+  assert.equal(book.getOffers().length, 1);
+  const approved = o.oracleQuorum.oracles.map((x) => ({ pubkey: x.pubkey }));
+  assert.equal(pickAutoOffer(book.getOffers(), approved), null);
+  const plain = { ...o, longLock: undefined };
+  assert.equal(pickAutoOffer([o, plain], approved), plain);
+});
+
+test("an order needs one of the three terms, a watchtower, an amount that pays it, and a coin that lasts", async () => {
+  fresh();
+  await assert.rejects(post({ termSecs: 7 * DAY }), /4 weeks, 3 months or 6 months/);
+  await assert.rejects(post({ notional: 1 }), /too small/);
+  stores.maker.set("p2pfiat_watchtower_pubkey", "");
+  await assert.rejects(post(), /needs a watchtower/);
+  fresh({ life: { taker: 6 * DAY, maker: 2 * DAY } });
+  await assert.rejects(post(), /expire on Arkade too soon/);
+  fresh({ sats: 20_000 });
+  await assert.rejects(post(), /Need a spendable Arkade VTXO/);
+  assert.equal(published.length, 0);
+  for (const days of [28, 90, 180]) {
+    fresh();
+    const { m } = await open({ termSecs: days * DAY });
+    assert.equal(m.disputeManifest.ends_at - m.disputeManifest.opened_at, days * DAY);
+  }
+});
+
+test("an app that does not know the lock is told to refresh, and nobody gets a lock unasked", async () => {
+  fresh();
+  await post();
+  await assert.rejects(take({ longLock: false }), /refresh the app/);
+  forge = (m, p) => (m === "quote" ? { ...p, maxManifestVersion: 8 } : p);
+  await assert.rejects(take(), /refresh the app/);
+  forge = (_m, p) => p;
+  nothingHappened();
+  // the maker's app hides the lock from the quote, or adds one
+  tamper = (m, r) => (m === "quote" ? { ...r, longLock: undefined } : r);
+  await assert.rejects(take(), /does not lock the long side/);
+  fresh();
+  await post({ longLock: false, termSecs: DAY });
+  await assert.rejects(take({ longLock: true }), /does not lock the long side/);
+  tamper = (m, r) => (m === "quote" ? { ...r, longLock: true } : r);
+  await assert.rejects(take(), /locks the long side/);
+  nothingHappened();
+});
+
+test("a taker without a watchtower, or with a coin that expires soon, gets no locked contract", async () => {
+  fresh();
+  await post();
+  stores.taker.set("p2pfiat_watchtower_pubkey", "");
+  await assert.rejects(take(), /needs a watchtower/);
+  nothingHappened();
+  assert.equal(wallets.maker._coins.size(), 0); // the maker's coin is free again
+
+  fresh({ life: { taker: 2 * DAY, maker: 5 * DAY } });
+  await post();
+  await assert.rejects(take(), /expire on Arkade too soon/);
+  // the maker's app looks itself
+  const good = [...ark.coins.values()].find((c) => c.owner === "maker");
+  const quote = { termSecs: TERM, longLock: true };
+  const input = { value: good.value };
+  assert.doesNotThrow(() => checkTakerCoin(good, input, quote));
+  for (const [coin, why] of [
+    [null, /does not know your coin/],
+    [{ ...good, isSpent: true }, /cannot be spent/],
+    [{ ...good, value: 1 }, /another amount/],
+    [{ ...good, expiresAt: null }, /does not say when/],
+    [{ ...good, expiresAt: new Date(Date.now() + 2 * DAY * 1000) }, /expires on Arkade too soon/],
+  ]) assert.throws(() => checkTakerCoin(coin, input, quote), why);
+  nothingHappened();
+});
+
+test("the taker signs nothing when the maker's app changes the contract", async () => {
+  /** The maker's manifest with other fields, signed again by the maker. */
+  const resigned = (r, change) => {
+    const { lp_manifest_sig_hex, ...m } = { ...r.disputeManifest, ...change };
+    return { ...r, disputeManifest: { ...m, lp_manifest_sig_hex: hex.encode(schnorrSign(keys.maker, computeDisputeManifestHash(m))) } };
+  };
+  const stranger = randomEvenKey().pubHex;
+  const otherBounty = (r) => bountyScriptOf({ ...r.exitSuite.bounty, backup_pubkeys: [stranger] }).pkScriptHex;
+  const cases = {
+    "a longer lock": (r) => resigned(r, { long_exit_delay_secs: r.disputeManifest.long_exit_delay_secs + 512 * 5_000 }),
+    "a shorter lock": (r) => resigned(r, { long_exit_delay_secs: r.disputeManifest.long_exit_delay_secs - 5_120 }),
+    "a later end": (r) => resigned(r, { ends_at: r.disputeManifest.ends_at + DAY }),
+    "an older version": (r) => resigned(r, { manifest_version: 7 }),
+    "no pay for the watchtower": (r) => resigned(r, { watchtower_bounty_sats: 0, watchtower_bounty_script_hex: "", watchtower_fee_script_hex: "", watchtower_start_at: 0 }),
+    "a bounty for a watchtower it did not name": (r) => resigned(r, { watchtower_bounty_script_hex: otherBounty(r) }),
+    "a watchtower that starts late": (r) => resigned(r, { watchtower_start_at: r.disputeManifest.watchtower_start_at + DAY }),
+    "another reserve": (r) => resigned(r, { exit_reserve_sats: 0 }),
+    "another rate": (r) => resigned(r, { funding_rate_bps_per_day: -9 }),
+    "the sides swapped": (r) => resigned(r, { side: r.disputeManifest.side === "long" ? "short" : "long" }),
+    "no view of its own coin": ({ lpCkB64, ...r }) => r,
+    "a refund for another watchtower": (r) => ({ ...r, exitSuite: { ...r.exitSuite, bounty: { ...r.exitSuite.bounty, backup_pubkeys: [stranger] } } }),
+  };
+  for (const makerSide of ["long", "short"]) {
+    for (const [name, cheat] of Object.entries(cases)) {
+      fresh();
+      await post({ side: makerSide, fundingRateBpsPerDay: makerSide === "long" ? -2 : 2 });
+      let signed = false;
+      tamper = (m, r) => (m === "open/propose" ? cheat(r) : r);
+      forge = (m, p) => ((signed ||= m === "open/finalize"), p);
+      await assert.rejects(take(), undefined, name);
+      assert.equal(signed, false, name);
+      nothingHappened();
+    }
+  }
+});
+
+test("the maker sends nothing without the taker's signatures for its own way out", async () => {
+  const cases = [
+    [{ userManifestSigHex: undefined }, /manifest signature is missing/],
+    [{ userRefundSigHex: undefined }, /refund signature is missing/],
+    [{ userManifestSigHex: "11".repeat(64) }, /manifest signature is invalid/],
+    [{ userRefundSigHex: "11".repeat(64) }, /refund signature is invalid/],
+  ];
+  // also for the older contract of a short term
+  for (const longLock of [true, false]) {
+    for (const [change, why] of cases) {
+      fresh();
+      await post({ longLock, termSecs: longLock ? TERM : DAY });
+      forge = (m, p) => (m === "open/finalize" ? { ...p, ...change } : p);
+      await assert.rejects(take(), why);
+      nothingHappened();
+    }
+  }
+});
+
+test("an open that got lost on the way is found again by the maker's app, or dropped", async () => {
+  fresh();
+  await post();
+  ark.fault = { finalize: true, holdUntilFinalize: true };
+  await assert.rejects(take());
+  const [kept] = Object.values(records("maker"));
+  assert.equal(kept.status, "pending");
+  assert.ok(kept.disputeManifest.user_manifest_sig_hex); // all it needs to leave alone
+  assert.ok(kept.exitSuite.refund.user_sig);
+  ark.fault = {};
+  await ark.finalizeTx(kept.vtxoTxid); // the other app finished it
+  await as("maker", (w) => w.reconcilePendingPositions());
+  const found = records("maker")[kept.positionId];
+  assert.equal(found.status, "open");
+  assert.equal(found.pendingSince, undefined);
+
+  fresh();
+  await post();
+  ark.fault = { submit: true };
+  await assert.rejects(take());
+  const [refused] = Object.values(records("maker"));
+  assert.equal(refused.openRefused, true);
+  stores.maker.set(LS_POSITIONS, JSON.stringify({ [refused.positionId]: { ...refused, pendingSince: refused.pendingSince - 700 } }));
+  await as("maker", (w) => w.reconcilePendingPositions());
+  assert.deepEqual(records("maker"), {});
+});
+
+test("only an order of another user can name a second watchtower", async () => {
+  const hers = randomEvenKey().pubHex;
+  // an LP's offer (locked or not) whose quote says it comes from a user
+  for (const longLock of [true, false]) {
+    fresh();
+    await post({ longLock, termSecs: longLock ? TERM : DAY });
+    tamper = (m, r) => (m === "quote" ? { ...r, makerWatchtowerPubHex: hers } : r);
+    const lpOffer = { ...offer(), makerType: "lp" };
+    await assert.rejects(take({ offer: lpOffer }), /says it comes from another user/);
+    nothingHappened();
+  }
+  // a version 4 order: its quote cannot name one, nor its refund pay one
+  fresh();
+  await post({ longLock: false, termSecs: DAY });
+  tamper = (m, r) => {
+    if (m === "quote") return { ...r, makerWatchtowerPubHex: hers };
+    if (m !== "open/propose") return r;
+    const bounty = { ...r.exitSuite.bounty, backup_pubkeys: [hers] };
+    const tx = btc.Transaction.fromRaw(hex.decode(r.exitSuite.refund.tx_hex), { allowUnknownInputs: true, allowUnknownOutputs: true, disableScriptCheck: true });
+    tx.updateOutput(2, { script: hex.decode(bountyScriptOf(bounty).pkScriptHex) }, true);
+    return { ...r, exitSuite: { ...r.exitSuite, bounty, refund: { ...r.exitSuite.refund, tx_hex: hex.encode(tx.unsignedTx) } } };
+  };
+  await assert.rejects(take(), /watchtowers this wallet did not choose/);
+  nothingHappened();
+});
+
+test("a bad request holds no coin of the maker", async () => {
+  const bad = [
+    (p) => ({ ...p, userInput: { ...p.userInput, tapTreeHex: "00" } }),
+    (p) => ({ ...p, userInput: { ...p.userInput, leafScriptHex: "51" } }),
+    (p) => ({ ...p, userInput: { ...p.userInput, value: 1 } }),
+    (p) => ({ ...p, userChangeScriptHex: "zz" }),
+    (p) => ({ ...p, watchtowerPubHex: "zz" }),
+  ];
+  for (const longLock of [true, false]) {
+    for (const [i, spoil] of bad.entries()) {
+      if (!longLock && i === 4) continue; // version 4 works without a watchtower
+      fresh();
+      await post({ longLock, termSecs: longLock ? TERM : DAY });
+      forge = (m, p) => (m === "open/propose" ? spoil(p) : p);
+      await assert.rejects(take());
+      assert.equal(wallets.maker._coins.size(), 0, `request ${i}`);
+      nothingHappened();
+    }
+  }
+});
+
+test("while Arkade works on an open, the maker's coin stays held and the order cannot be filled twice", async () => {
+  fresh();
+  await post();
+  const coin = [...ark.coins.values()].find((c) => c.owner === "maker");
+  const real = wallets.maker.arkProvider;
+  let sent = 0;
+  let second;
+  wallets.maker.arkProvider = Object.assign(Object.create(real), {
+    submitTx: async (...args) => {
+      sent += 1;
+      assert.equal(wallets.maker._coins.isReserved(coin), true);
+      await new Promise((r) => setTimeout(r, 20));
+      second = await as("maker", (w) => w._handleP2pMakerRpc("open/finalize", other2, nostr.taker.pubHex)).then(() => null, (e) => e);
+      assert.equal(wallets.maker._coins.isReserved(coin), true);
+      return real.submitTx(...args);
+    },
+  });
+  // a second proposal for the same order, which its taker signed as well
+  const other2 = { positionId: "p2p-second" };
+  tamper = (m, r) => {
+    if (m === "open/propose") wallets.maker._p2pPendingOpens.set(other2.positionId, { ...wallets.maker._p2pPendingOpens.get(r.positionId) });
+    return r;
+  };
+  try {
+    const pos = await take();
+    assert.equal(pos.status, "open");
+  } finally {
+    wallets.maker.arkProvider = real;
+  }
+  assert.equal(sent, 1);
+  assert.match(second?.message, /being filled right now/);
+  assert.equal(wallets.maker._coins.isReserved(coin), false);
+
+  // only the user who asked for a proposal can finish it
+  fresh();
+  await post();
+  tamper = (m, r) => {
+    if (m === "open/propose") wallets.maker._p2pPendingOpens.get(r.positionId).senderPubkey = randomEvenKey().pubHex;
+    return r;
+  };
+  await assert.rejects(take(), /proposed to someone else/);
+  nothingHappened();
+});
+
+test("the watchtowers of a contract are released also when the taker's settings changed since", async () => {
+  const later = randomEvenKey().pubHex;
+  for (const [now, want] of [
+    ["", [watchtowers.taker, watchtowers.maker]],
+    [later, [watchtowers.taker, later, watchtowers.maker]],
+  ]) {
+    fresh();
+    const { id } = await open();
+    await as("taker", (w) => w.closePosition(id));
+    wrapped.length = 0;
+    stores.taker.set("p2pfiat_watchtower_pubkey", now);
+    assert.equal(await as("taker", (w) => w.releaseClosedCoins()), 1);
+    assert.deepEqual(wrapped.map(([, to]) => to), want);
+    assert.equal(await as("taker", (w) => w.releaseClosedCoins()), 0); // once
+  }
+});
+
+test("an order without a lock still makes the contract it made before", async () => {
+  fresh();
+  const { pos, m } = await open({ longLock: false, termSecs: DAY });
+  assert.equal(offer().longLock, undefined);
+  assert.equal(m.disputeManifest.manifest_version, 4);
+  assert.deepEqual(m.disputeManifest, pos.disputeManifest);
+  assert.equal(ownLockedUntil(m), 0);
+  assert.equal(m.termSecs, DAY);
+  assert.deepEqual(m.exitSuite.bounty.backup_pubkeys, []);
+  for (const f of CONTRACT_FIELDS) assert.equal(pos[f], m[f], f);
+  assert.ok(pos.disputeScriptHex && pos.disputeControlBlockHex);
+});
+
+test("the maker's watchtower comes first among the backups, once, and never replaces the paid one", () => {
+  const [p, a, b, mine] = Array.from({ length: 4 }, () => randomEvenKey().pubHex);
+  assert.deepEqual(p2pBackupWatchtowers(p, [a, b], mine), [mine, a]);
+  assert.deepEqual(p2pBackupWatchtowers(p, [a, mine], mine), [mine, a]);
+  assert.deepEqual(p2pBackupWatchtowers(p, [a, b], p), [a, b]);
+  assert.deepEqual(p2pBackupWatchtowers(p, [a], null), [a]);
+  assert.deepEqual(p2pBackupWatchtowers(p, [a], "zz"), [a]);
+  assert.deepEqual(p2pBackupWatchtowers("", [a], mine), []);
+});
