@@ -9,7 +9,7 @@
 // A payout (`recover/propose`: a swept contract that Arkade cannot handle any more) needs no papers, so
 // either side may ask the other for it.
 import { hex } from "@scure/base";
-import { CONTRACT_FIELDS, renewedContract, renewedPapers, withUserRefundSig, withUserSig } from "./contract-papers.js";
+import { CONTRACT_FIELDS, renewedContract, renewedPapers, watchtowerKeyOf, withUserRefundSig, withUserSig } from "./contract-papers.js";
 import { longLockOf } from "./long-lock.js";
 import {
   RENEW_INTENT_SECS,
@@ -30,6 +30,7 @@ const PROPOSAL_MS = 60_000;
 /** How long an answer waits for the batch, and a recovery for the other side's signature. */
 const BATCH_WAIT_MS = 15_000;
 const SIGNATURE_WAIT_MS = 25_000;
+const DAY_SECS = 86_400;
 const LEAVING_TEXT = "This contract's coin is being moved to Bitcoin; it cannot be renewed now";
 
 const low = (v) => String(v ?? "").trim().toLowerCase();
@@ -94,10 +95,22 @@ export function createRenewAnswerer(deps) {
 
   async function propose(body, sender, payout) {
     const pos = deps.openPosition(body.positionId, sender, { payout });
+    try {
+      return await proposeFor(pos, body, sender, payout);
+    } catch (err) {
+      // this user may be waiting for the renewal: say why it does not come
+      if (!startedFor(pos.positionId)) last.set(pos.positionId, { stage: "refused", why: err.message });
+      throw err;
+    }
+  }
+
+  async function proposeFor(pos, body, sender, payout) {
     if (startedFor(pos.positionId)) throw new Error("This position is being renewed; try again in a few minutes");
     if (low(body.vtxoTxid) !== low(pos.vtxoTxid)) throw new Error("The position's coin is another one here");
     const theirTreeKey = low(body.userTreeKeyHex);
     if (!/^0[23][0-9a-f]{64}$/.test(theirTreeKey)) throw new Error("userTreeKeyHex must be a compressed key");
+    if (body.watchtowerPubHex && !watchtowerKeyOf(body.watchtowerPubHex)) throw new Error("watchtowerPubHex is not a valid key");
+    const { watchtowerPubHex, watchtowerBackupPubs } = body;
 
     const [info, r] = await Promise.all([
       deps.ark().getInfo(),
@@ -112,7 +125,10 @@ export function createRenewAnswerer(deps) {
     const view = payout ? pos : contractView(pos);
     const next = payout ? pos : renewedContract(view, arkade);
     // refuse here what could not be signed later
-    if (!payout) renewedPapers(next, "00".repeat(32), {}, { lpKey: deps.key(), ...arkade });
+    if (!payout) {
+      const coinExpiresAt = nowSecs() + 7 * DAY_SECS;
+      renewedPapers(next, "00".repeat(32), { watchtowerPubHex, watchtowerBackupPubs, coinExpiresAt }, { lpKey: deps.key(), ...arkade });
+    }
 
     const coin = (r?.vtxos || [])[0];
     const contractOut = { scriptHex: low(next.contractPkScriptHex), amount: Number(pos.totalCollateralSats) };
@@ -154,8 +170,8 @@ export function createRenewAnswerer(deps) {
       treeKey,
       cosigners: [theirTreeKey, treeKey.pubHex],
       expireAt,
-      watchtowerPubHex: body.watchtowerPubHex,
-      watchtowerBackupPubs: body.watchtowerBackupPubs,
+      watchtowerPubHex,
+      watchtowerBackupPubs,
       at: Date.now(),
       started: false,
       recover,
@@ -335,7 +351,7 @@ export function createRenewAnswerer(deps) {
     answer: (method, body, sender) => methods[method](body || {}, sender),
     /** True from the moment both sides signed the intent until the batch ended. */
     busy: startedFor,
-    /** How the last renewal of a position stands here: { stage: "proposed" | "running" | "done" | "failed", why }. */
+    /** How the last renewal of a position stands here: { stage: "proposed" | "refused" | "running" | "done" | "failed", why }. */
     stage: (positionId) => last.get(positionId) || null,
     forget: (positionId) => void last.delete(positionId),
   };

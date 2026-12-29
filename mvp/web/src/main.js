@@ -136,7 +136,7 @@ import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
 import { arkExitClosed, contractKeyState, keyCutoffAt } from "./server-key.js";
 import { autoRenewal, estimateRenewIntentFeeSats, isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
-import { AUTO_UNROLL_MAX_COST, autoExitOf, autoUnrollDue, nextAutoUnroll, watchtowerWillExit } from "./auto-unroll.js";
+import { AUTO_UNROLL_MAX_COST, autoExitOf, autoUnrollDue, exitUnderway, nextAutoUnroll, watchtowerWillExit } from "./auto-unroll.js";
 import { OPEN_MODE_TEXT, OPEN_MODES, anchorNow, getOpenMode, lpOpenModes, manualAnchorOffer, setOpenMode } from "./open-modes.js";
 import { cameraErrorText, startQrScan } from "./qr-scan.js";
 import {
@@ -5247,9 +5247,8 @@ async function onRenewWanted(id) {
   const coin = contractCoins[p?.vtxoTxid];
   if (!coin) return no("the other side's app does not see the contract coin on Arkade");
   if (coin.swept && appWallet.needsPayout(p)) return no("this contract can only be paid out, which closes the position");
-  const left = (coin.expiresAt.getTime() - Date.now()) / 1000;
-  const free = coin.swept || (left > 0 && left < FREE_REFRESH_SECS);
-  if (!free && !renewalKind(p)) return no("the coin does not need it yet");
+  if (!coin.swept && exitUnderway(p)) return no("the coin is being moved to Bitcoin");
+  if (!renewalKind(p, { wanted: true })) return no("the coin does not need it yet, or cannot be renewed any more");
   const tries = renewTries();
   // the last try failed because this very side could not be reached: it can now
   if (tries[id]?.early && Date.now() - tries[id].at > 60_000) delete tries[id];
@@ -5263,7 +5262,7 @@ async function onRenewWanted(id) {
 }
 
 /** What the app does now by itself with the contract coin of `p` (see autoRenewal). */
-function renewalKind(p) {
+function renewalKind(p, { wanted = false } = {}) {
   const coin = contractCoins[p.vtxoTxid];
   return autoRenewal(p, coin, {
     payoutOnly: Boolean(coin?.swept) && appWallet.needsPayout(p),
@@ -5271,6 +5270,7 @@ function renewalKind(p) {
     anchored: !coin?.swept && Boolean(anchorPlanFor(p)),
     keyState: contractKeyState(p),
     free: Boolean(coin?.coin) && renewFeeSatsOf(p, coin.coin) === 0,
+    wanted,
   });
 }
 

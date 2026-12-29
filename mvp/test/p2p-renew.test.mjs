@@ -19,7 +19,7 @@ import { hex } from "@scure/base";
 import { randomEvenKey } from "../src/crypto.mjs";
 import { buildDefaultArkScript } from "../src/contract.mjs";
 import { manifestSigValid, payoutScriptHex, refundSigValid } from "../web/src/contract-check.js";
-import { renewedPapers } from "../web/src/contract-papers.js";
+import { renewedPapers, watchtowerKeyOf } from "../web/src/contract-papers.js";
 import { longExitDelaySecs, longLockOf } from "../web/src/long-lock.js";
 import { buildContractScript } from "../web/src/position-scan.js";
 import { setServerKeys } from "../web/src/server-key.js";
@@ -307,6 +307,96 @@ test("a connection lost after the forfeit: the maker's app finds the new coin to
   renewedOnBothSides(pos2);
 });
 
+test("an indexer that fails for a moment after the forfeit does not stop either app from looking", async () => {
+  const getVtxos = ark.getVtxos;
+  const realWait = globalThis.setTimeout;
+  globalThis.setTimeout = (f, ms, ...a) => realWait(f, ms === 3_000 || ms === 8_000 ? 20 : ms, ...a);
+  const failed = new Set();
+  ark.getVtxos = async (q) => {
+    // the first look of each app at how the batch ended
+    if (ark.calls.includes("forfeit") && !failed.has(who.getStore())) {
+      failed.add(who.getStore());
+      throw new Error("indexer unavailable");
+    }
+    return getVtxos.call(ark, q);
+  };
+  try {
+    const pos = openP2p();
+    await renew(pos, { fault: { streamLost: true } });
+    assert.deepEqual([...failed].sort(), ["maker", "taker"]);
+    renewedOnBothSides(pos);
+  } finally {
+    globalThis.setTimeout = realWait;
+    ark.getVtxos = getVtxos;
+  }
+});
+
+test("a watchtower key that cannot be paid is refused before Arkade sees the renewal", async () => {
+  const notOnCurve = "00".repeat(31) + "05";
+  for (const key of ["zzzz", "ab", "ab".repeat(33), notOnCurve, 5]) {
+    const pos = openP2p({ version: 9 });
+    await assert.rejects(renew(pos, { body: (m, p) => (m === "renew/propose" ? { ...p, watchtowerPubHex: key } : p) }), /watchtowerPubHex is not a valid key/);
+    assert.ok(!ark.calls.includes("register"));
+    unchanged(pos);
+  }
+  // the builder an LP uses too: the manifest and the refund agree that there is no watchtower
+  const pos = openP2p({ version: 9 });
+  const build = (watchtowerPubHex) => renewedPapers(rec("taker", pos.id), "cd".repeat(32), { watchtowerPubHex, coinExpiresAt: NOW + 7 * DAY }, { lpKey: maker, serverXOnly: server.pubXOnly, exitDelaySecs: BigInt(EXIT_DELAY) });
+  for (const key of ["zzzz", "ab", notOnCurve, null, ""]) {
+    assert.equal(watchtowerKeyOf(key), null);
+    const papers = build(key);
+    assert.equal(papers.disputeManifest.watchtower_bounty_sats, 0);
+    assert.equal(papers.exitSuite.bounty.primary_pubkey, maker.pubHex);
+  }
+  const good = build(watchtowers.taker.toUpperCase());
+  assert.ok(good.disputeManifest.watchtower_bounty_sats > 0);
+  assert.equal(good.exitSuite.bounty.primary_pubkey, watchtowers.taker);
+});
+
+test("a maker that asks hears at once why its own app does not answer", async () => {
+  const pos = openP2p();
+  ark.info = { ...INFO, fees: { ...INFO.fees, intentFee: { offchainInput: "100.0", offchainOutput: "0.0" } } };
+  const at = Date.now();
+  try {
+    // the taker's app does not see the fee and proposes all the same
+    await assert.rejects(run("maker", (w) => w.renewPosition(pos.id)), (e) => /asks a fee/.test(e.message) && e.beforeBatch === true);
+  } finally {
+    ark.info = INFO;
+  }
+  assert.ok(Date.now() - at < 5_000);
+  put("maker", { ...rec("maker", pos.id), onchain: true });
+  await assert.rejects(run("maker", (w) => w.renewPosition(pos.id)), /on Bitcoin/);
+  assert.deepEqual(sent, [], "the other side is not even asked");
+  unchanged(pos);
+});
+
+test("a position that is gone from the app is not written back, and its old coin not signed away", async () => {
+  const pos = openP2p();
+  const looking = wallets.taker._settleRenewal;
+  wallets.taker._settleRenewal = async () => ({ settled: false });
+  const realWait = globalThis.setTimeout;
+  globalThis.setTimeout = (f, ms, ...a) => realWait(f, ms === 3_000 || ms === 8_000 ? 1 : ms, ...a);
+  try {
+    await assert.rejects(
+      renew(pos, {
+        body: (m, p) => {
+          if (m === "renew/forfeit") {
+            const { [pos.id]: _gone, ...rest } = records("maker");
+            stores.maker.set(LS_POSITIONS, JSON.stringify(rest));
+          }
+          return p;
+        },
+      }),
+      /not in this app any more/
+    );
+  } finally {
+    globalThis.setTimeout = realWait;
+    wallets.taker._settleRenewal = looking;
+  }
+  assert.ok(!ark.calls.includes("forfeit"));
+  assert.equal(rec("maker", pos.id), undefined);
+});
+
 test("a swept contract between two users is recovered, or not signed at all", async () => {
   const pos = openP2p({ coin: { isSwept: true } });
   await renew(pos);
@@ -444,7 +534,17 @@ test("failing renewals of the other side cannot hold up an exit to Bitcoin", asy
       return r;
     },
   });
-  assert.match(await refused, /is renewing this contract/);
+  assert.match(await refused, /being renewed right now/);
+  // the taker's own exit does not start in the middle of its own renewal either
+  const own = openP2p();
+  await renew(own, {
+    change: (m, r) => {
+      if (m === "renew/start") refused = as("taker", (w) => w.executeUnrollStep({ outpoint: `${own.vtxoTxid}:0`, positionId: own.id })).catch((e) => e.message);
+      return r;
+    },
+  });
+  assert.match(await refused, /being renewed right now/);
+  renewedOnBothSides(own);
 });
 
 test("an app from before this answers with an error, and nothing changes", async () => {
@@ -504,6 +604,24 @@ test("a close on Bitcoin is signed only for the counterparty, in time, and with 
   const gone = onBitcoin();
   chain.spentBy = "ab".repeat(32);
   await assert.rejects(close(gone), /already spent/);
+  // the maker's app began something else with the coin after it proposed
+  for (const [patch, why] of [
+    [{ disputeBroadcastTxid: "ab".repeat(32) }, /forced exit/],
+    [{ pendingRenew: { at: NOW, coin: { vtxoTxid: "ab".repeat(32) } } }, /being renewed/],
+  ]) {
+    const p = onBitcoin();
+    const begin = () => put("maker", { ...rec("maker", p.id), ...patch });
+    await assert.rejects(close(p, { change: (m, r) => (m === "close_l1/propose" && begin(), r) }), why);
+    assert.equal(chain.sent.length, 0);
+    await assert.rejects(close(p), why); // nor is it proposed
+  }
+  // an old record without its exit delay, while Arkade is offline
+  const old = onBitcoin();
+  put("maker", { ...rec("maker", old.id), exitDelaySecs: undefined });
+  const known = wallets.maker.exitDelaySecs;
+  wallets.maker.exitDelaySecs = undefined;
+  await assert.rejects(close(old), /exit delay of this position is not known/);
+  wallets.maker.exitDelaySecs = known;
   // used once
   const done = onBitcoin();
   await close(done);

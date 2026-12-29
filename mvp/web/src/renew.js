@@ -19,7 +19,7 @@
 //
 // A swept coin whose contract Arkade cannot handle any more (the old dispute format) is paid out
 // instead: one coin for the user and one for the LP, at the price of that moment (`outputs`).
-import { autoExitBegun } from "./auto-unroll.js";
+import { autoExitBegun, exitUnderway } from "./auto-unroll.js";
 import { WATCHTOWER_MAX_STEPS } from "./watchtower-bounty.js";
 import {
   Batch,
@@ -134,17 +134,17 @@ export function batchAtOpenDue(pos, coin, { lpSponsors = false } = {}) {
  * no one; a swept contract that can only be paid out (`payoutOnly`, the old dispute format) closes
  * the position at the price of now, which stays the user's choice. `anchored`: the coin is to be
  * anchored in a batch now (see open-modes.js). `keyState`: see server-key.js; a contract with an old
- * server key moves to the new one as soon as renewing costs nothing (`free`).
+ * server key moves to the new one as soon as renewing costs nothing (`free`). `wanted`: the other side
+ * of a P2P position asks for it, so any time in the last days will do; the user's own exit goes first.
  */
-export function autoRenewal(pos, coin, { payoutOnly = false, legacy = false, anchored = false, keyState = "current", free = false, nowSecs = Date.now() / 1000 } = {}) {
+export function autoRenewal(pos, coin, { payoutOnly = false, legacy = false, anchored = false, keyState = "current", free = false, wanted = false, nowSecs = Date.now() / 1000 } = {}) {
   if (!pos || pos.status !== "open" || pos.pendingDispute || pos.onchain || !coin) return null;
-  if (autoExitBegun(pos) && !coin.swept) return null; // on its way to Bitcoin
+  if ((wanted ? exitUnderway(pos) : autoExitBegun(pos)) && !coin.swept) return null; // on its way to Bitcoin
   if (coin.swept) return payoutOnly ? null : "recover";
   if (legacy || keyState === "closed") return null;
-  if (keyState === "old") {
-    const left = secsLeft(coin, nowSecs);
-    if (left > 0 && (free || left < FREE_REFRESH_SECS)) return "renew";
-  }
+  const left = secsLeft(coin, nowSecs);
+  if ((wanted || keyState === "old") && left > 0 && left < FREE_REFRESH_SECS) return "renew";
+  if (keyState === "old" && left > 0 && free) return "renew";
   return anchored || renewDue(coin.expiresAt, coin.steps, nowSecs) ? "renew" : null;
 }
 

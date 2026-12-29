@@ -291,11 +291,21 @@ export function buildRefundSuite({
   };
 }
 
+/** The key of a watchtower that a bounty can be paid to, or null. */
+export function watchtowerKeyOf(value) {
+  const key = String(value ?? "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(key)) return null;
+  try {
+    return payoutScriptHex(key) && key;
+  } catch {
+    return null; // not a point on the curve
+  }
+}
+
 /** The bounty terms of a v8 or v9 manifest. `expiresAt`: when the batch of its coin expires. */
 export function bountyTermsOf(watchtowerPubHex, totalSats, { expiresAt, endsAt, openedAt }, backups = []) {
-  const key = String(watchtowerPubHex || "").trim().toLowerCase();
   return watchtowerBountyTerms(
-    /^[0-9a-f]{64}$/.test(key) ? key : null,
+    watchtowerKeyOf(watchtowerPubHex),
     totalSats,
     watchtowerStartAt({ expiresAt, endsAt, openedAt }),
     backups
@@ -368,6 +378,7 @@ export function renewedPapers(
   const version = Number(old?.manifest_version) || 0;
   const userPubXOnly = hex.decode(pos.userPubHex);
   const quorum = pos.oracleQuorum || ownQuorum;
+  const watchtower = watchtowerKeyOf(watchtowerPubHex); // the manifest and the refund name the same one, or none
   const { contractScript, exitClosure, disputeClosure } = buildContractScript({
     userPubXOnly,
     lpPubXOnly: lpKey.pubXOnly,
@@ -424,7 +435,7 @@ export function renewedPapers(
           watchtowerBounty:
             version >= 8
               ? bountyTermsOf(
-                  watchtowerPubHex,
+                  watchtower,
                   pos.totalCollateralSats,
                   { expiresAt: coinExpiresAt, endsAt: old.ends_at, openedAt },
                   watchtowerBackupPubs
@@ -448,8 +459,8 @@ export function renewedPapers(
     lpKey,
     oraclePubHex: quorum.oracles[0].pubkey,
     oracleEventId: `btc${(pos.currency || "USD").toLowerCase()}-${endsAt}`,
-    watchtowerPubHex: watchtowerPubHex || lpKey.pubHex,
-    watchtowerBackupPubs: watchtowerPubHex ? watchtowerBackupPubs : [],
+    watchtowerPubHex: watchtower || lpKey.pubHex,
+    watchtowerBackupPubs: watchtower ? watchtowerBackupPubs : [],
     refundLockTime: computeRefundLockTime({ endsAt, watchtowerStartAt: disputeManifest.watchtower_start_at }),
     disputeDelaySecs: lastDisputeDelaySecs(disputeManifest, exitDelaySecs),
     carriedInterestUsd: Number(pos.carriedInterestUsd || 0),

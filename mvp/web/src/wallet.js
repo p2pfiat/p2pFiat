@@ -120,7 +120,7 @@ import { KEY_CLOSED_TEXT, arkExitClosed, contractKeyState, contractServerKey, mo
 import { chainHops, coinTermSecs, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
-import { autoExitBegun, autoExitOf, chainExpiresAt, FUND_RETRY_MS, unrollFunding } from "./auto-unroll.js";
+import { autoExitBegun, autoExitOf, chainExpiresAt, exitUnderway, FUND_RETRY_MS, unrollFunding } from "./auto-unroll.js";
 import {
   checkStrictOpenProposal,
   getOpenMode,
@@ -2428,7 +2428,7 @@ export class BrowserP2pFiatWallet {
       },
       leaving: (positionId) => {
         const pos = loadPositions()[positionId];
-        return autoExitBegun(pos) || pos?.l1Exit?.stage === "unrolling" || Date.now() - Number(this._leaving?.get(positionId) || 0) < LEAVING_MS;
+        return exitUnderway(pos) || Date.now() - Number(this._leaving?.get(positionId) || 0) < LEAVING_MS;
       },
       split: async (pos) => {
         const closeSpotUsd = await this._independentSpot(pos);
@@ -2444,6 +2444,7 @@ export class BrowserP2pFiatWallet {
         ),
       save: (positionId, patch) => {
         const map = loadPositions();
+        if (!map[positionId]) throw new Error("This position is not in this app any more");
         map[positionId] = { ...map[positionId], ...patch };
         savePositions(map);
       },
@@ -2454,15 +2455,16 @@ export class BrowserP2pFiatWallet {
 
   /** A batch that this app answered has ended: finish the record, also when it is unsure how it ended. */
   async _afterAnswer(positionId, error) {
+    const unsure = () => ({}); // Arkade does not answer just now: look again
     for (const waitMs of [0, 3_000, 8_000, 20_000]) {
       await new Promise((res) => setTimeout(res, waitMs));
       const pos = loadPositions()[positionId];
       if (pos?.pendingPayout) {
-        const closed = error ? (await this._settlePayout(positionId)).position : this._applyPayout(positionId);
+        const closed = error ? (await this._settlePayout(positionId).catch(unsure)).position : this._applyPayout(positionId);
         if (closed?.status === "closed") return this.onP2pPositionClosed?.(closed);
       } else if (pos?.pendingRenew) {
         const want = pos.pendingRenew.coin.vtxoTxid;
-        const now = error ? (await this._settleRenewal(positionId)).position : this._applyRenewedCoin(positionId, pos.pendingRenew.coin);
+        const now = error ? (await this._settleRenewal(positionId).catch(unsure)).position : this._applyRenewedCoin(positionId, pos.pendingRenew.coin);
         if (now?.vtxoTxid === want) {
           const renewed = await this._afterRenewal(positionId);
           return this.onP2pPositionRenewed?.(renewed);
@@ -2474,14 +2476,14 @@ export class BrowserP2pFiatWallet {
   }
 
   /**
-   * This user's own exit of a contract coin has its turn: false while the other side has the coin in
-   * a batch. No next renewal is answered meanwhile, or one failing renewal after another could keep
+   * This user's own exit of a contract coin has its turn: false while the coin is being renewed, by
+   * whichever app. No next renewal is answered meanwhile, or one failing renewal after another could keep
    * the coin off Bitcoin until it expires.
    */
   _mayLeave(positionId) {
     this._leaving ??= new Map();
     this._leaving.set(positionId, Date.now());
-    return !this._answerer?.busy(positionId);
+    return !this._answerer?.busy(positionId) && !this._renewing?.has(positionId);
   }
 
   /** Throws while the coin of `pos` is in a batch, whichever app started that. */
@@ -2511,10 +2513,12 @@ export class BrowserP2pFiatWallet {
   async _handleP2pL1ClosePropose(params = {}, senderPubkey = "") {
     const pos = loadPositions()[params.positionId];
     const { peerArkPubHex } = authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex: this.userKey.pubHex, onBitcoin: true });
+    this._refuseWhileRenewing(pos);
     this._refuseLockedPeer(pos, peerArkPubHex);
     if (!pos.contractTapTreeHex || !pos.exitScriptHex) throw new Error("This position lacks the scripts to close it on Bitcoin");
     const vout = Number(pos.vtxoVout || 0);
     const exitDelaySecs = Number(pos.exitDelaySecs || this.exitDelaySecs);
+    if (!(exitDelaySecs > 0)) throw new Error("The exit delay of this position is not known while Arkade is offline");
     const csv = await this.getCsvStatus(pos.vtxoTxid, exitDelaySecs);
     if (csv.stage === "unconfirmed") throw new Error("The contract coin is not on Bitcoin yet");
     if (!csv.ready) throw new Error(`The exit delay is not over yet (about ${Math.ceil(csv.remainingSecs / 60)} min)`);
@@ -2569,6 +2573,9 @@ export class BrowserP2pFiatWallet {
     const pend = this._p2pPendingL1Closes?.get(id);
     const pos = loadPositions()[id];
     verifyP2pCloseFinalize({ pend, pos, senderPubkey, signedTxid: String(params.txid || "").toLowerCase() });
+    // this app may have begun something else with the coin since it proposed
+    authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex: this.userKey.pubHex, onBitcoin: true });
+    this._refuseWhileRenewing(pos);
     this._p2pPendingL1Closes.delete(id); // used
     const { built } = pend;
     const mySig = schnorrSign(this.userKey, built.sighash);
@@ -5417,6 +5424,8 @@ export class BrowserP2pFiatWallet {
     const status = (text) => tellApp(onStatus, `${text} ${KEEP_OPEN_TEXT}`);
     const pos = loadPositions()[positionId];
     if (pos?.status !== "open") throw new Error("Not an open position");
+    if (pos.onchain) throw new Error("The contract is on Bitcoin: there is nothing to renew any more");
+    if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
     if (pos.pendingDispute || pos.disputeBroadcastTxid) throw new Error("A forced exit of this position is in progress");
     if (pos.pendingRenew && !(await this._settleRenewal(positionId)).settled) {
       throw new Error("The previous renewal of this position is still being checked; try again in a few minutes");
@@ -5445,6 +5454,7 @@ export class BrowserP2pFiatWallet {
         progress.inBatch = true;
         status("Waiting for the next Arkade batch (about a minute)…");
       }
+      if (now?.stage === "refused") throw new Error(now.why); // by this app itself, before Arkade saw it
       if (now?.stage === "failed") {
         progress.inBatch = true; // it had been started
         failedAt ||= Date.now();
@@ -5631,7 +5641,7 @@ export class BrowserP2pFiatWallet {
       status("Checking on Arkade whether the batch went through…");
       for (const waitMs of [0, 3_000, 8_000]) {
         await new Promise((res) => setTimeout(res, waitMs));
-        const { settled, position } = await this._settleRenewal(positionId);
+        const { settled, position } = await this._settleRenewal(positionId).catch(() => ({})); // look again
         if (settled && position?.vtxoTxid === renewed.vtxoTxid) return this._afterRenewal(positionId);
       }
       throw err;
@@ -5975,7 +5985,7 @@ export class BrowserP2pFiatWallet {
       if (!pending) throw err;
       for (const waitMs of [0, 3_000, 8_000]) {
         await new Promise((res) => setTimeout(res, waitMs));
-        const { position } = await this._settlePayout(positionId);
+        const { position } = await this._settlePayout(positionId).catch(() => ({})); // look again
         if (position?.status === "closed") return position;
       }
       throw err;
@@ -7444,7 +7454,7 @@ export class BrowserP2pFiatWallet {
    */
   async executeUnrollStep({ outpoint, kind = "position", positionId = null }) {
     if (kind === "position" && positionId && !this._mayLeave(positionId)) {
-      throw new Error("The other side is renewing this contract right now; try again in a few minutes");
+      throw new Error("This contract is being renewed right now; try again in a few minutes");
     }
     const { entry } = await this._resolveUnrollChain(outpoint, kind, positionId);
     const { bumper } = await this.getVaultBumper();

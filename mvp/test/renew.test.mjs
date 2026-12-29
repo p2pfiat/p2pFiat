@@ -353,6 +353,21 @@ test("what the app does by itself with a contract coin", () => {
   assert.equal(autoRenewal(open, { expiresAt: at(6.5), steps: 1 }, { nowSecs: NOW }), null);
   assert.equal(autoRenewal(open, { expiresAt: at(6.5), steps: 1 }, { anchored: true, nowSecs: NOW }), "renew");
   assert.equal(autoRenewal(open, { expiresAt: at(-0.1), steps: 1 }, { nowSecs: NOW }), null, "expired, not swept yet");
+
+  // the other side of a P2P position asks for it: any time in the free days, but nothing else changes
+  const wanted = (pos, coin, o) => autoRenewal(pos, coin, { wanted: true, nowSecs: NOW, ...o });
+  const free = { expiresAt: at(5.5), steps: 1 };
+  assert.equal(autoRenewal(open, free, { nowSecs: NOW }), null);
+  assert.equal(wanted(open, free), "renew");
+  assert.equal(wanted(open, { expiresAt: at(6.5), steps: 1 }), null);
+  assert.equal(wanted(open, { expiresAt: at(-0.1), steps: 1 }), null);
+  assert.equal(wanted(open, undefined), null);
+  assert.equal(wanted(open, free, { legacy: true }), null);
+  assert.equal(wanted(open, free, { keyState: "closed" }), null);
+  for (const exit of [{ vtxoTxid: "aa", autoExit: { coin: "aa", steps: 1 } }, { l1Exit: { stage: "unrolling" } }]) {
+    assert.equal(wanted({ ...open, ...exit }, free), null, "its coin is on its way to Bitcoin");
+    assert.equal(wanted({ ...open, ...exit }, swept), "recover");
+  }
 });
 
 test("a swept contract is recovered: no forfeit, and both manifest signatures before the tree", async () => {
