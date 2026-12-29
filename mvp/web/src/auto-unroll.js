@@ -13,6 +13,8 @@ export const AUTO_UNROLL_MAX_COST = 0.5;
 const FUND_FACTOR = 1.5;
 /** For the change output of the last fee transaction. */
 const FUND_EXTRA_SATS = 1_000;
+const MIN_ONCHAIN_SATS = 330; // the least Arkade pays out onchain, and the least it leaves behind
+const MOVE_FEE = 0.002; // Arkade asks this for a coin younger than about a day
 /** Look this often again at a coin that Arkade says is spent or swept. */
 const GONE_RETRY_MS = 60 * 60_000;
 const MOVING_MS = 60 * 60_000;
@@ -94,11 +96,19 @@ export function chainExpiresAt(chain) {
  * How to pay `costSats` of fees: "ready" from the key that already holds it confirmed, "wait" for
  * sats that are not confirmed yet, or `move` that many from Spending to the Vault. A fee transaction
  * can spend confirmed coins of one key only.
+ * `spending` is what Spending holds. When it has less than the comfortable amount, or too little would
+ * stay behind, `all` of it goes, as long as that covers the fees; else "short", with the sats to send.
+ * `refused`: the wallet just could not pay from what is confirmed, whatever the estimate says.
  */
-export function unrollFunding(costSats, { vault = {}, payouts = {} } = {}) {
-  const cost = Number(costSats || 0);
+export function unrollFunding(costSats, { vault = {}, payouts = {}, spending = 0, refused = false } = {}) {
+  const held = Math.max(Number(vault.confirmed || 0), Number(payouts.confirmed || 0));
+  const cost = refused ? Math.max(Number(costSats || 0), held + FUND_EXTRA_SATS) : Number(costSats || 0);
   const total = (k) => Number(k.confirmed || 0) + Number(k.unconfirmed || 0);
   if ([vault, payouts].some((k) => Number(k.confirmed || 0) >= cost)) return { state: "ready" };
   if ([vault, payouts].some((k) => total(k) >= cost)) return { state: "wait" };
-  return { state: "move", sats: Math.ceil(cost * FUND_FACTOR) + FUND_EXTRA_SATS - total(vault) };
+  const sats = Math.max(MIN_ONCHAIN_SATS, Math.ceil(cost * FUND_FACTOR) + FUND_EXTRA_SATS - total(vault));
+  const spendable = Math.floor(Number(spending || 0) * (1 - MOVE_FEE));
+  if (spendable >= sats + MIN_ONCHAIN_SATS) return { state: "move", sats };
+  if (spendable >= Math.max(MIN_ONCHAIN_SATS, cost - total(vault))) return { state: "move", sats: spendable, all: true };
+  return { state: "short", sats };
 }

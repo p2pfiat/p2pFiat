@@ -1296,7 +1296,9 @@ export class BrowserP2pFiatWallet {
   }
 
   /** Move a chosen amount from Arkade Spending into the pure L1 Bitcoin Vault (0 timelock). */
+  /** `amountSats` from Spending to the Bitcoin Vault, or "all" of it, less the operator's fee. */
   async moveArkadeToVault(amountSats, onEvent) {
+    if (amountSats === "all") return new Ramps(this.wallet).offboard(this.vaultPayment.address, this.info.fees, undefined, onEvent);
     return this.offboardToL1(this.vaultPayment.address, amountSats, onEvent);
   }
 
@@ -7116,8 +7118,8 @@ export class BrowserP2pFiatWallet {
       res = await this.executeUnrollStep({ outpoint, kind: "position", positionId });
     } catch (err) {
       if (!/insufficient funds/i.test(String(err?.message || err))) throw err;
-      // the fee rate rose on the way
-      return (await this._fundUnroll(positionId, coinId, plan.estimatedFeeSats)) || save({ state: "retry" });
+      // the fee rate rose on the way, or this transaction is larger than estimated
+      return (await this._fundUnroll(positionId, coinId, plan.estimatedFeeSats, { refused: true })) || save({ state: "retry" });
     }
     if (res.done) return save({ state: "onchain" });
     if (res.waitingConfirm) return save({ state: "unrolling" });
@@ -7144,27 +7146,27 @@ export class BrowserP2pFiatWallet {
    * See that the Vault can pay `costSats` of unroll fees: null when it can, else the saved state.
    * What is missing comes from Spending, through an Arkade batch, which needs only the operator.
    */
-  async _fundUnroll(positionId, coinId, costSats) {
+  async _fundUnroll(positionId, coinId, costSats, { refused = false } = {}) {
     const save = (patch) => this._saveAutoExit(positionId, coinId, patch);
     const vb = await this.getVaultBalance();
     if (vb.error) throw new Error("the balance of the Bitcoin Vault could not be read");
     const sum = (payout, confirmed) =>
       vb.utxos.filter((u) => Boolean(u.payout) === payout && Boolean(u.status?.confirmed) === confirmed).reduce((s, u) => s + Number(u.value || 0), 0);
     const plan = unrollFunding(costSats, {
+      refused,
       vault: { confirmed: sum(false, true), unconfirmed: sum(false, false) },
       payouts: { confirmed: sum(true, true), unconfirmed: sum(true, false) },
+      spending: this.arkOnline === false ? 0 : Number((await this.wallet.getBalance().catch(() => null))?.available || 0),
     });
     if (plan.state === "ready") return null;
     if (plan.state === "wait") return save({ state: "funding" });
     const prev = autoExitOf(loadPositions()[positionId]);
     if (Date.now() - Number(prev?.fundAt || 0) < FUND_RETRY_MS) return save({}); // as it was
     const short = { state: "no_funds", needSats: plan.sats, address: this.vaultPayment.address };
-    if (this.arkOnline === false) return save(short);
-    const available = Number((await this.wallet.getBalance().catch(() => null))?.available || 0);
-    if (available < plan.sats) return save(short);
+    if (plan.state === "short") return save(short);
     save({ state: "funding", fundAt: Date.now() });
     try {
-      const fundTxid = await this.moveArkadeToVault(plan.sats);
+      const fundTxid = await this.moveArkadeToVault(plan.all ? "all" : plan.sats);
       return save({ state: "funding", movedSats: plan.sats, fundTxid: String(fundTxid || "") });
     } catch (err) {
       console.warn(`[auto-exit] ${positionId}: moving fees to the Vault failed:`, err?.message || err);

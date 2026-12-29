@@ -98,10 +98,20 @@ test("the expiry of a cached chain is that of its first transaction to expire", 
 test("fees come from one key's confirmed sats; what is missing is moved once", () => {
   assert.equal(unrollFunding(1_000, { vault: { confirmed: 1_000 } }).state, "ready");
   assert.equal(unrollFunding(1_000, { vault: { confirmed: 400 }, payouts: { confirmed: 1_200 } }).state, "ready");
-  assert.equal(unrollFunding(1_000, { vault: { confirmed: 600 }, payouts: { confirmed: 600 } }).state, "move", "one key at a time");
+  assert.equal(unrollFunding(1_000, { vault: { confirmed: 600 }, payouts: { confirmed: 600 }, spending: 9_000 }).state, "move", "one key at a time");
   assert.equal(unrollFunding(1_000, { vault: { confirmed: 400, unconfirmed: 2_100 } }).state, "wait");
-  assert.deepEqual(unrollFunding(1_000, { vault: { confirmed: 400 } }), { state: "move", sats: 2_100 });
-  assert.deepEqual(unrollFunding(1_000), { state: "move", sats: 2_500 });
+  const spending = 50_000;
+  assert.deepEqual(unrollFunding(1_000, { vault: { confirmed: 400 }, spending }), { state: "move", sats: 2_100 });
+  assert.deepEqual(unrollFunding(1_000, { spending }), { state: "move", sats: 2_500 });
+});
+
+test("a small Spending balance pays with all it has when that covers the fees", () => {
+  // live 2026-12-29: 2,153 sats, of which Arkade kept 5; leaving 8 behind was refused
+  assert.deepEqual(unrollFunding(1_900, { vault: { confirmed: 883 }, spending: 2_153 }), { state: "move", sats: 2_148, all: true });
+  assert.deepEqual(unrollFunding(1_000, { spending: 2_700 }), { state: "move", sats: 2_694, all: true }, "too little would stay behind");
+  assert.deepEqual(unrollFunding(1_000, { spending: 1_001 }), { state: "short", sats: 2_500 }, "the fee leaves too little");
+  assert.deepEqual(unrollFunding(1_000, { vault: { confirmed: 900 }, spending: 300 }), { state: "short", sats: 1_600 }, "below what goes onchain");
+  assert.deepEqual(unrollFunding(1_000), { state: "short", sats: 2_500 });
 });
 
 /** The wallet's own code for a step, on a chain of `hops` transactions that confirm when told to. */
@@ -169,6 +179,25 @@ test("no sats anywhere: it asks for them, and goes on by itself once they arrive
   assert.equal(mine().l1Exit, undefined);
   s.vault.push({ value: 3_000, payout: false, status: { confirmed: true } });
   assert.equal((await step()).state, "unrolling");
+});
+
+test("fees the wallet cannot pay after all are topped up, though the estimate says there is enough", async () => {
+  // live 2026-12-29: 3,031 sats in two coins, 1,780 estimated, more needed at 5 sat/vB
+  assert.equal(unrollFunding(1_780, { vault: { confirmed: 3_031 } }).state, "ready");
+  assert.equal(unrollFunding(1_780, { vault: { confirmed: 3_031 }, refused: true }).state, "short");
+  assert.equal(unrollFunding(1_780, { vault: { confirmed: 3_031, unconfirmed: 2_000 }, refused: true }).state, "wait");
+  const { s, step, wallet } = harness({ vault: 3_031, spending: 20_000 });
+  wallet.executeUnrollStep = async () => {
+    throw new Error("Insufficient funds");
+  };
+  assert.equal((await step()).state, "funding");
+  assert.equal(s.moved.length, 1);
+});
+
+test("a wallet with little in Spending moves all of it", async () => {
+  const { s, step, mine } = harness({ spending: 1_500 });
+  assert.equal((await step()).state, "funding");
+  assert.deepEqual([s.moved, mine().autoExit.movedSats], [["all"], 1_497]);
 });
 
 test("a move from Spending that fails is not tried again at once", async () => {
