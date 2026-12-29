@@ -93,16 +93,21 @@ import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { KEY_CLOSED_TEXT, contractKeyState, movedSats, onScript, onServerKey, setServerKeys } from "../web/src/server-key.js";
 import { FREE_REFRESH_SECS, chainHops, coinTermSecs, outlivesTerm, refreshPlan, secsLeft } from "../web/src/vtxo-refresh.js";
-import { batchExpiresAt, firstExpiry, setBountyNetwork, watchtowerStartAt } from "../web/src/watchtower-bounty.js";
+import { batchExpiresAt, firstExpiry, setBountyNetwork } from "../web/src/watchtower-bounty.js";
 import { lastDisputeDelaySecs, lockedUntil, longExitDelaySecs, longLockOf, longPubHex } from "../web/src/long-lock.js";
 import {
   computeRefundLockTime,
   manifestNotional,
-  manifestSigValid,
   refundSequence,
-  refundSigValid,
-  watchtowerBountyTerms,
 } from "../web/src/contract-check.js";
+import {
+  CONTRACT_FIELDS,
+  bountyTermsOf,
+  renewedContract as nextContract,
+  renewedPapers as nextPapers,
+  withUserRefundSig as attachUserRefundSig,
+  withUserSig as attachUserSig,
+} from "../web/src/contract-papers.js";
 import {
   DEFAULT_WIPEOUT_THRESHOLD_BPS,
   MAX_EXIT_RESERVE_BPS,
@@ -254,41 +259,16 @@ function requireV4(body) {
   }
 }
 
-/**
- * The manifest with the user's signature: the LP needs both signatures to force an exit itself.
- * Wallets from before this was kept send none; a wrong one is refused.
- */
-function withUserSig(manifest, sigHex) {
-  if (!manifest || !sigHex) return manifest;
-  if (!manifestSigValid(manifest, sigHex, manifest.user_pubkey_hex)) {
-    throw new RpcError(400, "user manifest signature is invalid");
+/** What a shared helper refuses is the caller's mistake: an answer with status 400. */
+function orRefuse(make) {
+  try {
+    return make();
+  } catch (err) {
+    throw new RpcError(400, err?.message || String(err));
   }
-  return { ...manifest, user_manifest_sig_hex: String(sigHex).toLowerCase() };
 }
-
-/**
- * The exit suite with the user's refund signature attached: both parties (and any watchtower)
- * need both signatures on the post-term last-price refund tx if the oracles later vanish.
- */
-function withUserRefundSig(exitSuite, sigHex, { contractPkScriptHex, totalCollateralSats, exitScriptHex, userPubHex }) {
-  if (!exitSuite?.refund || !sigHex) return exitSuite;
-  if (
-    !refundSigValid({
-      txHex: exitSuite.refund.tx_hex,
-      contractPkScriptHex,
-      totalSats: totalCollateralSats,
-      exitScriptHex,
-      pubHex: userPubHex,
-      sigHex,
-    })
-  ) {
-    throw new RpcError(400, "user refund signature is invalid");
-  }
-  return {
-    ...exitSuite,
-    refund: { ...exitSuite.refund, user_sig: String(sigHex).toLowerCase() },
-  };
-}
+const withUserSig = (...args) => orRefuse(() => attachUserSig(...args));
+const withUserRefundSig = (...args) => orRefuse(() => attachUserRefundSig(...args));
 
 function parseNostracleQuorumEnv() {
   const raw = process.env.NOSTRACLE_NPUBS;
@@ -623,15 +603,7 @@ export async function createLpServer({
    * The bounty terms for the user's watchtower and its backups (`backupWatchtowers` cleans what the
    * app sent): none without a watchtower, or when `expiresAt` is unknown.
    */
-  const bountyTermsFor = (watchtowerPubHex, totalSats, { expiresAt, endsAt, openedAt }, backups = []) => {
-    const key = String(watchtowerPubHex || "").trim().toLowerCase();
-    return watchtowerBountyTerms(
-      /^[0-9a-f]{64}$/.test(key) ? key : null,
-      totalSats,
-      watchtowerStartAt({ expiresAt, endsAt, openedAt }),
-      backups
-    );
-  };
+  const bountyTermsFor = bountyTermsOf;
   /** The same for a new contract, or null for a v7 one: the app must know v8 and a bounty be due. */
   const newBountyTerms = (body, totalSats, times, longLock = null) => {
     // v9 always has these fields; they may say that there is no bounty
@@ -1581,161 +1553,24 @@ export async function createLpServer({
         });
   }
 
-  /**
-   * `pos` with the contract its next coin gets. The same one, except in v9: there the onchain wait of
-   * the long side counts from the coin's making, so a new coin gets what is left of the term. And
-   * except when Arkade has a new key: the contract moves to that one (see server-key.js).
-   */
-  function renewedContract(pos, nowSecs = Math.floor(Date.now() / 1000)) {
-    const m = pos.disputeManifest;
-    const moving = contractKeyState(pos) !== "current";
-    if (!longLockOf(m) && !moving) return pos;
-    if (Number(m?.manifest_version) < 7) throw new RpcError(400, "Arkade has a new key and this older contract cannot move to it; close it and lock again");
-    const disputeManifest = {
-      ...onServerKey(pos, hex.encode(serverXOnly), exitDelaySecs).disputeManifest,
-      ...(longLockOf(m) ? { long_exit_delay_secs: longExitDelaySecs({ endsAt: m.ends_at, madeAt: nowSecs, exitDelaySecs: Number(exitDelaySecs) }) } : {}),
-    };
-    const quorum = pos.oracleQuorum || oracleQuorum;
-    const { vtxoScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
-      hex.decode(pos.userPubHex),
-      lpKey.pubXOnly,
-      serverXOnly,
-      exitDelaySecs,
-      quorum,
-      { offchainDisputeV5: true, blindOracleV6: true, manifestV7: true, longLock: longLockOf(disputeManifest) }
-    );
-    return {
-      ...pos,
-      disputeManifest,
-      contractPkScriptHex: hex.encode(vtxoScript.pkScript),
-      contractTapTreeHex: hex.encode(vtxoScript.encode()),
-      settleScriptHex: hex.encode(settleClosure.script),
-      exitScriptHex: hex.encode(exitClosure.script),
-      disputeScriptHex: disputeClosure.scriptHex,
-      disputeControlBlockHex: buildDisputeSpec(vtxoScript, disputeClosure, quorum).control_block_hex,
-      disputeCsvSequence: disputeClosure.csvSequence,
-      exitDelaySecs: Number(exitDelaySecs),
-    };
-  }
-
-  /** The dispute manifest and exit suite of a position's renewed coin: the terms do not change. */
-  function renewedPapers(pos, txid, watchtowerPubHex, coinExpiresAt = null, watchtowerBackupPubs = []) {
-    const side = pos.side === "long" ? "long" : "short";
-    const notional = Number(pos.notional ?? pos.notionalUsd);
-    const contractScript = VtxoScript.decode(hex.decode(pos.contractTapTreeHex));
-    const userPubXOnly = hex.decode(pos.userPubHex);
-    const userScriptForV5 = buildDefaultArkScript(userPubXOnly, serverXOnly, exitDelaySecs);
-    const quorum = pos.oracleQuorum || oracleQuorum;
-    const isV7 = Number(pos.disputeManifest?.manifest_version) >= 7;
-    const isV6 = Number(pos.disputeManifest?.manifest_version) >= 6;
-    const isV5 = Number(pos.disputeManifest?.manifest_version) >= 5;
-    const { vtxoScript, exitClosure, disputeClosure } = buildDlcContractScript(
-      userPubXOnly,
-      lpKey.pubXOnly,
-      serverXOnly,
-      exitDelaySecs,
-      quorum,
-      {
-        partyLeaves: Number(pos.disputeManifest?.manifest_version) >= 4,
-        offchainDisputeV5: isV5,
-        blindOracleV6: isV6,
-        manifestV7: isV7,
-        longLock: longLockOf(pos.disputeManifest),
-      }
-    );
-    if (!disputeClosure || hex.encode(vtxoScript.pkScript) !== hex.encode(contractScript.pkScript)) {
-      throw new RpcError(400, "this contract cannot be renewed; close it and lock again");
-    }
-    const defaultSideFunding = side === "long" ? -fundingRateBpsPerDay : fundingRateBpsPerDay;
-    const disputeManifest = buildDisputeManifest({
-      contractId: pos.positionId,
-      txid,
-      currency: (pos.currency || "USD").toUpperCase(),
-      side,
-      totalSats: pos.totalCollateralSats,
-      notional: manifestNotional(side, notional, Number(pos.carriedInterestUsd || 0)),
-      openedAt: Number(pos.lastRolledAt || pos.openedAt),
-      fundingBps: Number(pos.fundingRateBpsPerDay ?? defaultSideFunding),
-      userPubHex: pos.userPubHex,
-      lpKey,
-      contractScript,
-      disputeClosure,
-      endsAt: Number(pos.disputeManifest?.manifest_version) >= 3 ? pos.disputeManifest.ends_at : null,
-      ...(isV5
-        ? {
-            userArkScriptHex: hex.encode(userScriptForV5.pkScript),
-            lpArkScriptHex: hex.encode(lpArkScript.pkScript),
-            arkServerPubkeyHex: hex.encode(serverXOnly),
-          }
-        : {}),
-      ...(isV6
-        ? {
-            slotIntervalSecs: pos.disputeManifest?.slot_interval_secs,
-            oracleQuorumThreshold: pos.disputeManifest?.oracle_quorum_threshold,
-            oraclePubkeysHex: pos.disputeManifest?.oracle_pubkeys_hex,
-            earlyExitFeeBps: pos.disputeManifest?.early_exit_fee_bps ?? EARLY_EXIT_FEE_BPS,
-          }
-        : {}),
-      ...(isV7
-        ? {
-            openingFeeBps: Number(pos.disputeManifest?.opening_fee_bps ?? pos.openingFeeBps ?? 0),
-            feePayerRole: pos.disputeManifest?.fee_payer_role || pos.feePayerRole || "user",
-            exitReserveSats: Number(pos.disputeManifest?.exit_reserve_sats ?? pos.exitReserveSats ?? 0),
-            oracleFeeSats: Number(pos.disputeManifest?.oracle_fee_sats ?? pos.oracleFeeSats ?? 0),
-            oraclePayoutScripts: pos.disputeManifest?.oracle_payout_scripts || [],
-            wipeoutThresholdBps: Number(pos.disputeManifest?.wipeout_threshold_bps ?? pos.wipeoutThresholdBps ?? DEFAULT_WIPEOUT_BPS),
-            longExitDelaySecs: pos.disputeManifest?.long_exit_delay_secs,
-            // the version does not change; the bounty follows the watchtower and the new coin
-            watchtowerBounty:
-              Number(pos.disputeManifest?.manifest_version) >= 8
-                ? bountyTermsFor(
-                    watchtowerPubHex,
-                    pos.totalCollateralSats,
-                    {
-                      expiresAt: coinExpiresAt,
-                      endsAt: pos.disputeManifest.ends_at,
-                      openedAt: Number(pos.lastRolledAt || pos.openedAt),
-                    },
-                    watchtowerBackupPubs
-                  )
-                : null,
-          }
-        : {}),
-    });
-    const openedAt = Number(pos.lastRolledAt || pos.openedAt);
-    const renewTermSecs = Number(pos.termSecs || tiers[0].termSecs);
-    const endsAt =
-      Number(pos.disputeManifest?.manifest_version) >= 3 && pos.disputeManifest?.ends_at
-        ? Number(pos.disputeManifest.ends_at)
-        : openedAt + renewTermSecs;
-    const refundLockTime = computeRefundLockTime({ endsAt, watchtowerStartAt: disputeManifest.watchtower_start_at });
-    const exitSuite = buildLpExitSuite({
-      vtxoTxid: txid,
-      vtxoVout: 0,
-      totalCollateralSats: Number(pos.totalCollateralSats),
-      notionalUsd: notional,
-      openSpotUsd: Number(pos.openSpotUsd ?? pos.openSpotPrice),
-      side,
-      contractScript,
-      exitClosure,
-      exitDelaySecs,
-      userPubXOnly,
-      lpKey,
-      oraclePubHex: quorum.oracles[0].pubkey,
-      oracleEventId: `btc${(pos.currency || "USD").toLowerCase()}-${endsAt}`,
-      watchtowerPubHex: watchtowerPubHex || lpKey.pubHex,
-      watchtowerBackupPubs: watchtowerPubHex ? watchtowerBackupPubs : [],
-      refundLockTime,
-      disputeDelaySecs: lastDisputeDelaySecs(disputeManifest, exitDelaySecs),
-      carriedInterestUsd: Number(pos.carriedInterestUsd || 0),
-      fundingRateBpsPerDay: Number(pos.fundingRateBpsPerDay ?? defaultSideFunding),
-      termSecs: Math.max(0, endsAt - openedAt),
-      exitReserveSats: Number(pos.disputeManifest?.exit_reserve_sats ?? pos.exitReserveSats ?? 0),
-      includeAdaptorPayouts: false,
-      disputeSpec: buildDisputeSpec(contractScript, disputeClosure, quorum),
-    });
-    return { disputeManifest, exitSuite };
-  }
+  /** What this LP makes contracts and papers with (see contract-papers.js). */
+  const papersContext = () => ({
+    lpKey,
+    serverXOnly,
+    exitDelaySecs,
+    quorum: oracleQuorum,
+    defaults: {
+      fundingBps: (side) => (side === "long" ? -fundingRateBpsPerDay : fundingRateBpsPerDay),
+      termSecs: tiers[0].termSecs,
+      earlyExitFeeBps: EARLY_EXIT_FEE_BPS,
+      wipeoutThresholdBps: DEFAULT_WIPEOUT_BPS,
+    },
+  });
+  /** The contract the next coin of `pos` gets. */
+  const renewedContract = (pos) => orRefuse(() => nextContract(pos, papersContext()));
+  /** The dispute manifest and exit suite of a position's renewed coin. */
+  const renewedPapers = (pos, txid, watchtowerPubHex, coinExpiresAt = null, watchtowerBackupPubs = []) =>
+    orRefuse(() => nextPapers(pos, txid, { watchtowerPubHex, watchtowerBackupPubs, coinExpiresAt }, papersContext()));
 
   // Transport-agnostic LP RPC dispatcher (shared by HTTP and NIP-17 encrypted DMs)
   // the running request's progress report, for a sender that asked for it
@@ -2984,9 +2819,7 @@ export async function createLpServer({
             ...(s.next === s.pos
               ? {}
               : Object.fromEntries(
-                  ["contractPkScriptHex", "contractTapTreeHex", "settleScriptHex", "exitScriptHex", "disputeScriptHex", "disputeControlBlockHex", "disputeCsvSequence", "exitDelaySecs"].map(
-                    (k) => [k, s.next[k]]
-                  )
+                  CONTRACT_FIELDS.map((k) => [k, s.next[k]])
                 )),
             disputeManifest,
             exitSuite,

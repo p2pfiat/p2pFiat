@@ -13,7 +13,6 @@ import { hex, base64 } from "@scure/base";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import {
-  schnorrSign,
   adaptorSign,
   deriveOutcomeAdaptorPoint,
   computeUsdPayoutSats,
@@ -42,15 +41,11 @@ export {
   disputeLeavesFromTapTree,
   selectFallbackLeaf,
 } from "../web/src/dispute-manifest.js";
-import { buildDisputeLeaves, DEFAULT_BLIND_SLOT_SECS, DEFAULT_WIPEOUT_THRESHOLD_BPS } from "../web/src/dispute-manifest.js";
-import { bountyForCollateral, bountyScriptOf, bountySpecFor } from "../web/src/watchtower-bounty.js";
-import { computeDisputeManifestHash as manifestHash } from "../web/src/dispute-manifest.js";
-import {
-  computeRefundMinerFeeSats,
-  computeRefundSplit,
-  payoutScriptHex,
-  refundSequence,
-} from "../web/src/contract-check.js";
+import { buildDisputeLeaves } from "../web/src/dispute-manifest.js";
+import { bountyForCollateral, bountyScriptOf } from "../web/src/watchtower-bounty.js";
+import { payoutScriptHex } from "../web/src/contract-check.js";
+import { buildOnchainExitTx, buildRefundSuite } from "../web/src/contract-papers.js";
+export { buildDisputeManifest, buildDisputeSpec, buildOnchainExitTx } from "../web/src/contract-papers.js";
 
 /**
  * Compile a tiered Taproot watchtower bounty output script matching `ark-watchtower/src/bounty.rs`:
@@ -150,117 +145,6 @@ export function buildDlcContractScript(
   return { vtxoScript, settleClosure, exitClosure, disputeClosure };
 }
 
-/**
- * The LP-signed dispute manifest of a contract coin. Every coin needs its own: the manifest names
- * the coin, so after a roll the previous one is worthless.
- */
-export function buildDisputeManifest({
-  contractId,
-  txid,
-  currency,
-  side,
-  totalSats,
-  notional,
-  openedAt,
-  fundingBps,
-  userPubHex,
-  lpKey,
-  contractScript,
-  disputeClosure,
-  endsAt = null,
-  userArkScriptHex = null,
-  lpArkScriptHex = null,
-  arkServerPubkeyHex = null,
-  slotIntervalSecs = DEFAULT_BLIND_SLOT_SECS,
-  oracleQuorumThreshold = null,
-  oraclePubkeysHex = null,
-  earlyExitFeeBps = 0,
-  openingFeeBps = 0,
-  feePayerRole = "user",
-  exitReserveSats = 0,
-  oracleFeeSats = 0,
-  oraclePayoutScripts = null,
-  wipeoutThresholdBps = DEFAULT_WIPEOUT_THRESHOLD_BPS,
-  watchtowerBounty = null, // `watchtowerBountyTerms(...)` makes a v7 manifest v8; the leaves are the same
-  longExitDelaySecs = null, // v9: the onchain delay the long side's leaves were built with
-}) {
-  const leafVersion = endsAt ? disputeClosure.version : 2;
-  const version = leafVersion === 7 && watchtowerBounty ? 8 : leafVersion;
-  if (version >= 9 && (!watchtowerBounty || !longExitDelaySecs)) throw new Error("a v9 manifest needs its bounty terms and long lock");
-  const sortedOracles = [...(oraclePubkeysHex || disputeClosure.allOraclePubsHex || [])]
-    .map((p) => String(p).trim().toLowerCase())
-    .sort();
-  const normalizedOracleFee = version >= 7 ? Number(oracleFeeSats || 0) : 0;
-  const fields = {
-    contract_id: contractId,
-    vtxo_outpoint: `${txid}:0`,
-    currency,
-    side,
-    total_collateral_sats: Number(totalSats),
-    notional_fiat: Number(notional),
-    opened_at: openedAt,
-    funding_rate_bps_per_day: Number(fundingBps),
-    user_pubkey_hex: userPubHex.toLowerCase(),
-    lp_pubkey_hex: lpKey.pubHex.toLowerCase(),
-    vtxo_pk_script_hex: hex.encode(contractScript.pkScript),
-    // v2: commit to every k-of-n subset leaf so any k online oracles can sign a
-    // dispute (p2pfiat/p2pFiat#20). dispute_script_hex stays as the primary leaf.
-    // v3 adds the end of the term, v4 adds party keys, v5 adds Ark offchain dispute leaves,
-    // v6 adds Blind Oracle slot parameters and quorum pubkeys, v7 adds vesting fee, exit reserve, and oracle fees,
-    // v8 adds the watchtower bounty, v9 the lock of the long side.
-    manifest_version: version,
-    ...(endsAt ? { ends_at: Number(endsAt) } : {}),
-    ...(version >= 5
-      ? {
-          user_ark_script_hex: String(userArkScriptHex || "").toLowerCase(),
-          lp_ark_script_hex: String(lpArkScriptHex || "").toLowerCase(),
-          ark_server_pubkey_hex: String(arkServerPubkeyHex || "").toLowerCase(),
-        }
-      : {}),
-    ...(version >= 6
-      ? {
-          slot_interval_secs: Number(slotIntervalSecs || DEFAULT_BLIND_SLOT_SECS),
-          oracle_quorum_threshold: Number(oracleQuorumThreshold || disputeClosure.threshold),
-          oracle_pubkeys_hex: sortedOracles,
-          early_exit_fee_bps: version >= 7 && Number(openingFeeBps || 0) > 0 ? 0 : Number(earlyExitFeeBps || 0),
-        }
-      : {}),
-    ...(version >= 7
-      ? {
-          opening_fee_bps: Number(openingFeeBps || 0),
-          fee_payer_role: String(feePayerRole || "user").trim().toLowerCase(),
-          exit_reserve_sats: Number(exitReserveSats || 0),
-          oracle_fee_sats: normalizedOracleFee,
-          oracle_payout_scripts: normalizedOracleFee > 0 ? oraclePayoutScripts || [] : [],
-          wipeout_threshold_bps: Number(wipeoutThresholdBps ?? DEFAULT_WIPEOUT_THRESHOLD_BPS),
-        }
-      : {}),
-    ...(version >= 8 ? watchtowerBounty : {}),
-    ...(version >= 9 ? { long_exit_delay_secs: Number(longExitDelaySecs) } : {}),
-    dispute_script_hex: disputeClosure.scriptHex,
-    dispute_leaf_hashes_hex: disputeClosure.leafHashesHex,
-    user_payout_script_hex: payoutScriptHex(userPubHex),
-    lp_payout_script_hex: payoutScriptHex(lpKey.pubXOnly),
-  };
-  return { ...fields, lp_manifest_sig_hex: hex.encode(schnorrSign(lpKey, manifestHash(fields))) };
-}
-
-/** The dispute leaves and their control blocks, for the watchtower package. */
-export function buildDisputeSpec(contractScript, disputeClosure, oracleQuorum) {
-  const control = (scriptHex) =>
-    hex.encode(btc.TaprootControlBlock.encode(contractScript.findLeaf(scriptHex)[0]));
-  return {
-    script_hex: disputeClosure.scriptHex,
-    control_block_hex: control(disputeClosure.scriptHex),
-    csv_sequence: disputeClosure.csvSequence,
-    oracle_quorum: oracleQuorum,
-    leaves: disputeClosure.allLeaves.map((l) => ({
-      script_hex: l.scriptHex,
-      control_block_hex: control(l.scriptHex),
-    })),
-  };
-}
-
 /** Build a standard DefaultVtxo script for receiving Arkade payouts. */
 export function buildDefaultArkScript(pubXOnly, serverXOnly, exitDelaySecs) {
   return new DefaultVtxo.Script({
@@ -330,101 +214,21 @@ export async function extractUnrollTxs(indexerProvider, txid, vout) {
 }
 
 /**
- * Build a pre-signed timelocked onchain exit/refund transaction with a tiered
- * Taproot bounty output, ready to export as a keyless `ark-watchtower` package.
- */
-export function buildOnchainExitTx({
-  vtxoTxid,
-  vtxoVout,
-  vtxoAmountSats,
-  contractScript,
-  exitClosure,
-  exitDelaySecs,
-  userPubXOnly,
-  lpPubXOnly,
-  userAmtSats,
-  lpAmtSats,
-  bountyPkScript,
-  bountyAmtSats,
-  lockTime = 0,
-  sequence = (1 << 22) | Number(BigInt(exitDelaySecs) / 512n),
-}) {
-  const uDest = btc.p2tr(userPubXOnly, undefined, btc.TEST_NETWORK).script;
-  const lDest = btc.p2tr(lpPubXOnly, undefined, btc.TEST_NETWORK).script;
-
-  const exitTx = new btc.Transaction({ version: 2, lockTime });
-  exitTx.addInput({ txid: vtxoTxid, index: vtxoVout, sequence });
-  exitTx.addOutput({ script: uDest, amount: BigInt(userAmtSats) });
-  exitTx.addOutput({ script: lDest, amount: BigInt(lpAmtSats) });
-  exitTx.addOutput({ script: bountyPkScript, amount: BigInt(bountyAmtSats) });
-
-  const sighash = exitTx.preimageWitnessV1(
-    0,
-    [contractScript.pkScript],
-    btc.SigHash.DEFAULT,
-    [BigInt(vtxoAmountSats)],
-    -1,
-    exitClosure.script,
-    0xc0
-  );
-  const [exitCtrlObj] = contractScript.findLeaf(hex.encode(exitClosure.script));
-  const exitCtrlBytes = btc.TaprootControlBlock.encode(exitCtrlObj);
-
-  return {
-    txHex: hex.encode(exitTx.toBytes(true, false)),
-    sighash,
-    exitCtrlHex: hex.encode(exitCtrlBytes),
-    signWith: (key) => hex.encode(schnorrSign(key, sighash)),
-    adaptorSignWith: (key, pointT) => hex.encode(adaptorSign(key, sighash, pointT)),
-  };
-}
-
-/**
- * Build a complete `ark-watchtower`-compatible pre-signed exit suite (5 discrete
+ * `buildRefundSuite` (contract-papers.js) with outcome payouts: a complete `ark-watchtower`-compatible
+ * pre-signed exit suite (5 discrete
  * DLC outcome buckets + 1 timelocked refund tx), signed by `lpKey`.
  * The User independently verifies every output and attaches their matching adaptor/refund sigs.
  */
-export function buildLpExitSuite({
-  vtxoTxid,
-  vtxoVout = 0,
-  totalCollateralSats,
-  notionalUsd,
-  openSpotUsd,
-  side = "short",
-  contractScript,
-  exitClosure,
-  exitDelaySecs,
-  userPubXOnly,
-  lpKey,
-  oraclePubHex,
-  oracleEventId,
-  announcement = null,
-  watchtowerPubHex,
-  watchtowerBackupPubs = [],
-  refundLockTime,
-  disputeDelaySecs = null, // v9: how long the slowest dispute leaf waits (`lastDisputeDelaySecs`)
-  carriedInterestUsd = 0,
-  fundingRateBpsPerDay = 0,
-  termSecs = 0,
-  includeAdaptorPayouts = true,
-  disputeSpec = null,
-  refundMinerFeeSats = null,
-  exitReserveSats = 0,
-}) {
+export function buildLpExitSuite({ totalCollateralSats, oraclePubHex, oracleEventId, announcement = null, includeAdaptorPayouts = true, ...terms }) {
   const total = BigInt(totalCollateralSats);
   const dust = 350n;
-  // Reserve the watchtower bounty: 1% of the pool, at least the floor of D9, or none for a small pool
-  const bountyAmt = bountyForCollateral(total);
-  const distributable = total - bountyAmt;
-  // the user's watchtower and its backups; without one, the LP's own key and no backups
-  const bountySpec = bountySpecFor(
-    watchtowerPubHex || lpKey.pubHex,
-    watchtowerPubHex ? watchtowerBackupPubs : [],
-    bountyAmt > 0n ? bountyAmt : 1_000n
-  );
-  const { pkScript: bountyPkScript } = buildWatchtowerBountyScript(bountySpec);
   const effectiveOracleHex = announcement?.oraclePubkeyHex || oraclePubHex;
   const effectiveEventId = announcement?.eventId || oracleEventId;
+  const suite = buildRefundSuite({ ...terms, totalCollateralSats, oraclePubHex: effectiveOracleHex, oracleEventId: effectiveEventId });
+  const { vtxoTxid, vtxoVout = 0, notionalUsd, openSpotUsd, side = "short", contractScript, exitClosure, exitDelaySecs, userPubXOnly, lpKey } = terms;
+  const bountyAmt = bountyForCollateral(total);
+  const distributable = total - bountyAmt;
+  const { pkScript: bountyPkScript } = buildWatchtowerBountyScript(suite.bounty);
   const oraclePubXOnly = hex.decode(effectiveOracleHex);
   const usesRealKind88 = Boolean(includeAdaptorPayouts && announcement?.noncesHex?.length >= 10);
   const prefixLen = 10;
@@ -440,7 +244,6 @@ export function buildLpExitSuite({
       ]
     : [];
 
-  let exitCtrlHex = "";
   const payouts = [];
   const seenPrefixes = new Set();
   for (const { label, mult } of multipliers) {
@@ -471,7 +274,6 @@ export function buildLpExitSuite({
       bountyAmtSats: bountyAmt,
       lockTime: 0,
     });
-    exitCtrlHex = built.exitCtrlHex;
     const pointT = usesRealKind88
       ? computeKormirOutcomePoint(oraclePubXOnly, announcement.noncesHex, outcome)
       : deriveOutcomeAdaptorPoint(oraclePubXOnly, effectiveEventId, outcome).point;
@@ -481,73 +283,18 @@ export function buildLpExitSuite({
       userAmtSats: Number(userAmt),
       lpAmtSats: Number(lpAmt),
       tx_hex: built.txHex,
-      lp_adaptor_sig: built.adaptorSignWith(lpKey, pointT),
+      lp_adaptor_sig: hex.encode(adaptorSign(lpKey, built.sighash, pointT)),
       user_adaptor_sig: "",
       precompleted: false,
     });
   }
 
-  // Timelocked refund tx (pays exact split at open/last-roll price + term funding minus bounty & miner fee)
-  let refund = null;
-  if (bountyAmt > 0n) {
-    const refundFeeAmt =
-      refundMinerFeeSats !== null && refundMinerFeeSats !== undefined
-        ? BigInt(refundMinerFeeSats)
-        : computeRefundMinerFeeSats({ totalSats: total, bountySats: bountyAmt, dust });
-    const { userSats: refundUserAmt, lpSats: refundLpAmt } = computeRefundSplit({
-      totalSats: total,
-      bountySats: bountyAmt,
-      minerFeeSats: refundFeeAmt,
-      exitReserveSats: BigInt(exitReserveSats || 0),
-      notional: notionalUsd,
-      spotPrice: openSpotUsd,
-      side,
-      carriedInterest: carriedInterestUsd,
-      fundingBps: fundingRateBpsPerDay,
-      termSecs,
-      dust,
-    });
-    const refBuilt = buildOnchainExitTx({
-      vtxoTxid,
-      vtxoVout,
-      vtxoAmountSats: total,
-      contractScript,
-      exitClosure,
-      exitDelaySecs,
-      userPubXOnly,
-      lpPubXOnly: lpKey.pubXOnly,
-      userAmtSats: refundUserAmt,
-      lpAmtSats: refundLpAmt,
-      bountyPkScript,
-      bountyAmtSats: bountyAmt,
-      lockTime: refundLockTime,
-      sequence: refundSequence(disputeDelaySecs ?? exitDelaySecs),
-    });
-    exitCtrlHex = refBuilt.exitCtrlHex;
-    refund = {
-      tx_hex: refBuilt.txHex,
-      refund_height: refundLockTime,
-      user_amt_sats: Number(refundUserAmt),
-      lp_amt_sats: Number(refundLpAmt),
-      miner_fee_sats: Number(refundFeeAmt),
-      user_sig: "",
-      lp_sig: refBuilt.signWith(lpKey),
-    };
-  }
-
   return {
-    oracle_pubkey: effectiveOracleHex,
-    oracle_event_id: effectiveEventId,
+    ...suite,
     usesRealKind88Nonces: usesRealKind88,
     announcementNoncesHex: usesRealKind88 ? announcement.noncesHex.slice(0, prefixLen) : null,
     announcementNumDigits: usesRealKind88 ? numDigits : null,
-    exit_control_block: exitCtrlHex,
-    exit_csv: 0,
-    exit_csv_seconds: Number(exitDelaySecs),
-    bounty: bountySpec,
     payouts,
-    refund,
-    dispute: disputeSpec,
   };
 }
 
