@@ -35,7 +35,7 @@ const csvAt = (pos, now) =>
 const look = (pos, now) => {
   const csv = csvAt(pos, now);
   const times = l1CloseTimes(pos, csv, now);
-  const policy = evaluatePositionExitPolicy({ pos, csvReady: csv.ready, togetherReady: times.together, csvUnlockAt: csv.unlockAt, tipMedianTime: now, lpState: "offline" });
+  const policy = evaluatePositionExitPolicy({ pos, csvReady: csv.ready, togetherReady: times.together, csvUnlockAt: csv.unlockAt, tipMedianTime: now - 3_600, nowSecs: now, lpState: "offline" });
   return {
     stage: times.stage,
     withLp: policy.canCoopCloseOnL1 && !policy.togetherWait,
@@ -68,6 +68,17 @@ test("the long: locked in the term; after it at once with the other side, alone 
   const late = look(pos, CHAIN + LONG_WAIT + 700);
   assert.deepEqual([late.withLp, late.alone, late.offered], [true, true, true]);
   assert.match(late.text, /You can close it now\. The term/);
+});
+
+test("button and text agree when the term just ended, though Bitcoin's own clock runs an hour behind", () => {
+  const just = look(position("long"), ENDS + 60);
+  assert.deepEqual([just.label, just.withLp], ["Close at Spot", true]);
+});
+
+test("no refund next to a close that is sent", () => {
+  const pos = position("short", { exitSuite: { refund: { tx_hex: "zz", user_sig: "1", lp_sig: "1", refund_height: 1 } }, disputeBroadcastTxid: "ee".repeat(32) });
+  const policy = evaluatePositionExitPolicy({ pos, csvReady: true, tipMedianTime: ENDS });
+  assert.equal(policy.canBroadcastL1Refund, false);
 });
 
 test("an older long is not locked and waits as the short does", () => {
@@ -144,8 +155,15 @@ test("a close that dropped off the network is sent again, not too often; one ref
   past();
   chain.post = [400, "min relay fee not met"];
   assert.equal(await w.checkOnchainContracts(), true);
-  assert.equal(loadPositions().p.disputeBroadcastTxid, undefined);
-  assert.equal(loadPositions().p.status, "open");
+  let p = loadPositions().p;
+  assert.deepEqual([p.status, p.disputeBroadcastTxid, p.refusedCloseTxid], ["open", undefined, CLOSE.id], "closing with the LP is possible again");
+  // the Nostracles are locked to this transaction: it goes on being sent, and counts once accepted
+  await w.checkOnchainContracts();
+  past();
+  chain.post = [200, CLOSE.id];
+  await w.checkOnchainContracts();
+  p = loadPositions().p;
+  assert.deepEqual([p.disputeBroadcastTxid, p.refusedCloseTxid], [CLOSE.id, undefined]);
 });
 
 test("on the network it is left alone; in a block the position is closed with what was paid", async () => {
@@ -163,6 +181,10 @@ test("on the network it is left alone; in a block the position is closed with wh
 test("closing with the LP is refused for a locked long, and when a close is sent already", async () => {
   const w = wallet({});
   await assert.rejects(w.closePositionOnL1("p"), /already sent/);
+  const map = loadPositions();
+  Object.assign(map.p, { disputeControlBlockHex: "cd", oracleQuorum: { oracles: [{}] } });
+  savePositions(map);
+  await assert.rejects(w.forceDisputeExit("p"), /already sent/);
   const ends_at = Math.floor(Date.now() / 1000) + DAY;
   const pos = position("long");
   savePositions({ p: { ...pos, disputeManifest: { ...pos.disputeManifest, ends_at } } });

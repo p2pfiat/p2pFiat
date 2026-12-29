@@ -1515,12 +1515,21 @@ export class BrowserP2pFiatWallet {
       }
       const spend = await get(`/tx/${pos.vtxoTxid}/outspend/${vout}`);
       const tx = spend.spent && spend.status?.confirmed ? await get(`/tx/${spend.txid}`) : null;
-      const lost = !spend.spent && pos.disputeBroadcastTxid && !(await this._resendClose(pos, esploraUrl));
+      const resent = spend.spent ? null : await this._resendClose(pos, esploraUrl);
       const map = loadPositions();
       const cur = map[pos.positionId];
       if (!cur || cur.status !== "open" || cur.vtxoTxid !== pos.vtxoTxid) continue;
-      if (lost && cur.disputeBroadcastTxid === pos.disputeBroadcastTxid) {
-        delete cur.disputeBroadcastTxid; // no longer on the network and refused: it can be made again
+      const closeTxid = pos.disputeBroadcastTxid || pos.refusedCloseTxid;
+      if (resent === "refused" && cur.disputeBroadcastTxid === closeTxid) {
+        // The user may close with the other side now. The Nostracles sign no other transaction for
+        // this coin, so they are not asked again: this one goes on being sent, for when fees fall.
+        delete cur.disputeBroadcastTxid;
+        cur.refusedCloseTxid = closeTxid;
+        savePositions(map);
+        changed = true;
+      } else if (resent === "sent" && cur.refusedCloseTxid === closeTxid) {
+        delete cur.refusedCloseTxid;
+        cur.disputeBroadcastTxid = closeTxid;
         savePositions(map);
         changed = true;
       }
@@ -1556,17 +1565,19 @@ export class BrowserP2pFiatWallet {
 
   /**
    * A closing transaction that left the mempool before a block took it is sent again, at most every
-   * few minutes. False only when the network refuses it for good.
+   * few minutes. Returns "sent", "refused" by the network, or null when it was not tried or not heard.
    */
   async _resendClose(pos, esploraUrl) {
-    if (!pos.lastDisputeTxHex) return false;
+    const txid = pos.disputeBroadcastTxid || pos.refusedCloseTxid;
+    if (!txid) return null;
+    if (!pos.lastDisputeTxHex) return "refused"; // nothing to send again
     this._closeSentAt ||= new Map();
-    const at = this._closeSentAt.get(pos.disputeBroadcastTxid) || 0;
-    if (Date.now() - at < RESEND_CLOSE_MS) return true;
-    this._closeSentAt.set(pos.disputeBroadcastTxid, Date.now());
+    if (Date.now() - (this._closeSentAt.get(txid) || 0) < RESEND_CLOSE_MS) return null;
+    this._closeSentAt.set(txid, Date.now());
     const res = await fetch(`${esploraUrl}/tx`, { method: "POST", body: pos.lastDisputeTxHex }).catch(() => null);
-    // out of reach, busy, or there already: nothing is lost
-    return res?.status !== 400 || /already/i.test(await res.text().catch(() => ""));
+    if (res?.ok) return "sent";
+    if (res?.status !== 400) return null; // out of reach or busy
+    return /already/i.test(await res.text().catch(() => "")) ? "sent" : "refused";
   }
 
   /**
@@ -6370,6 +6381,7 @@ export class BrowserP2pFiatWallet {
       throw new Error("This position was opened before Leaf 2 On-Demand Dispute was enabled");
     }
     this._refuseWhileLocked(pos);
+    if (pos.disputeBroadcastTxid) throw new Error("A closing transaction is already sent; it waits for a block");
 
     const manifest = pos.disputeManifest;
     if (!manifest?.user_manifest_sig_hex || !manifest?.lp_manifest_sig_hex) {
@@ -6503,7 +6515,10 @@ export class BrowserP2pFiatWallet {
     }
 
     pos.lastDisputeTxHex = rawTxHex;
-    if (broadcastTxid) pos.disputeBroadcastTxid = broadcastTxid;
+    if (broadcastTxid) {
+      pos.disputeBroadcastTxid = broadcastTxid;
+      delete pos.refusedCloseTxid;
+    }
     map[positionId] = pos;
     savePositions(map);
 

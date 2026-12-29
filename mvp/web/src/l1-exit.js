@@ -115,6 +115,7 @@ export function evaluatePositionExitPolicy({
   exitDelaySecs = null,
   csvUnlockAt = null,
   tipMedianTime = null,
+  nowSecs = Math.floor(Date.now() / 1000),
   stepStuck = false,
 }) {
   const isL1Position = Boolean(pos?.onchain);
@@ -124,7 +125,9 @@ export function evaluatePositionExitPolicy({
   const arkOnlineWarning = canExitArk && arkOnline !== false;
   const chainNow = Number(tipMedianTime || Math.floor(Date.now() / 1000));
   // v9: while this user's long is locked, nothing but moving the coin to Bitcoin is possible
-  const locked = lockedUntil(pos?.disputeManifest, pos?.userPubHex, chainNow);
+  // Onchain the lock is a delay that the CSV status checks, so the end of the term is read off the
+  // same clock as the LP and the card do; the offchain leaves follow Bitcoin's own time.
+  const locked = lockedUntil(pos?.disputeManifest, pos?.userPubHex, isL1Position ? nowSecs : chainNow);
   const lockText = locked ? `This long is locked until ${new Date(locked * 1000).toLocaleString()}; it can be closed after that.` : null;
   const canCoopCloseOnArk = !isL1Position && !locked && !legacy && arkOnline !== false;
   const canRollOrRenew = !isL1Position && !legacy;
@@ -153,7 +156,7 @@ export function evaluatePositionExitPolicy({
     }
     const refundOpensAt = csvUnlockAt ? Math.max(refundUnlockAt, Number(csvUnlockAt) + extraWait) : null;
     const refundWaits = extraWait >= 512 && !(refundOpensAt && chainNow >= refundOpensAt);
-    const canBroadcastL1Refund = hasSignedRefund && refundReadable && !requiresCsvWait && refundUnlocked && !refundWaits;
+    const canBroadcastL1Refund = hasSignedRefund && !closeSent && refundReadable && !requiresCsvWait && refundUnlocked && !refundWaits;
     return {
       isL1Position,
       canExitArk,
@@ -174,6 +177,8 @@ export function evaluatePositionExitPolicy({
         ? "No co-signed refund transaction stored for this position."
         : !refundReadable
           ? "The stored refund transaction cannot be read."
+        : closeSent
+          ? "The closing transaction is sent and waits for a Bitcoin block."
         : requiresCsvWait
           ? "Waiting for L1 exit delay (CSV) before the refund can broadcast."
           : !refundUnlocked

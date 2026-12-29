@@ -5647,6 +5647,13 @@ function blindExitBannerHtml(p) {
   const at = new Date(c.slot * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const locked = (p.pendingBlindExit.locks || []).length;
   const mode = p.pendingBlindExit.disputeMode === "ark" ? "on Ark" : "on L1";
+  if (p.refusedCloseTxid) {
+    return `<div class="autoroll-status warn">
+      ⚠ <strong>Bitcoin refuses the closing transaction</strong>, most likely because the network fees rose. The app sends it
+      again every few minutes. You can also close at spot with the other side.
+      <button class="link-btn" data-blind-settle="${p.positionId}">Try now</button>
+    </div>`;
+  }
   return `<div class="autoroll-status warn" data-blind-banner="${p.positionId}">
       ⏳ <strong>Forced exit ${mode} requested: keep this app open.</strong>
       ${locked} Nostracle${locked === 1 ? "" : "s"} locked the price of ${at}. It settles by itself in
@@ -5728,7 +5735,8 @@ function tickBlindExits() {
     if (el) el.textContent = c.label;
     const btn = document.querySelector(`[data-blind-settle="${p.positionId}"]`);
     if (btn && c.slotPassed && btn.disabled && !st?.running) btn.disabled = false;
-    const waits = p.onchain && !l1CsvCache.get(p.vtxoTxid)?.ready; // Bitcoin refuses it until then
+    // Bitcoin refuses it until the delay is over; one it refused after that is sent again by itself
+    const waits = p.refusedCloseTxid || (p.onchain && !l1CsvCache.get(p.vtxoTxid)?.ready);
     if (c.due && !waits && !st?.running && (st?.attempts || 0) < BLIND_AUTO_ATTEMPTS && Date.now() >= (st?.nextAt || 0)) {
       settleBlindExit(p.positionId);
     }

@@ -370,7 +370,7 @@ test("the app offers a locked long no way out, and the short every way", () => {
       disputeManifest: c.manifest, disputeScriptHex: "aa", exitScriptHex: "aa", contractPkScriptHex: "aa", exitDelaySecs: EXIT,
       openedAt: NOW, termSecs: TERM, autoRoll: true,
     };
-    const see = (tipMedianTime, extra = {}) => evaluatePositionExitPolicy({ pos, arkOnline: true, lpState: "offline", tipMedianTime, ...extra });
+    const see = (tipMedianTime, extra = {}) => evaluatePositionExitPolicy({ pos, arkOnline: true, lpState: "offline", tipMedianTime, nowSecs: tipMedianTime, ...extra });
     const onchain = { pos: { ...pos, onchain: true }, csvReady: true };
     const during = [see(NOW + DAY), see(NOW + DAY, onchain)];
     const after = [see(c.endsAt + 1), see(c.endsAt + 1, onchain)];
