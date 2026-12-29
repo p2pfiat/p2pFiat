@@ -2949,7 +2949,9 @@ export class BrowserP2pFiatWallet {
         ...(Number.isFinite(termSecs) && termSecs > 0 ? { termSecs } : {}),
         ...(targetOrUrl.longLock === true ? { longLock: true } : {}),
         // an order of another user, by the offer the user saw: a quote cannot make it one
-        ...(targetOrUrl.offer?.makerType === "p2p" || targetOrUrl.p2p === true ? { p2p: true } : {}),
+        ...(targetOrUrl.offer?.makerType === "p2p" || targetOrUrl.p2p === true
+          ? { p2p: true, p2pFeeBps: sanitizeP2pSpreadBps(targetOrUrl.offer ? targetOrUrl.offer.spreadBps : targetOrUrl.p2pFeeBps) }
+          : {}),
       };
     }
     return { url: getLpUrl(), pubkey: null, preferNip17: false, relays: [] };
@@ -3917,7 +3919,14 @@ export class BrowserP2pFiatWallet {
       };
       throw err;
     }
-    checkQuote(q, { notional, side: posSide, currency: cur, termSecs: t.termSecs, longLock: Boolean(t.longLock) });
+    checkQuote(q, {
+      notional,
+      side: posSide,
+      currency: cur,
+      termSecs: t.termSecs,
+      longLock: Boolean(t.longLock),
+      p2pFeeBps: t.p2p ? t.p2pFeeBps : null, // the fee the user saw in the order, no other
+    });
     if (!t.p2p && (q.makerType === "p2p" || String(q.quoteId).startsWith("p2pq-"))) {
       throw new Error("The quote says it comes from another user, but the offer you picked does not — refusing to sign");
     }

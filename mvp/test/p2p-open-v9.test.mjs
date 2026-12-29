@@ -42,7 +42,7 @@ import { l1CloseTimes } from "../web/src/l1-position.js";
 import { longLockOf, ownExitDelaySecs, ownLockedUntil } from "../web/src/long-lock.js";
 import { LocalOrderBook, verifyOfferEvent } from "../web/src/offerbook.js";
 import { pickAutoOffer } from "../web/src/oracle-choice.js";
-import { LOCKED_P2P_ORDERS, checkTakerCoin, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
+import { LOCKED_P2P_ORDERS, checkTakerCoin, openFeeText, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
 import { buildQuorumForPreset } from "../web/src/offerbook.js";
 import { setServerKeys } from "../web/src/server-key.js";
 import { createCoinReservations } from "../web/src/tx-queue.js";
@@ -520,6 +520,62 @@ test("the watchtowers of a contract are released also when the taker's settings 
     assert.deepEqual(wrapped.map(([, to]) => to), want);
     assert.equal(await as("taker", (w) => w.releaseClosedCoins()), 0); // once
   }
+});
+
+test("an open fee that the order shows is paid at the start, up to 5%", async () => {
+  for (const longLock of [true, false]) {
+    for (const side of ["long", "short"]) {
+      for (const spreadBps of [0, 40, 51, 100, 500]) {
+        fresh();
+        const name = `${side} ${longLock} ${spreadBps}`;
+        const { id, pos } = await open({ side, longLock, spreadBps, termSecs: longLock ? TERM : DAY, fundingRateBpsPerDay: 0 });
+        assert.equal(pos.status, "open", name);
+        assert.equal(pos.spreadBps, spreadBps, name);
+        // closed at once at the same price, the taker is down by the fee
+        const closer = longLock && side === "short" ? null : "taker";
+        if (!closer) continue; // a locked long taker cannot close yet
+        const closed = await as(closer, (w) => w.closePosition(id));
+        const cost = pos.userCollateralSats - closed.userPayoutSats;
+        const fee = ((50 / SPOT) * 1e8 * spreadBps) / 10_000;
+        assert.ok(Math.abs(cost - fee) <= fee * 0.06 + 3, `${name}: ${cost} for a fee of ${fee}`);
+      }
+    }
+  }
+});
+
+test("a quote with another fee than the order shows is refused, however small the difference", async () => {
+  const cases = [
+    [(q) => ({ ...q, spreadBps: q.spreadBps + 1 }), /open fee: the order shows 1%/],
+    [(q) => ({ ...q, spreadBps: 0 }), /open fee/],
+    [(q) => ({ ...q, openingFeeBps: 10 }), /open fee/],
+    // the fee as shown, but 0.2% more collateral, or less of the maker's
+    [(q) => ({ ...q, userCollateralSats: q.userCollateralSats + 100, totalCollateralSats: q.totalCollateralSats + 100 }), /wrong collateral/],
+    [(q) => ({ ...q, lpCollateralSats: q.lpCollateralSats - 100, totalCollateralSats: q.totalCollateralSats - 100 }), /wrong LP collateral/],
+  ];
+  for (const longLock of [true, false]) {
+    for (const side of ["long", "short"]) {
+      for (const [cheat, why] of cases) {
+        fresh();
+        await post({ side, longLock, spreadBps: 100, termSecs: longLock ? TERM : DAY, fundingRateBpsPerDay: 0 });
+        tamper = (m, r) => (m === "quote" ? cheat(r) : r);
+        await assert.rejects(take(), why);
+        nothingHappened();
+      }
+    }
+  }
+});
+
+test("the user is asked before an open fee above 0.5%, and the app never picks such an order itself", async () => {
+  fresh();
+  await post({ longLock: false, termSecs: DAY, spreadBps: 100 });
+  const o = offer();
+  assert.match(openFeeText(o, 50), /1\.00% \(about \$0\.50\)/);
+  assert.equal(openFeeText({ ...o, spreadBps: 50 }, 50), null);
+  assert.equal(openFeeText({ ...o, makerType: "lp" }, 50), null);
+  assert.equal(openFeeText(undefined, 50), null);
+  assert.equal(pickAutoOffer([o], []), null);
+  assert.ok(pickAutoOffer([{ ...o, spreadBps: 50 }], []));
+  assert.ok(pickAutoOffer([{ ...o, makerType: "lp" }], []));
 });
 
 test("an order without a lock still makes the contract it made before", async () => {

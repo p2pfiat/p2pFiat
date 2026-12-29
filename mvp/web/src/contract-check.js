@@ -517,8 +517,12 @@ export function checkOpenOutputs(tx, expected) {
   throw new Error(`LP proposal does not return your ${change} sats of change — refusing to sign`);
 }
 
-/** Throws unless a quote's collateral matches its notional, price, and any v7 fee/reserve bounds. */
-export function checkQuote(q, { notional, side, currency, termSecs, longLock = false }) {
+/**
+ * Throws unless a quote's collateral matches its notional, price, and any v7 fee/reserve bounds.
+ * `p2pFeeBps`: for an order of another user, the open fee that order shows (0 for none). It is part
+ * of the entry price, as in `priceP2pQuote`, so the collateral must then be exactly that.
+ */
+export function checkQuote(q, { notional, side, currency, termSecs, longLock = false, p2pFeeBps = null }) {
   const refuse = (what) => {
     throw new Error(`LP quote has the wrong ${what} — refusing`);
   };
@@ -531,8 +535,11 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   // the long side cannot leave during a locked term: only when that was asked for, and always then
   if (Boolean(q.longLock) !== Boolean(longLock)) refuse(longLock ? "term: it does not lock the long side" : "term: it locks the long side");
   const spot = Number(q.spotPrice ?? q.spotUsd);
-  const fair = Math.max(1_000, (Number(notional) / spot) * 1e8);
+  const p2p = p2pFeeBps !== null;
   const openFeeBps = Number(q.openingFeeBps || 0);
+  if (p2p && (Number(q.spreadBps || 0) !== p2pFeeBps || openFeeBps !== 0)) refuse(`open fee: the order shows ${p2pFeeBps / 100}%`);
+  const entry = p2p ? Math.round(spot * (1 + ((side === "long" ? 1 : -1) * p2pFeeBps) / 10_000)) : spot;
+  const fair = Math.max(1_000, (Number(notional) / entry) * 1e8);
   const resBps = Number(q.exitReserveBps || 0);
   const resSats = Number(q.exitReserveSats || 0);
   const role = low(q.feePayerRole || "user");
@@ -567,8 +574,9 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   }
   const expectedUser = fair + (role === "user" ? feeSats : -feeSats) + resSats;
   const expectedLp = fair + (role === "lp" ? feeSats : -feeSats) + resSats;
-  if (!(user > 0 && user <= expectedUser * 1.005 + 2 && user >= expectedUser * 0.995 - 2)) refuse("collateral");
-  if (!(lp >= expectedLp * 0.995 - 2) || Number(q.totalCollateralSats) !== user + lp) refuse("LP collateral");
+  const off = p2p ? 0 : 0.005; // an LP's spread is not declared, so it has some room
+  if (!(user > 0 && user <= expectedUser * (1 + off) + 2 && user >= expectedUser * (1 - off) - 2)) refuse("collateral");
+  if (!(lp >= expectedLp * (1 - off) - 2) || Number(q.totalCollateralSats) !== user + lp) refuse("LP collateral");
 }
 
 /**

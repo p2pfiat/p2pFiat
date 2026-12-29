@@ -56,7 +56,7 @@ import {
 } from "./autoroll.js";
 import { l1CloseLabel, l1CloseTimes, l1PositionText } from "./l1-position.js";
 import { lockAgainText, ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
-import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, lockLongText } from "./p2p-open.js";
+import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, lockLongText, openFeeText } from "./p2p-open.js";
 import {
   BrowserP2pFiatWallet,
   ARK_SERVER_PRESETS,
@@ -6497,7 +6497,8 @@ async function fetchQuoteUi() {
         ? ` · <strong>2× Leverage</strong> · Liq: <strong>${sym}${Number(q.liquidationPrice || Math.round(sp * 0.5)).toLocaleString()}</strong>`
         : "";
     const effEntry = Number(q.effectiveSpotUsd ?? sp);
-    const spreadBps = Math.max(0, Number(q.spreadBps ?? selected.spreadBps ?? 0));
+    // of another user's order: the fee it shows, which the open is checked against
+    const spreadBps = Math.max(0, Number((selected.offer?.makerType === "p2p" ? selected.offer.spreadBps : q.spreadBps) ?? 0));
     const spreadPct = (spreadBps / 100).toFixed(2);
     const notionalFiat = Number(q.notional ?? q.notionalUsd ?? (side === "long" ? (amt / 1e8) * sp : amt));
     const fmtSmallFiat = (v) => {
@@ -9400,6 +9401,8 @@ async function boot() {
     };
     const selected = getSelectedLp();
     if (selected.longLock && activeSide === "long" && !window.confirm(lockLongText(selected.termSecs))) return resetOpenBtn();
+    const feeText = openFeeText(selected.offer, amt, curSym());
+    if (feeText && !window.confirm(feeText)) return resetOpenBtn();
     const prepared = openPreparer.take(openPrepareKey(selected));
     combiner.reset(); // the user may well be done after this one: only for a new choice
     const cur = activeCurrency;
