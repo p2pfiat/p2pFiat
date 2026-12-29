@@ -241,7 +241,8 @@ const IN_FLIGHT = ["pendingRenew", "pendingClose", "pendingPayout", "pendingDisp
 /** What only this app writes, or chooses: never taken from an LP's record. */
 const APP_FIELDS = [
   "autoRoll", "agreedRateBps", "lastRolledAt", "spentCoins", "onchain", "l1Exit", "checkpointInFlight",
-  "pendingClose", "pendingDispute", "lastDisputeTxHex", "disputeBroadcastTxid", "refusedCloseTxid", "awaitingFinalize", "inputOutpoint",
+  "pendingClose", "pendingDispute", "lastDisputeTxHex", "disputeBroadcastTxid", "awaitingFinalize", "inputOutpoint",
+  "refusedCloseTxid",
 ];
 
 /**
