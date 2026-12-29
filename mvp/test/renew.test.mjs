@@ -1952,6 +1952,18 @@ test("v9: a roll keeps the lock, only on the user's own tap when it is long", as
       await assert.rejects(roll(pos, drop), /refus|wrong/i);
       const shorter = (m, r) => (m === "roll/propose" ? { ...r, disputeManifest: { ...r.disputeManifest, long_exit_delay_secs: 2_048 } } : r);
       await assert.rejects(roll(pos, shorter), /refus|wrong/i);
+      // a new term of weeks needs the watchtower as the first one did
+      const unpaid = (m, r) => (m === "roll/propose" ? { ...r, disputeManifest: { ...r.disputeManifest, watchtower_bounty_sats: 0 } } : r);
+      await assert.rejects(roll(pos, unpaid), /pays no watchtower/);
+      const watchtower = W.getWatchtowerPubkey();
+      W.setWatchtowerPubkey("");
+      try {
+        await assert.rejects(roll(pos, unpaid), /needs a watchtower: set one/);
+        await assert.rejects(roll(pos), /watchtower/i);
+      } finally {
+        W.setWatchtowerPubkey(watchtower);
+      }
+      assert.ok(!sent.includes("roll/finalize"));
     } finally {
       globalThis.fetch = fetch;
     }

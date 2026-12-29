@@ -4522,7 +4522,12 @@ export class BrowserP2pFiatWallet {
     if (Boolean(q.longLock) !== Number(manifest?.manifest_version || 4) >= 9) {
       throw new Error(`LP contract ${q.longLock ? "does not lock" : "locks"} the long side, unlike its quote — refusing to sign`);
     }
-    if (q.longLock && !(Number(manifest.watchtower_bounty_sats) > 0)) {
+    if (q.longLock) this._checkLockedBounty(manifest);
+  }
+
+  /** A term of weeks needs the user's own watchtower, at the opening and at every roll. */
+  _checkLockedBounty(manifest) {
+    if (!(Number(manifest.watchtower_bounty_sats) > 0)) {
       throw new Error(
         getWatchtowerPubkey()
           ? "This contract pays no watchtower, which a term this long needs — refusing to sign"
@@ -4804,6 +4809,7 @@ export class BrowserP2pFiatWallet {
     if (rollManifestVer >= 9 && !outlivesTerm({ expiresAt: coinExpiresAt * 1000 }, coinTermSecs({ termSecs, longLock: true }))) {
       throw new Error("The contract coin expires on Arkade too soon for a new term; renew it first");
     }
+    if (rollManifestVer >= 9) this._checkLockedBounty(prop.disputeManifest);
     checkManifest(prop.disputeManifest, {
       contractId: positionId,
       outpoint: `${arkTx.id}:0`,
