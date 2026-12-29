@@ -12,6 +12,8 @@ const USAGE = `Usage: node src/lp-admin.mjs <command>
                         force a position's exit; shows what happens and asks first. With
                         --max-fee it may cost more than half of the LP's share.
   overview              everything a console shows, as JSON
+  bitcoin               the LP's money on Bitcoin that can go to its pool on Arkade
+  to-arkade <sats>|max  move that much of it to the pool; shows the fee and asks first
   status                requested, running and finished exits
   cancel <id>           cancel an exit whose first step is not onchain yet
   import-signatures     read a watchtower's list from standard input and keep the user
@@ -48,6 +50,16 @@ export function planText(p) {
       (o) => `  ! ${o.positionId} (${o.coinTxid.slice(0, 8)}, ${sats(o.collateralSats)}) LOSES ITS OWN EXIT: it hangs from this chain, and the operator claims what it was made from`
     ),
     ...(p.lossUnknown ? [`  ! for ${p.lossUnknown} other contracts that could not be checked`] : []),
+  ].join("\n");
+}
+
+/** The LP's money on Bitcoin, in words. */
+export function bitcoinText(b) {
+  return [
+    `${sats(b.readySats)} can go to the pool on Arkade`,
+    `  ${sats(b.poolSats)} of the pool came to Bitcoin with somebody's exit${b.waitingSats ? `; ${sats(b.waitingSats)} of that must wait until about ${when(b.waitingUntil)}` : ""}`,
+    `  ${sats(b.feeSats)} at the address for the fees of exits${b.feesInUse ? "; not usable while an exit is running" : ""}`,
+    ...(b.boardingSats ? [`  ${sats(b.boardingSats)} on their way to Arkade`] : []),
   ].join("\n");
 }
 
@@ -91,6 +103,16 @@ export async function run(argv, { dir, print = console.log, confirm, stdin = rea
     if (!(await confirm(question, word))) return print("Not started.");
     await askLp(dir, "exit", { id: p.positionId, seen: p.coinTxid, maxCost, acceptLoss: loss });
     print("Requested. Follow it with: status");
+  } else if (command === "bitcoin") {
+    print(bitcoinText(await askLp(dir, "bitcoin")));
+  } else if (command === "to-arkade" && id) {
+    const amountSats = id === "max" ? id : /^[1-9]\d{0,14}$/.test(id) ? Number(id) : NaN;
+    if (Number.isNaN(amountSats)) throw new Error("use: to-arkade <sats>, or to-arkade max");
+    const p = await askLp(dir, "planToArkade", { amountSats });
+    print(`${sats(p.amountSats)} from Bitcoin to the pool on Arkade, fee ${sats(p.feeSats)}; ${sats(p.leftForFeesSats)} stay for the fees of exits.`);
+    if (!(await confirm("Type yes to move it: ", "yes"))) return print("Not moved.");
+    const r = await askLp(dir, "toArkade", { amountSats, maxFee: Math.ceil(p.feeSats * 1.2) });
+    print(`Sent in ${r.txid}. The LP takes it into Arkade by itself, some minutes after it is confirmed.`);
   } else if (command === "status") {
     const r = await askLp(dir, "status");
     for (const e of r.exits) {
