@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   checkQuoteOracles,
   normalizeQuorum,
+  offerFitsSide,
   pickAutoOffer,
   reviewQuorum,
   sameQuorum,
@@ -45,6 +46,15 @@ test("without a choice, the best offer with approved oracles is used", () => {
   assert.equal(pickAutoOffer(offers, approved).id, 2);
   assert.equal(pickAutoOffer(offers.slice(0, 1), approved).id, 1, "shown, but locking is refused");
   assert.equal(pickAutoOffer([], approved), null);
+});
+
+test("an order of another user fits only the side it asks for, an LP both", () => {
+  for (const side of ["long", "short"]) {
+    assert.equal(offerFitsSide({ makerType: "p2p", takerSide: side }, side), true);
+    assert.equal(offerFitsSide({ makerType: "p2p", takerSide: side }, side === "long" ? "short" : "long"), false);
+    assert.equal(offerFitsSide({ makerType: "p2p" }, side), false);
+    assert.equal(offerFitsSide({}, side), true);
+  }
 });
 
 test("the quote must use the oracles of the offer that was taken", () => {

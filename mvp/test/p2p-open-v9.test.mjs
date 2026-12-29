@@ -42,7 +42,7 @@ import { l1CloseTimes } from "../web/src/l1-position.js";
 import { longLockOf, ownExitDelaySecs, ownLockedUntil } from "../web/src/long-lock.js";
 import { LocalOrderBook, computeEventId, verifyOfferEvent } from "../web/src/offerbook.js";
 import { pickAutoOffer } from "../web/src/oracle-choice.js";
-import { LOCKED_P2P_ORDERS, checkTakerCoin, openFeeText, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
+import { LOCKED_P2P_ORDERS, checkTakerCoin, openFeeText, orderAmountInput, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
 import { buildQuorumForPreset } from "../web/src/offerbook.js";
 import { setServerKeys } from "../web/src/server-key.js";
 import { createCoinReservations } from "../web/src/tx-queue.js";
@@ -634,6 +634,20 @@ test("an LP cannot ask a reserve or fee that its contract does not record", asyn
   assert.deepEqual(quoteFeesExpected({}, { manifest_version: 7, opening_fee_bps: 50, exit_reserve_sats: 9, wipeout_threshold_bps: 800 }), {
     openingFeeBps: 0, feePayerRole: "user", exitReserveSats: 0, oracleFeeSats: 0, wipeoutThresholdBps: 800,
   });
+});
+
+test("the amount of an order fits the amount field: sats for a long, else fiat", async () => {
+  for (const [side, notional] of [["long", 50], ["short", 50], ["long", 7.5], ["short", 1.01]]) {
+    fresh();
+    await post({ side, notional, longLock: false, termSecs: DAY });
+    const o = offer();
+    const input = orderAmountInput(o);
+    assert.equal(input, side === "long" ? String(notional) : String(Math.round((notional / SPOT) * 1e8)));
+    if (side === "short") assert.equal(Number(((Number(input) / 1e8) * SPOT).toFixed(2)), notional);
+    assert.equal(orderAmountInput({ ...o, makerType: "lp" }), null);
+    assert.equal(orderAmountInput({ ...o, exactNotional: undefined }), null);
+  }
+  assert.equal(orderAmountInput(null), null);
 });
 
 test("the user is asked before an open fee above 0.5%, and the app never picks such an order itself", async () => {
