@@ -19,6 +19,7 @@
 //
 // A swept coin whose contract Arkade cannot handle any more (the old dispute format) is paid out
 // instead: one coin for the user and one for the LP, at the price of that moment (`outputs`).
+import { autoExitBegun } from "./auto-unroll.js";
 import { WATCHTOWER_MAX_STEPS } from "./watchtower-bounty.js";
 import {
   Batch,
@@ -136,6 +137,7 @@ export function batchAtOpenDue(pos, coin, { lpSponsors = false } = {}) {
  */
 export function autoRenewal(pos, coin, { payoutOnly = false, legacy = false, anchored = false, nowSecs = Date.now() / 1000 } = {}) {
   if (!pos || pos.status !== "open" || pos.pendingDispute || pos.onchain || !coin) return null;
+  if (autoExitBegun(pos) && !coin.swept) return null; // on its way to Bitcoin
   if (coin.swept) return payoutOnly ? null : "recover";
   if (legacy) return null;
   return anchored || renewDue(coin.expiresAt, coin.steps, nowSecs) ? "renew" : null;
