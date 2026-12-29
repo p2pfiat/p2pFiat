@@ -186,12 +186,48 @@ test("fees the wallet cannot pay after all are topped up, though the estimate sa
   assert.equal(unrollFunding(1_780, { vault: { confirmed: 3_031 } }).state, "ready");
   assert.equal(unrollFunding(1_780, { vault: { confirmed: 3_031 }, refused: true }).state, "short");
   assert.equal(unrollFunding(1_780, { vault: { confirmed: 3_031, unconfirmed: 2_000 }, refused: true }).state, "wait");
+  // the top-up is for the fees, not for what the wallet holds already
+  for (const held of [{ vault: { confirmed: 100_000 } }, { payouts: { confirmed: 100_000 } }]) {
+    assert.deepEqual(unrollFunding(1_000, { ...held, spending: 500_000, refused: true }), { state: "move", sats: 2_500 });
+  }
   const { s, step, wallet } = harness({ vault: 3_031, spending: 20_000 });
   wallet.executeUnrollStep = async () => {
     throw new Error("Insufficient funds");
   };
   assert.equal((await step()).state, "funding");
   assert.equal(s.moved.length, 1);
+  // before the first transaction the limit holds here too
+  const small = harness({ vault: 3_031, spending: 20_000 });
+  const { planUnroll } = small.wallet;
+  Object.assign(small.wallet, { executeUnrollStep: wallet.executeUnrollStep, planUnroll: async () => ({ ...(await planUnroll()), bumperBalanceSats: 3_031 }) });
+  assert.equal((await small.step({ maxCostSats: 3_000 })).state, "too_costly");
+  assert.equal(small.s.moved.length, 0);
+});
+
+test("an exit whose first transaction is on the network has begun, whoever sent it", async () => {
+  const { s, step, mine } = harness({ vault: 50_000 });
+  s.sent = 1;
+  assert.equal((await step()).state, "unrolling");
+  assert.deepEqual([autoExitBegun(mine()), mine().autoExit.steps], [true, 1]);
+  await step();
+  assert.equal(mine().autoExit.steps, 1, "counted once");
+});
+
+test("fees are paid by the key with the most confirmed sats", async () => {
+  const w = Object.create(W.BrowserP2pFiatWallet.prototype);
+  const key = (k) => ({ privHex: k.repeat(32) });
+  Object.assign(w, { info: { network: "mutinynet" }, vaultKey: key("11"), userKey: key("22"), vaultPayment: { address: "vault" }, exitPayment: { address: "payouts" } });
+  const coins = (list) => list.map(([value, confirmed]) => ({ txid: TX("aa"), vout: 0, value, status: { confirmed } }));
+  const pick = async (vault, payouts) => {
+    let first = null;
+    w.esploraProvider = { getCoins: async (address) => ((first ??= address), coins(address === first ? vault : payouts)) };
+    const { address, balanceSats } = await w.getVaultBumper();
+    return [address, balanceSats];
+  };
+  assert.deepEqual(await pick([[2_500, true]], [[5_000, false]]), ["vault", 2_500]);
+  assert.deepEqual(await pick([[9_000, false], [100, true]], [[2_500, true]]), ["payouts", 2_500]);
+  assert.deepEqual(await pick([[1_000, false]], [[2_000, false]]), ["payouts", 2_000]);
+  assert.deepEqual(await pick([], []), ["vault", 0]);
 });
 
 test("a wallet with little in Spending moves all of it", async () => {

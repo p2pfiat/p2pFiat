@@ -6873,7 +6873,8 @@ export class BrowserP2pFiatWallet {
 
   /**
    * Create an SDK AnchorBumper funded from Bitcoin Vault (`vaultKey`, or `userKey` exit proceeds:
-   * the one that holds more, as a fee transaction spends the coins of one key).
+   * the one that holds more confirmed sats: a fee transaction spends the coins of one key, and
+   * Bitcoin takes none that is not confirmed). Unconfirmed sats count only when there is nothing else.
    */
   async getVaultBumper() {
     const netName = String(this.info?.network || "mutinynet").toLowerCase();
@@ -6882,13 +6883,19 @@ export class BrowserP2pFiatWallet {
       netName,
       this.esploraProvider
     );
-    const vaultBal = Number(await vaultBumper.getBalance().catch(() => 0));
+    const balances = async (bumper) => {
+      const coins = await bumper.getCoins().catch(() => []);
+      const sum = (list) => list.reduce((s, c) => s + Number(c.value || 0), 0);
+      return { confirmed: sum(coins.filter((c) => c.status?.confirmed)), total: sum(coins) };
+    };
     const exitBumper = await OnchainWallet.create(
       SingleKey.fromHex(this.userKey.privHex),
       netName,
       this.esploraProvider
     );
-    const exitBal = Number(await exitBumper.getBalance().catch(() => 0));
+    const [vault, exit] = await Promise.all([balances(vaultBumper), balances(exitBumper)]);
+    const by = vault.confirmed > 0 || exit.confirmed > 0 ? "confirmed" : "total";
+    const [vaultBal, exitBal] = [vault[by], exit[by]];
     if (exitBal > vaultBal) {
       return { bumper: exitBumper, balanceSats: exitBal, address: this.exitPayment.address };
     }
@@ -7118,11 +7125,16 @@ export class BrowserP2pFiatWallet {
       res = await this.executeUnrollStep({ outpoint, kind: "position", positionId });
     } catch (err) {
       if (!/insufficient funds/i.test(String(err?.message || err))) throw err;
+      // it costs more than the wallet holds: that may be more than the user's share is worth
+      if (!autoExitBegun(pos) && plan.bumperBalanceSats >= maxCostSats) return save({ state: "too_costly", costSats: plan.bumperBalanceSats });
       // the fee rate rose on the way, or this transaction is larger than estimated
       return (await this._fundUnroll(positionId, coinId, plan.estimatedFeeSats, { refused: true })) || save({ state: "retry" });
     }
     if (res.done) return save({ state: "onchain" });
-    if (res.waitingConfirm) return save({ state: "unrolling" });
+    if (res.waitingConfirm) {
+      // a transaction of this exit is on the network, also when the user or a lagging explorer hid that
+      return save({ state: "unrolling", ...(autoExitBegun(loadPositions()[positionId]) ? {} : { steps: 1, stepAt: Date.now() }) });
+    }
     // the SDK does not say when the network refuses a step: look
     if (await this._txKnown(res.txid)) {
       return save({ state: "unrolling", stepAt: Date.now(), steps: Number(autoExitOf(loadPositions()[positionId])?.steps || 0) + 1 });

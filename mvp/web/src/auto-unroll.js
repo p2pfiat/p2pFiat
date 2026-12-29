@@ -98,17 +98,22 @@ export function chainExpiresAt(chain) {
  * can spend confirmed coins of one key only.
  * `spending` is what Spending holds. When it has less than the comfortable amount, or too little would
  * stay behind, `all` of it goes, as long as that covers the fees; else "short", with the sats to send.
- * `refused`: the wallet just could not pay from what is confirmed, whatever the estimate says.
+ * `refused`: the wallet just could not pay from what is confirmed, whatever the estimate says. How much
+ * it lacks is not known: it gets the fees once more on top, however much it holds.
  */
 export function unrollFunding(costSats, { vault = {}, payouts = {}, spending = 0, refused = false } = {}) {
-  const held = Math.max(Number(vault.confirmed || 0), Number(payouts.confirmed || 0));
-  const cost = refused ? Math.max(Number(costSats || 0), held + FUND_EXTRA_SATS) : Number(costSats || 0);
+  const cost = Number(costSats || 0);
   const total = (k) => Number(k.confirmed || 0) + Number(k.unconfirmed || 0);
-  if ([vault, payouts].some((k) => Number(k.confirmed || 0) >= cost)) return { state: "ready" };
-  if ([vault, payouts].some((k) => total(k) >= cost)) return { state: "wait" };
-  const sats = Math.max(MIN_ONCHAIN_SATS, Math.ceil(cost * FUND_FACTOR) + FUND_EXTRA_SATS - total(vault));
+  if (refused) {
+    if ([vault, payouts].some((k) => Number(k.unconfirmed || 0) > 0)) return { state: "wait" };
+  } else {
+    if ([vault, payouts].some((k) => Number(k.confirmed || 0) >= cost)) return { state: "ready" };
+    if ([vault, payouts].some((k) => total(k) >= cost)) return { state: "wait" };
+  }
+  const held = refused ? 0 : total(vault);
+  const sats = Math.max(MIN_ONCHAIN_SATS, Math.ceil(cost * FUND_FACTOR) + FUND_EXTRA_SATS - held);
   const spendable = Math.floor(Number(spending || 0) * (1 - MOVE_FEE));
   if (spendable >= sats + MIN_ONCHAIN_SATS) return { state: "move", sats };
-  if (spendable >= Math.max(MIN_ONCHAIN_SATS, cost - total(vault))) return { state: "move", sats: spendable, all: true };
+  if (spendable >= Math.max(MIN_ONCHAIN_SATS, refused ? 0 : cost - held)) return { state: "move", sats: spendable, all: true };
   return { state: "short", sats };
 }
