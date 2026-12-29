@@ -51,15 +51,31 @@ export function isP2pPosition(pos) {
 }
 
 /**
- * Validates that an incoming `close/propose` NIP-17 request targets an open, cooperative P2P
- * position and comes from the recorded counterparty Nostr pubkey.
+ * True when this wallet (`myArkPubHex`) posted the order that `pos` came from. The maker has the LP's
+ * place in the contract: the taker's app starts a renewal, the maker's app answers it.
  */
-export function authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex }) {
+export function isP2pMaker(pos, myArkPubHex) {
+  const me = String(myArkPubHex || "").trim().toLowerCase();
+  const is = (k) => String(k || "").trim().toLowerCase() === me;
+  return Boolean(me) && isP2pPosition(pos) && is(pos.lpPubHex) && !is(pos.userPubHex);
+}
+
+/** The other party's contract key, whichever side this wallet is on. */
+export function counterpartyPubHex(pos, myArkPubHex) {
+  return String((isP2pMaker(pos, myArkPubHex) ? pos.userPubHex : pos.lpPubHex || pos.lpPubkey) || "").trim().toLowerCase();
+}
+
+/**
+ * Validates that an incoming `close/propose` NIP-17 request targets an open, cooperative P2P
+ * position and comes from the recorded counterparty Nostr pubkey. `onBitcoin`: the request is about
+ * a contract coin that is on Bitcoin, or on its way there.
+ */
+export function authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex, onBitcoin = false }) {
   if (!pos) throw new Error("Unknown positionId");
   if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
   if (!isP2pPosition(pos)) throw new Error("Position is not a P2P contract");
-  if (pos.onchain || pos.pendingDispute || pos.disputeBroadcastTxid) {
-    throw new Error("Position is in a forced exit and cannot be closed offchain");
+  if (pos.pendingDispute || pos.disputeBroadcastTxid || (pos.onchain && !onBitcoin)) {
+    throw new Error(`Position is in a forced exit and cannot be closed ${onBitcoin ? "together" : "offchain"}`);
   }
   const cleanSender = String(senderPubkey || "").trim().toLowerCase();
   const expectedPeerNostr = String(pos.lpPubkey || "").trim().toLowerCase();

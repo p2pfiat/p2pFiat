@@ -31,6 +31,11 @@ export function autoExitBegun(pos) {
   return Number(autoExitOf(pos)?.steps || 0) > 0;
 }
 
+/** True while an exit of the present coin is on its way to Bitcoin: the app's own, or the user's by hand. */
+export function exitUnderway(pos) {
+  return autoExitBegun(pos) || pos?.l1Exit?.stage === "unrolling";
+}
+
 /** True when the user's watchtower has the present coin and can pay for its exit (`steps`; 0: not known). */
 export function watchtowerWillExit(pos, watchtowerPubHex, steps = 0) {
   return (

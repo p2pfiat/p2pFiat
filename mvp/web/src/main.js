@@ -136,7 +136,7 @@ import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
 import { arkExitClosed, contractKeyState, keyCutoffAt } from "./server-key.js";
 import { autoRenewal, estimateRenewIntentFeeSats, isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
-import { AUTO_UNROLL_MAX_COST, autoExitOf, autoUnrollDue, nextAutoUnroll, watchtowerWillExit } from "./auto-unroll.js";
+import { AUTO_UNROLL_MAX_COST, autoExitOf, autoUnrollDue, exitUnderway, nextAutoUnroll, watchtowerWillExit } from "./auto-unroll.js";
 import { OPEN_MODE_TEXT, OPEN_MODES, anchorNow, getOpenMode, lpOpenModes, manualAnchorOffer, setOpenMode } from "./open-modes.js";
 import { cameraErrorText, startQrScan } from "./qr-scan.js";
 import {
@@ -4990,6 +4990,9 @@ async function refreshContractExpiry() {
 }
 
 const EXPIRY_WARN_MS = 2 * 86_400_000;
+/** A renewal needs both sides at once: an LP is always there, another user only with the app open. */
+const otherSideThere = (p) => (isP2pPosition(p) ? "the other side's app is open too" : "the LP is online");
+const otherSide = (p) => (isP2pPosition(p) ? "the other side" : "the LP");
 
 function contractExpiryHtml(p) {
   if (p.onchain) {
@@ -5001,7 +5004,7 @@ function contractExpiryHtml(p) {
   if (exiting && !coin?.swept) return `<br/><span class="accent-red">⚠ ${escapeHtml(exiting)}</span>`;
   if (!coin) return "";
   if (coin.swept) {
-    return `<br/><span class="accent-red">⚠ The Arkade operator swept this contract's coin: it cannot be rolled or closed the usual way. You and the LP can still recover it together, through an Arkade batch${appWallet?.needsPayout(p) ? "" : "; the app does that by itself while it is open and the LP is online"}.</span>${renewHtml(p, coin)}`;
+    return `<br/><span class="accent-red">⚠ The Arkade operator swept this contract's coin: it cannot be rolled or closed the usual way. You and ${otherSide(p)} can still recover it together, through an Arkade batch${appWallet?.needsPayout(p) ? "" : `; the app does that by itself while it is open and ${otherSideThere(p)}`}.</span>${renewHtml(p, coin)}`;
   }
   const at = coin.expiresAt;
   const keyState = contractKeyState(p);
@@ -5013,10 +5016,10 @@ function contractExpiryHtml(p) {
   const when = `${fmtTxWhen(at.getTime())} (${left > 0 ? fmtTimeLeft(Math.floor(left / 1000)) : "expired"})`;
   if (keyState === "old" && left >= EXPIRY_WARN_MS) {
     const until = keyCutoffAt(p);
-    return `<br/><span>Arkade has a new key. The app moves this contract to it by itself, while it is open and the LP is online${until ? `, before ${fmtTxWhen(until * 1000)}` : ""}. The position does not change.</span>${renewHtml(p, coin)}`;
+    return `<br/><span>Arkade has a new key. The app moves this contract to it by itself, while it is open and ${otherSideThere(p)}${until ? `, before ${fmtTxWhen(until * 1000)}` : ""}. The position does not change.</span>${renewHtml(p, coin)}`;
   }
   return left < EXPIRY_WARN_MS
-    ? `<br/><span class="accent-red">⚠ Arkade coin expires ${when}. The app renews it while it is open and the LP is online.${exit}</span>${renewHtml(p, coin)}`
+    ? `<br/><span class="accent-red">⚠ Arkade coin expires ${when}. The app renews it while it is open and ${otherSideThere(p)}.${exit}</span>${renewHtml(p, coin)}`
     : `<br/><span title="After this the Arkade operator may sweep the contract coin">Arkade coin valid until ${when}${exit}</span>${renewHtml(p, coin)}`;
 }
 
@@ -5054,7 +5057,7 @@ function renewHtml(p, coin) {
     );
   }
   return (
-    ` <button class="link-btn" data-renew="${p.positionId}" title="Takes the contract coin through an Arkade batch together with the LP: 7 new days, nothing else changes. Takes up to a minute; keep this tab open.">${coin.swept ? (appWallet?.needsPayout(p) ? "Recover and pay out" : "Recover") : "Renew for 7 days"}</button>` +
+    ` <button class="link-btn" data-renew="${p.positionId}" title="Takes the contract coin through an Arkade batch together with ${otherSide(p)}: 7 new days, nothing else changes. Takes up to a minute; keep this tab open.">${coin.swept ? (appWallet?.needsPayout(p) ? "Recover and pay out" : "Recover") : "Renew for 7 days"}</button>` +
     lastHtml
   );
 }
@@ -5229,23 +5232,55 @@ function renewFeeSatsOf(p, coin) {
   }
 }
 
+/**
+ * The other side of a P2P position asks this app to renew its coin now: only this app can start that.
+ * It does when that is free and useful, as it would by itself a little later.
+ */
+async function onRenewWanted(id) {
+  const no = (why) => ({ ok: false, why });
+  if (renewInFlight || walletTx.busy()) return no("the other side's app is busy; it is asked again later");
+  if (!contractCoins[loadPositions()[id]?.vtxoTxid]) {
+    contractExpiryAt = 0;
+    await refreshContractExpiry();
+  }
+  const p = loadPositions()[id];
+  const coin = contractCoins[p?.vtxoTxid];
+  if (!coin) return no("the other side's app does not see the contract coin on Arkade");
+  if (coin.swept && appWallet.needsPayout(p)) return no("this contract can only be paid out, which closes the position");
+  if (!coin.swept && exitUnderway(p)) return no("the coin is being moved to Bitcoin");
+  if (!renewalKind(p, { wanted: true })) return no("the coin does not need it yet, or cannot be renewed any more");
+  const tries = renewTries();
+  // the last try failed because this very side could not be reached: it can now
+  if (tries[id]?.early && Date.now() - tries[id].at > 60_000) delete tries[id];
+  if (!mayRetryRenew(tries, id)) return no("a renewal failed a short while ago; the app tries again within half an hour");
+  if (renewInFlight || walletTx.busy()) return no("the other side's app is busy; it is asked again later");
+  renewInFlight = true;
+  renewPositionNow(id, { auto: true, reason: coin.swept ? "recover" : "renew" })
+    .catch(() => {})
+    .finally(() => (renewInFlight = false));
+  return { ok: true };
+}
+
+/** What the app does now by itself with the contract coin of `p` (see autoRenewal). */
+function renewalKind(p, { wanted = false } = {}) {
+  const coin = contractCoins[p.vtxoTxid];
+  return autoRenewal(p, coin, {
+    payoutOnly: Boolean(coin?.swept) && appWallet.needsPayout(p),
+    legacy: hasLegacyDisputeLeaf(p),
+    anchored: !coin?.swept && Boolean(anchorPlanFor(p)),
+    keyState: contractKeyState(p),
+    free: Boolean(coin?.coin) && renewFeeSatsOf(p, coin.coin) === 0,
+    wanted,
+  });
+}
+
 async function checkRenewals() {
   if (!appWallet || renewInFlight || walletTx.busy()) return;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
   const tries = renewTries();
   // A swept coin is recovered here too: free, and nothing about the position changes.
-  const kindOf = (p) => {
-    const coin = contractCoins[p.vtxoTxid];
-    return autoRenewal(p, coin, {
-      payoutOnly: Boolean(coin?.swept) && appWallet.needsPayout(p),
-      legacy: hasLegacyDisputeLeaf(p),
-      anchored: !coin?.swept && Boolean(anchorPlanFor(p)),
-      keyState: contractKeyState(p),
-      free: Boolean(coin?.coin) && renewFeeSatsOf(p, coin.coin) === 0,
-    });
-  };
   const due = Object.values(loadPositions())
-    .filter((p) => mayRetryRenew(tries, p.positionId) && kindOf(p))
+    .filter((p) => mayRetryRenew(tries, p.positionId) && renewalKind(p))
     // one that keeps failing must not hold up the others: the longest untried first, then by expiry
     .sort(
       (a, b) =>
@@ -5263,12 +5298,12 @@ async function checkRenewals() {
         return;
       }
     }
-    const anchor = kindOf(due) === "recover" ? null : anchorPlanFor(due);
+    const anchor = renewalKind(due) === "recover" ? null : anchorPlanFor(due);
     await renewPositionNow(due.positionId, {
       auto: true,
       allowPaid: Boolean(anchor?.allowPaid),
       userPays: Boolean(anchor?.userPays),
-      reason: anchor ? anchor.reason : kindOf(due),
+      reason: anchor ? anchor.reason : renewalKind(due),
     }); // one at a time: others may want the wallet too
   } finally {
     renewInFlight = false;
@@ -10013,6 +10048,13 @@ async function boot() {
     );
     refresh().catch(() => {});
   };
+  appWallet.onP2pPositionRenewed = (p) => {
+    noteRenewTry(p.positionId, null);
+    showToast(`⚡ ${p.positionId} renewed together with the other side: a new contract coin for 7 days`, 6000);
+    contractExpiryAt = 0;
+    refreshContractExpiry().then(refresh).catch(() => {});
+  };
+  appWallet.onRenewWanted = onRenewWanted;
   appWallet.ensureP2pCloseListener();
   startContactMessageListener();
   refreshContacts({ silent: true });

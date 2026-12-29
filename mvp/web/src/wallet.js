@@ -95,6 +95,8 @@ import { forgetSignedCoin, loadSignedCoins, rememberSignedCoin, signedCoinDue } 
 import {
   sanitizeP2pSpreadBps,
   priceP2pQuote,
+  counterpartyPubHex,
+  isP2pMaker,
   isP2pPosition,
   authorizeP2pCloseRequest,
   computeP2pCloseSplit,
@@ -118,7 +120,7 @@ import { KEY_CLOSED_TEXT, arkExitClosed, contractKeyState, contractServerKey, mo
 import { chainHops, coinTermSecs, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
-import { autoExitBegun, autoExitOf, chainExpiresAt, FUND_RETRY_MS, unrollFunding } from "./auto-unroll.js";
+import { autoExitBegun, autoExitOf, chainExpiresAt, exitUnderway, FUND_RETRY_MS, unrollFunding } from "./auto-unroll.js";
 import {
   checkStrictOpenProposal,
   getOpenMode,
@@ -178,6 +180,7 @@ import {
 } from "./long-lock.js";
 import {
   RENEW_INTENT_SECS,
+  RENEW_TIMEOUT_MS,
   attachSigs,
   buildBatchIntent,
   buildRenewIntent,
@@ -190,6 +193,7 @@ import {
   validateRenewFeePayer,
   withdrawIntent,
 } from "./renew.js";
+import { createRenewAnswerer } from "./renew-answer.js";
 import { LS_ACTIVITY, loadActivity, recordPositions, saveActivity } from "./activity.js";
 import {
   buildContractScript,
@@ -263,7 +267,14 @@ import {
   saveExitCacheNostrMeta,
   clearExitCacheNostrMeta,
 } from "./exit-cache-nostr.js";
-import { verifyCooperativeL1CloseProposal, publishL1Close, finalizeRefundTx } from "./l1-close.js";
+import {
+  buildCooperativeL1CloseTx,
+  computeL1CloseFeeSats,
+  finalizeCooperativeL1CloseTx,
+  finalizeRefundTx,
+  publishL1Close,
+  verifyCooperativeL1CloseProposal,
+} from "./l1-close.js";
 import { clearAllBalanceSnapshots } from "./balance-cache.js";
 import {
   DEFAULT_ARK_URL,
@@ -308,6 +319,10 @@ export const DEFAULT_WATCHTOWER_PUBKEY =
 export const DEFAULT_FAUCET_LP_PUBKEY =
   "577fcbd37606362e3c77273287a57c98c325de77e577fc77271c8e7c9ba504cd";
 
+/** How long the app of a P2P maker waits for the other side's app to start the renewal it asked for. */
+const RENEW_ASK_MS = 45_000;
+/** From a step of this user's own exit on, the other side cannot start a renewal of that coin for this long. */
+const LEAVING_MS = 10 * 60_000;
 /** A P2P maker finishes an open only within this: the price is fixed from the proposal on. */
 const P2P_OPEN_TTL_MS = 30_000;
 
@@ -1911,6 +1926,18 @@ export class BrowserP2pFiatWallet {
     if (method === "close/finalize") {
       return this._handleP2pCloseFinalize(params, senderPubkey);
     }
+    if (method === "close_l1/propose") {
+      return this._handleP2pL1ClosePropose(params, senderPubkey);
+    }
+    if (method === "close_l1/finalize") {
+      return this._handleP2pL1CloseFinalize(params, senderPubkey);
+    }
+    if (method === "renew/wanted") {
+      return this._handleP2pRenewWanted(params, senderPubkey);
+    }
+    if (this._renewAnswerer().handles(method)) {
+      return this._renewAnswerer().answer(method, params, senderPubkey);
+    }
 
     const ord = this.activeP2pOrder;
     if (!ord || Math.floor(Date.now() / 1000) > ord.expiresAt) {
@@ -2377,6 +2404,229 @@ export class BrowserP2pFiatWallet {
     throw new Error(`Unsupported P2P method: ${method}`);
   }
 
+  /** What the other side of a P2P position asks for its renewal is answered here (see renew-answer.js). */
+  _renewAnswerer() {
+    this._answerer ??= createRenewAnswerer({
+      key: () => this.userKey,
+      ark: () => this.arkProvider,
+      indexer: () => this.indexerProvider,
+      useServerInfo: async (info) => {
+        await this._useServerInfo(info);
+        return { serverXOnly: this.serverXOnly, exitDelaySecs: this.exitDelaySecs };
+      },
+      openPosition: (positionId, senderPubkey, { payout }) => {
+        const pos = loadPositions()[positionId];
+        const { peerArkPubHex } = authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex: this.userKey.pubHex });
+        if (payout) this._refuseLockedPeer(pos, peerArkPubHex); // a payout ends the position; a renewal does not
+        else if (!isP2pMaker(pos, this.userKey.pubHex)) throw new Error("This app starts the renewals of this position itself");
+        if (pos.checkpointInFlight || pos.pendingClose) throw new Error("A close of this position is not finished yet");
+        if (pos.pendingRenew || pos.pendingPayout) {
+          this.settleRenewals().catch(() => {});
+          throw new Error("The previous renewal of this position is still being checked; try again in a few minutes");
+        }
+        return pos;
+      },
+      leaving: (positionId) => {
+        const pos = loadPositions()[positionId];
+        return exitUnderway(pos) || Date.now() - Number(this._leaving?.get(positionId) || 0) < LEAVING_MS;
+      },
+      split: async (pos) => {
+        const closeSpotUsd = await this._independentSpot(pos);
+        return { closeSpotUsd, ...computeP2pCloseSplit({ pos, closeSpot: closeSpotUsd }) };
+      },
+      arkScriptHex: (pubHex) =>
+        hex.encode(
+          new DefaultVtxo.Script({
+            pubKey: hex.decode(pubHex),
+            serverPubKey: this.serverXOnly,
+            csvTimelock: { type: "seconds", value: BigInt(this.exitDelaySecs) },
+          }).pkScript
+        ),
+      save: (positionId, patch) => {
+        const map = loadPositions();
+        if (!map[positionId]) throw new Error("This position is not in this app any more");
+        map[positionId] = { ...map[positionId], ...patch };
+        savePositions(map);
+      },
+      done: (positionId, error) => void this._afterAnswer(positionId, error).catch(() => {}), // else settleRenewals
+    });
+    return this._answerer;
+  }
+
+  /** A batch that this app answered has ended: finish the record, also when it is unsure how it ended. */
+  async _afterAnswer(positionId, error) {
+    const unsure = () => ({}); // Arkade does not answer just now: look again
+    for (const waitMs of [0, 3_000, 8_000, 20_000]) {
+      await new Promise((res) => setTimeout(res, waitMs));
+      const pos = loadPositions()[positionId];
+      if (pos?.pendingPayout) {
+        const closed = error ? (await this._settlePayout(positionId).catch(unsure)).position : this._applyPayout(positionId);
+        if (closed?.status === "closed") return this.onP2pPositionClosed?.(closed);
+      } else if (pos?.pendingRenew) {
+        const want = pos.pendingRenew.coin.vtxoTxid;
+        const now = error ? (await this._settleRenewal(positionId).catch(unsure)).position : this._applyRenewedCoin(positionId, pos.pendingRenew.coin);
+        if (now?.vtxoTxid === want) {
+          const renewed = await this._afterRenewal(positionId);
+          return this.onP2pPositionRenewed?.(renewed);
+        }
+      } else {
+        return; // nothing was signed away
+      }
+    }
+  }
+
+  /**
+   * This user's own exit of a contract coin has its turn: false while the coin is being renewed, by
+   * whichever app. No next renewal is answered meanwhile, or one failing renewal after another could keep
+   * the coin off Bitcoin until it expires.
+   */
+  _mayLeave(positionId) {
+    this._leaving ??= new Map();
+    this._leaving.set(positionId, Date.now());
+    return !this._answerer?.busy(positionId) && !this._renewing?.has(positionId);
+  }
+
+  /** Throws while the coin of `pos` is in a batch, whichever app started that. */
+  _refuseWhileRenewing(pos) {
+    if (this._answerer?.busy(pos.positionId) || this._renewing?.has(pos.positionId) || pos.pendingRenew || pos.pendingPayout) throw new Error("This position is being renewed; try again in a few minutes");
+  }
+
+  /** The lock of a long is the short side's protection: a short does not let the other side out early. */
+  _refuseLockedPeer(pos, peerPubHex) {
+    const until = lockedUntil(pos.disputeManifest, peerPubHex);
+    if (until) throw new Error(`this long is locked until ${new Date(until * 1000).toISOString().slice(0, 16)}Z`);
+  }
+
+  /**
+   * The app of the user who posted the order cannot start a renewal itself; it asks this app to. Only
+   * a request: `onRenewWanted` decides, and the renewal is checked like any other.
+   */
+  async _handleP2pRenewWanted(params = {}, senderPubkey = "") {
+    const pos = loadPositions()[params.positionId];
+    authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex: this.userKey.pubHex });
+    if (isP2pMaker(pos, this.userKey.pubHex)) throw new Error("This app cannot start the renewal of this position");
+    if (!this.onRenewWanted) return { ok: false, why: "the other side's app is not ready yet" };
+    return this.onRenewWanted(pos.positionId);
+  }
+
+  /** Close a P2P contract whose coin is on Bitcoin together with the other side, at this side's price. */
+  async _handleP2pL1ClosePropose(params = {}, senderPubkey = "") {
+    const pos = loadPositions()[params.positionId];
+    const { peerArkPubHex } = authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex: this.userKey.pubHex, onBitcoin: true });
+    this._refuseWhileRenewing(pos);
+    this._refuseLockedPeer(pos, peerArkPubHex);
+    if (!pos.contractTapTreeHex || !pos.exitScriptHex) throw new Error("This position lacks the scripts to close it on Bitcoin");
+    const vout = Number(pos.vtxoVout || 0);
+    const exitDelaySecs = Number(pos.exitDelaySecs || this.exitDelaySecs);
+    if (!(exitDelaySecs > 0)) throw new Error("The exit delay of this position is not known while Arkade is offline");
+    const csv = await this.getCsvStatus(pos.vtxoTxid, exitDelaySecs);
+    if (csv.stage === "unconfirmed") throw new Error("The contract coin is not on Bitcoin yet");
+    if (!csv.ready) throw new Error(`The exit delay is not over yet (about ${Math.ceil(csv.remainingSecs / 60)} min)`);
+    const spend = await this._esplora(`/tx/${pos.vtxoTxid}/outspend/${vout}`);
+    if (spend?.spent) throw new Error("The contract coin is already spent on Bitcoin");
+
+    const minerFeeSats = computeL1CloseFeeSats(await this.esploraProvider.getFeeRate().catch(() => 2));
+    const closeSpotUsd = await this._independentSpot(pos);
+    const { requesterPayout, responderPayout, accruedInterestUsd } = computeP2pCloseSplit({
+      pos: { ...pos, totalCollateralSats: Number(pos.totalCollateralSats) - minerFeeSats },
+      closeSpot: closeSpotUsd,
+    });
+    // as everywhere between two users: "user" is the side that asks, "lp" the side that answers
+    const built = buildCooperativeL1CloseTx({
+      vtxoTxid: pos.vtxoTxid,
+      vtxoVout: vout,
+      totalCollateralSats: pos.totalCollateralSats,
+      contractTapTreeHex: pos.contractTapTreeHex,
+      exitScriptHex: pos.exitScriptHex,
+      exitDelaySecs,
+      userPubHex: peerArkPubHex,
+      lpPubHex: this.userKey.pubHex,
+      userPayoutSats: requesterPayout,
+      lpPayoutSats: responderPayout,
+      minerFeeSats,
+    });
+    // this side's signature is made only when the other side has signed
+    this._p2pPendingL1Closes ??= new Map();
+    this._p2pPendingL1Closes.set(pos.positionId, {
+      built,
+      senderPubkey: String(senderPubkey || "").trim().toLowerCase(),
+      arkTxid: built.txid, // as verifyP2pCloseFinalize names it
+      vtxoTxid: pos.vtxoTxid,
+      closeSpotUsd,
+      accruedInterestUsd,
+      createdAtMs: Date.now(),
+    });
+    return {
+      positionId: pos.positionId,
+      closeSpotUsd,
+      accruedInterestUsd,
+      userPayoutSats: built.userPayoutSats,
+      lpPayoutSats: built.lpPayoutSats,
+      minerFeeSats,
+      txid: built.txid,
+      rawUnsignedTxHex: built.rawUnsignedTxHex,
+    };
+  }
+
+  async _handleP2pL1CloseFinalize(params = {}, senderPubkey = "") {
+    const id = params.positionId;
+    const pend = this._p2pPendingL1Closes?.get(id);
+    const pos = loadPositions()[id];
+    verifyP2pCloseFinalize({ pend, pos, senderPubkey, signedTxid: String(params.txid || "").toLowerCase() });
+    // this app may have begun something else with the coin since it proposed
+    authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex: this.userKey.pubHex, onBitcoin: true });
+    this._refuseWhileRenewing(pos);
+    this._p2pPendingL1Closes.delete(id); // used
+    const { built } = pend;
+    const mySig = schnorrSign(this.userKey, built.sighash);
+    const maker = isP2pMaker(pos, this.userKey.pubHex);
+    const finalized = finalizeCooperativeL1CloseTx({
+      rawUnsignedTxHex: built.rawUnsignedTxHex,
+      userSig: maker ? params.userSigHex : mySig,
+      lpSig: maker ? mySig : params.userSigHex,
+      userPubXOnly: pos.userPubHex,
+      lpPubXOnly: pos.lpPubHex,
+      exitScript: built.exitScript,
+      exitControlBlock: built.exitControlBlock,
+      sighash: built.sighash,
+    });
+    await publishL1Close({
+      rawSignedTxHex: finalized.rawSignedTxHex,
+      expectedTxid: built.txid,
+      vtxoTxid: pos.vtxoTxid,
+      vtxoVout: pos.vtxoVout,
+      esplora: (path, body) => this._esplora(path, body),
+    });
+    const map = loadPositions();
+    map[id] = {
+      ...map[id],
+      status: "closed",
+      settledOnchain: true,
+      closedAt: Math.floor(Date.now() / 1000),
+      closeSpotUsd: pend.closeSpotUsd,
+      accruedInterestUsd: pend.accruedInterestUsd,
+      closeTxid: built.txid,
+      userPayoutSats: built.lpPayoutSats, // each app's record calls its own share the user's
+      lpPayoutSats: built.userPayoutSats,
+      minerFeeSats: built.minerFeeSats,
+    };
+    savePositions(map);
+    this.onP2pPositionClosed?.(map[id]);
+    return { positionId: id, closeTxid: built.txid, rawSignedTxHex: finalized.rawSignedTxHex };
+  }
+
+  /** Ask the block explorer: JSON or text, and an error for an HTTP error. */
+  async _esplora(path, body) {
+    const r = await fetch(`${this.esploraUrl || getEsploraUrl()}${path}`, body ? { method: "POST", body } : undefined);
+    const text = await r.text();
+    if (!r.ok) throw new Error(text.slice(0, 200) || `HTTP ${r.status}`);
+    try {
+      return JSON.parse(text);
+    } catch {
+      return text.trim();
+    }
+  }
+
   async _handleP2pClosePropose(params = {}, senderPubkey = "") {
     if (!this.serverXOnly || !this.info?.checkpointTapscript || !(this.exitDelaySecs > 0n)) {
       throw new Error("Arkade server info not ready for P2P close");
@@ -2387,6 +2637,8 @@ export class BrowserP2pFiatWallet {
       senderPubkey,
       myArkPubHex: this.userKey.pubHex,
     });
+    this._refuseWhileRenewing(pos);
+    this._refuseLockedPeer(pos, peerArkPubHex);
 
     const peerSpotUsd = await this._independentSpot(pos);
     const closeSpotUsd = peerSpotUsd;
@@ -2478,6 +2730,7 @@ export class BrowserP2pFiatWallet {
   async _handleP2pCloseFinalize(params = {}, senderPubkey = "") {
     const map = loadPositions();
     const pos = map[params.positionId];
+    if (pos) this._refuseWhileRenewing(pos);
     const deprecatedServerPubkeys = deprecatedServerXOnlyKeys(this.info);
     const finishClosed = async (arkTxid, finalCk, meta) => {
       await this.arkProvider.finalizeTx(arkTxid, [base64.encode(finalCk.toPSBT())]);
@@ -5149,13 +5402,68 @@ export class BrowserP2pFiatWallet {
    */
   async renewPosition(positionId, opts = {}) {
     const progress = { inBatch: false, feeCoin: null };
+    this._renewing ??= new Set();
+    this._renewing.add(positionId);
     try {
-      return await this._renewPosition(positionId, opts, progress);
+      const maker = isP2pMaker(loadPositions()[positionId], this.userKey.pubHex);
+      return await (maker ? this._askToRenew(positionId, opts, progress) : this._renewPosition(positionId, opts, progress));
     } catch (err) {
       err.beforeBatch = !progress.inBatch; // Arkade never saw it
       throw err;
     } finally {
+      this._renewing.delete(positionId);
       if (progress.feeCoin) this._coins.release(progress.feeCoin);
+    }
+  }
+
+  /**
+   * The renewal of a position from this user's own order. Its contract has this user in the LP's
+   * place, so the other side's app starts the renewal and this one answers it: ask for it, and wait.
+   */
+  async _askToRenew(positionId, { relays = [], onStatus = null }, progress) {
+    const status = (text) => tellApp(onStatus, `${text} ${KEEP_OPEN_TEXT}`);
+    const pos = loadPositions()[positionId];
+    if (pos?.status !== "open") throw new Error("Not an open position");
+    if (pos.onchain) throw new Error("The contract is on Bitcoin: there is nothing to renew any more");
+    if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
+    if (pos.pendingDispute || pos.disputeBroadcastTxid) throw new Error("A forced exit of this position is in progress");
+    if (pos.pendingRenew && !(await this._settleRenewal(positionId)).settled) {
+      throw new Error("The previous renewal of this position is still being checked; try again in a few minutes");
+    }
+    const renewed = () => {
+      const now = loadPositions()[positionId];
+      return now && now.vtxoTxid !== pos.vtxoTxid ? now : null;
+    };
+    if (renewed()) return renewed(); // it had worked
+    const answerer = this._renewAnswerer();
+    if (!answerer.busy(positionId)) {
+      answerer.forget(positionId);
+      status("Asking the other side's app to renew this contract…");
+      const target = { url: "", pubkey: pos.lpPubkey, preferNip17: true, relays: Array.isArray(relays) ? relays : [] };
+      const r = await this.callLp(target, "renew/wanted", { positionId });
+      if (r?.ok !== true) throw new Error(`The other side's app does not renew now: ${String(r?.why || "no reason given").slice(0, 160)}`);
+      status("Waiting for the other side's app to start the renewal…");
+    }
+    const askedAt = Date.now();
+    let failedAt = 0;
+    for (;;) {
+      await new Promise((res) => setTimeout(res, 500));
+      if (renewed()) return renewed();
+      const now = answerer.stage(positionId);
+      if (now?.stage === "running" && !progress.inBatch) {
+        progress.inBatch = true;
+        status("Waiting for the next Arkade batch (about a minute)…");
+      }
+      if (now?.stage === "refused") throw new Error(now.why); // by this app itself, before Arkade saw it
+      if (now?.stage === "failed") {
+        progress.inBatch = true; // it had been started
+        failedAt ||= Date.now();
+        // signed away already: _afterAnswer finds out for about half a minute how the batch ended
+        if (!loadPositions()[positionId]?.pendingRenew || Date.now() - failedAt > 35_000) throw new Error(now.why);
+      }
+      const waited = Date.now() - askedAt;
+      if (!progress.inBatch && waited > RENEW_ASK_MS) throw new Error("The other side's app did not start the renewal");
+      if (waited > RENEW_ASK_MS + RENEW_TIMEOUT_MS + 60_000) throw new Error("No batch finished in time");
     }
   }
 
@@ -5216,7 +5524,7 @@ export class BrowserP2pFiatWallet {
       };
     }
     const treeKey = await newTreeKey();
-    status("Asking the LP to renew this contract…");
+    status(`Asking ${isP2pPosition(pos) ? "the other side's app" : "the LP"} to renew this contract…`);
     const prop = await this.callLp(target, "renew/propose", {
       positionId,
       vtxoTxid: pos.vtxoTxid,
@@ -5333,7 +5641,7 @@ export class BrowserP2pFiatWallet {
       status("Checking on Arkade whether the batch went through…");
       for (const waitMs of [0, 3_000, 8_000]) {
         await new Promise((res) => setTimeout(res, waitMs));
-        const { settled, position } = await this._settleRenewal(positionId);
+        const { settled, position } = await this._settleRenewal(positionId).catch(() => ({})); // look again
         if (settled && position?.vtxoTxid === renewed.vtxoTxid) return this._afterRenewal(positionId);
       }
       throw err;
@@ -5586,7 +5894,7 @@ export class BrowserP2pFiatWallet {
     const blocked = renewBlocked(coin, pos.totalCollateralSats);
     if (blocked) throw new Error(`Cannot recover: ${blocked}`);
     if (!coin.isSwept) throw new Error("This contract was not swept");
-    const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
+    const lpPubHex = counterpartyPubHex(pos, this.userKey.pubHex);
     const target = {
       url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
       pubkey: pos.lpPubkey || pos.lpPubHex || null,
@@ -5677,7 +5985,7 @@ export class BrowserP2pFiatWallet {
       if (!pending) throw err;
       for (const waitMs of [0, 3_000, 8_000]) {
         await new Promise((res) => setTimeout(res, waitMs));
-        const { position } = await this._settlePayout(positionId);
+        const { position } = await this._settlePayout(positionId).catch(() => ({})); // look again
         if (position?.status === "closed") return position;
       }
       throw err;
@@ -5699,7 +6007,7 @@ export class BrowserP2pFiatWallet {
     const pos = loadPositions()[positionId];
     const pending = pos?.pendingPayout;
     if (!pending) return { settled: true, position: pos };
-    if (await this._outpointExists(pending.txid, 0)) return { settled: true, position: this._applyPayout(positionId) };
+    if (await this._outpointExists(pending.txid, Number(pending.vout || 0))) return { settled: true, position: this._applyPayout(positionId) };
     const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] });
     const old = (r?.vtxos || [])[0];
     if (old && !old.isSpent && Date.now() / 1000 - pending.at > 900) {
@@ -5750,6 +6058,7 @@ export class BrowserP2pFiatWallet {
     const pos = map[positionId];
     if (!pos) throw new Error("Unknown position");
     if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
+    if (this._answerer?.busy(positionId)) throw new Error("The other side is renewing this contract; try again in a few minutes");
     const target = {
       url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
       pubkey: pos.lpPubkey || pos.lpPubHex || null,
@@ -6068,7 +6377,7 @@ export class BrowserP2pFiatWallet {
 
     const liveSpot = await this._independentSpot(pos);
     const prop = await this.callLp(target, "close_l1/propose", { positionId });
-    const lpPubXOnly = hex.decode(String(pos.lpPubHex || pos.lpPubkey || ""));
+    const lpPubXOnly = hex.decode(counterpartyPubHex(pos, this.userKey.pubHex));
     const nowSecs = Math.floor(Date.now() / 1000);
     const verified = verifyCooperativeL1CloseProposal({
       pos,
@@ -6081,17 +6390,7 @@ export class BrowserP2pFiatWallet {
     });
 
     const userSig = schnorrSign(this.userKey, verified.sighash);
-    const esploraUrl = this.esploraUrl || getEsploraUrl();
-    const esplora = async (path, body) => {
-      const r = await fetch(`${esploraUrl}${path}`, body ? { method: "POST", body } : undefined);
-      const text = await r.text();
-      if (!r.ok) throw new Error(text.slice(0, 200) || `HTTP ${r.status}`);
-      try {
-        return JSON.parse(text);
-      } catch {
-        return text.trim();
-      }
-    };
+    const esplora = (path, body) => this._esplora(path, body);
     let fin = null;
     try {
       fin = await this.callLp(target, "close_l1/finalize", {
@@ -7154,6 +7453,9 @@ export class BrowserP2pFiatWallet {
    * exits succeed even when Arkade is offline.
    */
   async executeUnrollStep({ outpoint, kind = "position", positionId = null }) {
+    if (kind === "position" && positionId && !this._mayLeave(positionId)) {
+      throw new Error("This contract is being renewed right now; try again in a few minutes");
+    }
     const { entry } = await this._resolveUnrollChain(outpoint, kind, positionId);
     const { bumper } = await this.getVaultBumper();
     const repo = this.unrollStore ? toVirtualTxRepository(this.unrollStore) : undefined;
@@ -7249,6 +7551,7 @@ export class BrowserP2pFiatWallet {
   async autoUnrollStep(positionId, { maxCostSats = Infinity } = {}) {
     const pos = loadPositions()[positionId];
     if (!pos || pos.status !== "open" || pos.onchain) return { state: "gone" };
+    if (!this._mayLeave(positionId)) return { state: "renewing" }; // no exit of a coin that is in a batch
     const coinId = pos.vtxoTxid;
     const outpoint = `${coinId}:${Number(pos.vtxoVout || 0)}`;
     const save = (patch) => this._saveAutoExit(positionId, coinId, patch);
