@@ -29,6 +29,10 @@ export function positionSummary(
     if (p?.status !== "open") continue;
     const start = Number(p.lastRolledAt || p.openedAt || nowSecs);
     const expired = nowSecs >= start + Math.max(60, Number(p.termSecs || 86_400));
+    if (p.onchain) {
+      if (expired) attention++; // it cannot roll: only closing is left
+      continue;
+    }
     const hasProblem =
       blockedIds.includes(p.positionId) ||
       sweptIds.includes(p.positionId) ||
@@ -61,6 +65,7 @@ export function simpleViewHint({
   longFiat = "",
   attention = 0,
   refreshing = 0,
+  onBitcoinFiat = "",
   p2pOrder = false,
 }) {
   const amount = (name, sats, fiat) =>
@@ -68,6 +73,7 @@ export function simpleViewHint({
   const parts = [];
   if (attention > 0) parts.push(`⚠ ${attention} position${attention === 1 ? " needs" : "s need"} attention`);
   if (refreshing > 0) parts.push(`↻ ${refreshing} position${refreshing === 1 ? "" : "s"} will refresh`);
+  if (onBitcoinFiat) parts.push(`⛓ ${onBitcoinFiat} is on Bitcoin: close it to spend it`);
   if (spendingSats > 0) parts.push(amount("Spending wallet", spendingSats, spendingFiat));
   if (vaultSats > 0) parts.push(amount("Vault", vaultSats, vaultFiat));
   if (longs > 0) parts.push(amount("2× Long BTC", longSats, longFiat));

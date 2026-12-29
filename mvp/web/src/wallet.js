@@ -253,6 +253,7 @@ import {
   exportOfflineUnrollBackup,
   importOfflineUnrollBackup,
 } from "./l1-exit.js";
+import { RESEND_CLOSE_MS } from "./l1-position.js";
 import {
   publishExitCacheBackupToNostr,
   restoreExitCacheBackupFromNostr,
@@ -1514,9 +1515,15 @@ export class BrowserP2pFiatWallet {
       }
       const spend = await get(`/tx/${pos.vtxoTxid}/outspend/${vout}`);
       const tx = spend.spent && spend.status?.confirmed ? await get(`/tx/${spend.txid}`) : null;
+      const lost = !spend.spent && pos.disputeBroadcastTxid && !(await this._resendClose(pos, esploraUrl));
       const map = loadPositions();
       const cur = map[pos.positionId];
       if (!cur || cur.status !== "open" || cur.vtxoTxid !== pos.vtxoTxid) continue;
+      if (lost && cur.disputeBroadcastTxid === pos.disputeBroadcastTxid) {
+        delete cur.disputeBroadcastTxid; // no longer on the network and refused: it can be made again
+        savePositions(map);
+        changed = true;
+      }
       if (!tx) {
         const nextBlockTime = blockTime || cur.onchainBlockTime || 0;
         const needExitUpdate = cur.l1Exit?.stage === "unrolling";
@@ -1545,6 +1552,21 @@ export class BrowserP2pFiatWallet {
       changed = true;
     }
     return changed;
+  }
+
+  /**
+   * A closing transaction that left the mempool before a block took it is sent again, at most every
+   * few minutes. False only when the network refuses it for good.
+   */
+  async _resendClose(pos, esploraUrl) {
+    if (!pos.lastDisputeTxHex) return false;
+    this._closeSentAt ||= new Map();
+    const at = this._closeSentAt.get(pos.disputeBroadcastTxid) || 0;
+    if (Date.now() - at < RESEND_CLOSE_MS) return true;
+    this._closeSentAt.set(pos.disputeBroadcastTxid, Date.now());
+    const res = await fetch(`${esploraUrl}/tx`, { method: "POST", body: pos.lastDisputeTxHex }).catch(() => null);
+    // out of reach, busy, or there already: nothing is lost
+    return res?.status !== 400 || /already/i.test(await res.text().catch(() => ""));
   }
 
   /**
@@ -5921,6 +5943,8 @@ export class BrowserP2pFiatWallet {
     if (!pos) throw new Error("Unknown position");
     if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
     if (!pos.onchain) throw new Error("Position is still on Ark — use closePosition or Exit from Ark first");
+    this._refuseWhileLocked(pos);
+    if (pos.disputeBroadcastTxid) throw new Error("A closing transaction is already sent; it waits for a block");
     if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
 
     const target = {
@@ -6466,7 +6490,13 @@ export class BrowserP2pFiatWallet {
         const res = await fetch(`${this.esploraUrl || getEsploraUrl()}/tx`, { method: "POST", body: rawTxHex });
         const txt = await res.text();
         if (res.ok) broadcastTxid = txt.trim();
-        else broadcastError = txt.slice(0, 200) || `HTTP ${res.status}`;
+        else {
+          broadcastError = txt.slice(0, 200) || `HTTP ${res.status}`;
+          // a retry of one that is on the network already is refused as well: that one counts
+          const out = await fetch(`${this.esploraUrl || getEsploraUrl()}/tx/${pos.vtxoTxid}/outspend/${Number(pos.vtxoVout || 0)}`);
+          const spend = out.ok ? await out.json() : null;
+          if (spend?.spent && spend.txid === btc.Transaction.fromRaw(hex.decode(rawTxHex), { allowUnknownInputs: true, allowUnknownOutputs: true }).id) broadcastTxid = spend.txid;
+        }
       }
     } catch (e) {
       broadcastError = e?.message || null;
