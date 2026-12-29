@@ -1733,7 +1733,7 @@ test("the bounty names the backup watchtowers, in the refund and the v8 manifest
 
 const LOCK_TERM = 28 * DAY;
 /** Open a v9 contract through the real wallet and LP, offchain. */
-async function openLocked(side, { change, quote = {}, days = 40 } = {}) {
+async function openLocked(side, { change, quote = {}, days = 6.5, lpDays = days } = {}) {
   const long = side === "long";
   const q = strictQuote({
     side, termSecs: LOCK_TERM, longLock: true, manifestV7: true, openingFeeBps: 10, feePayerRole: "user", exitReserveSats: 400, oracleFeeSats: 0,
@@ -1750,7 +1750,7 @@ async function openLocked(side, { change, quote = {}, days = 40 } = {}) {
     checkedQuote: async () => q,
   });
   const realCoins = lp.wallet.getVtxos;
-  lp.wallet.getVtxos = async () => [plainCoin(lpKey, 50_000, { days })];
+  lp.wallet.getVtxos = async () => [plainCoin(lpKey, 50_000, { days: lpDays })];
   try {
     return await w.openPosition(10, { pubkey: lpKey.pubHex, preferNip17: true, longLock: true }, "test", "USD", side, { openMode: "fast" });
   } finally {
@@ -1804,6 +1804,65 @@ test("v9: a locked position opens, renews with a shorter wait, and stays locked"
     assert.equal(over.disputeManifest.long_exit_delay_secs, Number(INFO.unilateralExitDelay));
     sameScripts(pos.positionId);
   }
+});
+
+test("v9: a term of weeks lives on coins of a week, with a watchtower for the day the LP does not renew", async () => {
+  for (const side of ["long", "short"]) {
+    // a coin too short to renew in time is refused: by the LP...
+    await assert.rejects(openLocked(side, { lpDays: 2.5 }), /renewing its coins/);
+    assert.ok(!sent.includes("open/finalize"));
+    // ...and by the app, whatever the LP says
+    const real = wallet._expiryOf;
+    wallet._expiryOf = async () => Math.floor(Date.now() / 1000) + 2.5 * DAY;
+    try {
+      await assert.rejects(openLocked(side), /expires on Arkade too soon for this term/);
+    } finally {
+      delete wallet._expiryOf;
+      assert.equal(wallet._expiryOf, real);
+    }
+    assert.ok(!sent.includes("open/finalize"));
+
+    let pos = await openLocked(side);
+    const { ends_at, opened_at } = pos.disputeManifest;
+    for (let week = 0; ; week++) {
+      const expires = Math.floor(new Date(ark.coins.get(`${pos.vtxoTxid}:0`).expiresAt).getTime() / 1000);
+      const m = pos.disputeManifest;
+      // each coin on its own can be put onchain, paid, before it expires and long before the term ends
+      assert.ok(m.watchtower_bounty_sats > 0);
+      assert.ok(Math.abs(expires - m.watchtower_start_at - 22 * 3_600) < 300, `${side} ${expires - m.watchtower_start_at}`);
+      assert.deepEqual([m.ends_at, m.opened_at, m.funding_rate_bps_per_day], [ends_at, opened_at, pos.fundingRateBpsPerDay]);
+      sameScripts(pos.positionId);
+      if (expires > ends_at) {
+        assert.ok(week >= 4, `${week}`);
+        break;
+      }
+      assert.ok(m.watchtower_start_at < ends_at);
+      // the app renews by itself with five days left
+      const before = { expiresAt: expires * 1_000, swept: false, steps: 0 };
+      assert.equal(autoRenewal(pos, before, { nowSecs: expires - 5 * DAY - 60 }), null);
+      assert.equal(autoRenewal(pos, before, { nowSecs: expires - 5 * DAY + 60 }), "renew");
+      const prev = pos;
+      pos = await at(expires - 1.5 * DAY - Date.now() / 1_000, () => renew(prev));
+    }
+  }
+});
+
+test("v9: no term of weeks without the user's own watchtower", async () => {
+  const before = W.getWatchtowerPubkey();
+  W.setWatchtowerPubkey("");
+  try {
+    for (const side of ["long", "short"]) {
+      await assert.rejects(openLocked(side), /needs a watchtower: set one/);
+      assert.ok(!sent.includes("open/finalize"));
+    }
+  } finally {
+    W.setWatchtowerPubkey(before);
+  }
+  await assert.rejects(
+    openLocked("short", { change: (m, r) => (m === "open/propose" ? { ...r, disputeManifest: { ...r.disputeManifest, watchtower_bounty_sats: 0 } } : r) }),
+    /pays no watchtower/
+  );
+  assert.ok(!sent.includes("open/finalize"));
 });
 
 test("v9: an LP that changes the lock gets no signature, at the opening and at a renewal", async () => {
@@ -1893,6 +1952,18 @@ test("v9: a roll keeps the lock, only on the user's own tap when it is long", as
       await assert.rejects(roll(pos, drop), /refus|wrong/i);
       const shorter = (m, r) => (m === "roll/propose" ? { ...r, disputeManifest: { ...r.disputeManifest, long_exit_delay_secs: 2_048 } } : r);
       await assert.rejects(roll(pos, shorter), /refus|wrong/i);
+      // a new term of weeks needs the watchtower as the first one did
+      const unpaid = (m, r) => (m === "roll/propose" ? { ...r, disputeManifest: { ...r.disputeManifest, watchtower_bounty_sats: 0 } } : r);
+      await assert.rejects(roll(pos, unpaid), /pays no watchtower/);
+      const watchtower = W.getWatchtowerPubkey();
+      W.setWatchtowerPubkey("");
+      try {
+        await assert.rejects(roll(pos, unpaid), /needs a watchtower: set one/);
+        await assert.rejects(roll(pos), /watchtower/i);
+      } finally {
+        W.setWatchtowerPubkey(watchtower);
+      }
+      assert.ok(!sent.includes("roll/finalize"));
     } finally {
       globalThis.fetch = fetch;
     }
@@ -1906,8 +1977,8 @@ test("v9: a roll keeps the lock, only on the user's own tap when it is long", as
 
 test("v9: the wallet opens no lock that it did not ask for", async () => {
   const q = strictQuote({ manifestV7: true, openingFeeBps: 10, feePayerRole: "user", exitReserveSats: 400, oracleFeeSats: 0, wipeoutThresholdBps: 1_000, longLock: true });
-  assert.throws(() => wallet._checkLockAgreed({ ...q, longLock: undefined }, 9), /locks the long side/);
-  assert.throws(() => wallet._checkLockAgreed(q, 8), /does not lock/);
+  assert.throws(() => wallet._checkLockAgreed({ ...q, longLock: undefined }, { manifest_version: 9 }), /locks the long side/);
+  assert.throws(() => wallet._checkLockAgreed(q, { manifest_version: 8 }), /does not lock/);
   const locked = await openStrict(q, plainCoin(user, 30_000, { days: 3 }), {}).catch((e) => e);
   // a strict open makes the same contract as an instant one
   assert.equal(locked.disputeManifest?.manifest_version, 9, locked.message);
