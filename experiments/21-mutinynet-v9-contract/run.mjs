@@ -208,9 +208,10 @@ const longOf = (pos) => (pos.side === "long" ? keyOf("user") : keyOf("lp"));
 const shortOf = (pos) => (pos.side === "long" ? keyOf("lp") : keyOf("user"));
 
 const coinsAt = async (pkHex) => (await indexer.getVtxos({ scripts: [pkHex], spendableOnly: true })).vtxos || [];
-async function coinAt(pkHex, txid) {
+/** `taken`: outpoints that are already another contract; two with the same terms share a script. */
+async function coinAt(pkHex, txid, taken = []) {
   for (let i = 0; i < 40; i++) {
-    const found = (await coinsAt(pkHex).catch(() => [])).find((v) => !txid || v.txid === txid);
+    const found = (await coinsAt(pkHex).catch(() => [])).find((v) => (!txid || v.txid === txid) && !taken.includes(`${v.txid}:${v.vout}`));
     if (found) return found;
     await sleep(2_000);
   }
@@ -547,7 +548,7 @@ async function openAll(walletName, stateKey, list) {
   }
   const coins = {};
   for (const [i, t] of planned.entries()) {
-    const coin = await coinAt(scripts[i].pkHex, txid);
+    const coin = await coinAt(scripts[i].pkHex, txid, Object.values(coins).map((p) => p.disputeManifest.vtxo_outpoint));
     coins[t.name] = positionOf(t, { txid, vout: coin.vout, value: Number(coin.value) });
     say(`contract ${t.name}: ${txid}:${coin.vout}, ${t.side} user, ${t.live ? "live" : "test"} oracles, locked until ${iso(t.endsAt)}, onchain delay ${t.delaySecs} s`);
   }
