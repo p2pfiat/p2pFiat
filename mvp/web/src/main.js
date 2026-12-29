@@ -4952,7 +4952,7 @@ function positionTxLinksHtml(p) {
     txLinkHtml(p.vtxoTxid, rolls > 0 ? "Latest roll" : "Lock"),
     rolls > 0 ? txLinkHtml(p.prevVtxoTxid, rolls === 1 ? "Lock" : "Previous roll") : "",
     txLinkHtml(p.closeTxid, p.settledOnchain ? "Forced exit" : "Close", p.settledOnchain ? { l1: true } : undefined),
-    txLinkHtml(p.disputeBroadcastTxid, "Forced exit", { l1: true }),
+    txLinkHtml(p.disputeBroadcastTxid === p.closeTxid ? null : p.disputeBroadcastTxid, "Forced exit", { l1: true }),
   ].filter(Boolean);
   return links.length ? `<br/>Transactions: ${links.join(" · ")}` : "";
 }
