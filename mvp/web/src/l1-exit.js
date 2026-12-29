@@ -197,7 +197,7 @@ export function evaluatePositionExitPolicy({
           ? "The closing transaction is sent and waits for a Bitcoin block."
         : requiresCsvWait
           ? csvUnlockAt
-            ? `Possible from ${new Date(csvUnlockAt * 1000).toLocaleString()}.`
+            ? `Possible from ${new Date((nowSecs + Math.max(0, csvUnlockAt - chainNow)) * 1000).toLocaleString()}.`
             : "Waiting for L1 exit delay (CSV) before the L1 close tx can confirm."
           : !lpAllowsForce
             ? "LP is online — Close on L1 at Spot is cheaper and faster. Use Force Exit if the LP stalls."

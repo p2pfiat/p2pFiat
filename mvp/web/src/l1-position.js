@@ -12,7 +12,8 @@ export const RESEND_CLOSE_MS = 5 * 60_000;
  * user settles alone. Together with the other side only the contract's own exit delay counts, also
  * for a long whose own wait is longer (v9).
  *  - `stage`: "closing" (sent, no block yet), "checking", "unconfirmed", "locked", "waiting", "open"
- *  - `togetherAt`, `aloneAt`: unix seconds, null while unknown
+ *  - `togetherAt`, `aloneAt`: unix seconds, null while unknown. Bitcoin counts the delay on the median
+ *    time of its last blocks, about an hour behind on mainnet: these are when a clock on the wall says so
  *  - `together`, `alone`: whether that is possible now
  */
 export function l1CloseTimes(pos, csv, nowSecs = Math.floor(Date.now() / 1000)) {
@@ -30,8 +31,8 @@ export function l1CloseTimes(pos, csv, nowSecs = Math.floor(Date.now() / 1000)) 
   const together = !lock && shared.ready;
   return {
     stage: lock ? "locked" : together ? "open" : "waiting",
-    togetherAt: Math.max(lock, shared.unlockAt),
-    aloneAt: Math.max(lock, csv.unlockAt),
+    togetherAt: Math.max(lock, nowSecs + shared.remainingSecs),
+    aloneAt: Math.max(lock, nowSecs + csv.remainingSecs),
     together,
     alone: !lock && csv.ready,
   };

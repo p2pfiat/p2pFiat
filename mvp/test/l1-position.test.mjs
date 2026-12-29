@@ -75,6 +75,15 @@ test("button and text agree when the term just ended, though Bitcoin's own clock
   assert.deepEqual([just.label, just.withLp], ["Close at Spot", true]);
 });
 
+test("the time shown is not over while the button still waits for Bitcoin's clock", () => {
+  const pos = position("short");
+  const now = CHAIN + EXIT + 700; // the delay and its margin are over on the wall, not in the last blocks
+  const csv = csvAt(pos, now - 3_600);
+  const times = l1CloseTimes(pos, csv, now);
+  assert.equal(times.stage, "waiting");
+  assert.equal(times.togetherAt, CHAIN + EXIT + 600 + 3_600);
+});
+
 test("no refund next to a close that is sent", () => {
   const pos = position("short", { exitSuite: { refund: { tx_hex: "zz", user_sig: "1", lp_sig: "1", refund_height: 1 } }, disputeBroadcastTxid: "ee".repeat(32) });
   const policy = evaluatePositionExitPolicy({ pos, csvReady: true, tipMedianTime: ENDS });
