@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { LP_HTTP_ROUTES } from "../src/lp.mjs";
 
 const GET = new Set(["health", "offer", "positions"]);
+const BETWEEN_USERS = new Set(["renew/wanted"]); // one user's app asks another's; an LP never gets it
 
 test("each RPC the app sends to an LP has an HTTP route", () => {
   const src = fs.readdirSync(new URL("../web/src/", import.meta.url))
@@ -14,6 +15,7 @@ test("each RPC the app sends to an LP has an HTTP route", () => {
   const called = new Set([...src.matchAll(/callLp\([^,()]+, "([a-z0-9_/]+)"/g)].map((m) => m[1]));
   assert.ok(called.has("open/strict/propose") && called.size > 10, "found the app's calls");
   for (const method of called) {
+    if (BETWEEN_USERS.has(method)) continue;
     const key = `${GET.has(method) ? "GET" : "POST"} /${method}`;
     assert.equal(LP_HTTP_ROUTES[key], method, `no HTTP route ${key}`);
   }

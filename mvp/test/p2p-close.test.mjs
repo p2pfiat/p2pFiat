@@ -8,6 +8,8 @@ import {
   isP2pPosition,
   authorizeP2pCloseRequest,
   computeP2pCloseSplit,
+  counterpartyPubHex,
+  isP2pMaker,
   verifyP2pCloseFinalize,
 } from "../web/src/p2p-close.js";
 import { checkClosePayout } from "../web/src/settle-check.js";
@@ -104,6 +106,24 @@ test("authorizeP2pCloseRequest accepts both directions and blocks unauthorized/n
   assert.throws(() => authorizeP2pCloseRequest({ pos: { ...makerPos, p2p: false, lpName: "LP-Home" }, senderPubkey: HEX_A, myArkPubHex: HEX_B }), /not a P2P/);
   assert.equal(isP2pPosition(makerPos), true);
   assert.equal(isP2pPosition({ lpName: "LP-Home" }), false);
+});
+
+test("each app knows which side of a P2P contract it is, and who the other is", () => {
+  const { takerPos, makerPos } = makeP2pPair();
+  assert.equal(isP2pMaker(makerPos, HEX_B), true);
+  assert.equal(isP2pMaker(takerPos, HEX_A), false);
+  assert.equal(isP2pMaker({ ...makerPos, p2p: false, lpName: "LP-Home" }, HEX_B), false);
+  assert.equal(isP2pMaker(makerPos, ""), false);
+  assert.equal(counterpartyPubHex(makerPos, HEX_B), HEX_A);
+  assert.equal(counterpartyPubHex(takerPos, HEX_A), HEX_B);
+});
+
+test("on Bitcoin only a close on Bitcoin is answered, and none during a forced exit", () => {
+  const { makerPos } = makeP2pPair();
+  const ask = (patch, onBitcoin) => authorizeP2pCloseRequest({ pos: { ...makerPos, ...patch }, senderPubkey: HEX_A, myArkPubHex: HEX_B, onBitcoin });
+  assert.equal(ask({ onchain: true }, true).peerArkPubHex, HEX_A);
+  assert.throws(() => ask({ onchain: true }, false), /forced exit/);
+  for (const patch of [{ pendingDispute: {} }, { disputeBroadcastTxid: "ab".repeat(32) }]) assert.throws(() => ask({ onchain: true, ...patch }, true), /forced exit/);
 });
 
 test("computeP2pCloseSplit conserves total collateral and passes Requester checkClosePayout", () => {
