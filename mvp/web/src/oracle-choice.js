@@ -3,7 +3,7 @@
 // the oracles of the offer that was taken.
 // Pure and DOM-free so it can be unit-tested in Node.
 
-import { P2P_FEE_ASK_BPS } from "./p2p-close.js";
+import { P2P_FEE_ASK_BPS, sanitizeP2pSpreadBps } from "./p2p-close.js";
 
 const HEX_64 = /^[0-9a-f]{64}$/;
 
@@ -46,7 +46,7 @@ export function reviewQuorum(q, approved = []) {
 /** The offer to use when the user picked none: the best one whose oracles are all approved. */
 export function pickAutoOffer(offers, approved) {
   // a term that locks the long side, or a high open fee of another user, is for the user to pick
-  const open = offers.filter((o) => !o.longLock && !(o.makerType === "p2p" && Number(o.spreadBps) > P2P_FEE_ASK_BPS));
+  const open = offers.filter((o) => !o.longLock && !(o.makerType === "p2p" && sanitizeP2pSpreadBps(o.spreadBps) > P2P_FEE_ASK_BPS));
   return open.find((o) => reviewQuorum(o.oracleQuorum, approved).allApproved) || open[0] || null;
 }
 

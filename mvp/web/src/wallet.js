@@ -165,6 +165,7 @@ import {
   checkOpenOutputs,
   checkSpends,
   checkQuote,
+  quoteFeesExpected,
   checkRefundTx,
   checkKeptTerms,
   dropsBounty,
@@ -4386,15 +4387,7 @@ export class BrowserP2pFiatWallet {
         nowSecs: Math.floor(Date.now() / 1000),
         termSecs: Number(q.termSecs || 86_400),
         ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, q.oracleQuorum, coinExpiresAt, makerWatchtower),
-        ...(isV7 && q.manifestV7
-          ? {
-              openingFeeBps: Number(q.openingFeeBps || 0),
-              feePayerRole: q.feePayerRole || "user",
-              exitReserveSats: Number(q.exitReserveSats || 0),
-              oracleFeeSats: Number(q.oracleFeeSats || 0),
-              wipeoutThresholdBps: Number(q.wipeoutThresholdBps ?? prop.disputeManifest?.wipeout_threshold_bps),
-            }
-          : {}),
+        ...quoteFeesExpected(q, prop.disputeManifest),
       });
       preSignedManifest = {
         ...prop.disputeManifest,
@@ -4838,15 +4831,7 @@ export class BrowserP2pFiatWallet {
       nowSecs: Number(prop.openedAt),
       termSecs: Number(q.termSecs || 86_400),
       ...this._manifestVersionExpected(lpPubHex, manifest, q.oracleQuorum, coinExpiresAt),
-      ...(Number(manifest?.manifest_version) >= 7 && q.manifestV7
-        ? {
-            openingFeeBps: Number(q.openingFeeBps || 0),
-            feePayerRole: q.feePayerRole || "user",
-            exitReserveSats: Number(q.exitReserveSats || 0),
-            oracleFeeSats: Number(q.oracleFeeSats || 0),
-            wipeoutThresholdBps: Number(q.wipeoutThresholdBps ?? manifest?.wipeout_threshold_bps),
-          }
-        : {}),
+      ...quoteFeesExpected(q, manifest),
     });
     const endsAt = Number(manifest?.ends_at || Number(prop.openedAt) + Number(q.termSecs || 86_400));
     const refundLock = computeRefundLockTime({ endsAt, watchtowerStartAt: manifest?.watchtower_start_at });

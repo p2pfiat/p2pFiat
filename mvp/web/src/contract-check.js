@@ -17,6 +17,7 @@ import {
   MAX_MANIFEST_VERSION,
 } from "./dispute-manifest.js";
 import { longExitDelaySecs } from "./long-lock.js";
+import { P2P_EXIT_RESERVE_BPS, isP2pFeeBps } from "./p2p-close.js";
 import { bountyForCollateral, bountyScriptOf, bountySpecFor, watchtowerStartAt } from "./watchtower-bounty.js";
 
 /** A manifest or refund may be dated at most this far from the wallet's clock. */
@@ -520,7 +521,8 @@ export function checkOpenOutputs(tx, expected) {
 /**
  * Throws unless a quote's collateral matches its notional, price, and any v7 fee/reserve bounds.
  * `p2pFeeBps`: for an order of another user, the open fee that order shows (0 for none). It is part
- * of the entry price, as in `priceP2pQuote`, so the collateral must then be exactly that.
+ * of the entry price, as in `priceP2pQuote`, so the collateral must then be exactly that: the only
+ * other part is the exit reserve of a locked contract, which its manifest gives back.
  */
 export function checkQuote(q, { notional, side, currency, termSecs, longLock = false, p2pFeeBps = null }) {
   const refuse = (what) => {
@@ -536,6 +538,7 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   if (Boolean(q.longLock) !== Boolean(longLock)) refuse(longLock ? "term: it does not lock the long side" : "term: it locks the long side");
   const spot = Number(q.spotPrice ?? q.spotUsd);
   const p2p = p2pFeeBps !== null;
+  if (p2p && !isP2pFeeBps(p2pFeeBps)) refuse("open fee");
   const openFeeBps = Number(q.openingFeeBps || 0);
   if (p2p && (Number(q.spreadBps || 0) !== p2pFeeBps || openFeeBps !== 0)) refuse(`open fee: the order shows ${p2pFeeBps / 100}%`);
   const entry = p2p ? Math.round(spot * (1 + ((side === "long" ? 1 : -1) * p2pFeeBps) / 10_000)) : spot;
@@ -549,6 +552,7 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   if (!Number.isInteger(resBps) || resBps < 0 || resBps > MAX_EXIT_RESERVE_BPS) {
     refuse("exit reserve");
   }
+  if (p2p && (resBps !== (longLock ? P2P_EXIT_RESERVE_BPS : 0) || Number(q.oracleFeeSats || 0) !== 0)) refuse("exit reserve");
   if (role !== "user" && role !== "lp") refuse("fee payer role");
   const oracleFee = Number(q.oracleFeeSats || 0);
   if (
@@ -565,11 +569,11 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   const maxHardResSats = Math.round((fair * MAX_EXIT_RESERVE_BPS) / 10_000) + 5;
   if (resBps > 0) {
     const expectedResSats = Math.round((fair * resBps) / 10_000);
-    const resTol = Math.max(5, Math.ceil(fair * 0.005));
+    const resTol = p2p ? 2 : Math.max(5, Math.ceil(fair * 0.005));
     if (resSats < 0 || Math.abs(resSats - expectedResSats) > resTol || resSats > maxHardResSats) {
       refuse("exit reserve sats");
     }
-  } else if (q.exitReserveBps !== undefined ? resSats !== 0 : resSats < 0 || resSats > maxHardResSats) {
+  } else if (p2p || q.exitReserveBps !== undefined ? resSats !== 0 : resSats < 0 || resSats > maxHardResSats) {
     refuse("exit reserve sats");
   }
   const expectedUser = fair + (role === "user" ? feeSats : -feeSats) + resSats;
@@ -577,6 +581,27 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   const off = p2p ? 0 : 0.005; // an LP's spread is not declared, so it has some room
   if (!(user > 0 && user <= expectedUser * (1 + off) + 2 && user >= expectedUser * (1 - off) - 2)) refuse("collateral");
   if (!(lp >= expectedLp * (1 - off) - 2) || Number(q.totalCollateralSats) !== user + lp) refuse("LP collateral");
+}
+
+/**
+ * What the manifest must say about the fees and the reserve in the quote `q`, for `checkManifest`.
+ * Contracts before v7 have no place for them: what a quote then asks on top would simply go to the
+ * other side at the close. And from v7 on, the manifest may not name a fee that the quote did not.
+ */
+export function quoteFeesExpected(q, manifest) {
+  if (!(Number(manifest?.manifest_version) >= 7)) {
+    if (Number(q.openingFeeBps || 0) !== 0 || Number(q.exitReserveSats || 0) !== 0 || Number(q.oracleFeeSats || 0) !== 0) {
+      throw new Error("The quote asks for a fee or reserve that its contract does not record — refusing to sign");
+    }
+    return {};
+  }
+  return {
+    openingFeeBps: Number(q.openingFeeBps || 0),
+    feePayerRole: q.feePayerRole || "user",
+    exitReserveSats: Number(q.exitReserveSats || 0),
+    oracleFeeSats: Number(q.oracleFeeSats || 0),
+    wipeoutThresholdBps: Number(q.wipeoutThresholdBps ?? manifest.wipeout_threshold_bps ?? DEFAULT_WIPEOUT_THRESHOLD_BPS),
+  };
 }
 
 /**
