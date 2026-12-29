@@ -11,6 +11,7 @@
 import { hex } from "@scure/base";
 import { CONTRACT_FIELDS, renewedContract, renewedPapers, watchtowerKeyOf, withUserRefundSig, withUserSig } from "./contract-papers.js";
 import { longLockOf } from "./long-lock.js";
+import { p2pBackupWatchtowers } from "./p2p-open.js";
 import {
   RENEW_INTENT_SECS,
   attachSigs,
@@ -62,7 +63,8 @@ export function contractView(pos) {
 
 /**
  * `deps`, all from the wallet:
- *  - `key()`: this user's contract key; `ark()`, `indexer()`: the Arkade providers;
+ *  - `key()`: this user's contract key; `watchtower()`: its watchtower, or null;
+ *  - `ark()`, `indexer()`: the Arkade providers;
  *  - `useServerInfo(info)`: take over what Arkade says; returns { serverXOnly, exitDelaySecs };
  *  - `openPosition(id, sender, { payout })`: this wallet's record of an open position that may be
  *    renewed or paid out now at the request of `sender`; throws otherwise;
@@ -110,7 +112,10 @@ export function createRenewAnswerer(deps) {
     const theirTreeKey = low(body.userTreeKeyHex);
     if (!/^0[23][0-9a-f]{64}$/.test(theirTreeKey)) throw new Error("userTreeKeyHex must be a compressed key");
     if (body.watchtowerPubHex && !watchtowerKeyOf(body.watchtowerPubHex)) throw new Error("watchtowerPubHex is not a valid key");
-    const { watchtowerPubHex, watchtowerBackupPubs } = body;
+    // a v9 contract also names this user's own watchtower, which guards no coin that does not
+    const makerWatchtower = Number(pos.disputeManifest?.manifest_version) >= 9 ? deps.watchtower() : null;
+    const { watchtowerPubHex } = body;
+    const watchtowerBackupPubs = p2pBackupWatchtowers(watchtowerPubHex, body.watchtowerBackupPubs, makerWatchtower);
 
     const [info, r] = await Promise.all([
       deps.ark().getInfo(),
@@ -190,6 +195,7 @@ export function createRenewAnswerer(deps) {
       recover,
       // v9: the other app checks it against its own clock and builds the same contract
       ...(!payout && longLockOf(next.disputeManifest) ? { longExitDelaySecs: next.disputeManifest.long_exit_delay_secs } : {}),
+      ...(!payout && makerWatchtower ? { makerWatchtowerPubHex: makerWatchtower } : {}),
       ...(payout ? { ...terms, userPayoutSats: outputs[0].amount, lpPayoutSats: outputs[1].amount, lpScriptHex: outputs[1].scriptHex } : {}),
     };
   }

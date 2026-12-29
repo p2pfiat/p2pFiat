@@ -344,16 +344,21 @@ export function renewedContract(pos, { serverXOnly, exitDelaySecs, quorum = null
     ...contractOptions(7),
     longLock: longLockOf(disputeManifest),
   });
+  return { ...pos, disputeManifest, ...contractFields({ contractScript, settleClosure, exitClosure, disputeClosure }, exitDelaySecs) };
+}
+
+/** What a position's record keeps of its contract's scripts (`CONTRACT_FIELDS`). */
+export function contractFields({ contractScript, settleClosure, exitClosure, disputeClosure }, exitDelaySecs) {
   return {
-    ...pos,
-    disputeManifest,
     contractPkScriptHex: hex.encode(contractScript.pkScript),
     contractTapTreeHex: hex.encode(contractScript.encode()),
     settleScriptHex: hex.encode(settleClosure.script),
     exitScriptHex: hex.encode(exitClosure.script),
-    disputeScriptHex: disputeClosure.scriptHex,
-    disputeControlBlockHex: buildDisputeSpec(contractScript, disputeClosure, oracles).control_block_hex,
-    disputeCsvSequence: disputeClosure.csvSequence,
+    disputeScriptHex: disputeClosure?.scriptHex || null,
+    disputeControlBlockHex: disputeClosure
+      ? hex.encode(btc.TaprootControlBlock.encode(contractScript.findLeaf(disputeClosure.scriptHex)[0]))
+      : null,
+    disputeCsvSequence: disputeClosure?.csvSequence || null,
     exitDelaySecs: Number(exitDelaySecs),
   };
 }

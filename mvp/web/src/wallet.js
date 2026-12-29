@@ -103,6 +103,17 @@ import {
   verifyP2pCloseFinalize,
 } from "./p2p-close.js";
 import {
+  LOCKED_P2P_ORDERS,
+  checkTakerCoin,
+  lockedContract,
+  lockedOpenPapers,
+  lockedOrderRefusal,
+  lockedQuoteFields,
+  p2pBackupWatchtowers,
+  priceLockedP2pQuote,
+} from "./p2p-open.js";
+import { contractFields, withUserRefundSig, withUserSig } from "./contract-papers.js";
+import {
   hasLegacyDisputeLeaf,
   LEGACY_POSITION_TEXT,
 } from "./dispute-witness.js";
@@ -162,7 +173,6 @@ import {
   checkRollRate,
   computeRefundLockTime,
   computeRefundSplit,
-  refundSigValid,
   manifestSigValid,
   rollRateBase,
   manifestNotional,
@@ -1628,8 +1638,8 @@ export class BrowserP2pFiatWallet {
           settledOnchain: true,
           closedAt: Number(spend.status.block_time) || Math.floor(Date.now() / 1000),
           closeTxid: spend.txid,
-          userPayoutSats: paid(isUser ? mine : other),
-          lpPayoutSats: paid(isUser ? other : mine),
+          userPayoutSats: paid(mine), // each app's record calls its own share the user's
+          lpPayoutSats: paid(other),
         });
       }
       savePositions(map);
@@ -1833,14 +1843,22 @@ export class BrowserP2pFiatWallet {
     expirySecs = 900,
     displayName = "",
     onOrderFilled = null,
+    longLock = false, // the long side cannot leave before the end of the term (contract v9)
+    lockedOrders = LOCKED_P2P_ORDERS,
   }) {
     const cur = String(currency || "USD").toUpperCase();
     const pair = `BTC-${cur}`;
     const makerSide = side === "long" ? "long" : "short";
     const takerSide = makerSide === "long" ? "short" : "long";
     const cleanSpread = sanitizeP2pSpreadBps(spreadBps);
-    const priced = priceP2pQuote({ side: takerSide, notional, spotPrice, spreadBps: cleanSpread });
+    if (longLock && !lockedOrders) throw new Error("Orders that lock the long side are not available yet");
+    const priced = (longLock ? priceLockedP2pQuote : priceP2pQuote)({ side: takerSide, notional, spotPrice, spreadBps: cleanSpread });
     const requiredSats = priced.lpCollateralSats;
+    if (longLock) {
+      const why = lockedOrderRefusal({ termSecs, totalCollateralSats: priced.totalCollateralSats, watchtowerPubHex: getWatchtowerPubkey() });
+      if (why) throw new Error(why);
+      await this._renewForLockedTerm(requiredSats, { termSecs, longLock });
+    }
     const vtxos = await this.ownVtxos();
     const spendable = vtxos.filter((v) => Number(v.value) >= requiredSats);
     const totalAvail = vtxos.reduce((s, v) => s + Number(v.value || 0), 0);
@@ -1862,6 +1880,7 @@ export class BrowserP2pFiatWallet {
       arkPubkey: this.userKey.pubHex,
       lpName,
       termSecs: Number(termSecs || 86_400),
+      longLock,
       expirySecs,
       oracleQuorum: quorum,
     });
@@ -1886,6 +1905,7 @@ export class BrowserP2pFiatWallet {
       makerFundingBps: Number(fundingRateBpsPerDay),
       takerFundingBps: -Number(fundingRateBpsPerDay),
       termSecs: Number(termSecs || 86_400),
+      longLock: Boolean(longLock),
       lpName,
       oracleQuorum: quorum,
       expiresAt: Math.floor(Date.now() / 1000) + Number(expirySecs),
@@ -1893,6 +1913,16 @@ export class BrowserP2pFiatWallet {
       onOrderFilled,
     };
     return { order: this.activeP2pOrder, event, ...pub };
+  }
+
+  /** Renews this wallet's coins when none of `sats` or more lives long enough for a locked term. */
+  async _renewForLockedTerm(sats, terms) {
+    const lasts = async () =>
+      (await this.ownVtxos()).some((v) => Number(v.value) >= sats && firstExpiry([v]) && outlivesTerm(v, coinTermSecs(terms)));
+    if (await lasts()) return;
+    if (!(await this.ownVtxos()).some((v) => Number(v.value) >= sats)) return; // too little: the caller says so
+    await this.refreshCoins();
+    if (!(await lasts())) throw new Error("Your coins expire on Arkade too soon for this term and could not be renewed yet; try again in a few minutes");
   }
 
   async cancelP2pOrder() {
@@ -1977,8 +2007,13 @@ export class BrowserP2pFiatWallet {
       if (reqSide !== ord.takerSide) {
         throw new Error(`This P2P order matches ${ord.takerSide === "long" ? "2x Long BTC" : `${ord.currency} backed by BTC`} only`);
       }
+      // never a lock that the taker did not ask for, nor a contract without the lock of the order
+      if (ord.longLock && !(params.longLock === true && Number(params.maxManifestVersion) >= 9)) {
+        throw new Error("This order locks the long side for its term, which your app does not know yet: refresh the app");
+      }
+      if (!ord.longLock && params.longLock === true) throw new Error("This order does not lock the long side");
       const notional = ord.notional;
-      const priced = priceP2pQuote({
+      const priced = (ord.longLock ? priceLockedP2pQuote : priceP2pQuote)({
         side: ord.takerSide,
         notional,
         spotPrice: ord.spotPrice,
@@ -2005,6 +2040,7 @@ export class BrowserP2pFiatWallet {
         userCollateralSats: priced.userCollateralSats,
         lpCollateralSats: priced.lpCollateralSats,
         totalCollateralSats: priced.totalCollateralSats,
+        ...(ord.longLock ? { ...lockedQuoteFields(priced), makerWatchtowerPubHex: getWatchtowerPubkey() || undefined } : {}),
         lpPubkey: this.nostrKey.pubHex,
         oracleQuorum: ord.oracleQuorum,
         expiresAt: Math.min(ord.expiresAt, Math.floor(Date.now() / 1000) + 120),
@@ -2017,15 +2053,26 @@ export class BrowserP2pFiatWallet {
       const quote = this._p2pQuotes.get(params.quoteId);
       if (!quote) throw new Error("Unknown or expired P2P quoteId");
       if (Math.floor(Date.now() / 1000) > quote.expiresAt) throw new Error("P2P quote expired");
-      if (!(Number(params.manifestVersion) >= 4)) throw new Error("Refresh the app to match this order");
+      const locked = Boolean(quote.longLock);
+      if (!(Number(locked ? params.maxManifestVersion : params.manifestVersion) >= (locked ? 9 : 4))) {
+        throw new Error("Refresh the app to match this order");
+      }
 
       const takerPubXOnly = hex.decode(params.userPubHex);
       const posQuorum = quote.oracleQuorum || ord.oracleQuorum;
-      const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
-        takerPubXOnly,
-        this.userKey.pubXOnly,
-        posQuorum
-      );
+      const openedAt = Math.floor(Date.now() / 1000);
+      const contract = locked
+        ? lockedContract({
+            quote,
+            quorum: posQuorum,
+            userPubXOnly: takerPubXOnly,
+            lpPubXOnly: this.userKey.pubXOnly,
+            serverXOnly: this.serverXOnly,
+            exitDelaySecs: this.exitDelaySecs,
+            openedAt,
+          })
+        : this._buildContract(takerPubXOnly, this.userKey.pubXOnly, posQuorum);
+      const { contractScript, settleClosure, exitClosure, disputeClosure } = contract;
       const disputeControlBlockHex = disputeClosure
         ? hex.encode(
             btc.TaprootControlBlock.encode(
@@ -2034,9 +2081,15 @@ export class BrowserP2pFiatWallet {
           )
         : null;
 
+      // the contract coin expires with the first of both coins, and pays the watchtower from then on
+      const takerCoin = locked ? await this._coinOnArkade(params.userInput) : null;
+      if (locked) checkTakerCoin(takerCoin, params.userInput, quote);
       const myVtxos = await this.ownVtxos();
       const myVtxo = pickCoin(myVtxos.filter((v) => !this._coins.isReserved(v)), quote.lpCollateralSats);
       if (!myVtxo) throw new Error("Maker lacks sufficient spendable Arkade VTXO");
+      if (locked && !outlivesTerm(myVtxo, coinTermSecs(quote))) {
+        throw new Error("The other side's coin expires on Arkade too soon for this term; try again in a few minutes");
+      }
       // held from this proposal until open/finalize (or until the reservation expires)
       this._coins.reserve(myVtxo);
 
@@ -2089,13 +2142,34 @@ export class BrowserP2pFiatWallet {
       attachTapscriptSig(makerCkSigned, 0, this.userKey.pubXOnly, myDefaultLeafHash, schnorrSign(this.userKey, makerCkHash));
 
       const positionId = `p2p-${hex.encode(crypto.getRandomValues(new Uint8Array(6)))}`;
-      const openedAt = Math.floor(Date.now() / 1000);
       const takerCkUnsignedB64 = base64.encode(takerCk.toPSBT());
 
       // Build 2-party signed Contract Manifest + lean Leaf 2 Watchtower exitSuite for P2P matches
       let disputeManifest = null;
       let exitSuite = null;
-      if (disputeClosure) {
+      if (locked) {
+        try {
+          ({ disputeManifest, exitSuite } = lockedOpenPapers({
+            positionId,
+            txid: arkTx.id,
+            quote,
+            quorum: posQuorum,
+            contract,
+            openedAt,
+            userPubHex: params.userPubHex,
+            lpKey: this.userKey,
+            serverXOnly: this.serverXOnly,
+            exitDelaySecs: this.exitDelaySecs,
+            watchtowerPubHex: params.watchtowerPubHex,
+            // the maker's own watchtower as this quote named it: the taker's app computes the same list
+            watchtowerBackupPubs: p2pBackupWatchtowers(params.watchtowerPubHex, params.watchtowerBackupPubs, quote.makerWatchtowerPubHex),
+            coins: [takerCoin, myVtxo],
+          }));
+        } catch (err) {
+          this._coins.release(myVtxo);
+          throw err;
+        }
+      } else if (disputeClosure) {
         const userPayoutScriptHex = hex.encode(
           btc.p2tr(takerPubXOnly, undefined, btc.TEST_NETWORK).script
         );
@@ -2239,6 +2313,7 @@ export class BrowserP2pFiatWallet {
         exitScriptHex: hex.encode(exitClosure.script),
         arkTxB64: base64.encode(arkTx.toPSBT()),
         userCkB64: takerCkUnsignedB64,
+        ...(locked ? { openedAt, lpCkB64: makerCkUnsignedB64 } : {}), // which coin of the maker it spends
         exitSuite,
         disputeManifest,
       };
@@ -2257,14 +2332,94 @@ export class BrowserP2pFiatWallet {
       }
       verifyTapscriptSignatures(signedArkTx, 0, [pend.takerPubHex]);
       verifyTapscriptSignatures(takerCkSigned, 0, [pend.takerPubHex]);
+      // Without the taker's signatures this app could not leave the contract alone: nothing is sent then
+      const { disputeManifest, exitSuite } = pend;
+      if (disputeManifest && !params.userManifestSigHex) throw new Error("The manifest signature is missing");
+      if (exitSuite?.refund && !params.userRefundSigHex) throw new Error("The refund signature is missing");
+      const completedManifest = withUserSig(disputeManifest, params.userManifestSigHex);
+      const makerExitSuite = withUserRefundSig(exitSuite, params.userRefundSigHex, {
+        contractPkScriptHex: pend.contractPkScriptHex,
+        totalCollateralSats: pend.quote.totalCollateralSats,
+        exitScriptHex: pend.exitScriptHex,
+        userPubHex: pend.takerPubHex,
+      });
+      const nowSecs = pend.openedAt || Math.floor(Date.now() / 1000);
+      const takerPos = {
+        positionId: params.positionId,
+        status: "open",
+        side: pend.quote.side,
+        leverage: pend.quote.leverage,
+        liquidationPrice: pend.quote.liquidationPrice,
+        currency: pend.quote.currency,
+        pair: pend.quote.pair,
+        openedAt: nowSecs,
+        vtxoTxid: pend.arkTxid,
+        vtxoVout: 0,
+        notional: pend.quote.notional,
+        notionalUsd: pend.quote.notional,
+        openSpotPrice: pend.quote.spotPrice,
+        openSpotUsd: pend.quote.spotPrice,
+        spreadBps: pend.quote.spreadBps || 0,
+        termSecs: Number(pend.quote.termSecs || 86_400),
+        fundingRateBpsPerDay: pend.quote.fundingRateBpsPerDay,
+        oracleQuorum: pend.quote.oracleQuorum,
+        p2p: true,
+        userCollateralSats: pend.quote.userCollateralSats,
+        lpCollateralSats: pend.quote.lpCollateralSats,
+        ...(pend.quote.exitReserveSats ? { exitReserveSats: pend.quote.exitReserveSats } : {}),
+        totalCollateralSats: pend.quote.totalCollateralSats,
+        userPubHex: pend.takerPubHex,
+        lpPubHex: this.userKey.pubHex,
+        contractPkScriptHex: pend.contractPkScriptHex,
+        contractTapTreeHex: pend.contractTapTreeHex,
+        settleScriptHex: pend.settleScriptHex,
+        exitScriptHex: pend.exitScriptHex,
+        disputeScriptHex: pend.disputeScriptHex,
+        disputeControlBlockHex: pend.disputeControlBlockHex,
+        disputeCsvSequence: pend.disputeCsvSequence,
+        disputeManifest: completedManifest,
+        exitDelaySecs: Number(this.exitDelaySecs),
+      };
+
+      // the maker's own record is a mirror of it
+      const makerPos = {
+        ...takerPos,
+        exitSuite: makerExitSuite,
+        side: pend.ord.makerSide,
+        leverage: pend.ord.makerSide === "long" ? 2 : 1,
+        liquidationPrice: pend.ord.makerSide === "long" ? Math.round(pend.quote.spotPrice * 0.5) : 0,
+        fundingRateBpsPerDay: pend.ord.makerFundingBps,
+        lpName: "P2P Match",
+        p2p: true,
+        lpPubkey: pend.senderPubkey,
+        lpUrl: "",
+        lpTransport: "nostr-nip17",
+      };
       this._p2pPendingOpens.delete(params.positionId); // used
       if (pend.reservedCoin) this._coins.release(pend.reservedCoin);
       attachTapscriptSig(signedArkTx, 1, this.userKey.pubXOnly, pend.makerLeafHash, pend.makerArkSig);
 
-      const sub = await this.arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [
-        pend.takerCkUnsignedB64,
-        pend.makerCkUnsignedB64,
-      ]);
+      // Kept before the open is sent: when this app or the reply is lost now, `reconcilePendingPositions`
+      // finds out on Arkade whether the contract is there.
+      {
+        const map = loadPositions();
+        map[makerPos.positionId] = {
+          ...makerPos,
+          status: "pending",
+          pendingSince: Math.floor(Date.now() / 1000),
+          inputOutpoint: { txid: pend.reservedCoin.txid, vout: Number(pend.reservedCoin.vout) },
+        };
+        savePositions(map);
+      }
+
+      const sub = await this.arkProvider
+        .submitTx(base64.encode(signedArkTx.toPSBT()), [pend.takerCkUnsignedB64, pend.makerCkUnsignedB64])
+        .catch((err) => {
+          const map = loadPositions();
+          if (map[makerPos.positionId]) map[makerPos.positionId].openRefused = true; // dropped later, unless Arkade has it
+          savePositions(map);
+          throw err;
+        });
       const localArkTx = Transaction.fromPSBT(base64.decode(pend.arkTxB64));
       const localTakerCk = Transaction.fromPSBT(base64.decode(pend.takerCkUnsignedB64));
       const localMakerCk = Transaction.fromPSBT(base64.decode(pend.makerCkUnsignedB64));
@@ -2298,92 +2453,6 @@ export class BrowserP2pFiatWallet {
         base64.encode(finalCk1.toPSBT()),
       ]);
 
-      let completedManifest = pend.disputeManifest;
-      if (completedManifest && params.userManifestSigHex) {
-        const mHash = computeDisputeManifestHash(completedManifest);
-        const takerOk = schnorr.verify(
-          hex.decode(params.userManifestSigHex),
-          mHash,
-          hex.decode(completedManifest.user_pubkey_hex)
-        );
-        if (takerOk) {
-          completedManifest = {
-            ...completedManifest,
-            user_manifest_sig_hex: params.userManifestSigHex,
-          };
-        }
-      }
-      const nowSecs = pend.openedAt || Math.floor(Date.now() / 1000);
-      const takerPos = {
-        positionId: params.positionId,
-        status: "open",
-        side: pend.quote.side,
-        leverage: pend.quote.leverage,
-        liquidationPrice: pend.quote.liquidationPrice,
-        currency: pend.quote.currency,
-        pair: pend.quote.pair,
-        openedAt: nowSecs,
-        vtxoTxid: sub.arkTxid,
-        vtxoVout: 0,
-        notional: pend.quote.notional,
-        notionalUsd: pend.quote.notional,
-        openSpotPrice: pend.quote.spotPrice,
-        openSpotUsd: pend.quote.spotPrice,
-        spreadBps: pend.quote.spreadBps || 0,
-        fundingRateBpsPerDay: pend.quote.fundingRateBpsPerDay,
-        oracleQuorum: pend.quote.oracleQuorum,
-        p2p: true,
-        userCollateralSats: pend.quote.userCollateralSats,
-        lpCollateralSats: pend.quote.lpCollateralSats,
-        totalCollateralSats: pend.quote.totalCollateralSats,
-        userPubHex: pend.takerPubHex,
-        lpPubHex: this.userKey.pubHex,
-        contractPkScriptHex: pend.contractPkScriptHex,
-        contractTapTreeHex: pend.contractTapTreeHex,
-        settleScriptHex: pend.settleScriptHex,
-        exitScriptHex: pend.exitScriptHex,
-        disputeScriptHex: pend.disputeScriptHex,
-        disputeControlBlockHex: pend.disputeControlBlockHex,
-        disputeCsvSequence: pend.disputeCsvSequence,
-        disputeManifest: completedManifest,
-        exitDelaySecs: Number(this.exitDelaySecs),
-      };
-
-      // Save Maker's mirror position locally (including Leaf 2 disputeManifest & exitSuite)
-      let verifiedRefundUserSig = pend.exitSuite?.refund?.user_sig || null;
-      if (pend.exitSuite?.refund && params.userRefundSigHex) {
-        const refOk = refundSigValid({
-          txHex: pend.exitSuite.refund.tx_hex,
-          contractPkScriptHex: pend.contractPkScriptHex,
-          totalSats: pend.quote.totalCollateralSats,
-          exitScriptHex: pend.exitScriptHex,
-          pubHex: pend.takerPubHex,
-          sigHex: params.userRefundSigHex,
-        });
-        if (!refOk) throw new Error("Taker refund signature is invalid");
-        verifiedRefundUserSig = String(params.userRefundSigHex).toLowerCase();
-      }
-      const makerExitSuite = pend.exitSuite
-        ? {
-            ...pend.exitSuite,
-            refund: pend.exitSuite.refund
-              ? { ...pend.exitSuite.refund, user_sig: verifiedRefundUserSig }
-              : null,
-          }
-        : null;
-      const makerPos = {
-        ...takerPos,
-        exitSuite: makerExitSuite,
-        side: pend.ord.makerSide,
-        leverage: pend.ord.makerSide === "long" ? 2 : 1,
-        liquidationPrice: pend.ord.makerSide === "long" ? Math.round(pend.quote.spotPrice * 0.5) : 0,
-        fundingRateBpsPerDay: pend.ord.makerFundingBps,
-        lpName: "P2P Match",
-        p2p: true,
-        lpPubkey: pend.senderPubkey,
-        lpUrl: "",
-        lpTransport: "nostr-nip17",
-      };
       const map = loadPositions();
       map[makerPos.positionId] = makerPos;
       savePositions(map);
@@ -2408,6 +2477,7 @@ export class BrowserP2pFiatWallet {
   _renewAnswerer() {
     this._answerer ??= createRenewAnswerer({
       key: () => this.userKey,
+      watchtower: () => getWatchtowerPubkey() || null,
       ark: () => this.arkProvider,
       indexer: () => this.indexerProvider,
       useServerInfo: async (info) => {
@@ -3642,6 +3712,12 @@ export class BrowserP2pFiatWallet {
     return verified;
   }
 
+  /** The coin `{ txid, vout }` as Arkade has it, or null when it does not know it. */
+  async _coinOnArkade({ txid, vout } = {}) {
+    const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid: String(txid), vout: Number(vout) }] });
+    return (r?.vtxos || [])[0] || null;
+  }
+
   /** True when `txid:vout` exists as a coin on Arkade (finalized), spent or not. */
   async _outpointExists(txid, vout = 0) {
     if (!txid) return false;
@@ -4209,6 +4285,8 @@ export class BrowserP2pFiatWallet {
     const isV7 = manifestVer >= 7;
     const isV6 = manifestVer >= 6;
     const isV5 = manifestVer >= 5;
+    // between two users the other side's watchtower guards the coin too (see p2p-open.js)
+    const makerWatchtower = q.makerType === "p2p" ? q.makerWatchtowerPubHex : null;
     this._checkLockAgreed(q, prop.disputeManifest);
     const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
       this.userKey.pubXOnly,
@@ -4282,7 +4360,7 @@ export class BrowserP2pFiatWallet {
         leafHashesHex: disputeClosure.leafHashesHex,
         nowSecs: Math.floor(Date.now() / 1000),
         termSecs: Number(q.termSecs || 86_400),
-        ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, q.oracleQuorum, coinExpiresAt),
+        ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, q.oracleQuorum, coinExpiresAt, makerWatchtower),
         ...(isV7 && q.manifestV7
           ? {
               openingFeeBps: Number(q.openingFeeBps || 0),
@@ -4307,6 +4385,7 @@ export class BrowserP2pFiatWallet {
       txid: arkTx.id,
       totalSats: q.totalCollateralSats,
       lpPubHex,
+      makerWatchtower,
       lean: Boolean(disputeClosure),
       notional: Number(q.notional ?? q.notionalUsd),
       spotPrice: Number(q.spotPrice ?? q.spotUsd),
@@ -4344,6 +4423,9 @@ export class BrowserP2pFiatWallet {
       lpName,
       preSignedManifest,
     });
+    // What a forced exit needs of the contract comes from this wallet's own copy: the other side may
+    // leave it out of its reply, or send something else.
+    Object.assign(pendingPos, contractFields({ contractScript, settleClosure, exitClosure, disputeClosure }, this.exitDelaySecs));
     // The coin this lock spends: while it is unspent the tx was never submitted and the record
     // may be dropped; once spent, a pending tx holds it and the record must stay.
     pendingPos.inputOutpoint = { txid: userVtxo.txid, vout: Number(userVtxo.vout) };
@@ -4819,8 +4901,11 @@ export class BrowserP2pFiatWallet {
     };
   }
 
-  /** `coinExpiresAt`: when the batch of the manifest's coin expires, as this wallet sees it. */
-  _manifestVersionExpected(lpPubHex, manifest, quorum, coinExpiresAt = null) {
+  /**
+   * `coinExpiresAt`: when the batch of the manifest's coin expires, as this wallet sees it.
+   * `makerWatchtower`: the watchtower of the other user, when the counterparty is one.
+   */
+  _manifestVersionExpected(lpPubHex, manifest, quorum, coinExpiresAt = null, makerWatchtower = null) {
     const ver = Number(manifest?.manifest_version || 4);
     if (ver < 5) return {};
     return {
@@ -4847,7 +4932,11 @@ export class BrowserP2pFiatWallet {
           }
         : {}),
       ...(ver >= 8
-        ? { watchtowerPubHex: getWatchtowerPubkey() || null, watchtowerBackupPubs: getWatchtowerBackups(), coinExpiresAt }
+        ? {
+            watchtowerPubHex: getWatchtowerPubkey() || null,
+            watchtowerBackupPubs: p2pBackupWatchtowers(getWatchtowerPubkey(), getWatchtowerBackups(), makerWatchtower),
+            coinExpiresAt,
+          }
         : {}),
       // v9: `checkManifest` works out the delay itself; a renewal passes the one it agreed to
       ...(ver >= 9 ? { exitDelaySecs: Number(this.exitDelaySecs) } : {}),
@@ -4992,7 +5081,7 @@ export class BrowserP2pFiatWallet {
    * from an LP that does not know backups yet); without a watchtower, to the LP's key. The spec in
    * the suite, which the watchtowers get, must describe that same output.
    */
-  _checkRefundBounty(suite, lpPubHex) {
+  _checkRefundBounty(suite, lpPubHex, makerWatchtower = null) {
     const tx = btc.Transaction.fromRaw(hex.decode(String(suite.refund.tx_hex).toLowerCase()), {
       allowUnknownInputs: true,
       allowUnknownOutputs: true,
@@ -5000,7 +5089,7 @@ export class BrowserP2pFiatWallet {
     });
     if (tx.outputsLength < 3) return; // no bounty
     const primary = (getWatchtowerPubkey() || String(lpPubHex || "")).toLowerCase();
-    const backups = getWatchtowerPubkey() ? getWatchtowerBackups(primary) : [];
+    const backups = getWatchtowerPubkey() ? p2pBackupWatchtowers(primary, getWatchtowerBackups(primary), makerWatchtower) : [];
     const got = hex.encode(tx.getOutput(2).script);
     if (!acceptedBountyScripts(primary, backups).includes(got)) {
       throw new Error("LP refund pays its bounty to watchtowers this wallet did not choose — refusing to sign");
@@ -5024,6 +5113,7 @@ export class BrowserP2pFiatWallet {
       txid,
       totalSats,
       lpPubHex,
+      makerWatchtower = null, // the other user's, when the counterparty is one
       lean,
       notional = 0,
       spotPrice = 0,
@@ -5042,7 +5132,7 @@ export class BrowserP2pFiatWallet {
     if (!suite) return;
     if (lean && suite.payouts?.length) throw new Error("LP sent unexpected payout transactions — refusing to sign");
     if (!suite.refund?.tx_hex) return;
-    this._checkRefundBounty(suite, lpPubHex);
+    this._checkRefundBounty(suite, lpPubHex, makerWatchtower);
     const defaultMinLock = Math.floor(Date.now() / 1000) + 7 * 86_400 - MAX_CLOCK_SKEW_SECS;
     checkRefundTx(suite.refund.tx_hex, {
       outpoint: `${txid}:0`,
@@ -5538,6 +5628,7 @@ export class BrowserP2pFiatWallet {
     if (recover && prop.recover !== true) throw new Error("This LP cannot recover swept contracts yet");
     if (!recover && prop.recover === true) throw new Error("The LP sees another state of the contract coin; try again in a minute");
     const next = this._renewedContract(pos, prop.longExitDelaySecs, lpPubHex);
+    const makerWatchtower = isP2pPosition(pos) ? prop.makerWatchtowerPubHex : null;
     contractOut = { ...contractOut, scriptHex: next.contractPkScriptHex };
     const lpTreeKey = String(prop.lpTreeKeyHex || "").toLowerCase();
     if (!/^0[23][0-9a-f]{64}$/.test(lpTreeKey) || lpTreeKey === treeKey.pubHex) throw new Error("LP sent a bad batch key");
@@ -5608,7 +5699,7 @@ export class BrowserP2pFiatWallet {
       onCoin: async (outpoint, _all, coinExpiresAt) => {
         status("In the batch: checking and signing the new coin…");
         const papers = await this.callLp(target, "renew/coin", { renewId: prop.renewId, outpoint });
-        renewed = this._renewedCoin(pos, outpoint, papers, { next, lpPubHex, coinExpiresAt });
+        renewed = this._renewedCoin(pos, outpoint, papers, { next, lpPubHex, coinExpiresAt, makerWatchtower });
         if (recover) await handOver(null); // before this wallet signs the batch tree
       },
       onForfeit: (tx, _outpoint, extraForfeits) => handOver(tx, extraForfeits),
@@ -5685,18 +5776,7 @@ export class BrowserP2pFiatWallet {
       pos.oracleQuorum,
       { offchainDisputeV5: true, blindOracleV6: true, manifestV7: true, longLock }
     );
-    const fields = {
-      contractPkScriptHex: hex.encode(contractScript.pkScript),
-      contractTapTreeHex: hex.encode(contractScript.encode()),
-      settleScriptHex: hex.encode(settleClosure.script),
-      exitScriptHex: hex.encode(exitClosure.script),
-      disputeScriptHex: disputeClosure.scriptHex,
-      disputeControlBlockHex: hex.encode(
-        btc.TaprootControlBlock.encode(contractScript.findLeaf(disputeClosure.scriptHex)[0])
-      ),
-      disputeCsvSequence: disputeClosure.csvSequence,
-      exitDelaySecs: Number(this.exitDelaySecs),
-    };
+    const fields = contractFields({ contractScript, settleClosure, exitClosure, disputeClosure }, this.exitDelaySecs);
     return {
       contractPkScriptHex: fields.contractPkScriptHex,
       exitScriptHex: fields.exitScriptHex,
@@ -5708,7 +5788,7 @@ export class BrowserP2pFiatWallet {
   }
 
   /** The fields of the renewed coin, after checking what the LP signed for it. `next`: its contract. */
-  _renewedCoin(pos, outpoint, papers, { next, lpPubHex, coinExpiresAt = null }) {
+  _renewedCoin(pos, outpoint, papers, { next, lpPubHex, coinExpiresAt = null, makerWatchtower = null }) {
     const isLong = pos.side === "long";
     const txid = outpoint.split(":")[0];
     const notional = Number(pos.notional ?? pos.notionalUsd);
@@ -5730,7 +5810,7 @@ export class BrowserP2pFiatWallet {
       ...(Number(pos.disputeManifest?.manifest_version) >= 3
         ? { endsAt: Number(pos.disputeManifest.ends_at), version: Number(pos.disputeManifest.manifest_version) }
         : {}),
-      ...this._manifestVersionExpected(lpPubHex, pos.disputeManifest, pos.oracleQuorum, coinExpiresAt),
+      ...this._manifestVersionExpected(lpPubHex, pos.disputeManifest, pos.oracleQuorum, coinExpiresAt, makerWatchtower),
     });
     checkKeptTerms(papers.disputeManifest, next.agreed);
     const suite = papers.exitSuite;
@@ -5746,6 +5826,7 @@ export class BrowserP2pFiatWallet {
       txid,
       totalSats: Number(pos.totalCollateralSats),
       lpPubHex,
+      makerWatchtower,
       lean: true,
       notional,
       spotPrice: Number(pos.openSpotUsd ?? pos.openSpotPrice ?? 0),
@@ -6549,8 +6630,11 @@ export class BrowserP2pFiatWallet {
     for (const d of due) {
       const msg = watchtowerReleaseMessage(d.outpoint, nowSecs, this.userKey.privHex);
       try {
-        await peer.sendWrapped(watchtowerPubHex, JSON.stringify(msg));
         const p = map[d.positionId];
+        await peer.sendWrapped(watchtowerPubHex, JSON.stringify(msg));
+        // its backups got the package too; between two users one of them is the other side's own
+        const backups = backupWatchtowers(watchtowerPubHex, p.exitSuite?.bounty?.backup_pubkeys || []);
+        await Promise.allSettled(backups.map((b) => peer.sendWrapped(b, JSON.stringify(msg))));
         map[d.positionId] =
           d.kind === "close"
             ? { ...p, watchtowerReleasedAt: nowSecs }
@@ -6764,6 +6848,12 @@ export class BrowserP2pFiatWallet {
     };
   }
 
+  /** The payouts of a contract as each app's record names them: its own share is the user's. */
+  _ownShareFirst(manifest, { userSats, lpSats }) {
+    const isUser = String(manifest.user_pubkey_hex).toLowerCase() === this.userKey.pubHex.toLowerCase();
+    return { userPayoutSats: Number(isUser ? userSats : lpSats), lpPayoutSats: Number(isUser ? lpSats : userSats) };
+  }
+
   /**
    * Emergency On-Demand Mid-Term Dispute Exit via Leaf 2 (`k-of-n` Nostracle BIP-342 quorum).
    * Used if the LP goes offline mid-term or BTC drops >= 50% (early liquidation).
@@ -6930,8 +7020,7 @@ export class BrowserP2pFiatWallet {
       totalOracles: oracles.length,
       usedFallbackLeaf,
       disputeLeafHex: hex.encode(leaf.script),
-      userPayoutSats: Number(finalBuilt.userSats),
-      lpPayoutSats: Number(finalBuilt.lpSats),
+      ...this._ownShareFirst(manifest, finalBuilt),
       spotPrice: liveSpot,
       rawTxHex,
       broadcastTxid,
@@ -7098,8 +7187,7 @@ export class BrowserP2pFiatWallet {
       closeSpotUsd: liveSpot,
       accruedInterestUsd: accruedFiat(pos, closedAt),
       closeTxid: sub.arkTxid,
-      userPayoutSats: Number(built.userSats),
-      lpPayoutSats: Number(built.lpSats),
+      ...this._ownShareFirst(manifest, built),
     };
     delete closed.pendingDispute;
     delete closed.pendingBlindExit;
@@ -7113,8 +7201,7 @@ export class BrowserP2pFiatWallet {
       threshold,
       totalOracles: oracles.length,
       usedFallbackLeaf,
-      userPayoutSats: Number(built.userSats),
-      lpPayoutSats: Number(built.lpSats),
+      ...this._ownShareFirst(manifest, built),
       spotPrice: liveSpot,
     };
   }

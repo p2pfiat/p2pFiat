@@ -43,7 +43,8 @@ export function reviewQuorum(q, approved = []) {
 
 /** The offer to use when the user picked none: the best one whose oracles are all approved. */
 export function pickAutoOffer(offers, approved) {
-  return offers.find((o) => reviewQuorum(o.oracleQuorum, approved).allApproved) || offers[0] || null;
+  const open = offers.filter((o) => !o.longLock); // a term that locks the long side is for the user to pick
+  return open.find((o) => reviewQuorum(o.oracleQuorum, approved).allApproved) || open[0] || null;
 }
 
 /**

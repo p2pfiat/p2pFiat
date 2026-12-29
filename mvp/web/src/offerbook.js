@@ -156,6 +156,7 @@ export function buildP2pOrderEvent(
     arkPubkey = "",
     lpName = "P2P Peer",
     termSecs = 86_400,
+    longLock = false, // the long side cannot leave before the end of the term (contract v9)
     expirySecs = 900,
     oracleQuorum = DEFAULT_NOSTRACLE_QUORUM,
     cancel = false,
@@ -190,6 +191,7 @@ export function buildP2pOrderEvent(
     maxNotionalUsd: Number(notional),
     exactNotional: Number(notional),
     termSecs: Math.max(3600, Number(termSecs || 86_400)),
+    ...(longLock ? { longLock: true } : {}),
     availableLiquiditySats: cancel ? 0 : Math.floor(Number(availableLiquiditySats || 0)),
     endpointUrl: "",
     transports: ["nostr-nip17"],
@@ -371,6 +373,8 @@ export class LocalOrderBook {
     this.relaysAnswered = false;
     // Only offers for this network are shown and traded (null: all)
     this.network = null;
+    // Whether offers with a term that locks the long side are shown (see LOCKED_P2P_ORDERS)
+    this.lockedOrders = false;
   }
 
   /** Show only offers for the wallet's network (`mutinynet`, `bitcoin`, ...). */
@@ -504,6 +508,7 @@ export class LocalOrderBook {
     for (const rawOffer of this.offers.values()) {
       if (pair && rawOffer.pair !== pair) continue;
       if (this.network && offerNetwork(rawOffer) !== this.network) continue;
+      if (rawOffer.longLock && !this.lockedOrders) continue;
       const ver = this.verifications.get(rawOffer.pubkey) || null;
       const pofVerified = ver !== null;
       const verifiedLiquiditySats = ver ? ver.verifiedLiquiditySats : null;
