@@ -17,6 +17,12 @@ export const FREE_REFRESH_SECS = 6 * DAY;
 export const REFRESH_MAX_HOPS = 6;
 /** A contract should outlive its term by this much, to leave time for a forced exit. */
 export const CONTRACT_MARGIN_SECS = DAY;
+/**
+ * A term that locks the long side (v9) lasts longer than any coin: its coin is renewed on the way,
+ * and the watchtower puts it onchain when the other side does not renew. Its coin must have this
+ * much left, so that there is time to renew before the watchtower steps in (22 h before expiry).
+ */
+export const LOCKED_COIN_SECS = 3 * DAY;
 
 /** Seconds until the coin's batch expires; null when the coin does not say. */
 export function secsLeft(coin, nowSecs = Date.now() / 1000) {
@@ -71,7 +77,13 @@ export function pickCoin(coins, minValue, nowSecs = Date.now() / 1000) {
   );
 }
 
-/** True when a contract opened with this coin lasts its term plus a margin. */
+/** The part of a contract's term (a quote, or { termSecs, longLock }) that its first coin must outlive. */
+export function coinTermSecs({ termSecs, longLock = false }) {
+  const term = Number(termSecs || DAY);
+  return longLock ? Math.min(term, LOCKED_COIN_SECS - CONTRACT_MARGIN_SECS) : term;
+}
+
+/** True when a contract opened with this coin lasts its term (see `coinTermSecs`) plus a margin. */
 export function outlivesTerm(coin, termSecs, nowSecs) {
   const left = secsLeft(coin, nowSecs);
   return left === null || left >= Number(termSecs || DAY) + CONTRACT_MARGIN_SECS;

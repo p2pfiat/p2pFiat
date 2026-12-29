@@ -114,7 +114,7 @@ import {
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
 import { assertPreparedRollStillValid } from "./roll-flow.js";
-import { chainHops, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
+import { chainHops, coinTermSecs, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
 import {
@@ -3607,13 +3607,13 @@ export class BrowserP2pFiatWallet {
     if (openMode !== "fast" && openModeRefusal(openMode, health, { p2p: false })) return null;
     const coin = this._coins.pick(coins.filter((v) => isLiveCoin(v)), q.userCollateralSats);
     if (!coin) {
-      const split = { need: Number(q.userCollateralSats), termSecs: q.termSecs };
+      const split = { need: Number(q.userCollateralSats), termSecs: coinTermSecs(q) };
       if (this._coinsToCombine(coins, split)) tellApp(onSplit, split);
       return null;
     }
     this._coins.release(coin); // only looked up: nothing is reserved until the click
     const coinSeenAt = Date.now();
-    if (!outlivesTerm(coin, q.termSecs)) return null;
+    if (!outlivesTerm(coin, coinTermSecs(q))) return null;
     const prop = await this._askOpenContract(t, q, coin);
     let coinExpiresAt = null;
     if (Number(prop?.disputeManifest?.manifest_version || 4) >= 8 && prop.lpCkB64) {
@@ -3800,14 +3800,14 @@ export class BrowserP2pFiatWallet {
     let userVtxo = ready?.coin;
     if (ready) this._coins.reserve(userVtxo);
     else userVtxo = await this._pickOpenCoin(q.userCollateralSats, status);
-    if (userVtxo && !ready && !outlivesTerm(userVtxo, q.termSecs)) {
-      // The contract would expire on Arkade with this coin: renew first
-      status("Your coin expires on Arkade before the term ends; renewing your coins first…");
+    if (userVtxo && !ready && !outlivesTerm(userVtxo, coinTermSecs(q))) {
+      // The contract would expire on Arkade too soon with this coin: renew first
+      status("Your coin expires on Arkade too soon for this term; renewing your coins first…");
       this._coins.release(userVtxo);
       await this.refreshCoins();
       q = await this.checkedQuote(notional, t, cur, posSide); // a renewal outlasts the first quote
       userVtxo = this._coins.pick(await this.wallet.getVtxos(), q.userCollateralSats);
-      if (userVtxo && !outlivesTerm(userVtxo, q.termSecs)) {
+      if (userVtxo && !outlivesTerm(userVtxo, coinTermSecs(q))) {
         this._coins.release(userVtxo);
         throw new Error("Your coins expire on Arkade too soon and could not be renewed yet; try again in a few minutes");
       }
@@ -3863,7 +3863,7 @@ export class BrowserP2pFiatWallet {
     const isV7 = manifestVer >= 7;
     const isV6 = manifestVer >= 6;
     const isV5 = manifestVer >= 5;
-    this._checkLockAgreed(q, manifestVer);
+    this._checkLockAgreed(q, prop.disputeManifest);
     const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
       this.userKey.pubXOnly,
       hex.decode(lpPubHex),
@@ -3919,6 +3919,9 @@ export class BrowserP2pFiatWallet {
       const known = sameOutpoints(ready?.coinExpiresAt?.inputs, openCoins) ? ready.coinExpiresAt.at : null;
       const coinExpiresAt = manifestVer >= 8 ? known || (await this._expiryOf(openCoins)) : null;
       if (manifestVer >= 8 && !coinExpiresAt) throw new Error("Arkade does not say when the coins expire; try again in a minute");
+      if (q.longLock && !outlivesTerm({ expiresAt: coinExpiresAt * 1000 }, coinTermSecs(q))) {
+        throw new Error("A coin of this contract expires on Arkade too soon for this term — refusing to sign");
+      }
       checkManifest(prop.disputeManifest, {
         contractId: prop.positionId,
         outpoint: `${arkTx.id}:0`,
@@ -4213,7 +4216,7 @@ export class BrowserP2pFiatWallet {
     const lpPubHex = String(prop.lpPubHex || "").toLowerCase();
     const manifestVer = Number(prop.disputeManifest?.manifest_version || 4);
     if (q.manifestV7 && manifestVer < 7) throw new Error("LP proposed an older manifest than its quote — refusing to sign");
-    this._checkLockAgreed(q, manifestVer);
+    this._checkLockAgreed(q, prop.disputeManifest);
     const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
       this.userKey.pubXOnly,
       hex.decode(lpPubHex),
@@ -4510,10 +4513,21 @@ export class BrowserP2pFiatWallet {
     return longLockOf(manifest && { ...manifest, side, user_pubkey_hex: this.userKey.pubHex, lp_pubkey_hex: lpPubHex });
   }
 
-  /** The long side is locked only when the quote says so, and then always. */
-  _checkLockAgreed(q, manifestVer) {
-    if (Boolean(q.longLock) !== manifestVer >= 9) {
+  /**
+   * The long side is locked only when the quote says so, and then always. Such a term lasts longer
+   * than a coin on Arkade. When the LP does not renew it, only the user's own watchtower still
+   * brings it onchain while the app is closed, so the contract must pay one.
+   */
+  _checkLockAgreed(q, manifest) {
+    if (Boolean(q.longLock) !== Number(manifest?.manifest_version || 4) >= 9) {
       throw new Error(`LP contract ${q.longLock ? "does not lock" : "locks"} the long side, unlike its quote — refusing to sign`);
+    }
+    if (q.longLock && !(Number(manifest.watchtower_bounty_sats) > 0)) {
+      throw new Error(
+        getWatchtowerPubkey()
+          ? "This contract pays no watchtower, which a term this long needs — refusing to sign"
+          : "A term this long needs a watchtower: set one in Settings first"
+      );
     }
   }
 
@@ -4787,6 +4801,9 @@ export class BrowserP2pFiatWallet {
     const coinExpiresAt =
       rollManifestVer >= 8 ? await this._expiryOf([{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }]) : null;
     if (rollManifestVer >= 8 && !coinExpiresAt) throw new Error("Arkade does not say when the coin expires; try again in a minute");
+    if (rollManifestVer >= 9 && !outlivesTerm({ expiresAt: coinExpiresAt * 1000 }, coinTermSecs({ termSecs, longLock: true }))) {
+      throw new Error("The contract coin expires on Arkade too soon for a new term; renew it first");
+    }
     checkManifest(prop.disputeManifest, {
       contractId: positionId,
       outpoint: `${arkTx.id}:0`,

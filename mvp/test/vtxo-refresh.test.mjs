@@ -3,7 +3,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   FREE_REFRESH_SECS,
+  LOCKED_COIN_SECS,
+  REFRESH_SECS,
   chainHops,
+  coinTermSecs,
   isLiveCoin,
   outlivesTerm,
   pickCoin,
@@ -73,6 +76,16 @@ test("a contract must outlive its term by a day", () => {
   assert.equal(outlivesTerm(coin(2), DAY, NOW), true);
   assert.equal(outlivesTerm(coin(6.9), 7 * DAY, NOW), false);
   assert.equal(outlivesTerm({}, DAY, NOW), true, "unknown");
+});
+
+test("the coin of a term that locks the long side is renewed on the way: it needs three days", () => {
+  const month = coinTermSecs({ termSecs: 28 * DAY, longLock: true });
+  assert.equal(outlivesTerm(coin(2.9), month, NOW), false);
+  assert.equal(outlivesTerm(coin(3), month, NOW), true);
+  assert.equal(outlivesTerm(coin(2), coinTermSecs({ termSecs: DAY, longLock: true }), NOW), true, "a short term needs no more");
+  assert.equal(outlivesTerm(coin(6.9), coinTermSecs({ termSecs: 28 * DAY }), NOW), false, "without the lock nothing changes");
+  // renewed at five days, the coin of an open contract never comes near that limit
+  assert.ok(REFRESH_SECS > LOCKED_COIN_SECS);
 });
 
 test("exit chain length", async () => {

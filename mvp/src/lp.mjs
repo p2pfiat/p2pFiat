@@ -90,7 +90,7 @@ import { OPEN_MODES, openChange, planStrictOpen, planUserPaidAnchor } from "../w
 import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
-import { FREE_REFRESH_SECS, chainHops, outlivesTerm, refreshPlan, secsLeft } from "../web/src/vtxo-refresh.js";
+import { FREE_REFRESH_SECS, chainHops, coinTermSecs, outlivesTerm, refreshPlan, secsLeft } from "../web/src/vtxo-refresh.js";
 import { batchExpiresAt, firstExpiry, setBountyNetwork, watchtowerStartAt } from "../web/src/watchtower-bounty.js";
 import { lastDisputeDelaySecs, lockedUntil, longExitDelaySecs, longLockOf, longPubHex } from "../web/src/long-lock.js";
 import {
@@ -2000,13 +2000,14 @@ export async function createLpServer({
       opensInProgress(); // drop what expired
       const promised = reservedLpOutpoints();
       const free = allCoins.filter((c) => !promised.has(`${c.txid}:${c.vout}`));
+      const coinTerm = coinTermSecs(quote);
       const lpVtxo =
-        chooseCoin(free, quote.lpCollateralSats, quote.termSecs) || chooseCoin(allCoins, quote.lpCollateralSats, quote.termSecs);
+        chooseCoin(free, quote.lpCollateralSats, coinTerm) || chooseCoin(allCoins, quote.lpCollateralSats, coinTerm);
       if (!lpVtxo) {
         throw new RpcError(503, `LP lacks a VTXO >= ${quote.lpCollateralSats} sats`);
       }
-      // The contract lives as long as its oldest coin: both must outlast the term
-      if (!outlivesTerm(lpVtxo, quote.termSecs)) {
+      // The contract coin expires with the oldest of both coins
+      if (!outlivesTerm(lpVtxo, coinTerm)) {
         compactLpVtxos().catch(() => {});
         throw new RpcError(503, "LP is renewing its coins; try again in a few minutes");
       }
@@ -2015,7 +2016,7 @@ export async function createLpServer({
           .getVtxos({ outpoints: [{ txid: String(body.userInput.txid), vout: Number(body.userInput.vout) }] })
           .catch(() => null)
       )?.vtxos?.[0];
-      if (userCoin && !outlivesTerm(userCoin, quote.termSecs)) {
+      if (userCoin && !outlivesTerm(userCoin, coinTerm)) {
         throw new RpcError(400, "your coin expires on Arkade too soon for this term; renew your coins first");
       }
 
@@ -3101,13 +3102,13 @@ export async function createLpServer({
       const ckUnsignedB64 = base64.encode(ck.toPSBT());
       const lpCkSig = schnorrSign(lpKey, ckHash);
 
-      // The LP cannot force an exit before the new term ends: the coin must outlive it
+      // The LP cannot force an exit before the new term ends: the coin must outlive it, or be renewed
       const rollCoin = (
         await indexerProvider
           .getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] })
           .catch(() => null)
       )?.vtxos?.[0];
-      if (rollCoin && !outlivesTerm(rollCoin, termSecs)) {
+      if (rollCoin && !outlivesTerm(rollCoin, coinTermSecs({ termSecs, longLock: Boolean(longLock) }))) {
         throw new RpcError(400, "the contract coin expires on Arkade too soon for a new term; renew it first");
       }
       const rollTier = findTierForTerm(termSecs);
