@@ -39,6 +39,8 @@ import {
   validateRenewFeePayer,
 } from "../web/src/renew.js";
 import { recordPositions } from "../web/src/activity.js";
+import { contractKeyState, setServerKeys } from "../web/src/server-key.js";
+import { longLockOf } from "../web/src/long-lock.js";
 import * as W from "../web/src/wallet.js";
 
 const DAY = 86_400;
@@ -96,10 +98,12 @@ test("a renewal is not logged as a lock or a roll", () => {
 
 // ---------------------------------------------------------------- the simulated operator
 const server = randomEvenKey();
+const oldServer = randomEvenKey(); // the key Arkade had before; it still signs for it
 const sweeper = randomEvenKey();
 const INFO = {
   version: "",
   signerPubkey: `02${server.pubHex}`,
+  deprecatedSigners: [{ pubkey: `02${oldServer.pubHex}`, cutoffDate: "0" }],
   forfeitPubkey: `02${sweeper.pubHex}`,
   forfeitAddress: btc.p2wpkh(hex.decode(`02${sweeper.pubHex}`), btc.TEST_NETWORK).address,
   checkpointTapscript: hex.encode(
@@ -132,6 +136,16 @@ class FakeArk {
     const leaf = tx.getInput(i).tapLeafScript?.[0]?.[1]?.subarray(0, -1);
     return this.parties.filter((k) => leafHasPubkey(leaf, hex.decode(k.pubHex))).map((k) => k.pubHex);
   }
+  /** Like arkd: a deprecated key signs until its cutoff, and never after it. */
+  signerFor(leaf) {
+    if (!leafHasPubkey(leaf, oldServer.pubXOnly)) return server;
+    this.refusePastCutoff();
+    return oldServer;
+  }
+  refusePastCutoff() {
+    const cutoff = Number(this.info.deprecatedSigners[0].cutoffDate);
+    if (cutoff && Date.now() / 1000 > cutoff) throw new Error("INVALID_VTXO_SCRIPT: deprecated key");
+  }
   submitTx = async (tx, cks) => {
     const ark = decode(tx);
     for (let i = 0; i < ark.inputsLength; i++) {
@@ -143,7 +157,8 @@ class FakeArk {
     for (let i = 0; i < ark.inputsLength; i++) {
       const leaf = ark.getInput(i).tapLeafScript[0][1].slice(0, -1);
       const sh = tapscriptSighash(ark, i, prevScripts, prevAmounts, leaf);
-      attachTapscriptSig(ark, i, server.pubXOnly, tapLeafHash(leaf), schnorrSign(server, sh));
+      const key = this.signerFor(leaf);
+      attachTapscriptSig(ark, i, key.pubXOnly, tapLeafHash(leaf), schnorrSign(key, sh));
     }
     const coins = [...this.coins.values()].find((x) => x.txid === low(decode(cks[0]).getInput(0).txid));
     coins.isSpent = true;
@@ -160,7 +175,8 @@ class FakeArk {
         const leafScript = leaf.slice(0, -1);
         const w = ck.getInput(0).witnessUtxo;
         const sh = tapscriptSighash(ck, 0, [w.script], [w.amount], leafScript);
-        attachTapscriptSig(ck, 0, server.pubXOnly, tapLeafHash(leafScript), schnorrSign(server, sh));
+        const key = this.signerFor(leafScript);
+        attachTapscriptSig(ck, 0, key.pubXOnly, tapLeafHash(leafScript), schnorrSign(key, sh));
         return base64.encode(ck.toPSBT());
       }),
     };
@@ -209,6 +225,8 @@ class FakeArk {
       const outpoint = `${low(inp.txid)}:${inp.index}`;
       const coin = this.coins.get(outpoint);
       assert.ok(coin, `unknown intent input ${outpoint}`);
+      const leaf = inp.tapLeafScript?.[0]?.[1]?.subarray(0, -1);
+      if (!coin.isSwept && leaf && leafHasPubkey(leaf, oldServer.pubXOnly)) this.refusePastCutoff();
       assert.equal(coin.isSpent, false);
       this.intentInputs.push({ outpoint, value: inp.witnessUtxo.amount });
       coinObjs.push(coin);
@@ -487,6 +505,7 @@ const user = randomEvenKey();
 const lpKey = randomEvenKey();
 ark.parties = [user, lpKey];
 let lp;
+let restarts = 0;
 test("start the LP", async () => {
   lp = await createLpServer({
     enableHttp: false,
@@ -497,6 +516,7 @@ test("start the LP", async () => {
     manifestV8: true,
     manifestV9: true,
     batchAtOpen: true, // opt-in (LP_BATCH_AT_OPEN=1): the batch-at-open tests need it
+    onServerKeyChange: () => (restarts += 1),
   });
 });
 test.after(async () => {
@@ -2055,4 +2075,243 @@ test("the LP's coin is not taken over on the LP's word alone", async () => {
     tamper = (_m, x) => x;
   }
   assert.equal(mine(fresh.positionId).vtxoTxid, fresh.vtxoTxid);
+});
+
+// ---- Arkade has a new key: contracts move from the old one
+
+/** The same position with the contract as it was made under Arkade's former key, on both sides. */
+function madeUnderOldKey(pos) {
+  const m = pos.disputeManifest;
+  const quorum = pos.oracleQuorum;
+  const { vtxoScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
+    user.pubXOnly, lpKey.pubXOnly, oldServer.pubXOnly, BigInt(INFO.unilateralExitDelay), quorum,
+    {
+      partyLeaves: true, offchainDisputeV5: true, blindOracleV6: true, manifestV7: true,
+      ...(m.manifest_version >= 9 ? { longLock: longLockOf(m) } : {}),
+    }
+  );
+  const delay = BigInt(INFO.unilateralExitDelay);
+  const arkOf = (pub) => hex.encode(buildDefaultArkScript(pub, oldServer.pubXOnly, delay).pkScript);
+  const vtxoTxid = String(++n).padStart(64, "0");
+  const old = {
+    ...pos,
+    vtxoTxid,
+    contractPkScriptHex: hex.encode(vtxoScript.pkScript),
+    contractTapTreeHex: hex.encode(vtxoScript.encode()),
+    settleScriptHex: hex.encode(settleClosure.script),
+    exitScriptHex: hex.encode(exitClosure.script),
+    disputeScriptHex: disputeClosure.scriptHex,
+    disputeManifest: {
+      ...m,
+      vtxo_outpoint: `${vtxoTxid}:0`,
+      vtxo_pk_script_hex: hex.encode(vtxoScript.pkScript),
+      ark_server_pubkey_hex: oldServer.pubHex,
+      user_ark_script_hex: arkOf(user.pubXOnly),
+      lp_ark_script_hex: arkOf(lpKey.pubXOnly),
+      dispute_leaf_hashes_hex: disputeClosure.leafHashesHex,
+      oracle_payout_scripts: (m.oracle_payout_scripts || []).map((s) => ({ ...s, ark_script_hex: arkOf(hex.decode(s.pubkey_hex)) })),
+    },
+  };
+  const coin = ark.coins.get(`${pos.vtxoTxid}:0`);
+  ark.coins.set(`${vtxoTxid}:0`, { ...coin, txid: vtxoTxid });
+  lp.store.update((d) => void (d.positions[pos.positionId] = structuredClone(old)));
+  const map = JSON.parse(mem.get("p2pfiat_user_positions"));
+  map[pos.positionId] = old;
+  mem.set("p2pfiat_user_positions", JSON.stringify(map));
+  return old;
+}
+/** Arkade announces a last day for the old key (seconds from now; 0 for none), or forgets it. */
+async function withCutoff(secs, f) {
+  const deprecatedSigners = secs === null ? [] : [{ ...INFO.deprecatedSigners[0], cutoffDate: String(secs ? Math.floor(Date.now() / 1000) + secs : 0) }];
+  ark.info = { ...INFO, deprecatedSigners: secs === null ? [{ pubkey: `02${sweeper.pubHex}`, cutoffDate: "0" }] : deprecatedSigners };
+  setServerKeys(ark.info);
+  try {
+    return await f();
+  } finally {
+    ark.info = INFO;
+    wallet._useServerInfo(INFO);
+  }
+}
+const onNewKey = (id) => {
+  const p = mine(id);
+  sameScripts(id);
+  const m = p.disputeManifest;
+  assert.equal(m.ark_server_pubkey_hex, server.pubHex);
+  assert.equal(contractKeyState(p), "current");
+  const arkOf = (pub) => hex.encode(buildDefaultArkScript(pub, server.pubXOnly, BigInt(INFO.unilateralExitDelay)).pkScript);
+  assert.equal(m.user_ark_script_hex, arkOf(user.pubXOnly));
+  assert.equal(m.lp_ark_script_hex, arkOf(lpKey.pubXOnly));
+  for (const s of m.oracle_payout_scripts || []) assert.equal(s.ark_script_hex, arkOf(hex.decode(s.pubkey_hex)));
+  const tree = sdk.VtxoScript.decode(hex.decode(p.contractTapTreeHex)).scripts;
+  assert.ok(tree.some((x) => leafHasPubkey(x, server.pubXOnly)));
+  assert.ok(!tree.some((x) => leafHasPubkey(x, oldServer.pubXOnly)), "nothing left of the old key");
+  assert.ok(manifestSigValid(m, atLp(id).disputeManifest.user_manifest_sig_hex, user.pubHex));
+  // every forced exit is still there, in the app too
+  assert.equal(wallet._disputeLeavesOf(p).length, m.dispute_leaf_hashes_hex.length);
+};
+const KEPT = ["contract_id", "currency", "side", "total_collateral_sats", "notional_fiat", "opened_at", "funding_rate_bps_per_day", "ends_at", "oracle_pubkeys_hex", "oracle_quorum_threshold", "oracle_fee_sats", "opening_fee_bps", "exit_reserve_sats"];
+
+test("new Arkade key: a renewal moves the contract to it, with the same terms", async () => {
+  for (const side of ["long", "short"]) {
+    for (const quote of [{}, { oracleFeeSats: 400 }]) {
+      const pos = madeUnderOldKey(await openLocked(side, { quote }));
+      assert.equal(contractKeyState(pos), "old");
+      // the forced exit of the old contract still works: the app finds all its leaves
+      assert.equal(wallet._disputeLeavesOf(pos).length, pos.disputeManifest.dispute_leaf_hashes_hex.length);
+      // long before its last days: the coin has more than six left
+      const r = await renew(pos);
+      assert.notEqual(r.contractPkScriptHex, pos.contractPkScriptHex);
+      for (const k of KEPT) assert.deepEqual(r.disputeManifest[k], pos.disputeManifest[k], `${side} ${k}`);
+      onNewKey(pos.positionId);
+      // from there it is a contract like any other
+      ark.coins.get(`${r.vtxoTxid}:0`).expiresAt = new Date(Date.now() + 2 * DAY * 1000);
+      await renew(mine(pos.positionId));
+      onNewKey(pos.positionId);
+    }
+  }
+});
+
+/** A v8 contract, without a lock, under the old key. */
+const oldV8 = (extra = {}, coin = {}) =>
+  madeUnderOldKey(
+    openPosition(
+      {
+        ...priced,
+        disputeManifest: {
+          manifest_version: 8, ends_at: NOW + DAY, slot_interval_secs: 600, oracle_quorum_threshold: 2, oracle_pubkeys_hex: [1, 2, 3].map((i) => keyFromHex(String(i).repeat(64)).pubHex),
+          early_exit_fee_bps: 0, opening_fee_bps: 10, fee_payer_role: "user", exit_reserve_sats: 660, oracle_fee_sats: 0, wipeout_threshold_bps: 1_000,
+        },
+        ...extra,
+      },
+      coin
+    )
+  );
+
+test("new Arkade key: a contract without a lock moves too, at a renewal and at a roll", async () => {
+  const pos = oldV8({}, FAR);
+  const r = await renew(pos);
+  assert.equal(r.disputeManifest.manifest_version, 8);
+  onNewKey(pos.positionId);
+
+  const rolled = oldV8({}, FAR);
+  await roll(rolled);
+  onNewKey(rolled.positionId);
+});
+
+test("new Arkade key: a roll of a locked contract with oracle fees moves it", async () => {
+  const at90 = { spotPrice: PRICE, spotUsd: PRICE, userCollateralSats: 16_700, lpCollateralSats: 16_700, totalCollateralSats: 33_400, termSecs: DAY, oracleFeeSats: 400 };
+  for (const side of ["long", "short"]) {
+    const pos = madeUnderOldKey(await openLocked(side, { quote: at90 }));
+    await at(3_600, () => roll(pos));
+    onNewKey(pos.positionId);
+    assert.equal(mine(pos.positionId).disputeManifest.oracle_fee_sats, 400);
+  }
+});
+
+test("new Arkade key: the app takes the key from its own Arkade server, not from the LP", async () => {
+  const papers = (edit, pos) => (m, r) => {
+    if (!r.disputeManifest) return r;
+    const c = structuredClone(r);
+    edit(c.disputeManifest, pos);
+    return c;
+  };
+  const cases = {
+    "the old key": (m) => (m.ark_server_pubkey_hex = oldServer.pubHex),
+    "a key of the LP": (m) => (m.ark_server_pubkey_hex = lpKey.pubHex),
+    "the old contract": (m, pos) => (m.vtxo_pk_script_hex = pos.contractPkScriptHex),
+    "the user's old address": (m, pos) => (m.user_ark_script_hex = pos.disputeManifest.user_ark_script_hex),
+    "an oracle paid elsewhere": (m) => (m.oracle_payout_scripts[0].ark_script_hex = m.lp_ark_script_hex),
+    "another rate": (m) => (m.funding_rate_bps_per_day -= 1),
+    "a longer term": (m) => (m.ends_at += DAY),
+  };
+  for (const [name, edit] of Object.entries(cases)) {
+    const pos = madeUnderOldKey(await openLocked("long", { quote: { oracleFeeSats: 400 } }));
+    await assert.rejects(renew(pos, { change: papers(edit, pos) }), /refusing to sign/, name);
+    unchanged(pos);
+    assert.ok(!ark.calls.includes("forfeit"), name);
+  }
+});
+
+test("new Arkade key: both sides must know it, or nothing is signed", async () => {
+  const pos = oldV8({}, FAR);
+  const ask = (extra) =>
+    lp.handleRpc("renew/propose", { positionId: pos.positionId, vtxoTxid: pos.vtxoTxid, userTreeKeyHex: `02${user.pubHex}`, ...extra });
+  await assert.rejects(ask({}), /refresh the app/);
+  await assert.rejects(ask({ serverKeyHex: oldServer.pubHex }), /try again in a few minutes/);
+  unchanged(pos);
+  // a contract from before the server's key was in its manifest renews as it did
+  const older = openPosition({ disputeManifest: { manifest_version: 4, ends_at: NOW - DAY } });
+  assert.equal(contractKeyState(older), "current");
+  await renew(older);
+});
+
+test("new Arkade key: after the last day of the old one nothing is asked of Arkade, except a recovery", async () => {
+  const pos = oldV8();
+  await withCutoff(-60, async () => {
+    assert.equal(contractKeyState(pos), "closed");
+    for (const f of [renew, roll]) {
+      await assert.rejects(f(pos), /only be closed through Bitcoin/);
+      assert.deepEqual(sent, [], "the LP is not asked");
+    }
+    // the LP refuses it by itself too
+    const body = { positionId: pos.positionId, vtxoTxid: pos.vtxoTxid, userTreeKeyHex: `02${user.pubHex}`, serverKeyHex: server.pubHex, manifestVersion: 4, maxManifestVersion: 8 };
+    for (const method of ["renew/propose", "roll/propose", "close/propose"]) {
+      await assert.rejects(lp.handleRpc(method, body), /only be closed through Bitcoin/, method);
+    }
+    unchanged(pos);
+    // Arkade takes a swept coin with any old key
+    ark.coins.get(`${pos.vtxoTxid}:0`).isSwept = true;
+    await renew(pos);
+    onNewKey(pos.positionId);
+  });
+  // with a last day still ahead it moves
+  const other = oldV8({}, FAR);
+  await withCutoff(3 * DAY, () => renew(other));
+  onNewKey(other.positionId);
+});
+
+test("new Arkade key: the LP moves its own coins, and asks for a restart once nothing is half done", async () => {
+  const under = (key, value) => ({ ...plainCoin(lpKey, value), script: hex.encode(buildDefaultArkScript(lpKey.pubXOnly, key.pubXOnly, BigInt(INFO.unilateralExitDelay)).pkScript) });
+  const later = (f) => at(60 * DAY, f); // what the tests above left behind counts as under way for some minutes, also from their moved clocks
+  const { getVtxos, getVtxoManager } = lp.wallet;
+  let coins = [under(oldServer, 50_000), under(server, 40_000)];
+  let moved = 0;
+  lp.wallet.getVtxos = async () => coins;
+  lp.wallet.getVtxoManager = async () => ({
+    migrateDeprecatedSignerVtxos: async () => ((moved += 1), (coins = [under(server, 50_000), under(server, 40_000)]), { vtxos: { migrated: [{ value: 50_000 }] } }),
+    renewVtxos: async () => "batch",
+  });
+  try {
+    await later(() => lp.compactLpVtxos());
+    await later(() => lp.compactLpVtxos());
+    assert.equal(moved, 1);
+  } finally {
+    Object.assign(lp.wallet, { getVtxos, getVtxoManager });
+  }
+
+  assert.equal(await later(() => lp.checkServerKey()), false);
+  assert.equal(restarts, 0);
+  const pos = openPosition();
+  const checks = [];
+  try {
+    const real = ark.registerIntent;
+    ark.registerIntent = async (x) => {
+      ark.info = { ...INFO, signerPubkey: `02${oldServer.pubHex}` };
+      checks.push(await later(() => lp.checkServerKey()));
+      ark.info = INFO;
+      return real(x);
+    };
+    try {
+      await renew(pos);
+    } finally {
+      ark.registerIntent = real;
+    }
+    assert.equal(checks[0], false, "a renewal is under way");
+    assert.equal(restarts, 0);
+    ark.info = { ...INFO, signerPubkey: `02${oldServer.pubHex}` };
+    assert.equal(await later(() => lp.checkServerKey()), true);
+    assert.equal(restarts, 1);
+  } finally {
+    ark.info = INFO;
+  }
 });

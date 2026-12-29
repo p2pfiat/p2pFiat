@@ -90,6 +90,7 @@ import { OPEN_MODES, openChange, planStrictOpen, planUserPaidAnchor } from "../w
 import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
+import { KEY_CLOSED_TEXT, contractKeyState, movedSats, onScript, onServerKey, setServerKeys } from "../web/src/server-key.js";
 import { FREE_REFRESH_SECS, chainHops, coinTermSecs, outlivesTerm, refreshPlan, secsLeft } from "../web/src/vtxo-refresh.js";
 import { batchExpiresAt, firstExpiry, setBountyNetwork, watchtowerStartAt } from "../web/src/watchtower-bounty.js";
 import { lastDisputeDelaySecs, lockedUntil, longExitDelaySecs, longLockOf, longPubHex } from "../web/src/long-lock.js";
@@ -612,6 +613,8 @@ export async function createLpServer({
   manifestV9 = process.env.MANIFEST_V9 === "1",
   // opt-in: Arkade charges 0.2% of a fresh coin, which the LP pays for every batch-at-open
   batchAtOpen = process.env.LP_BATCH_AT_OPEN === "1",
+  // called once the LP is idle after Arkade changed its key: this server must then be started again
+  onServerKeyChange = null,
 } = {}) {
   const useV7Server = Boolean(manifestV7);
   const useV6Server = ENABLE_BLIND_ORACLE_V6 || useV7Server;
@@ -715,6 +718,7 @@ export async function createLpServer({
   setBountyNetwork(info.network || "mutinynet"); // the app does the same
   const serverXOnly = toXOnly(hex.decode(info.signerPubkey));
   const deprecatedServerPubkeys = deprecatedServerXOnlyKeys(info);
+  setServerKeys(info);
   const exitDelaySecs = BigInt(info.unilateralExitDelay);
   const checkpointTapscript = CSVMultisigTapscript.decode(hex.decode(info.checkpointTapscript));
 
@@ -795,7 +799,8 @@ export async function createLpServer({
   // Exit steps of the LP's own coins; a coin's chain never changes, so each is asked once.
   const stepsOf = new Map();
   async function coinsWithSteps() {
-    const coins = await wallet.getVtxos();
+    // those under a former server key first move (`moveLpCoinsToNewKey`)
+    const coins = onScript(await wallet.getVtxos(), lpArkScript);
     const live = new Set(coins.map((c) => `${c.txid}:${c.vout}`));
     for (const key of stepsOf.keys()) if (!live.has(key)) stepsOf.delete(key);
     await Promise.all(
@@ -1577,13 +1582,18 @@ export async function createLpServer({
 
   /**
    * `pos` with the contract its next coin gets. The same one, except in v9: there the onchain wait of
-   * the long side counts from the coin's making, so a new coin gets what is left of the term.
+   * the long side counts from the coin's making, so a new coin gets what is left of the term. And
+   * except when Arkade has a new key: the contract moves to that one (see server-key.js).
    */
   function renewedContract(pos, nowSecs = Math.floor(Date.now() / 1000)) {
     const m = pos.disputeManifest;
-    if (!longLockOf(m)) return pos;
-    const delaySecs = longExitDelaySecs({ endsAt: m.ends_at, madeAt: nowSecs, exitDelaySecs: Number(exitDelaySecs) });
-    const disputeManifest = { ...m, long_exit_delay_secs: delaySecs };
+    const moving = contractKeyState(pos) !== "current";
+    if (!longLockOf(m) && !moving) return pos;
+    if (Number(m?.manifest_version) < 7) throw new RpcError(400, "Arkade has a new key and this older contract cannot move to it; close it and lock again");
+    const disputeManifest = {
+      ...onServerKey(pos, hex.encode(serverXOnly), exitDelaySecs).disputeManifest,
+      ...(longLockOf(m) ? { long_exit_delay_secs: longExitDelaySecs({ endsAt: m.ends_at, madeAt: nowSecs, exitDelaySecs: Number(exitDelaySecs) }) } : {}),
+    };
     const quorum = pos.oracleQuorum || oracleQuorum;
     const { vtxoScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
       hex.decode(pos.userPubHex),
@@ -2640,10 +2650,16 @@ export async function createLpServer({
       const userTreeKey = String(body.userTreeKeyHex || "").toLowerCase();
       if (!/^0[23][0-9a-f]{64}$/.test(userTreeKey)) throw new RpcError(400, "userTreeKeyHex must be a compressed key");
       if (payout) refuseWhileLocked(pos); // a payout ends the position; renewing the coin does not
-      const next = renewedContract(pos);
+      const keyState = contractKeyState(pos);
+      if (!payout && keyState !== "current" && !body.serverKeyHex) throw new RpcError(400, "Arkade has a new key: refresh the app to move this contract to it");
+      // both must build the contract with the same key, each as its own Arkade server says
+      if (body.serverKeyHex && String(body.serverKeyHex).toLowerCase() !== hex.encode(serverXOnly)) {
+        throw new RpcError(409, "Arkade has a new key and one of the two sides does not use it yet; try again in a few minutes");
+      }
+      const next = payout ? pos : renewedContract(pos);
       if (!payout) {
         // refuse here what could not be signed later
-        renewedPapers(pos, "00".repeat(32));
+        if (keyState === "current") renewedPapers(pos, "00".repeat(32));
         renewedPapers(next, "00".repeat(32));
       }
       const [info, r] = await Promise.all([
@@ -2657,9 +2673,11 @@ export async function createLpServer({
         // a paid batch only anchors a coin that is not in a batch yet
         allowPaid: allowPaid && Boolean(oldCoin?.isPreconfirmed) && (Boolean(batchAtOpen) || userPays),
         feeSats: baseFee,
+        moving: keyState === "old",
       });
       if (blocked) throw new RpcError(400, blocked);
       const recover = Boolean(oldCoin.isSwept);
+      if (keyState === "closed" && !recover) throw new RpcError(400, KEY_CLOSED_TEXT);
       if (payout && !recover) throw new RpcError(400, "the contract coin is not swept: close the position instead");
 
       for (const [id, x] of renewals) if (!x.started && Date.now() - x.at > RENEW_PROPOSAL_MS) renewals.delete(id);
@@ -2802,7 +2820,7 @@ export async function createLpServer({
         expireAt,
         recover,
         // v9: the app checks it against its own clock and builds the same contract
-        ...(next === pos ? {} : { longExitDelaySecs: next.disputeManifest.long_exit_delay_secs }),
+        ...(longLockOf(next.disputeManifest) && next !== pos ? { longExitDelaySecs: next.disputeManifest.long_exit_delay_secs } : {}),
         ...(feePayer ? { feePayer } : {}),
         ...(payout ? { ...terms, lpScriptHex: outputs[1].scriptHex } : {}),
       };
@@ -2989,6 +3007,7 @@ export async function createLpServer({
       const pos = store.read().positions[body.positionId];
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
+      if (contractKeyState(pos) === "closed") throw new RpcError(400, KEY_CLOSED_TEXT);
 
       const cur = (pos.currency || "USD").toUpperCase();
       const side = pos.side === "long" ? "long" : "short";
@@ -3146,7 +3165,7 @@ export async function createLpServer({
               oraclePayoutScripts:
                 Number(pos.disputeManifest?.oracle_fee_sats ?? pos.oracleFeeSats ?? activeOracleFeeSats) > 0
                   ? pos.disputeManifest?.oracle_payout_scripts?.length
-                    ? pos.disputeManifest.oracle_payout_scripts
+                    ? onServerKey(pos, hex.encode(serverXOnly), exitDelaySecs).disputeManifest.oracle_payout_scripts
                     : defaultOraclePayoutScripts(
                         (posQuorum?.oracles || []).map((o) => o.pubkey),
                         serverXOnly,
@@ -3354,6 +3373,7 @@ export async function createLpServer({
         throw new RpcError(409, "Blind Oracle exit already requested for this contract — settle at slot price");
       }
       refuseWhileLocked(pos);
+      if (contractKeyState(pos) === "closed") throw new RpcError(400, KEY_CLOSED_TEXT);
 
       const { closeSpotUsd, accruedInterestUsd, userPayout, lpPayout } = await priceClosePosition(
         pos,
@@ -3699,14 +3719,18 @@ export async function createLpServer({
       if (hex.encode(contractScript.pkScript) !== String(coin.script || "").toLowerCase()) {
         throw new RpcError(400, "contractTapTreeHex does not match the contract coin");
       }
-      const settleScript = MultisigTapscript.encode({ pubkeys: [userPub, lpKey.pubXOnly, serverXOnly] }).script;
-      const settleScriptHex = hex.encode(settleScript);
+      let settleScript;
       let settleLeaf;
-      try {
-        settleLeaf = contractScript.findLeaf(settleScriptHex);
-      } catch {
-        throw new RpcError(400, "contract has no user/LP/server settle leaf");
+      // Arkade may have replaced the key this contract was made with
+      for (const key of [serverXOnly, ...deprecatedServerPubkeys]) {
+        settleScript = MultisigTapscript.encode({ pubkeys: [userPub, lpKey.pubXOnly, toXOnly(key)] }).script;
+        try {
+          settleLeaf = contractScript.findLeaf(hex.encode(settleScript));
+          break;
+        } catch {}
       }
+      if (!settleLeaf) throw new RpcError(400, "contract has no user/LP/server settle leaf");
+      const settleScriptHex = hex.encode(settleScript);
 
       // LP contribution from the creating ark tx and its checkpoints
       const vt = await indexerProvider.getVirtualTxs([contractTxid]);
@@ -3964,9 +3988,40 @@ export async function createLpServer({
       settling = false;
     }
   }
+  /** Arkade has a new key: the coins still under a former one go along, free, with a payment to the LP itself. */
+  async function moveLpCoinsToNewKey() {
+    const coins = await wallet.getVtxos();
+    if (onScript(coins, lpArkScript).length === coins.length || coinsInUse()) return;
+    settling = true;
+    try {
+      const sats = movedSats(await (await wallet.getVtxoManager()).migrateDeprecatedSignerVtxos());
+      if (sats) console.log(`  LP server key  : moved ${sats.toLocaleString()} sats to Arkade's new key`);
+    } finally {
+      settling = false;
+    }
+  }
+  /**
+   * The key is read once, at the start, and every contract is checked against it. So when Arkade has
+   * another one, this LP needs a restart, as soon as nothing is half done.
+   */
+  let keyChangeSaid = false;
+  async function checkServerKey() {
+    const now = hex.encode(toXOnly(hex.decode((await arkProvider.getInfo()).signerPubkey)));
+    if (now === hex.encode(serverXOnly)) return false;
+    if (!keyChangeSaid) console.warn(`  LP server key  : Arkade has a new key (${now.slice(0, 12)}…); restarting once nothing is in progress`);
+    keyChangeSaid = true;
+    if (coinsInUse() || [...renewals.values()].some((x) => x.started)) return false;
+    onServerKeyChange?.();
+    return true;
+  }
+  const serverKeyTimer = setInterval(() => {
+    checkServerKey().catch(() => {});
+  }, 5 * 60_000);
+  serverKeyTimer.unref?.();
   async function compactLpVtxos() {
     if (coinsInUse()) return;
     try {
+      await moveLpCoinsToNewKey();
       const coins = await coinsWithSteps();
       const deepest = Math.max(0, ...coins.map((c) => c.steps || 0));
       // refreshPlan's own limit is for a user's few coins; the LP renews whenever it is free
@@ -4167,6 +4222,7 @@ export async function createLpServer({
     getArkBalance,
     onboardLpBoardingUtxos,
     compactLpVtxos,
+    checkServerKey,
     forcedExits,
     handleRpc,
     retryPendingFinalizes,
@@ -4175,6 +4231,7 @@ export async function createLpServer({
       clearInterval(onboardTimer);
       clearTimeout(bootOnboardTimer);
       clearInterval(settleTimer);
+      clearInterval(serverKeyTimer);
       clearInterval(netTimer);
       spotWarmer.stop();
       clearInterval(bugPollTimer);
@@ -4255,6 +4312,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
     logStartup: true,
     enableIroh: process.env.LP_IROH !== "0",
     publishStatusNotes,
+    onServerKeyChange: async () => {
+      console.warn("[LP restart] Arkade has a new key: stopping, so that the process manager starts this LP again with it");
+      await lp.close().catch(() => {});
+      process.exit(1); // not 0: some process managers only start again after a failure
+    },
   });
   const tierSummary = offerTiers
     .map((t) => `${t.termSecs >= 86_400 ? `${Math.round(t.termSecs / 86_400)}d` : `${Math.round(t.termSecs / 3600)}h`}@${t.fundingRateBpsPerDay}bps/d`)

@@ -20,6 +20,7 @@ import {
   manifestBountyFields,
 } from "../web/src/dispute-manifest.js";
 import { lockedUntil } from "../web/src/long-lock.js";
+import { contractServerKey } from "../web/src/server-key.js";
 import { fetchSlotAttestationProofs } from "./nostracle-client.mjs";
 import { COINS_PER_REQ, fetchBlindExitRequests, fetchBlindExitRequestsByCoin, parseBlindExitRequests } from "./dispute-record.mjs";
 
@@ -120,7 +121,6 @@ export function createBlindExitWatcher({
   const counted = (fn) => (typeof fn === "function" ? (...args) => (oracleCalls++, fn(...args)) : fn);
   requestExit = counted(requestExit);
   requestDisputeSig = counted(requestDisputeSig);
-  const serverPubHex = hex.encode(serverXOnly).toLowerCase();
   const patch = (id, fields) =>
     store.update((d) => {
       const p = d.positions[id];
@@ -246,7 +246,7 @@ export function createBlindExitWatcher({
         tapTreeHex: pos.contractTapTreeHex,
         pkScriptHex: pos.contractPkScriptHex,
         oracleQuorum: pos.oracleQuorum,
-        serverPubHex,
+        serverPubHex: contractServerKey(pos) || hex.encode(serverXOnly), // the key its contract was made with
       });
       const collected = await collectOffchainDisputeSigs({
         manifest,

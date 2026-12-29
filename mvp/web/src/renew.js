@@ -133,18 +133,26 @@ export function batchAtOpenDue(pos, coin, { lpSponsors = false } = {}) {
  * that is due, or nothing (null). Recovering is free and keeps the position as it is, so it needs
  * no one; a swept contract that can only be paid out (`payoutOnly`, the old dispute format) closes
  * the position at the price of now, which stays the user's choice. `anchored`: the coin is to be
- * anchored in a batch now (see open-modes.js).
+ * anchored in a batch now (see open-modes.js). `keyState`: see server-key.js; a contract with an old
+ * server key moves to the new one as soon as renewing costs nothing (`free`).
  */
-export function autoRenewal(pos, coin, { payoutOnly = false, legacy = false, anchored = false, nowSecs = Date.now() / 1000 } = {}) {
+export function autoRenewal(pos, coin, { payoutOnly = false, legacy = false, anchored = false, keyState = "current", free = false, nowSecs = Date.now() / 1000 } = {}) {
   if (!pos || pos.status !== "open" || pos.pendingDispute || pos.onchain || !coin) return null;
   if (autoExitBegun(pos) && !coin.swept) return null; // on its way to Bitcoin
   if (coin.swept) return payoutOnly ? null : "recover";
-  if (legacy) return null;
+  if (legacy || keyState === "closed") return null;
+  if (keyState === "old") {
+    const left = secsLeft(coin, nowSecs);
+    if (left > 0 && (free || left < FREE_REFRESH_SECS)) return "renew";
+  }
   return anchored || renewDue(coin.expiresAt, coin.steps, nowSecs) ? "renew" : null;
 }
 
-/** Why this contract coin (as the indexer reports it) cannot be renewed, or null. */
-export function renewBlocked(coin, totalSats, nowSecs = Date.now() / 1000, { allowPaid = false, feeSats = 0 } = {}) {
+/**
+ * Why this contract coin (as the indexer reports it) cannot be renewed, or null. `moving`: to
+ * Arkade's new key, which need not wait for the last days as long as it is free.
+ */
+export function renewBlocked(coin, totalSats, nowSecs = Date.now() / 1000, { allowPaid = false, feeSats = 0, moving = false } = {}) {
   if (!coin) return "the contract coin is not on Arkade";
   if (coin.isSpent) return "the contract coin is already spent";
   if (coin.isUnrolled) return "the contract coin is already onchain";
@@ -152,7 +160,7 @@ export function renewBlocked(coin, totalSats, nowSecs = Date.now() / 1000, { all
   const left = secsLeft(coin, nowSecs);
   if (coin.isSwept) return null; // recovered: free, and without signing the old coin away
   if (left !== null && left <= 0) return "the contract coin has expired; it can be recovered once the operator swept it";
-  if (left !== null && left >= FREE_REFRESH_SECS && !(allowPaid || (coin.isPreconfirmed && Number(feeSats) === 0))) {
+  if (left !== null && left >= FREE_REFRESH_SECS && !(allowPaid || ((coin.isPreconfirmed || moving) && Number(feeSats) === 0))) {
     return "renewing is free only with less than 6 days left";
   }
   return null;

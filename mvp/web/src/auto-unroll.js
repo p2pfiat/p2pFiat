@@ -59,9 +59,10 @@ export function autoUnrollStart(pos, expiresAt, { watched = false } = {}) {
 /**
  * Whether the app puts the coin of `pos` onchain now: { due, start }. Renewing comes first, as it
  * costs nothing: until half of the time is gone, only after a renewal failed (`lastTryAt`, unix
- * seconds) that was tried since `start`. A coin being settled offchain is left to that.
+ * seconds) that was tried since `start`. `noRenewal`: Arkade renews it no more (see server-key.js),
+ * so there is nothing to wait for. A coin being settled offchain is left to that.
  */
-export function autoUnrollDue(pos, { expiresAt, swept = false, watched = false, lastTryAt = 0, legacy = false, nowSecs = Date.now() / 1000 } = {}) {
+export function autoUnrollDue(pos, { expiresAt, swept = false, watched = false, lastTryAt = 0, legacy = false, noRenewal = false, nowSecs = Date.now() / 1000 } = {}) {
   const no = { due: false, start: 0 };
   if (pos?.status !== "open" || pos.onchain || !pos.vtxoTxid || swept || legacy) return no;
   const last = autoExitOf(pos);
@@ -72,7 +73,7 @@ export function autoUnrollDue(pos, { expiresAt, swept = false, watched = false, 
   if (!(expires > nowSecs)) return no;
   const start = autoUnrollStart(pos, expires, { watched });
   if (!start || nowSecs < start) return { due: false, start };
-  return { due: Number(lastTryAt) >= start || nowSecs >= start + (expires - start) / 2, start };
+  return { due: noRenewal || Number(lastTryAt) >= start || nowSecs >= start + (expires - start) / 2, start };
 }
 
 /**
