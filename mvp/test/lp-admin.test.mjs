@@ -149,3 +149,23 @@ test("the overview adds up, and shows nothing but what a console needs", () => {
   assert.deepEqual([o.positions[0].user, o.positions[0].rollCount, o.positions[0].termEnded], ["abababab", 2, true]);
   assert.ok(!JSON.stringify(o).includes("secretish"));
 });
+
+test("moving money from Bitcoin to Arkade shows the fee first and starts only after yes", async () => {
+  const p = { amountSats: 50_000, feeSats: 210, changeSats: 1_000, leftForFeesSats: 21_000, usesFees: false, coins: [] };
+  const x = lp({
+    bitcoin: async () => ({ readySats: 71_210, poolSats: 60_000, waitingSats: 9_000, waitingUntil: 1_796_000_000, feeSats: 20_210, feesInUse: true, boardingSats: 5_000 }),
+    planToArkade: async () => p,
+    toArkade: async () => ({ ...p, txid: "ef".repeat(32) }),
+  });
+  await x.run(["bitcoin"]);
+  assert.match(x.out.join("\n"), /71,210 sats can go[^]*60,000 sats of the pool[^]*9,000 sats of that must wait[^]*20,210 sats at the address[^]*not usable while an exit[^]*5,000 sats on their way/);
+  await x.run(["to-arkade", "50000"], { confirm: async () => false });
+  assert.match(x.out.join("\n"), /50,000 sats from Bitcoin to the pool on Arkade, fee 210 sats; 21,000 sats stay[^]*Not moved/);
+  assert.ok(!x.calls.some(([c]) => c === "toArkade"));
+  await x.run(["to-arkade", "50000"], { confirm: async () => true });
+  assert.deepEqual(x.calls.at(-1), ["toArkade", { amountSats: 50_000, maxFee: 252, allowFees: false }]);
+  await x.run(["to-arkade", "max"], { confirm: async () => true });
+  assert.equal(x.calls.at(-1)[1].amountSats, "max");
+  for (const bad of ["0", "-1", "1e5", "5.5", "all"]) await assert.rejects(x.run(["to-arkade", bad], { confirm: async () => true }), /use: to-arkade/);
+  x.close();
+});

@@ -84,6 +84,7 @@ import { createBlindExitWatcher } from "./lp-blind-watch.mjs";
 import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
 import { buildOverview } from "./lp-overview.mjs";
+import { createLpBitcoin } from "./lp-bitcoin.mjs";
 import { createOracleWatch, fetchNewestByAuthor, ORACLE_WATCH_MS } from "./oracle-watch.mjs";
 import { chooseCoin, chooseStrictCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
 import { OPEN_MODES, openChange, planStrictOpen, planUserPaidAnchor } from "../web/src/open-modes.js";
@@ -4047,11 +4048,12 @@ export async function createLpServer({
 
   // Forced exits: when the operator asks for one, when a coin is about to expire, or someone else put a coin onchain (see lp-exit.mjs and lp-admin.mjs).
   const exitIdentity = SingleKey.fromHex(lpKey.privHex);
+  const exitBumper = await OnchainWallet.create(exitIdentity, info.network, onchainProvider);
   const forcedExits = createForcedExits({
     store,
     indexerProvider,
     onchainProvider,
-    bumper: await OnchainWallet.create(exitIdentity, info.network, onchainProvider),
+    bumper: exitBumper,
     esplora: esploraFetch,
     requestSig: (pub, params) => {
       if (!nip17Peer) throw new Error("no Nostr relays");
@@ -4133,11 +4135,29 @@ export async function createLpServer({
       console.warn(`  Bug inbox      : off (${err?.message || err})`);
     }
   }
+  // The LP's money on Bitcoin; the operator moves a chosen amount of it to Arkade.
+  const lpBitcoin = createLpBitcoin({
+    scripts: [serverXOnly, ...deprecatedServerPubkeys].map((key) => buildDefaultArkScript(lpKey.pubXOnly, key, exitDelaySecs)),
+    exitDelaySecs: Number(exitDelaySecs),
+    lpKey,
+    feeAddress: exitBumper.address,
+    getBoardingAddress: () => wallet.getBoardingAddress(),
+    network: exitBumper.network, // the one its address is made with
+    esplora: esploraFetch,
+    indexerProvider,
+    getFeeRate: () => onchainProvider.getFeeRate(),
+    feesInUse: () => Object.values(store.read().positions || {}).some((p) => forcedExits.isExiting(p) || (p.status === "open" && p.forcedExit?.stage === "requested")),
+  });
   const startedAt = Math.floor(Date.now() / 1000);
   const adminChannel = serveAdmin(path.join(dataDir, "admin"), {
     ...forcedExits.commands,
     overview: async () => {
-      const [coins, balance, list] = await Promise.all([coinsWithSteps(), getArkBalance(), forcedExits.commands.list()]);
+      const [coins, balance, list, bitcoin] = await Promise.all([
+        coinsWithSteps(),
+        getArkBalance(),
+        forcedExits.commands.list(),
+        lpBitcoin.summary().catch((err) => ({ error: err?.message || String(err) })),
+      ]);
       const data = store.read();
       return buildOverview({
         paused: isPaused(),
@@ -4146,6 +4166,7 @@ export async function createLpServer({
         lp: { name: lpName, pubkey: lpKey.pubHex, network: info.network, startedAt, arkAddress: await wallet.getAddress() },
         balance,
         coins,
+        bitcoin,
         list,
         positions: data.positions || {},
         relays: { connected: nip17Peer?.getConnectedRelays?.() || [], all: relays },
@@ -4186,6 +4207,16 @@ export async function createLpServer({
       console.log(`  LP admin       : offer ${next.termSecs}s is now ${next.fundingRateBpsPerDay} bps/day, spread ${next.spreadBps} bps`);
       buildAndPublishOffer().catch(() => {});
       return next;
+    },
+    /** The LP's money on Bitcoin, and what moving a chosen amount of it to Arkade would cost. */
+    bitcoin: () => lpBitcoin.summary(),
+    planToArkade: ({ amountSats }) => lpBitcoin.plan({ amountSats }),
+    /** Move `amountSats` (or "max") from Bitcoin to Arkade, for at most `maxFee` sats. */
+    toArkade: async ({ amountSats, maxFee, allowFees }) => {
+      await forcedExits.whenIdle(); // both spend from the fee address
+      const r = await lpBitcoin.move({ amountSats, maxFee, allowFees });
+      console.log(`  LP admin       : ${r.amountSats.toLocaleString()} sats on their way from Bitcoin to Arkade (fee ${r.feeSats}, tx ${r.txid})`);
+      return r;
     },
     /** Renew and split the LP's coins now, if it costs at most `maxFee` sats. */
     renewCoins: async ({ maxFee = 0 }) => {
