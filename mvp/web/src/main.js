@@ -56,7 +56,7 @@ import {
 } from "./autoroll.js";
 import { l1CloseLabel, l1CloseTimes, l1PositionText } from "./l1-position.js";
 import { lockAgainText, ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
-import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, lockLongText } from "./p2p-open.js";
+import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, lockLongText, openFeeText } from "./p2p-open.js";
 import {
   BrowserP2pFiatWallet,
   ARK_SERVER_PRESETS,
@@ -114,7 +114,7 @@ import {
   fetchCuratedNostracleList,
   fetchCuratedWatchtowerList,
 } from "./nostracle-client.js";
-import { isP2pPosition, sanitizeP2pSpreadBps } from "./p2p-close.js";
+import { isP2pPosition, priceP2pQuote, sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { closeProgress, isPositionGoneError, positionsToResume } from "./close-recovery.js";
 import {
   STALE_FINISH_AFTER_MS,
@@ -1669,10 +1669,12 @@ function getActiveTradeNotionalFiat() {
   return raw;
 }
 
-function getSelectedLp() {
+/** `unattended`: nobody is there to agree to a high open fee, so an order that asks one is passed over. */
+function getSelectedLp({ unattended = false } = {}) {
   const amt = getActiveTradeNotionalFiat();
   const offers = orderBook.getOffers({ pair: activePair(), notionalFiat: amt });
-  const picked = manualOfferKey ? offers.find((o) => offerKeyOf(o) === manualOfferKey) : null;
+  const wanted = manualOfferKey ? offers.find((o) => offerKeyOf(o) === manualOfferKey) : null;
+  const picked = unattended && openFeeText(wanted, amt) ? null : wanted;
   const chosen = picked || pickAutoOffer(offers, getEffectiveNostraclePool());
   if (!chosen) {
     return { url: getLpUrl(), lpName: "Fallback LP", pubkey: null, fromOrderbook: false };
@@ -6496,10 +6498,15 @@ async function fetchQuoteUi() {
       side === "long"
         ? ` · <strong>2× Leverage</strong> · Liq: <strong>${sym}${Number(q.liquidationPrice || Math.round(sp * 0.5)).toLocaleString()}</strong>`
         : "";
-    const effEntry = Number(q.effectiveSpotUsd ?? sp);
-    const spreadBps = Math.max(0, Number(q.spreadBps ?? selected.spreadBps ?? 0));
-    const spreadPct = (spreadBps / 100).toFixed(2);
     const notionalFiat = Number(q.notional ?? q.notionalUsd ?? (side === "long" ? (amt / 1e8) * sp : amt));
+    // of another user's order: the fee it shows, which the open is checked against
+    const p2pPrice =
+      selected.offer?.makerType === "p2p"
+        ? priceP2pQuote({ side, notional: notionalFiat, spotPrice: sp, spreadBps: selected.offer.spreadBps })
+        : null;
+    const effEntry = Number(p2pPrice?.effectiveSpot ?? q.effectiveSpotUsd ?? sp);
+    const spreadBps = Math.max(0, Number(p2pPrice?.spreadBps ?? q.spreadBps ?? 0));
+    const spreadPct = (spreadBps / 100).toFixed(2);
     const fmtSmallFiat = (v) => {
       const abs = Math.abs(v);
       const dec = abs > 0 && abs < 0.01 ? 4 : abs < 0.1 ? 3 : 2;
@@ -6665,7 +6672,7 @@ async function boot() {
         const sp = spots[cur] || spots.USD || 60000;
         const deltaFiat = Number(((deltaSats / 1e8) * sp).toFixed(2));
         if (deltaFiat >= 1) {
-          const selected = getSelectedLp();
+          const selected = getSelectedLp({ unattended: true });
           autoStabilizeInFlightSats = deltaSats;
           pendingDeltas.remove("incoming-boarding");
           pendingDeltas.upsert("incoming-receive", {
@@ -9400,6 +9407,8 @@ async function boot() {
     };
     const selected = getSelectedLp();
     if (selected.longLock && activeSide === "long" && !window.confirm(lockLongText(selected.termSecs))) return resetOpenBtn();
+    const feeText = openFeeText(selected.offer, amt, curSym());
+    if (feeText && !window.confirm(feeText)) return resetOpenBtn();
     const prepared = openPreparer.take(openPrepareKey(selected));
     combiner.reset(); // the user may well be done after this one: only for a new choice
     const cur = activeCurrency;

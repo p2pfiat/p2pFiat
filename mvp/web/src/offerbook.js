@@ -6,6 +6,7 @@
  */
 
 import { containsMarkup } from "./markup.js";
+import { isP2pFeeBps } from "./p2p-close.js";
 import { parseIrohRoute, rememberIrohRoute } from "./iroh-transport.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -287,6 +288,7 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
     if (!Number.isFinite(spotVal) || spotVal <= 0) return null;
     if (!Number.isFinite(content.availableLiquiditySats) || content.availableLiquiditySats < 0) return null;
     if (!Number.isFinite(content.spreadBps) || content.spreadBps < 0) return null;
+    if (content.makerType === "p2p" && !isP2pFeeBps(content.spreadBps)) return null;
     if (!Number.isFinite(content.fundingRateBpsPerDay)) return null;
 
     const pair = content.pair || "BTC-USD";

@@ -34,15 +34,15 @@ import * as btc from "@scure/btc-signer";
 import { VtxoScript } from "@arkade-os/sdk";
 import { randomEvenKey, schnorrSign } from "../src/crypto.mjs";
 import { buildDefaultArkScript } from "../src/contract.mjs";
-import { manifestSigValid, refundSigValid } from "../web/src/contract-check.js";
+import { manifestSigValid, quoteFeesExpected, refundSigValid } from "../web/src/contract-check.js";
 import { CONTRACT_FIELDS } from "../web/src/contract-papers.js";
 import { computeDisputeManifestHash, disputeLeavesFromTapTree } from "../web/src/dispute-manifest.js";
 import { evaluatePositionExitPolicy } from "../web/src/l1-exit.js";
 import { l1CloseTimes } from "../web/src/l1-position.js";
 import { longLockOf, ownExitDelaySecs, ownLockedUntil } from "../web/src/long-lock.js";
-import { LocalOrderBook, verifyOfferEvent } from "../web/src/offerbook.js";
+import { LocalOrderBook, computeEventId, verifyOfferEvent } from "../web/src/offerbook.js";
 import { pickAutoOffer } from "../web/src/oracle-choice.js";
-import { LOCKED_P2P_ORDERS, checkTakerCoin, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
+import { LOCKED_P2P_ORDERS, checkTakerCoin, openFeeText, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
 import { buildQuorumForPreset } from "../web/src/offerbook.js";
 import { setServerKeys } from "../web/src/server-key.js";
 import { createCoinReservations } from "../web/src/tx-queue.js";
@@ -520,6 +520,143 @@ test("the watchtowers of a contract are released also when the taker's settings 
     assert.deepEqual(wrapped.map(([, to]) => to), want);
     assert.equal(await as("taker", (w) => w.releaseClosedCoins()), 0); // once
   }
+});
+
+test("an open fee that the order shows is paid at the start, up to 5%", async () => {
+  for (const longLock of [true, false]) {
+    for (const side of ["long", "short"]) {
+      for (const spreadBps of [0, 40, 51, 100, 500]) {
+        fresh();
+        const name = `${side} ${longLock} ${spreadBps}`;
+        const { id, pos } = await open({ side, longLock, spreadBps, termSecs: longLock ? TERM : DAY, fundingRateBpsPerDay: 0 });
+        assert.equal(pos.status, "open", name);
+        assert.equal(pos.spreadBps, spreadBps, name);
+        // closed at once at the same price, the taker is down by the fee
+        const closer = longLock && side === "short" ? null : "taker";
+        if (!closer) continue; // a locked long taker cannot close yet
+        const closed = await as(closer, (w) => w.closePosition(id));
+        const cost = pos.userCollateralSats - closed.userPayoutSats;
+        const fee = ((50 / SPOT) * 1e8 * spreadBps) / 10_000;
+        assert.ok(Math.abs(cost - fee) <= fee * 0.06 + 3, `${name}: ${cost} for a fee of ${fee}`);
+      }
+    }
+  }
+});
+
+test("a quote with another fee than the order shows is refused, however small the difference", async () => {
+  const cases = [
+    [(q) => ({ ...q, spreadBps: q.spreadBps + 1 }), /open fee: the order shows 1%/],
+    [(q) => ({ ...q, spreadBps: 0 }), /open fee/],
+    [(q) => ({ ...q, openingFeeBps: 10 }), /open fee/],
+    // the fee as shown, but 0.2% more collateral, or less of the maker's
+    [(q) => ({ ...q, userCollateralSats: q.userCollateralSats + 100, totalCollateralSats: q.totalCollateralSats + 100 }), /wrong collateral/],
+    [(q) => ({ ...q, lpCollateralSats: q.lpCollateralSats - 100, totalCollateralSats: q.totalCollateralSats - 100 }), /wrong LP collateral/],
+  ];
+  for (const longLock of [true, false]) {
+    for (const side of ["long", "short"]) {
+      for (const [cheat, why] of cases) {
+        fresh();
+        await post({ side, longLock, spreadBps: 100, termSecs: longLock ? TERM : DAY, fundingRateBpsPerDay: 0 });
+        tamper = (m, r) => (m === "quote" ? cheat(r) : r);
+        await assert.rejects(take(), why);
+        nothingHappened();
+      }
+    }
+  }
+});
+
+/** `q` with an exit reserve of `sats` on each side, as a maker could ask it. */
+const withReserve = (q, sats, extra) => ({
+  ...q,
+  ...extra,
+  exitReserveSats: sats,
+  userCollateralSats: q.userCollateralSats - (q.exitReserveSats || 0) + sats,
+  lpCollateralSats: q.lpCollateralSats - (q.exitReserveSats || 0) + sats,
+  totalCollateralSats: q.totalCollateralSats - 2 * (q.exitReserveSats || 0) + 2 * sats,
+});
+
+test("no fee hides in the exit reserve of an order between users", async () => {
+  const base = (q) => q.userCollateralSats - (q.exitReserveSats || 0);
+  const share = (q, bps) => Math.round((base(q) * bps) / 10_000);
+  const unlocked = [
+    (q) => withReserve(q, share(q, 500), { exitReserveBps: 500 }),
+    (q) => withReserve(q, share(q, 500)), // not even naming the share
+    (q) => withReserve(q, 3),
+    (q) => withReserve(q, 0, { exitReserveBps: 200 }),
+    (q) => ({ ...q, oracleFeeSats: 1000 }),
+  ];
+  const locked = [
+    (q) => withReserve(q, share(q, 500), { exitReserveBps: 500 }),
+    (q) => withReserve(q, q.exitReserveSats + 5),
+    (q) => withReserve(q, q.exitReserveSats - 5),
+    (q) => withReserve(q, 0, { exitReserveBps: 0 }),
+    (q) => ({ ...q, oracleFeeSats: 1000 }),
+  ];
+  for (const [longLock, cases] of [[false, unlocked], [true, locked]]) {
+    for (const side of ["long", "short"]) {
+      for (const [i, cheat] of cases.entries()) {
+        fresh();
+        await post({ side, longLock, termSecs: longLock ? TERM : DAY, fundingRateBpsPerDay: 0 });
+        tamper = (m, r) => (m === "quote" ? cheat(r) : r);
+        await assert.rejects(take(), /wrong exit reserve/, `${longLock} ${side} ${i}`);
+        nothingHappened();
+      }
+    }
+  }
+});
+
+test("an LP cannot ask a reserve or fee that its contract does not record", async () => {
+  // the maker's app plays an LP that quotes 5% on top and then offers a contract of version 4
+  for (const extra of [{ exitReserveBps: 500 }, { exitReserveBps: 500, manifestV7: true }, {}]) {
+    fresh();
+    await post({ longLock: false, termSecs: DAY, fundingRateBpsPerDay: 0 });
+    let quoteId;
+    tamper = (m, r) => {
+      if (m !== "quote") return r;
+      quoteId = r.quoteId;
+      const asked = withReserve(r, Math.round(r.userCollateralSats * 0.05), extra);
+      wallets.maker._p2pQuotes.set(quoteId, { ...asked, exitReserveSats: undefined }); // and its contract keeps quiet about it
+      return { ...asked, makerType: undefined, quoteId: "q-1" };
+    };
+    forge = (m, p) => (m === "open/propose" ? { ...p, quoteId } : p);
+    await assert.rejects(take({ offer: { ...offer(), makerType: "lp" } }), extra.manifestV7 ? /older|does not record/ : /does not record/);
+    nothingHappened();
+  }
+  const quote = { openingFeeBps: 10, exitReserveSats: 500, oracleFeeSats: 1000, feePayerRole: "user", wipeoutThresholdBps: 1000 };
+  for (const v of [undefined, 4, 5, 6]) {
+    assert.deepEqual(quoteFeesExpected({}, { manifest_version: v }), {});
+    for (const k of ["openingFeeBps", "exitReserveSats", "oracleFeeSats"]) {
+      assert.throws(() => quoteFeesExpected({ [k]: quote[k] }, { manifest_version: v }), /does not record/, `${v} ${k}`);
+    }
+  }
+  // from version 7 on the manifest must say what the quote said, also when the quote said nothing
+  assert.deepEqual(quoteFeesExpected(quote, { manifest_version: 7 }), quote);
+  assert.deepEqual(quoteFeesExpected({}, { manifest_version: 7, opening_fee_bps: 50, exit_reserve_sats: 9, wipeout_threshold_bps: 800 }), {
+    openingFeeBps: 0, feePayerRole: "user", exitReserveSats: 0, oracleFeeSats: 0, wipeoutThresholdBps: 800,
+  });
+});
+
+test("the user is asked before an open fee above 0.5%, and the app never picks such an order itself", async () => {
+  fresh();
+  await post({ longLock: false, termSecs: DAY, spreadBps: 100 });
+  const o = offer();
+  assert.match(openFeeText(o, 50), /1\.00% \(about \$0\.50\)/);
+  assert.equal(openFeeText({ ...o, spreadBps: 50 }, 50), null);
+  assert.equal(openFeeText({ ...o, makerType: "lp" }, 50), null);
+  assert.equal(openFeeText(undefined, 50), null);
+  // an order can only show a whole number of basis points up to 5%
+  const event = published.findLast((e) => e.kind === 38384);
+  const showing = (spreadBps) => {
+    const { id, sig, pubkey, ...e } = event;
+    const signed = { ...e, pubkey, content: JSON.stringify({ ...JSON.parse(e.content), spreadBps }) };
+    signed.id = computeEventId(signed);
+    return { ...signed, sig: hex.encode(schnorrSign(nostr.maker, hex.decode(signed.id))) };
+  };
+  assert.equal(verifyOfferEvent(showing(500)).spreadBps, 500);
+  for (const bad of [501, 1000, 50.4]) assert.equal(verifyOfferEvent(showing(bad)), null, String(bad));
+  assert.equal(pickAutoOffer([o], []), null);
+  assert.ok(pickAutoOffer([{ ...o, spreadBps: 50 }], []));
+  assert.ok(pickAutoOffer([{ ...o, makerType: "lp" }], []));
 });
 
 test("an order without a lock still makes the contract it made before", async () => {

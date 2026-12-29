@@ -165,6 +165,7 @@ import {
   checkOpenOutputs,
   checkSpends,
   checkQuote,
+  quoteFeesExpected,
   checkRefundTx,
   checkKeptTerms,
   dropsBounty,
@@ -2949,7 +2950,9 @@ export class BrowserP2pFiatWallet {
         ...(Number.isFinite(termSecs) && termSecs > 0 ? { termSecs } : {}),
         ...(targetOrUrl.longLock === true ? { longLock: true } : {}),
         // an order of another user, by the offer the user saw: a quote cannot make it one
-        ...(targetOrUrl.offer?.makerType === "p2p" || targetOrUrl.p2p === true ? { p2p: true } : {}),
+        ...(targetOrUrl.offer?.makerType === "p2p" || targetOrUrl.p2p === true
+          ? { p2p: true, p2pFeeBps: sanitizeP2pSpreadBps(targetOrUrl.offer ? targetOrUrl.offer.spreadBps : targetOrUrl.p2pFeeBps) }
+          : {}),
       };
     }
     return { url: getLpUrl(), pubkey: null, preferNip17: false, relays: [] };
@@ -3917,7 +3920,14 @@ export class BrowserP2pFiatWallet {
       };
       throw err;
     }
-    checkQuote(q, { notional, side: posSide, currency: cur, termSecs: t.termSecs, longLock: Boolean(t.longLock) });
+    checkQuote(q, {
+      notional,
+      side: posSide,
+      currency: cur,
+      termSecs: t.termSecs,
+      longLock: Boolean(t.longLock),
+      p2pFeeBps: t.p2p ? t.p2pFeeBps : null, // the fee the user saw in the order, no other
+    });
     if (!t.p2p && (q.makerType === "p2p" || String(q.quoteId).startsWith("p2pq-"))) {
       throw new Error("The quote says it comes from another user, but the offer you picked does not — refusing to sign");
     }
@@ -4377,15 +4387,7 @@ export class BrowserP2pFiatWallet {
         nowSecs: Math.floor(Date.now() / 1000),
         termSecs: Number(q.termSecs || 86_400),
         ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, q.oracleQuorum, coinExpiresAt, makerWatchtower),
-        ...(isV7 && q.manifestV7
-          ? {
-              openingFeeBps: Number(q.openingFeeBps || 0),
-              feePayerRole: q.feePayerRole || "user",
-              exitReserveSats: Number(q.exitReserveSats || 0),
-              oracleFeeSats: Number(q.oracleFeeSats || 0),
-              wipeoutThresholdBps: Number(q.wipeoutThresholdBps ?? prop.disputeManifest?.wipeout_threshold_bps),
-            }
-          : {}),
+        ...quoteFeesExpected(q, prop.disputeManifest),
       });
       preSignedManifest = {
         ...prop.disputeManifest,
@@ -4829,15 +4831,7 @@ export class BrowserP2pFiatWallet {
       nowSecs: Number(prop.openedAt),
       termSecs: Number(q.termSecs || 86_400),
       ...this._manifestVersionExpected(lpPubHex, manifest, q.oracleQuorum, coinExpiresAt),
-      ...(Number(manifest?.manifest_version) >= 7 && q.manifestV7
-        ? {
-            openingFeeBps: Number(q.openingFeeBps || 0),
-            feePayerRole: q.feePayerRole || "user",
-            exitReserveSats: Number(q.exitReserveSats || 0),
-            oracleFeeSats: Number(q.oracleFeeSats || 0),
-            wipeoutThresholdBps: Number(q.wipeoutThresholdBps ?? manifest?.wipeout_threshold_bps),
-          }
-        : {}),
+      ...quoteFeesExpected(q, manifest),
     });
     const endsAt = Number(manifest?.ends_at || Number(prop.openedAt) + Number(q.termSecs || 86_400));
     const refundLock = computeRefundLockTime({ endsAt, watchtowerStartAt: manifest?.watchtower_start_at });

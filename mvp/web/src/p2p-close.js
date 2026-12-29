@@ -14,6 +14,13 @@ export function sanitizeP2pSpreadBps(spreadBps) {
   return Math.min(MAX_P2P_SPREAD_BPS, Math.round(n));
 }
 
+/** Kept by each side of a locked P2P contract for the costs of a forced exit; paid back at a normal close. */
+export const P2P_EXIT_RESERVE_BPS = 200;
+/** Whether `bps` is an open fee that an order between users can have. */
+export const isP2pFeeBps = (bps) => Number.isInteger(bps) && bps >= 0 && bps <= MAX_P2P_SPREAD_BPS;
+/** An order with a higher open fee than this (0.5%) is only taken after the user agreed to the fee. */
+export const P2P_FEE_ASK_BPS = 50;
+
 /**
  * Computes P2P quote collateral & effective entry price given taker `side`, `notional`,
  * `spotPrice`, and optional maker Open Fee (`spreadBps`).

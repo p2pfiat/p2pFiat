@@ -9,7 +9,7 @@ import { computeRefundLockTime } from "./contract-check.js";
 import { bountyTermsOf, buildDisputeManifest, buildDisputeSpec, buildRefundSuite, watchtowerKeyOf } from "./contract-papers.js";
 import { DEFAULT_WIPEOUT_THRESHOLD_BPS, computeOpenCollateralSplit } from "./dispute-manifest.js";
 import { lastDisputeDelaySecs, longExitDelaySecs, longPubHex } from "./long-lock.js";
-import { priceP2pQuote } from "./p2p-close.js";
+import { P2P_EXIT_RESERVE_BPS, P2P_FEE_ASK_BPS, priceP2pQuote, sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { buildContractScript } from "./position-scan.js";
 import { coinTermSecs, outlivesTerm } from "./vtxo-refresh.js";
 import { WATCHTOWER_MIN_BOUNTY_SATS, backupWatchtowers, bountyForCollateral, firstExpiry } from "./watchtower-bounty.js";
@@ -17,8 +17,6 @@ import { WATCHTOWER_MIN_BOUNTY_SATS, backupWatchtowers, bountyForCollateral, fir
 const DAY = 86_400;
 /** The terms that lock the long side: 4 weeks, 3 months, 6 months. */
 export const LOCKED_TERM_DAYS = [28, 90, 180];
-/** Kept by each side for the costs of a forced exit; paid back at a normal close. The LP's default. */
-export const P2P_EXIT_RESERVE_BPS = 200;
 
 /** Whether this build offers and shows orders with a locked term. Off unless the build says so. */
 export const LOCKED_P2P_ORDERS = import.meta.env?.VITE_P2P_LOCKED_TERMS === "1";
@@ -192,6 +190,13 @@ export function lockedOpenPapers({
     disputeSpec: buildDisputeSpec(contractScript, disputeClosure, quorum),
   });
   return { disputeManifest, exitSuite };
+}
+
+/** Asked before an order with such a fee is taken, or null. `offer`: as the order book has it. */
+export function openFeeText(offer, notionalFiat, symbol = "$") {
+  const bps = offer?.makerType === "p2p" ? sanitizeP2pSpreadBps(offer.spreadBps) : 0;
+  if (!(bps > P2P_FEE_ASK_BPS)) return null;
+  return `This order has an open fee of ${(bps / 100).toFixed(2)}% (about ${symbol}${((Number(notionalFiat) * bps) / 10_000).toFixed(2)}). You pay it to the other side at the start and do not get it back, also when either side closes early.\n\nGo on?`;
 }
 
 /** Asked before a long is locked for a term. `termSecs` from now. */
