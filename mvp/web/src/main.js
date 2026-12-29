@@ -134,7 +134,7 @@ import { createAutoRecoverer } from "./auto-recover.js";
 import { coverPrice, coverWarning, estimatedPayoutSats, exitReserveOf, longPnl, marginSats, payoutText, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
-import { contractKeyState, keyCutoffAt } from "./server-key.js";
+import { arkExitClosed, contractKeyState, keyCutoffAt } from "./server-key.js";
 import { autoRenewal, estimateRenewIntentFeeSats, isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
 import { AUTO_UNROLL_MAX_COST, autoExitOf, autoUnrollDue, nextAutoUnroll, watchtowerWillExit } from "./auto-unroll.js";
 import { OPEN_MODE_TEXT, OPEN_MODES, anchorNow, getOpenMode, lpOpenModes, manualAnchorOffer, setOpenMode } from "./open-modes.js";
@@ -5749,6 +5749,12 @@ function blindExitBannerHtml(p) {
       <button class="link-btn" data-blind-settle="${p.positionId}">Try now</button>
     </div>`;
   }
+  if (p.pendingBlindExit.disputeMode === "ark" && arkExitClosed(p)) {
+    return `<div class="autoroll-status warn">
+      ⚠ <strong>Arkade no longer signs for this contract</strong>, so the forced exit settles on Bitcoin, at the price of ${at}.
+      Take the contract there first: ⚡ Emergency / L1, step 1.
+    </div>`;
+  }
   return `<div class="autoroll-status warn" data-blind-banner="${p.positionId}">
       ⏳ <strong>Forced exit ${mode} requested: keep this app open.</strong>
       ${locked} Nostracle${locked === 1 ? "" : "s"} locked the price of ${at}. It settles by itself in
@@ -5831,7 +5837,8 @@ function tickBlindExits() {
     const btn = document.querySelector(`[data-blind-settle="${p.positionId}"]`);
     if (btn && c.slotPassed && btn.disabled && !st?.running) btn.disabled = false;
     // Bitcoin refuses it until the delay is over; one it refused after that is sent again by itself
-    const waits = p.refusedCloseTxid || (p.onchain && !l1CsvCache.get(p.vtxoTxid)?.ready);
+    const noArk = p.pendingBlindExit.disputeMode === "ark" && arkExitClosed(p); // it settles once on Bitcoin
+    const waits = noArk || p.refusedCloseTxid || (p.onchain && !l1CsvCache.get(p.vtxoTxid)?.ready);
     if (c.due && !waits && !st?.running && (st?.attempts || 0) < BLIND_AUTO_ATTEMPTS && Date.now() >= (st?.nextAt || 0)) {
       settleBlindExit(p.positionId);
     }

@@ -18,6 +18,12 @@ const xOnly = (k) => (low(k).length === 66 ? low(k).slice(2) : low(k));
 export const KEY_CLOSED_TEXT =
   "Arkade has a new key and no longer signs for this contract: it can only be closed through Bitcoin";
 
+/** A cutoff in unix seconds, 0 without one. One that cannot be read counts as past: 1. */
+function cutoffSecs(date) {
+  const secs = Number(date || 0);
+  return Number.isFinite(secs) && secs >= 0 ? secs : 1;
+}
+
 let known = null; // { active, old: Map(x-only hex -> cutoff in unix seconds, 0 without one) }
 
 /** What the Arkade server says about its keys (`/v1/info`); the wallet and the LP each call it. */
@@ -25,7 +31,7 @@ export function setServerKeys(info) {
   known = info?.signerPubkey
     ? {
         active: xOnly(info.signerPubkey),
-        old: new Map((info.deprecatedSigners || []).filter((s) => s?.pubkey).map((s) => [xOnly(s.pubkey), Number(s.cutoffDate || 0)])),
+        old: new Map((info.deprecatedSigners || []).filter((s) => s?.pubkey).map((s) => [xOnly(s.pubkey), cutoffSecs(s.cutoffDate)])),
       }
     : null;
 }
@@ -46,6 +52,12 @@ export function contractKeyState(pos, nowSecs = Date.now() / 1000) {
   const cutoff = known.old.get(key);
   return cutoff && nowSecs > cutoff ? "closed" : "old";
 }
+
+/**
+ * True when no forced exit on Arkade can start for `pos` any more. One that a Nostracle signed
+ * already (`pendingDispute`) may still be finished: Arkade can have accepted it before the cutoff.
+ */
+export const arkExitClosed = (pos, nowSecs) => contractKeyState(pos, nowSecs) === "closed" && !pos.pendingDispute;
 
 /** Until when Arkade signs for the old key of `pos`, in unix seconds; 0 when it gave no date. */
 export function keyCutoffAt(pos) {

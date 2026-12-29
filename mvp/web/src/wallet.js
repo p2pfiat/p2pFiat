@@ -114,7 +114,7 @@ import {
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
 import { assertPreparedRollStillValid } from "./roll-flow.js";
-import { KEY_CLOSED_TEXT, contractKeyState, contractServerKey, movedSats, onScript, onServerKey, setServerKeys } from "./server-key.js";
+import { KEY_CLOSED_TEXT, arkExitClosed, contractKeyState, contractServerKey, movedSats, onScript, onServerKey, setServerKeys } from "./server-key.js";
 import { chainHops, coinTermSecs, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
@@ -1142,15 +1142,21 @@ export class BrowserP2pFiatWallet {
   }
 
   /** Arkade's answer to `/v1/info`. Its key may have changed while the app was open. */
-  _useServerInfo(info) {
+  async _useServerInfo(info) {
     this.info = info;
     setServerKeys(info);
     const serverXOnly = toXOnly(hex.decode(info.signerPubkey));
     const exitDelaySecs = BigInt(info.unilateralExitDelay);
-    if (this.serverXOnly && hex.encode(serverXOnly) === hex.encode(this.serverXOnly) && exitDelaySecs === BigInt(this.exitDelaySecs)) return;
-    this.serverXOnly = serverXOnly;
-    this.exitDelaySecs = exitDelaySecs;
-    this.userArkScript = this._ownArkScript(serverXOnly);
+    const keyHex = hex.encode(serverXOnly);
+    if (!this.serverXOnly || keyHex !== hex.encode(this.serverXOnly) || exitDelaySecs !== BigInt(this.exitDelaySecs)) {
+      this.serverXOnly = serverXOnly;
+      this.exitDelaySecs = exitDelaySecs;
+      this.userArkScript = this._ownArkScript(serverXOnly);
+    }
+    // The SDK's wallet holds the key it started with. Without this it would keep giving out the old
+    // address and not see what arrives on the new one. When it fails, the next check tries again.
+    const walletKey = this.wallet?.arkServerPublicKey;
+    if (walletKey && hex.encode(toXOnly(walletKey)) !== keyHex) await this.wallet.handleServerInfoChanged(info);
   }
 
   /** The script of this wallet's coins under the server key `serverXOnly`. */
@@ -1166,7 +1172,10 @@ export class BrowserP2pFiatWallet {
   async _serverKeyOnBitcoin(txid, vout) {
     const former = deprecatedServerXOnlyKeys(this.info);
     if (!former.length) return this.serverXOnly;
-    const tx = await (await fetch(`${this.esploraUrl || getEsploraUrl()}/tx/${txid}`)).json();
+    const res = await fetch(`${this.esploraUrl || getEsploraUrl()}/tx/${txid}`).catch(() => null);
+    const tx = res?.ok ? await res.json().catch(() => null) : null;
+    // guessing the key would only make a transaction that Bitcoin refuses
+    if (!tx) throw new Error(`${txid.slice(0, 10)}… could not be read from Bitcoin; try again in a moment`);
     const script = String(tx?.vout?.[Number(vout || 0)]?.scriptpubkey || "").toLowerCase();
     return former.find((k) => hex.encode(this._ownArkScript(k).pkScript) === script) || this.serverXOnly;
   }
@@ -1179,7 +1188,7 @@ export class BrowserP2pFiatWallet {
         new Promise((_, reject) => setTimeout(() => reject(new Error("Arkade timeout")), 6_000)),
       ]);
       if (!info?.signerPubkey) throw new Error("Invalid Arkade info");
-      this._useServerInfo(info);
+      await this._useServerInfo(info);
       this.btcNet = btcNetworkFor(info.network || getArkServerConfig().network, btc);
       setBountyNetwork(info.network || getArkServerConfig().network); // the LP does the same
       saveCachedArkInfo(localStorage, info, this.arkScope || getArkScope());
@@ -5168,7 +5177,7 @@ export class BrowserP2pFiatWallet {
       this.indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] }),
     ]);
     const oldCoin = (r?.vtxos || [])[0];
-    this._useServerInfo(info); // the new coin's contract is made with the key Arkade has now
+    await this._useServerInfo(info); // the new coin's contract is made with the key Arkade has now
     const keyState = contractKeyState(pos);
     if (keyState === "closed" && !oldCoin?.isSwept) throw new Error(KEY_CLOSED_TEXT);
     const baseFee = estimateRenewIntentFeeSats(info, oldCoin, [], [
@@ -5545,7 +5554,9 @@ export class BrowserP2pFiatWallet {
 
   /** True when a swept contract can only be paid out, not recovered as a contract. */
   needsPayout(pos) {
-    return hasLegacyDisputeLeaf(pos) || this._disputeLeavesOf(pos).length === 0;
+    // a contract from before manifest v7 cannot move to a new Arkade key
+    const stuck = contractKeyState(pos) !== "current" && Number(pos.disputeManifest?.manifest_version) < 7;
+    return stuck || hasLegacyDisputeLeaf(pos) || this._disputeLeavesOf(pos).length === 0;
   }
 
   /**
@@ -5707,7 +5718,7 @@ export class BrowserP2pFiatWallet {
   async prepareClose(positionId) {
     const pos = loadPositions()[positionId];
     if (!pos || pos.status !== "open" || pos.onchain || pos.p2p || pos.pendingClose || pos.checkpointInFlight) return null;
-    if (hasLegacyDisputeLeaf(pos)) return null;
+    if (hasLegacyDisputeLeaf(pos) || contractKeyState(pos) === "closed") return null;
     const target = {
       url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
       pubkey: pos.lpPubkey || pos.lpPubHex || null,
@@ -5752,6 +5763,7 @@ export class BrowserP2pFiatWallet {
       if (done) return done;
     }
     await this._assertNoHalfDoneStep(positionId);
+    if (contractKeyState(pos) === "closed") throw new Error(KEY_CLOSED_TEXT);
 
     let ready = await prepared;
     if (ready && (maxDriftPct != null || ready.vtxoTxid !== pos.vtxoTxid || !this._stillPriced("close", ready.prop.closeSpotUsd, nowSpot))) {
@@ -6639,6 +6651,7 @@ export class BrowserP2pFiatWallet {
     if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
     if (pos.onchain) throw new Error("Position is already on Bitcoin L1 — use L1 close instead");
     if (this.arkOnline === false) throw new Error("Arkade server is offline — exit from Ark to L1 first");
+    if (arkExitClosed(pos)) throw new Error(KEY_CLOSED_TEXT);
     this._refuseWhileLocked(pos);
     const manifest = pos.disputeManifest;
     if (Number(manifest?.manifest_version) < 5) {

@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import * as btc from "@scure/btc-signer";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { hex } from "@scure/base";
-import { contractKeyState, contractServerKey, keyCutoffAt, onServerKey, setServerKeys } from "../web/src/server-key.js";
+import { CSVMultisigTapscript, InMemoryContractRepository, InMemoryWalletRepository, SingleKey, Wallet } from "@arkade-os/sdk";
+import { KEY_CLOSED_TEXT, arkExitClosed, contractKeyState, contractServerKey, keyCutoffAt, onServerKey, setServerKeys } from "../web/src/server-key.js";
 import { autoRenewal, renewBlocked } from "../web/src/renew.js";
 import { autoUnrollDue } from "../web/src/auto-unroll.js";
 import { isAutoRollDue } from "../web/src/autoroll.js";
@@ -37,6 +38,14 @@ test("the state of a contract's server key", () => {
   assert.equal(contractKeyState(pos(gone, { onchain: true }), NOW), "current", "on Bitcoin the server does not sign");
   assert.equal(contractKeyState({ status: "open", disputeManifest: { manifest_version: 4 } }, NOW), "current");
   assert.equal(contractServerKey({}), null);
+  for (const unreadable of ["soon", "2027-01-01", "-5"]) {
+    setServerKeys(info(unreadable));
+    assert.equal(contractKeyState(pos(old), NOW), "closed", `a last day that cannot be read: ${unreadable}`);
+  }
+  for (const none of ["0", "", null, undefined, 0]) {
+    setServerKeys({ ...info(), deprecatedSigners: [{ pubkey: `03${old.pubHex}`, cutoffDate: none }] });
+    assert.equal(contractKeyState(pos(old), NOW), "old");
+  }
 
   setServerKeys(info(NOW + DAY));
   assert.equal(contractKeyState(pos(old), NOW), "old");
@@ -143,12 +152,12 @@ test("the app moves its own coins to the new key, and spends none under the old 
   await assert.rejects(app({ report: { vtxos: { migrated: [], error: "server busy" } } }).w.refreshCoins(), /server busy/);
 });
 
-test("a server key that changes while the app is open", () => {
+test("a server key that changes while the app is open", async () => {
   const { w } = app();
-  w._useServerInfo({ signerPubkey: `02${old.pubHex}`, deprecatedSigners: [], unilateralExitDelay: "2048" });
+  await w._useServerInfo({ signerPubkey: `02${old.pubHex}`, deprecatedSigners: [], unilateralExitDelay: "2048" });
   assert.equal(hex.encode(w.userArkScript.pkScript), hex.encode(scriptOf(old).pkScript));
   assert.equal(contractKeyState(pos(old), NOW), "current");
-  w._useServerInfo({ ...info(), unilateralExitDelay: "2048" });
+  await w._useServerInfo({ ...info(), unilateralExitDelay: "2048" });
   assert.equal(hex.encode(w.userArkScript.pkScript), hex.encode(scriptOf(now).pkScript));
   assert.equal(contractKeyState(pos(old), NOW), "old");
 });
@@ -162,6 +171,11 @@ test("Spending coins on Bitcoin are claimed with the key they were made with", a
   try {
     coins = [];
     for (const t of ["a", "b", "c"]) coins.push(hex.encode(await w._serverKeyOnBitcoin(t, 0)));
+    // no answer: say so, rather than sign with a guessed key
+    for (const none of [async () => new Response("busy", { status: 503 }), async () => new Response("<html>"), async () => Promise.reject(new Error("offline"))]) {
+      globalThis.fetch = none;
+      await assert.rejects(w._serverKeyOnBitcoin("a", 0), /could not be read from Bitcoin/);
+    }
   } finally {
     globalThis.fetch = real;
   }
@@ -195,4 +209,83 @@ test("the search for lost contracts also looks for those under a former key", as
   };
   const res = await w.scanLostPositions({ counterparties: [{ pubkey: lp.pubHex, name: "LP" }], quorums: [quorum] });
   assert.deepEqual(res.found.map((f) => f.outpoint), [`${"cc".repeat(32)}:0`]);
+});
+
+test("the SDK's wallet follows the new key too, also when there is no coin to move", async () => {
+  const { w } = app();
+  const live = {
+    network: "mutinynet", dust: 330n, sessionDuration: 60n, unilateralExitDelay: DELAY, boardingExitDelay: 7_776_256n, vtxoMinAmount: 1n, vtxoMaxAmount: -1n, utxoMinAmount: 1n, utxoMaxAmount: -1n,
+    forfeitPubkey: `02${other.pubHex}`, forfeitAddress: btc.p2wpkh(hex.decode(`02${other.pubHex}`), btc.TEST_NETWORK).address,
+    checkpointTapscript: hex.encode(CSVMultisigTapscript.encode({ pubkeys: [other.pubXOnly], timelock: { type: "seconds", value: DELAY } }).script),
+    fees: { intentFee: {}, txFeeRate: "0" }, digest: "a",
+  };
+  let served = { ...live, signerPubkey: `02${old.pubHex}`, deprecatedSigners: [] };
+  w.wallet = await Wallet.create({
+    identity: SingleKey.fromHex(user.privHex),
+    arkProvider: { getInfo: async () => served },
+    indexerProvider: {
+      getVtxos: async () => ({ vtxos: [] }),
+      subscribeForScripts: async () => "sub",
+      unsubscribeForScripts: async () => {},
+      getSubscription: async function* (_id, signal) {
+        await new Promise((done) => signal.addEventListener("abort", done)); // open, and silent
+      },
+    },
+    onchainProvider: { getCoins: async () => [], getChainTip: async () => ({ height: 1, time: NOW, hash: "00".repeat(32) }), watchAddresses: async () => () => {} },
+    settlementConfig: false,
+    storage: { walletRepository: new InMemoryWalletRepository(), contractRepository: new InMemoryContractRepository() },
+  });
+  await w._useServerInfo(served);
+  const before = await w.wallet.getAddress();
+  assert.equal(before, scriptOf(old).address("tark", old.pubXOnly).encode());
+  served = { ...live, signerPubkey: `02${now.pubHex}`, deprecatedSigners: info().deprecatedSigners };
+  await w._useServerInfo(served);
+  assert.equal(await w.wallet.getAddress(), scriptOf(now).address("tark", now.pubXOnly).encode());
+  assert.equal(hex.encode(w.wallet.arkServerPublicKey), now.pubHex);
+  // both the old and the new address are still watched for coins
+  const watched = (await (await w.wallet.getContractManager()).getContracts()).map((c) => c.script);
+  for (const key of [old, now]) assert.ok(watched.includes(hex.encode(scriptOf(key).pkScript)));
+
+  await w.wallet.dispose();
+
+  // one that failed is tried again at the next check, though this wallet knows the key already
+  let tries = 0;
+  w.wallet = { arkServerPublicKey: old.pubXOnly, handleServerInfoChanged: async () => void (tries += 1) };
+  await w._useServerInfo(served);
+  await w._useServerInfo(served);
+  assert.equal(tries, 2);
+});
+
+test("past the cutoff the app starts no close and no forced exit on Arkade", async () => {
+  const { w } = app();
+  const past = { pubkey: `02${gone.pubHex}`, cutoffDate: String(Math.floor(Date.now() / 1000) - 60) };
+  await w._useServerInfo({ ...info(), deprecatedSigners: [info().deprecatedSigners[0], past], unilateralExitDelay: "2048" });
+  const asked = [];
+  Object.assign(w, {
+    callLp: async (_t, method) => (asked.push(method), Promise.reject(new Error("the LP was asked"))),
+    getNip17Peer: () => (asked.push("nostr"), { sockets: new Map([[1, 1]]) }),
+    _independentSpot: async () => 100_000,
+  });
+  const save = (p) => localStorage.setItem("p2pfiat_user_positions", JSON.stringify({ x: { positionId: "x", vtxoTxid: "ab".repeat(32), ...p } }));
+  const blind = { targetSlotEpoch: NOW - 600, locks: [], disputeMode: "ark" };
+  save(pos(gone, { pendingBlindExit: blind }));
+  assert.equal(await w.prepareClose("x"), null);
+  await assert.rejects(w.closePosition("x"), { message: KEY_CLOSED_TEXT });
+  await assert.rejects(w.forceOffchainDisputeExit("x"), { message: KEY_CLOSED_TEXT });
+  assert.deepEqual(asked, [], "neither the LP nor a Nostracle was asked");
+
+  // the old key still signs: nothing is held back
+  save(pos(old));
+  await assert.rejects(w.closePosition("x"), /the LP was asked/);
+  // one that a Nostracle signed already may be finished
+  assert.equal(arkExitClosed(pos(gone)), true);
+  assert.equal(arkExitClosed(pos(gone, { pendingDispute: { spot: 1 } })), false);
+  assert.equal(arkExitClosed(pos(gone, { onchain: true })), false, "on Bitcoin it settles");
+});
+
+test("a swept contract from before manifest v7 is paid out, as it cannot move to the new key", () => {
+  const { w } = app();
+  w._disputeLeavesOf = () => [{}];
+  const at = (key, manifest_version) => w.needsPayout({ ...pos(key), disputeManifest: { manifest_version, ark_server_pubkey_hex: key.pubHex } });
+  assert.deepEqual([at(now, 6), at(old, 6), at(gone, 6), at(old, 7), at(gone, 8)], [false, true, true, false, false]);
 });
