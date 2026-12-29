@@ -44,6 +44,7 @@ export function autoRollDueAt(p, nowSecs = Math.floor(Date.now() / 1000)) {
 export function isAutoRollDue(p, nowSecs = Math.floor(Date.now() / 1000)) {
   // a new term locks a v9 long again: only on the user's own tap
   if (p?.side === "long" && longLockOf(p.disputeManifest)) return false;
+  if (p?.onchain) return false; // a contract on Bitcoin can only be closed
   return Boolean(p && p.status === "open" && p.autoRoll === true && nowSecs >= autoRollDueAt(p, nowSecs));
 }
 

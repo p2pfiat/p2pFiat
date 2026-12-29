@@ -47,9 +47,10 @@ export function canFundSend(p) {
  * `first` is a position the user picked: it is always closed, others are added only if needed.
  * `rate(c)` is the value of one unit of currency `c` in `currency`. Throws when the wallet holds
  * less, or would be left with less than a position can be. `margin`: how much more than `debit`
- * may really leave (a swap fee that is not certain yet). The result is the record of the send.
+ * may really leave (a swap fee that is not certain yet). `onBitcoin`: value of positions whose
+ * contract is on Bitcoin, only to explain a shortage. The result is the record of the send.
  */
-export function planFiatSend({ positions, debit, currency, rate = () => 1, first = null, margin = 0, id = `send-${Date.now().toString(36)}` }) {
+export function planFiatSend({ positions, debit, currency, rate = () => 1, first = null, margin = 0, onBitcoin = 0, id = `send-${Date.now().toString(36)}` }) {
   const want = cents(debit);
   if (!(want > 0)) throw new Error("Enter an amount to send");
   const all = (positions || []).map((p) => {
@@ -60,7 +61,11 @@ export function planFiatSend({ positions, debit, currency, rate = () => 1, first
   const total = all.reduce((s, x) => s + x.value, 0);
   const text = (c) => `${(c / 100).toFixed(2)} ${currency}`;
   if (want > total + 0.5) {
-    throw new Error(`The ${currency} wallet holds ${text(total)}. Send more from Spending, or lock more first`);
+    throw new Error(
+      onBitcoin > 0
+        ? `The ${currency} wallet can send ${text(total)} now. Another ${text(cents(onBitcoin))} is on Bitcoin: close that position to use it`
+        : `The ${currency} wallet holds ${text(total)}. Send more from Spending, or lock more first`
+    );
   }
   const forced = first ? all.find((x) => x.p.positionId === first) : null;
   if (first && !forced) throw new Error("The chosen position can no longer be used; choose another");

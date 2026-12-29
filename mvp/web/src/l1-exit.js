@@ -60,6 +60,7 @@ export function csvMaturityStatus({
     stage: remainingSecs === 0 ? "ready" : "waiting_csv",
     remainingSecs,
     unlockAt,
+    blockTime: Number(blockTime || 0),
     tipMedianTime: now,
   };
 }
@@ -110,9 +111,11 @@ export function evaluatePositionExitPolicy({
   closeRefused = false,
   legacy = false,
   csvReady = false,
+  togetherReady = csvReady, // closing with the other side: a v9 long waits longer to settle alone
   exitDelaySecs = null,
   csvUnlockAt = null,
   tipMedianTime = null,
+  nowSecs = Math.floor(Date.now() / 1000),
   stepStuck = false,
 }) {
   const isL1Position = Boolean(pos?.onchain);
@@ -122,7 +125,9 @@ export function evaluatePositionExitPolicy({
   const arkOnlineWarning = canExitArk && arkOnline !== false;
   const chainNow = Number(tipMedianTime || Math.floor(Date.now() / 1000));
   // v9: while this user's long is locked, nothing but moving the coin to Bitcoin is possible
-  const locked = lockedUntil(pos?.disputeManifest, pos?.userPubHex, chainNow);
+  // Onchain the lock is a delay that the CSV status checks, so the end of the term is read off the
+  // same clock as the LP and the card do; the offchain leaves follow Bitcoin's own time.
+  const locked = lockedUntil(pos?.disputeManifest, pos?.userPubHex, isL1Position ? nowSecs : chainNow);
   const lockText = locked ? `This long is locked until ${new Date(locked * 1000).toLocaleString()}; it can be closed after that.` : null;
   const canCoopCloseOnArk = !isL1Position && !locked && !legacy && arkOnline !== false;
   const canRollOrRenew = !isL1Position && !legacy;
@@ -136,7 +141,8 @@ export function evaluatePositionExitPolicy({
 
   if (isL1Position) {
     const requiresCsvWait = !csvReady;
-    const canCoopCloseOnL1 = !legacy && !locked && Boolean(pos?.exitScriptHex) && Boolean(pos?.contractPkScriptHex);
+    const closeSent = Boolean(pos.disputeBroadcastTxid); // waits for a block: nothing else to sign
+    const canCoopCloseOnL1 = !legacy && !locked && !closeSent && Boolean(pos?.exitScriptHex) && Boolean(pos?.contractPkScriptHex);
     // the refund waits longer onchain than the dispute leaves; older refunds do not
     let extraWait = 0;
     let refundReadable = true;
@@ -150,7 +156,7 @@ export function evaluatePositionExitPolicy({
     }
     const refundOpensAt = csvUnlockAt ? Math.max(refundUnlockAt, Number(csvUnlockAt) + extraWait) : null;
     const refundWaits = extraWait >= 512 && !(refundOpensAt && chainNow >= refundOpensAt);
-    const canBroadcastL1Refund = hasSignedRefund && refundReadable && !requiresCsvWait && refundUnlocked && !refundWaits;
+    const canBroadcastL1Refund = hasSignedRefund && !closeSent && refundReadable && !requiresCsvWait && refundUnlocked && !refundWaits;
     return {
       isL1Position,
       canExitArk,
@@ -159,8 +165,10 @@ export function evaluatePositionExitPolicy({
       canCoopCloseOnL1,
       canRollOrRenew,
       // onchain the refund's clock runs: the user must not have to wait for the LP to refuse a close
-      canForceExitDlc: hasDispute && !locked,
+      canForceExitDlc: hasDispute && !locked && !closeSent,
       canForceExitDlcOnArk: false,
+      togetherWait: !togetherReady,
+      offerForceExit: hasDispute && !locked && !closeSent && !requiresCsvWait && lpAllowsForce,
       hasSignedRefund,
       refundUnlockAt: refundOpensAt || refundUnlockAt,
       refundUnlocked: refundUnlocked && !requiresCsvWait && !refundWaits,
@@ -169,6 +177,8 @@ export function evaluatePositionExitPolicy({
         ? "No co-signed refund transaction stored for this position."
         : !refundReadable
           ? "The stored refund transaction cannot be read."
+        : closeSent
+          ? "The closing transaction is sent and waits for a Bitcoin block."
         : requiresCsvWait
           ? "Waiting for L1 exit delay (CSV) before the refund can broadcast."
           : !refundUnlocked
@@ -183,8 +193,12 @@ export function evaluatePositionExitPolicy({
         ? "Legacy position has no Nostracle dispute path."
         : locked
           ? lockText
+        : closeSent
+          ? "The closing transaction is sent and waits for a Bitcoin block."
         : requiresCsvWait
-          ? "Waiting for L1 exit delay (CSV) before the L1 close tx can confirm."
+          ? csvUnlockAt
+            ? `Possible from ${new Date((nowSecs + Math.max(0, csvUnlockAt - chainNow)) * 1000).toLocaleString()}.`
+            : "Waiting for L1 exit delay (CSV) before the L1 close tx can confirm."
           : !lpAllowsForce
             ? "LP is online — Close on L1 at Spot is cheaper and faster. Use Force Exit if the LP stalls."
             : null,

@@ -54,6 +54,7 @@ import {
   LOST_BOUNTY_TEXT,
   spotFromHealth,
 } from "./autoroll.js";
+import { l1CloseLabel, l1CloseTimes, l1PositionText } from "./l1-position.js";
 import { lockAgainText, lockedUntil, partyExitDelaySecs } from "./long-lock.js";
 import {
   BrowserP2pFiatWallet,
@@ -2662,6 +2663,7 @@ function updateWalletView() {
     longs,
     longSats: lastLongSats,
     longFiat: spot > 0 ? fmtFiat(lastLongFiat) : "",
+    onBitcoinFiat: onBitcoinFiat() > 0 ? fmtFiat(onBitcoinFiat(), activeCurrency) : "",
     attention,
     refreshing,
     p2pOrder: !$("my-p2p-order-banner").classList.contains("hidden"),
@@ -2737,6 +2739,7 @@ function renderPositions() {
       const expanded =
         expandedPositions.has(p.positionId) || openExitDrawers.has(p.positionId) || Boolean(isOpen && p.pendingBlindExit);
       const csvSt = p.onchain ? l1CsvCache.get(p.vtxoTxid) : null;
+      const l1Times = p.onchain ? l1CloseTimes(p, csvSt, nowSecs) : null;
       const lpState = positionLpState(p);
       const policy = isOpen
         ? evaluatePositionExitPolicy({
@@ -2747,6 +2750,7 @@ function renderPositions() {
             stepStuck: Boolean(stuckStep(p, Math.floor(Date.now() / 1000))),
             legacy,
             csvReady: Boolean(csvSt?.ready),
+            togetherReady: Boolean(l1Times?.together),
             exitDelaySecs: Number(appWallet?.exitDelaySecs || 0) || null,
             csvUnlockAt: csvSt?.unlockAt || null,
             tipMedianTime: csvSt?.tipMedianTime || null,
@@ -2873,15 +2877,14 @@ function renderPositions() {
         : isOpen
         ? policy.isL1Position
           ? `<div class="action-row">
-               <button class="btn danger small" data-close-l1="${p.positionId}" ${policy.canCoopCloseOnL1 && !policy.requiresCsvWait ? "" : "disabled"}>
-                 ${
-                   policy.requiresCsvWait
-                     ? csvSt?.stage === "waiting_csv"
-                       ? `⏳ Close on L1 at Spot (~${formatDurationShort(csvSt.remainingSecs)} CSV)`
-                       : "⏳ Waiting for L1 confirmation…"
-                     : "Close on L1 at Spot"
-                 }
+               <button class="btn danger small" data-close-l1="${p.positionId}" ${policy.canCoopCloseOnL1 && !policy.togetherWait ? "" : "disabled"}>
+                 ${escapeHtml(l1CloseLabel(l1Times, fmtTxWhen))}
                </button>
+               ${
+                 policy.offerForceExit
+                   ? `<button class="btn danger small" data-dispute="${p.positionId}" title="Settles at the price of the Nostracles, about 10 minutes later. The other side is not needed.">⚡ Close without the LP</button>`
+                   : ""
+               }
                <button class="btn secondary small" data-refresh-l1="${p.positionId}">↻ Refresh L1</button>
              </div>
              <div class="wt-footer">
@@ -2924,7 +2927,7 @@ function renderPositions() {
           </summary>
           <div class="pos-body">
           <div data-tx-step="${escapeHtml(p.positionId)}" class="autoroll-status" hidden></div>
-          ${isOpen && p.pendingBlindExit ? blindExitBannerHtml(p) : ""}
+          ${isOpen && p.pendingBlindExit && !p.disputeBroadcastTxid ? blindExitBannerHtml(p) : ""}
           <div class="pos-meta">
             ID: <code>${p.positionId}</code>${p.rollCount ? ` · <span class="accent-green">Rolled ${p.rollCount}×</span>` : ""} · ${isLong ? "Funding" : "Yield"}: <span class="${yieldBps >= 0 ? "accent-green" : "accent-red"}">${fmtYield(yieldBps)}</span><br/>
             Entry: ${pSym}${Number(p.openSpotPrice ?? p.openSpotUsd).toLocaleString()}${isLong ? ` · Liq: <strong>${pSym}${liqPrice.toLocaleString()}</strong>` : ""}${marginSats(p) ? ` · Your margin: ${marginSats(p).toLocaleString()} sats` : ""}<br/>
@@ -4950,7 +4953,7 @@ function positionTxLinksHtml(p) {
     txLinkHtml(p.vtxoTxid, rolls > 0 ? "Latest roll" : "Lock"),
     rolls > 0 ? txLinkHtml(p.prevVtxoTxid, rolls === 1 ? "Lock" : "Previous roll") : "",
     txLinkHtml(p.closeTxid, p.settledOnchain ? "Forced exit" : "Close", p.settledOnchain ? { l1: true } : undefined),
-    txLinkHtml(p.disputeBroadcastTxid, "Forced exit", { l1: true }),
+    txLinkHtml(p.disputeBroadcastTxid === p.closeTxid ? null : p.disputeBroadcastTxid, "Forced exit", { l1: true }),
   ].filter(Boolean);
   return links.length ? `<br/>Transactions: ${links.join(" · ")}` : "";
 }
@@ -4985,13 +4988,8 @@ const EXPIRY_WARN_MS = 2 * 86_400_000;
 
 function contractExpiryHtml(p) {
   if (p.onchain) {
-    const csv = l1CsvCache.get(p.vtxoTxid);
-    const csvTxt = csv?.ready
-      ? ` · <span class="accent-green">✓ CSV delay passed — ready to close on L1</span>`
-      : csv?.stage === "waiting_csv"
-        ? ` · ⏳ CSV exit delay: ~${formatDurationShort(csv.remainingSecs)} remaining`
-        : " · ⏳ Checking L1 CSV delay…";
-    return `<br/><span style="color:var(--accent)">⛓ Active Bitcoin L1 Position (no Arkade expiry; Roll/Renew disabled)${csvTxt}</span>`;
+    const times = l1CloseTimes(p, l1CsvCache.get(p.vtxoTxid));
+    return `<br/><span style="color:var(--accent)">⛓ ${escapeHtml(l1PositionText(p, times, { fmt: fmtTxWhen }))}</span>`;
   }
   const coin = contractCoins[p.vtxoTxid];
   const exiting = autoExitText(p);
@@ -5365,6 +5363,18 @@ const lnLeaving = (sats) =>
   lnFees ? Math.ceil(sats * (1 + Number(lnFees.percentage || 0) / 100)) + Number(lnFees.minerFees || 0) : Math.ceil(sats * 1.01);
 const lnMargin = (fiat) => Math.max(0.02, Math.ceil(fiat) / 100);
 
+/** The fiat positions on Bitcoin, in the chosen currency: part of the balance, but it cannot be sent. */
+function onBitcoinFiat() {
+  const spot = spots[activeCurrency] || 0;
+  return Object.values(loadPositions())
+    .filter((p) => p?.status === "open" && p.onchain && p.side !== "long")
+    .reduce((sum, p) => {
+      const cur = (p.currency || "USD").toUpperCase();
+      const rate = cur === activeCurrency ? 1 : spots[cur] > 0 ? spot / spots[cur] : 0;
+      return sum + (Number(p.notional ?? p.notionalUsd ?? 0) + computeAccruedInterestUsd(p, Date.now())) * rate;
+    }, 0);
+}
+
 function planSendFromFiat(debit, { first = null, without = new Set(), margin = 0 } = {}) {
   const spot = spots[activeCurrency];
   return planFiatSend({
@@ -5374,6 +5384,7 @@ function planSendFromFiat(debit, { first = null, without = new Set(), margin = 0
     rate: (other) => (spot > 0 && spots[other] > 0 ? spot / spots[other] : 0),
     first,
     margin,
+    onBitcoin: onBitcoinFiat(),
   });
 }
 
@@ -5706,6 +5717,13 @@ function blindExitBannerHtml(p) {
   const at = new Date(c.slot * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const locked = (p.pendingBlindExit.locks || []).length;
   const mode = p.pendingBlindExit.disputeMode === "ark" ? "on Ark" : "on L1";
+  if (p.refusedCloseTxid) {
+    return `<div class="autoroll-status warn">
+      ⚠ <strong>Bitcoin refuses the closing transaction</strong>, most likely because the network fees rose. The app sends it
+      again every few minutes. You can also close at spot with the other side.
+      <button class="link-btn" data-blind-settle="${p.positionId}">Try now</button>
+    </div>`;
+  }
   return `<div class="autoroll-status warn" data-blind-banner="${p.positionId}">
       ⏳ <strong>Forced exit ${mode} requested: keep this app open.</strong>
       ${locked} Nostracle${locked === 1 ? "" : "s"} locked the price of ${at}. It settles by itself in
@@ -5719,7 +5737,7 @@ async function settleBlindExit(id) {
   blindSettleState.set(id, st);
   const pos = loadPositions()[id];
   const pending = pos?.pendingBlindExit;
-  if (st.running || !pending || pos.status !== "open" || !appWallet) return;
+  if (st.running || !pending || pos.status !== "open" || pos.disputeBroadcastTxid || !appWallet) return;
   st.running = true;
   const btn = document.querySelector(`[data-blind-settle="${id}"]`);
   if (btn) {
@@ -5729,8 +5747,10 @@ async function settleBlindExit(id) {
   const cur = (pos.currency || activeCurrency || "USD").toUpperCase();
   const spot = spots[cur] || spots.USD || null;
   try {
+    // asked for on Arkade, but the coin went to Bitcoin since: it settles there
+    const onArk = pending.disputeMode === "ark" && !pos.onchain;
     const res =
-      pending.disputeMode === "ark"
+      onArk
         ? await walletTx.run(`Force closing ${id} on Ark`, () => appWallet.forceOffchainDisputeExit(id, spot))
         : await appWallet.forceDisputeExit(id, spot);
     if (res?.status === "waiting_slot") {
@@ -5739,10 +5759,11 @@ async function settleBlindExit(id) {
       renderPositions();
       return;
     }
+    if (pos.onchain && !res.broadcastTxid) throw new Error(res.broadcastError || "the closing transaction was not sent");
     blindSettleState.delete(id);
     closeRefusedMap.delete(id);
     showToast(
-      pending.disputeMode === "ark"
+      onArk
         ? `⚡ ${res.signedCount}/${res.totalOracles} Nostracles settled ${id} on Ark: +${Number(res.userPayoutSats || 0).toLocaleString()} sats in Spending BTC`
         : res.broadcastTxid
           ? `⚡ ${res.signedCount}/${res.totalOracles} Nostracles signed ${id}. Broadcast: ${res.broadcastTxid.slice(0, 14)}…`
@@ -5776,7 +5797,7 @@ function tickBlindExits() {
   if (!document.querySelector("[data-blind-banner]")) return;
   const now = Math.floor(Date.now() / 1000);
   for (const p of Object.values(loadPositions())) {
-    if (p?.status !== "open" || !p.pendingBlindExit) continue;
+    if (p?.status !== "open" || !p.pendingBlindExit || p.disputeBroadcastTxid) continue;
     const c = blindExitCountdown(p.pendingBlindExit, now);
     if (!c) continue;
     const st = blindSettleState.get(p.positionId);
@@ -5784,7 +5805,9 @@ function tickBlindExits() {
     if (el) el.textContent = c.label;
     const btn = document.querySelector(`[data-blind-settle="${p.positionId}"]`);
     if (btn && c.slotPassed && btn.disabled && !st?.running) btn.disabled = false;
-    if (c.due && !st?.running && (st?.attempts || 0) < BLIND_AUTO_ATTEMPTS && Date.now() >= (st?.nextAt || 0)) {
+    // Bitcoin refuses it until the delay is over; one it refused after that is sent again by itself
+    const waits = p.refusedCloseTxid || (p.onchain && !l1CsvCache.get(p.vtxoTxid)?.ready);
+    if (c.due && !waits && !st?.running && (st?.attempts || 0) < BLIND_AUTO_ATTEMPTS && Date.now() >= (st?.nextAt || 0)) {
       settleBlindExit(p.positionId);
     }
   }
