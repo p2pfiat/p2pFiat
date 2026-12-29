@@ -117,6 +117,7 @@ import { assertPreparedRollStillValid } from "./roll-flow.js";
 import { chainHops, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
+import { autoExitBegun, autoExitOf, chainExpiresAt, FUND_RETRY_MS, unrollFunding } from "./auto-unroll.js";
 import {
   checkStrictOpenProposal,
   getOpenMode,
@@ -5351,7 +5352,7 @@ export class BrowserP2pFiatWallet {
   /** Only the coin is new: whatever else changed meanwhile (an auto-roll setting) is kept. */
   _applyRenewedCoin(positionId, coin) {
     const map = loadPositions();
-    const { pendingRenew, pendingDispute, lastDisputeTxHex, disputeBroadcastTxid, ...kept } = map[positionId];
+    const { pendingRenew, pendingDispute, lastDisputeTxHex, disputeBroadcastTxid, l1Exit, autoExit, ...kept } = map[positionId];
     const spentCoins = withSpentCoin(kept, coin.vtxoTxid, Math.floor(Date.now() / 1000));
     map[positionId] = { ...kept, ...coin, spentCoins };
     savePositions(map);
@@ -6868,7 +6869,10 @@ export class BrowserP2pFiatWallet {
     }));
   }
 
-  /** Create an SDK AnchorBumper funded from Bitcoin Vault (`vaultKey`, or `userKey` exit proceeds). */
+  /**
+   * Create an SDK AnchorBumper funded from Bitcoin Vault (`vaultKey`, or `userKey` exit proceeds:
+   * the one that holds more, as a fee transaction spends the coins of one key).
+   */
   async getVaultBumper() {
     const netName = String(this.info?.network || "mutinynet").toLowerCase();
     const vaultBumper = await OnchainWallet.create(
@@ -6877,19 +6881,16 @@ export class BrowserP2pFiatWallet {
       this.esploraProvider
     );
     const vaultBal = Number(await vaultBumper.getBalance().catch(() => 0));
-    if (vaultBal > 0) {
-      return { bumper: vaultBumper, balanceSats: vaultBal, address: this.vaultPayment.address };
-    }
     const exitBumper = await OnchainWallet.create(
       SingleKey.fromHex(this.userKey.privHex),
       netName,
       this.esploraProvider
     );
     const exitBal = Number(await exitBumper.getBalance().catch(() => 0));
-    if (exitBal > 0) {
+    if (exitBal > vaultBal) {
       return { bumper: exitBumper, balanceSats: exitBal, address: this.exitPayment.address };
     }
-    return { bumper: vaultBumper, balanceSats: 0, address: this.vaultPayment.address };
+    return { bumper: vaultBumper, balanceSats: vaultBal, address: this.vaultPayment.address };
   }
 
   async _resolveUnrollChain(outpoint, kind, positionId) {
@@ -7061,6 +7062,114 @@ export class BrowserP2pFiatWallet {
       waitingConfirm: step.type === Unroll.StepType.WAIT,
       done,
     };
+  }
+
+  /** When the contract coin of `pos` expires according to its cached exit chain, for when Arkade is offline; 0: not known. */
+  cachedCoinExpiry(pos) {
+    return chainExpiresAt(this.unrollStore?.getPosition(`${pos?.vtxoTxid}:${Number(pos?.vtxoVout || 0)}`)?.chain);
+  }
+
+  _saveAutoExit(positionId, coin, patch) {
+    const map = loadPositions();
+    const pos = map[positionId];
+    if (!pos || pos.vtxoTxid !== coin) return { state: "gone" };
+    pos.autoExit = { ...(autoExitOf(pos) || {}), coin, at: Date.now(), ...patch };
+    savePositions(map);
+    return pos.autoExit;
+  }
+
+  /**
+   * One step of putting the contract coin of a position onchain, without the user (see
+   * auto-unroll.js for when). Returns the state it saves as `autoExit`:
+   *   "unrolling"  a transaction is onchain or on its way there; call again
+   *   "retry"      the network did not accept the step yet; call again
+   *   "funding"    sats for the fees are on their way to the Vault; call again
+   *   "no_funds"   `needSats` more are needed at `address`, and Spending cannot pay them
+   *   "too_costly" the fees (`costSats`) are above `maxCostSats`
+   *   "onchain"    done: the contract is on Bitcoin
+   *   "gone"       nothing to do any more: the coin was settled, renewed or swept
+   *   "unsure"     Arkade is offline and an earlier transaction may have spent the coin
+   * Once a step is onchain the exit is finished whatever it costs: halfway, the coin is lost.
+   */
+  async autoUnrollStep(positionId, { maxCostSats = Infinity } = {}) {
+    const pos = loadPositions()[positionId];
+    if (!pos || pos.status !== "open" || pos.onchain) return { state: "gone" };
+    const coinId = pos.vtxoTxid;
+    const outpoint = `${coinId}:${Number(pos.vtxoVout || 0)}`;
+    const save = (patch) => this._saveAutoExit(positionId, coinId, patch);
+    save({}); // its turn is now, also when this step fails
+
+    const r = this.arkOnline === false ? null : await this.indexerProvider.getVtxos({ outpoints: [{ txid: coinId, vout: Number(pos.vtxoVout || 0) }] }).catch(() => null);
+    const coin = r?.vtxos?.[0];
+    if (coin && !coin.isUnrolled && (coin.isSpent || coin.isSwept)) return save({ state: "gone" });
+    if (!coin && !autoExitBegun(pos) && (pos.checkpointInFlight || pos.pendingRenew)) return save({ state: "unsure" });
+
+    const plan = await this.planUnroll({ outpoint, kind: "position", positionId });
+    if (!plan.alreadyConfirmed && !autoExitBegun(pos)) {
+      if (plan.estimatedFeeSats > maxCostSats) return save({ state: "too_costly", costSats: plan.estimatedFeeSats });
+      const wait = await this._fundUnroll(positionId, coinId, plan.estimatedFeeSats);
+      if (wait) return wait;
+    }
+    const before = loadPositions()[positionId]?.l1Exit;
+    let res;
+    try {
+      res = await this.executeUnrollStep({ outpoint, kind: "position", positionId });
+    } catch (err) {
+      if (!/insufficient funds/i.test(String(err?.message || err))) throw err;
+      // the fee rate rose on the way
+      return (await this._fundUnroll(positionId, coinId, plan.estimatedFeeSats)) || save({ state: "retry" });
+    }
+    if (res.done) return save({ state: "onchain" });
+    if (res.waitingConfirm) return save({ state: "unrolling" });
+    // the SDK does not say when the network refuses a step: look
+    if (await this._txKnown(res.txid)) {
+      return save({ state: "unrolling", stepAt: Date.now(), steps: Number(autoExitOf(loadPositions()[positionId])?.steps || 0) + 1 });
+    }
+    const map = loadPositions();
+    if (map[positionId]) {
+      if (before) map[positionId].l1Exit = before;
+      else delete map[positionId].l1Exit;
+      savePositions(map);
+    }
+    return save({ state: "retry" });
+  }
+
+  /** Whether Bitcoin's network has this transaction, confirmed or not. */
+  async _txKnown(txid) {
+    const res = await fetch(`${this.esploraUrl || getEsploraUrl()}/tx/${txid}/status`).catch(() => null);
+    return Boolean(res?.ok);
+  }
+
+  /**
+   * See that the Vault can pay `costSats` of unroll fees: null when it can, else the saved state.
+   * What is missing comes from Spending, through an Arkade batch, which needs only the operator.
+   */
+  async _fundUnroll(positionId, coinId, costSats) {
+    const save = (patch) => this._saveAutoExit(positionId, coinId, patch);
+    const vb = await this.getVaultBalance();
+    if (vb.error) throw new Error("the balance of the Bitcoin Vault could not be read");
+    const sum = (payout, confirmed) =>
+      vb.utxos.filter((u) => Boolean(u.payout) === payout && Boolean(u.status?.confirmed) === confirmed).reduce((s, u) => s + Number(u.value || 0), 0);
+    const plan = unrollFunding(costSats, {
+      vault: { confirmed: sum(false, true), unconfirmed: sum(false, false) },
+      payouts: { confirmed: sum(true, true), unconfirmed: sum(true, false) },
+    });
+    if (plan.state === "ready") return null;
+    if (plan.state === "wait") return save({ state: "funding" });
+    const prev = autoExitOf(loadPositions()[positionId]);
+    if (Date.now() - Number(prev?.fundAt || 0) < FUND_RETRY_MS) return save({}); // as it was
+    const short = { state: "no_funds", needSats: plan.sats, address: this.vaultPayment.address };
+    if (this.arkOnline === false) return save(short);
+    const available = Number((await this.wallet.getBalance().catch(() => null))?.available || 0);
+    if (available < plan.sats) return save(short);
+    save({ state: "funding", fundAt: Date.now() });
+    try {
+      const fundTxid = await this.moveArkadeToVault(plan.sats);
+      return save({ state: "funding", movedSats: plan.sats, fundTxid: String(fundTxid || "") });
+    } catch (err) {
+      console.warn(`[auto-exit] ${positionId}: moving fees to the Vault failed:`, err?.message || err);
+      return save(short);
+    }
   }
 
   /** Check L1 confirmation + BIP-68 CSV maturity for a confirmed contract or Spending VTXO. */

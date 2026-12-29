@@ -134,6 +134,7 @@ import { coverPrice, coverWarning, estimatedPayoutSats, exitReserveOf, longPnl, 
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
 import { autoRenewal, isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
+import { AUTO_UNROLL_MAX_COST, autoExitOf, autoUnrollDue, nextAutoUnroll, watchtowerWillExit } from "./auto-unroll.js";
 import { OPEN_MODE_TEXT, OPEN_MODES, anchorNow, getOpenMode, lpOpenModes, manualAnchorOffer, setOpenMode } from "./open-modes.js";
 import { cameraErrorText, startQrScan } from "./qr-scan.js";
 import {
@@ -4993,6 +4994,8 @@ function contractExpiryHtml(p) {
     return `<br/><span style="color:var(--accent)">⛓ Active Bitcoin L1 Position (no Arkade expiry; Roll/Renew disabled)${csvTxt}</span>`;
   }
   const coin = contractCoins[p.vtxoTxid];
+  const exiting = autoExitText(p);
+  if (exiting && !coin?.swept) return `<br/><span class="accent-red">⚠ ${escapeHtml(exiting)}</span>`;
   if (!coin) return "";
   if (coin.swept) {
     return `<br/><span class="accent-red">⚠ The Arkade operator swept this contract's coin: it cannot be rolled or closed the usual way. You and the LP can still recover it together, through an Arkade batch${appWallet?.needsPayout(p) ? "" : "; the app does that by itself while it is open and the LP is online"}.</span>${renewHtml(p, coin)}`;
@@ -5248,6 +5251,73 @@ async function checkRenewals() {
   } finally {
     renewInFlight = false;
   }
+}
+
+// ---- A contract coin that is not renewed in time goes onchain by itself (see auto-unroll.js)
+
+/** What the user reads about the app's own exit of the coin of `p`, or "". */
+function autoExitText(p) {
+  const e = autoExitOf(p);
+  const sats = (n) => Number(n || 0).toLocaleString();
+  switch (e?.state) {
+    case "unrolling":
+    case "retry":
+      return `This contract's coin was not renewed in time, so the app is moving it to Bitcoin (${Number(e.steps || 0)} transaction${Number(e.steps || 0) === 1 ? "" : "s"} so far). Keep the app open. The position itself does not change.`;
+    case "funding":
+      return "This contract's coin must go to Bitcoin before it expires. The app is moving sats from Spending to your Bitcoin Vault to pay the network fees. Keep the app open.";
+    case "no_funds":
+      return `This contract's coin must go to Bitcoin before it expires, and the network fees cannot be paid from Spending. Send about ${sats(e.needSats)} sats onchain to your Bitcoin Vault: ${e.address}`;
+    case "too_costly":
+      return `This contract's coin expires soon. Moving it to Bitcoin costs about ${sats(e.costSats)} sats, more than half of your share, so the app does not do that by itself.`;
+    case "unsure":
+      return "This contract's coin expires soon, but Arkade is offline and an earlier transaction may have spent it already.";
+    default:
+      return "";
+  }
+}
+
+/** Once a minute: one step for one position. */
+async function checkAutoUnrolls() {
+  if (!appWallet || renewInFlight || walletTx.busy()) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  const tries = renewTries();
+  const due = nextAutoUnroll(
+    Object.values(loadPositions()).filter((p) => {
+      const coin = contractCoins[p.vtxoTxid];
+      return autoUnrollDue(p, {
+        expiresAt: coin ? coin.expiresAt.getTime() / 1000 : appWallet.cachedCoinExpiry(p),
+        swept: Boolean(coin?.swept),
+        watched: watchtowerWillExit(p, getWatchtowerPubkey(), coin?.steps),
+        lastTryAt: Number(tries[p.positionId]?.at || 0) / 1000,
+        legacy: hasLegacyDisputeLeaf(p),
+      }).due;
+    })
+  );
+  if (!due) return;
+  const id = due.positionId;
+  const before = autoExitText(due);
+  renewInFlight = true; // no renewal of a coin that is leaving
+  try {
+    const spot = Number(spots[String(due.currency || "USD").toUpperCase()] || due.openSpotPrice || due.openSpotUsd || 0);
+    const share = spot > 0 ? estimatePositionSats(due, spot) : 0;
+    const res = await walletTx.run(`Moving ${id} to Bitcoin`, () =>
+      appWallet.autoUnrollStep(id, { maxCostSats: Math.floor(share * AUTO_UNROLL_MAX_COST) })
+    );
+    const now = loadPositions()[id];
+    if (res.state === "onchain") {
+      showToast(`⛓ ${id} is on Bitcoin now: its coin was not renewed in time. The position itself did not change.`, 9000);
+      contractExpiryAt = 0;
+      await refreshContractExpiry();
+    } else if (now && autoExitText(now) && autoExitText(now) !== before) {
+      showToast(`⚠ ${id}: ${autoExitText(now)}`, 9000);
+    }
+  } catch (err) {
+    reportCaught(err, "checkAutoUnrolls");
+    console.warn(`[auto-exit] ${id}:`, err?.message || err);
+  } finally {
+    renewInFlight = false;
+  }
+  renderPositions();
 }
 
 // ---- A send from the fiat wallet that still has positions to close or open (see fiat-send.js)
@@ -10068,6 +10138,7 @@ async function boot() {
   setTimeout(finishFiatSend, 15_000);
   setInterval(finishFiatSend, 60_000);
   setInterval(checkRenewals, 60_000);
+  setInterval(checkAutoUnrolls, 60_000);
   setInterval(triggerAutoRecovery, 30_000);
   setInterval(tickBlindExits, 1_000);
   setInterval(() => {
