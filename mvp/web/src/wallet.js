@@ -114,6 +114,7 @@ import {
 } from "./pending-recovery.js";
 import { createCoinReservations } from "./tx-queue.js";
 import { assertPreparedRollStillValid } from "./roll-flow.js";
+import { KEY_CLOSED_TEXT, arkExitClosed, contractKeyState, contractServerKey, movedSats, onScript, onServerKey, setServerKeys } from "./server-key.js";
 import { chainHops, coinTermSecs, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
@@ -1135,8 +1136,48 @@ export class BrowserP2pFiatWallet {
     const net = this.btcNet || btcNetworkFor(this.info?.network || getArkServerConfig().network, btc);
     this.btcNet = net;
     this.exitPayment = btc.p2tr(this.userKey.pubXOnly, undefined, net);
+    setServerKeys(this.info);
     // Coins picked for a transaction in progress; never picked twice (see tx-queue.js).
     this._coins = createCoinReservations();
+  }
+
+  /** Arkade's answer to `/v1/info`. Its key may have changed while the app was open. */
+  async _useServerInfo(info) {
+    this.info = info;
+    setServerKeys(info);
+    const serverXOnly = toXOnly(hex.decode(info.signerPubkey));
+    const exitDelaySecs = BigInt(info.unilateralExitDelay);
+    const keyHex = hex.encode(serverXOnly);
+    if (!this.serverXOnly || keyHex !== hex.encode(this.serverXOnly) || exitDelaySecs !== BigInt(this.exitDelaySecs)) {
+      this.serverXOnly = serverXOnly;
+      this.exitDelaySecs = exitDelaySecs;
+      this.userArkScript = this._ownArkScript(serverXOnly);
+    }
+    // The SDK's wallet holds the key it started with. Without this it would keep giving out the old
+    // address and not see what arrives on the new one. When it fails, the next check tries again.
+    const walletKey = this.wallet?.arkServerPublicKey;
+    if (walletKey && hex.encode(toXOnly(walletKey)) !== keyHex) await this.wallet.handleServerInfoChanged(info);
+  }
+
+  /** The script of this wallet's coins under the server key `serverXOnly`. */
+  _ownArkScript(serverXOnly) {
+    return new DefaultVtxo.Script({
+      pubKey: this.userKey.pubXOnly,
+      serverPubKey: serverXOnly,
+      csvTimelock: { type: "seconds", value: BigInt(this.exitDelaySecs) },
+    });
+  }
+
+  /** The server key that the coin `txid:vout` on Bitcoin was made with; the present one when unknown. */
+  async _serverKeyOnBitcoin(txid, vout) {
+    const former = deprecatedServerXOnlyKeys(this.info);
+    if (!former.length) return this.serverXOnly;
+    const res = await fetch(`${this.esploraUrl || getEsploraUrl()}/tx/${txid}`).catch(() => null);
+    const tx = res?.ok ? await res.json().catch(() => null) : null;
+    // guessing the key would only make a transaction that Bitcoin refuses
+    if (!tx) throw new Error(`${txid.slice(0, 10)}… could not be read from Bitcoin; try again in a moment`);
+    const script = String(tx?.vout?.[Number(vout || 0)]?.scriptpubkey || "").toLowerCase();
+    return former.find((k) => hex.encode(this._ownArkScript(k).pkScript) === script) || this.serverXOnly;
   }
 
   /** Probe live Arkade server status and lazily initialize the SDK Wallet if it comes back online. */
@@ -1147,11 +1188,9 @@ export class BrowserP2pFiatWallet {
         new Promise((_, reject) => setTimeout(() => reject(new Error("Arkade timeout")), 6_000)),
       ]);
       if (!info?.signerPubkey) throw new Error("Invalid Arkade info");
-      this.info = info;
+      await this._useServerInfo(info);
       this.btcNet = btcNetworkFor(info.network || getArkServerConfig().network, btc);
       setBountyNetwork(info.network || getArkServerConfig().network); // the LP does the same
-      this.serverXOnly = toXOnly(hex.decode(info.signerPubkey));
-      this.exitDelaySecs = BigInt(info.unilateralExitDelay);
       saveCachedArkInfo(localStorage, info, this.arkScope || getArkScope());
       if (!this.wallet) {
         this.wallet = await Wallet.create({
@@ -1332,12 +1371,30 @@ export class BrowserP2pFiatWallet {
   }
 
   /**
+   * This wallet's coins on Arkade that its transactions can spend: those under the key the server
+   * has now. One that is still under a former key first moves (`moveCoinsToNewKey`).
+   */
+  async ownVtxos() {
+    return onScript(await this.wallet.getVtxos(), this.userArkScript);
+  }
+
+  /**
+   * Arkade has a new key: take the coins that are still under a former one along, with an ordinary
+   * payment to this wallet itself. That is free. Returns how many sats moved.
+   */
+  async moveCoinsToNewKey(coins) {
+    const left = coins.length - onScript(coins, this.userArkScript).length;
+    return left ? movedSats(await (await this.wallet.getVtxoManager()).migrateDeprecatedSignerVtxos()) : 0;
+  }
+
+  /**
    * Renew this wallet's coins through a batch when they expire soon or their exit chain is long.
    * Returns the reason, or null when nothing was needed. Coins in use are not touched.
    */
   async refreshCoins() {
     if (!this.wallet || this.arkOnline === false || this._coins.size() > 0) return null;
     const coins = await this.wallet.getVtxos();
+    if (await this.moveCoinsToNewKey(coins)) return "Arkade has a new key";
     const plan = refreshPlan(coins, { maxHops: await chainHops(this.indexerProvider, coins) });
     if (!plan) return null;
     const manager = await this.wallet.getVtxoManager();
@@ -1769,7 +1826,7 @@ export class BrowserP2pFiatWallet {
     const cleanSpread = sanitizeP2pSpreadBps(spreadBps);
     const priced = priceP2pQuote({ side: takerSide, notional, spotPrice, spreadBps: cleanSpread });
     const requiredSats = priced.lpCollateralSats;
-    const vtxos = await this.wallet.getVtxos();
+    const vtxos = await this.ownVtxos();
     const spendable = vtxos.filter((v) => Number(v.value) >= requiredSats);
     const totalAvail = vtxos.reduce((s, v) => s + Number(v.value || 0), 0);
     if (spendable.length === 0) {
@@ -1950,7 +2007,7 @@ export class BrowserP2pFiatWallet {
           )
         : null;
 
-      const myVtxos = await this.wallet.getVtxos();
+      const myVtxos = await this.ownVtxos();
       const myVtxo = pickCoin(myVtxos.filter((v) => !this._coins.isReserved(v)), quote.lpCollateralSats);
       if (!myVtxo) throw new Error("Maker lacks sufficient spendable Arkade VTXO");
       // held from this proposal until open/finalize (or until the reservation expires)
@@ -3530,7 +3587,7 @@ export class BrowserP2pFiatWallet {
 
   /** Coins that can be spent now and that no other transaction of this wallet is using. */
   async freeCoins() {
-    return (await this.wallet.getVtxos()).filter((v) => isLiveCoin(v) && !this._coins.isReserved(v));
+    return (await this.ownVtxos()).filter((v) => isLiveCoin(v) && !this._coins.isReserved(v));
   }
 
   /** True when Arkade knows all these coins and none is spent, not even by a tx that is not final. */
@@ -3694,7 +3751,7 @@ export class BrowserP2pFiatWallet {
    */
   async combineAhead({ need, termSecs }, { onSend = null } = {}) {
     const since = Date.now() - 1;
-    const coins = this._coinsToCombine(await this.wallet.getVtxos(), { need, termSecs });
+    const coins = this._coinsToCombine(await this.ownVtxos(), { need, termSecs });
     const address = coins && (await this.wallet.getAddress());
     // A P2P request from someone else does not go through the app's queue: it may have taken a coin
     // while we were looking. From this check to the reservation nothing else can run.
@@ -3706,7 +3763,7 @@ export class BrowserP2pFiatWallet {
       await this.wallet.send({ recipients: [{ address, amount }], selectedVtxos: coins, maxChangeFee: 0 });
       const deadline = Date.now() + OPEN_COIN_WAIT_MS;
       while (Date.now() < deadline) {
-        if ((await this.wallet.getVtxos()).some((v) => isLiveCoin(v) && Number(v.value) >= need)) return true;
+        if ((await this.ownVtxos()).some((v) => isLiveCoin(v) && Number(v.value) >= need)) return true;
         await new Promise((r) => setTimeout(r, 1_000));
       }
       return false;
@@ -3756,7 +3813,7 @@ export class BrowserP2pFiatWallet {
     const deadline = Date.now() + OPEN_COIN_WAIT_MS;
     let combined = false;
     for (;;) {
-      const coins = (await this.wallet.getVtxos()).filter((v) => isLiveCoin(v));
+      const coins = (await this.ownVtxos()).filter((v) => isLiveCoin(v));
       // Pick and reserve together: a coin used by another transaction in progress is skipped.
       const picked = this._coins.pick(coins, need);
       if (picked) return picked;
@@ -3842,7 +3899,7 @@ export class BrowserP2pFiatWallet {
       this._coins.release(userVtxo);
       await this.refreshCoins();
       q = await this.checkedQuote(notional, t, cur, posSide); // a renewal outlasts the first quote
-      userVtxo = this._coins.pick(await this.wallet.getVtxos(), q.userCollateralSats);
+      userVtxo = this._coins.pick(await this.ownVtxos(), q.userCollateralSats);
       if (userVtxo && !outlivesTerm(userVtxo, coinTermSecs(q))) {
         this._coins.release(userVtxo);
         throw new Error("Your coins expire on Arkade too soon and could not be renewed yet; try again in a few minutes");
@@ -4214,7 +4271,7 @@ export class BrowserP2pFiatWallet {
     let q = getQ();
     const pickStarted = Date.now();
     // the coin that costs the least fee (one free to renew costs none); else wait or combine
-    const free = (await this.wallet.getVtxos()).filter((c) => isLiveCoin(c) && !this._coins.isReserved(c));
+    const free = (await this.ownVtxos()).filter((c) => isLiveCoin(c) && !this._coins.isReserved(c));
     let userVtxo = pickStrictUserCoin(info, free, q.userCollateralSats, q.lpCollateralSats);
     if (userVtxo) this._coins.reserve(userVtxo);
     else userVtxo = await this._pickOpenCoin(strictOpenNeed(info, q.userCollateralSats, q.lpCollateralSats), status);
@@ -4615,10 +4672,13 @@ export class BrowserP2pFiatWallet {
     const base = {
       myPubHex: this.userKey.pubHex,
       quorums,
-      serverXOnlyHex: hex.encode(this.serverXOnly),
       exitDelaySecs: Number(this.exitDelaySecs),
     };
-    const candidates = buildScanCandidates({ ...base, counterparties });
+    // contracts under a key Arkade had before count too
+    const serverKeys = [this.serverXOnly, ...deprecatedServerXOnlyKeys(this.info)];
+    const candidatesOf = (list) =>
+      new Map(serverKeys.flatMap((k) => [...buildScanCandidates({ ...base, serverXOnlyHex: hex.encode(k), counterparties: list })]));
+    const candidates = candidatesOf(counterparties);
     const positions = Object.values(loadPositions());
     const knownOutpoints = new Set(
       positions.filter((p) => p?.vtxoTxid).map((p) => `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`)
@@ -4632,11 +4692,10 @@ export class BrowserP2pFiatWallet {
         return r.json();
       },
       arkOnline: this.arkOnline !== false,
-      ownScriptsHex: [hex.encode(this.userArkScript.pkScript)],
+      ownScriptsHex: serverKeys.map((k) => hex.encode(this._ownArkScript(k).pkScript)),
       candidates,
       // keys read from this wallet's funding txs: counterparties the offer book no longer shows
-      candidatesForKeys: (keys) =>
-        buildScanCandidates({ ...base, counterparties: keys.map((pubkey) => ({ pubkey, kind: "found" })) }),
+      candidatesForKeys: (keys) => candidatesOf(keys.map((pubkey) => ({ pubkey, kind: "found" }))),
       knownOutpoints,
     });
     const storage = typeof localStorage !== "undefined" ? localStorage : null;
@@ -4760,6 +4819,7 @@ export class BrowserP2pFiatWallet {
     if (!pos) throw new Error("Unknown position");
     if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
     if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
+    if (contractKeyState(pos) === "closed") throw new Error(KEY_CLOSED_TEXT);
     // a new term locks a long again: only on the user's own tap
     if (auto && longLockOf(pos.disputeManifest) && pos.side === "long") throw new Error(LOCKED_AUTO_ROLL_TEXT);
     const target = {
@@ -4863,7 +4923,7 @@ export class BrowserP2pFiatWallet {
       termSecs,
       ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, pos.oracleQuorum, coinExpiresAt),
     });
-    checkKeptTerms(prop.disputeManifest, pos, { roll: true });
+    checkKeptTerms(prop.disputeManifest, onServerKey(pos, hex.encode(this.serverXOnly), this.exitDelaySecs), { roll: true });
     // a click asks first (main.js); an automatic roll has nobody to ask
     const losesBounty = dropsBounty(prop.disputeManifest, pos, { watchtowerPubHex: getWatchtowerPubkey() });
     if (losesBounty && auto) {
@@ -5117,10 +5177,13 @@ export class BrowserP2pFiatWallet {
       this.indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] }),
     ]);
     const oldCoin = (r?.vtxos || [])[0];
+    await this._useServerInfo(info); // the new coin's contract is made with the key Arkade has now
+    const keyState = contractKeyState(pos);
+    if (keyState === "closed" && !oldCoin?.isSwept) throw new Error(KEY_CLOSED_TEXT);
     const baseFee = estimateRenewIntentFeeSats(info, oldCoin, [], [
       { scriptHex: pos.contractPkScriptHex, amount: Number(pos.totalCollateralSats) },
     ]);
-    const blocked = renewBlocked(oldCoin, pos.totalCollateralSats, undefined, { allowPaid, feeSats: baseFee });
+    const blocked = renewBlocked(oldCoin, pos.totalCollateralSats, undefined, { allowPaid, feeSats: baseFee, moving: keyState === "old" });
     if (blocked) throw new Error(`Cannot renew: ${blocked}`);
     const recover = Boolean(oldCoin.isSwept);
     const lpPubHex = String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase();
@@ -5137,7 +5200,7 @@ export class BrowserP2pFiatWallet {
     const changeScriptHex = hex.encode(this.userArkScript.pkScript);
     let feeRec = null;
     if (userPays && allowPaid && !recover && baseFee > 0) {
-      const coins = (await this.wallet.getVtxos()).filter(
+      const coins = (await this.ownVtxos()).filter(
         (c) => isLiveCoin(c) && !this._coins.isReserved(c) && !(c.txid === pos.vtxoTxid)
       );
       const pick = pickAnchorFeeCoin(info, oldCoin, coins, contractOut, changeScriptHex);
@@ -5159,6 +5222,7 @@ export class BrowserP2pFiatWallet {
       vtxoTxid: pos.vtxoTxid,
       userTreeKeyHex: treeKey.pubHex,
       allowPaid: Boolean(allowPaid),
+      ...(keyState === "current" ? {} : { serverKeyHex: hex.encode(this.serverXOnly) }),
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
       watchtowerBackupPubs: getWatchtowerBackups(),
       ...(feeRec ? { userFeeInput: feeRec, userChangeScriptHex: changeScriptHex } : {}),
@@ -5282,6 +5346,8 @@ export class BrowserP2pFiatWallet {
    * The contract the next coin of `pos` gets, with only the fields that change: the same script,
    * except in v9. There the onchain wait of the long side counts from the coin's making, so the LP
    * proposes what is left of the term (`delaySecs`), and this wallet checks it with its own clock.
+   * And except when Arkade has a new key: the contract is made again with that one, as this wallet's
+   * own Arkade server names it. `agreed`: the position whose terms the new manifest must keep.
    */
   _renewedContract(pos, delaySecs, lpPubHex) {
     const same = {
@@ -5289,16 +5355,22 @@ export class BrowserP2pFiatWallet {
       exitScriptHex: pos.exitScriptHex,
       leafHashesHex: this._disputeLeavesOf(pos).map((l) => l.leafHashHex),
       fields: {},
+      agreed: pos,
     };
     const m = pos.disputeManifest;
-    if (!longLockOf(m)) return same;
-    checkRenewedDelay(delaySecs, {
-      endsAt: Number(m.ends_at),
-      exitDelaySecs: Number(this.exitDelaySecs),
-      nowSecs: Math.floor(Date.now() / 1000),
-    });
+    const locked = Boolean(longLockOf(m));
+    const moving = contractKeyState(pos) !== "current";
+    if (!locked && !moving) return same;
+    if (Number(m?.manifest_version) < 7) throw new Error("Arkade has a new key and this older contract cannot move to it; close it and lock again");
+    if (locked) {
+      checkRenewedDelay(delaySecs, {
+        endsAt: Number(m.ends_at),
+        exitDelaySecs: Number(this.exitDelaySecs),
+        nowSecs: Math.floor(Date.now() / 1000),
+      });
+    }
     const side = pos.side === "long" ? "long" : "short";
-    const longLock = this._longLock({ ...m, long_exit_delay_secs: Number(delaySecs) }, side, lpPubHex);
+    const longLock = locked ? this._longLock({ ...m, long_exit_delay_secs: Number(delaySecs) }, side, lpPubHex) : null;
     const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
       this.userKey.pubXOnly,
       hex.decode(lpPubHex),
@@ -5321,8 +5393,9 @@ export class BrowserP2pFiatWallet {
       contractPkScriptHex: fields.contractPkScriptHex,
       exitScriptHex: fields.exitScriptHex,
       leafHashesHex: disputeClosure.leafHashesHex,
-      longExitDelaySecs: Number(delaySecs),
+      ...(locked ? { longExitDelaySecs: Number(delaySecs) } : {}),
       fields,
+      agreed: onServerKey(pos, hex.encode(this.serverXOnly), this.exitDelaySecs),
     };
   }
 
@@ -5351,7 +5424,7 @@ export class BrowserP2pFiatWallet {
         : {}),
       ...this._manifestVersionExpected(lpPubHex, pos.disputeManifest, pos.oracleQuorum, coinExpiresAt),
     });
-    checkKeptTerms(papers.disputeManifest, pos);
+    checkKeptTerms(papers.disputeManifest, next.agreed);
     const suite = papers.exitSuite;
     if (pos.exitSuite?.refund && !suite?.refund?.tx_hex) throw new Error("LP sent no refund transaction — refusing to sign");
     const renewOpenedAt = Number(pos.lastRolledAt || pos.openedAt);
@@ -5481,7 +5554,9 @@ export class BrowserP2pFiatWallet {
 
   /** True when a swept contract can only be paid out, not recovered as a contract. */
   needsPayout(pos) {
-    return hasLegacyDisputeLeaf(pos) || this._disputeLeavesOf(pos).length === 0;
+    // a contract from before manifest v7 cannot move to a new Arkade key
+    const stuck = contractKeyState(pos) !== "current" && Number(pos.disputeManifest?.manifest_version) < 7;
+    return stuck || hasLegacyDisputeLeaf(pos) || this._disputeLeavesOf(pos).length === 0;
   }
 
   /**
@@ -5643,7 +5718,7 @@ export class BrowserP2pFiatWallet {
   async prepareClose(positionId) {
     const pos = loadPositions()[positionId];
     if (!pos || pos.status !== "open" || pos.onchain || pos.p2p || pos.pendingClose || pos.checkpointInFlight) return null;
-    if (hasLegacyDisputeLeaf(pos)) return null;
+    if (hasLegacyDisputeLeaf(pos) || contractKeyState(pos) === "closed") return null;
     const target = {
       url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
       pubkey: pos.lpPubkey || pos.lpPubHex || null,
@@ -5688,6 +5763,7 @@ export class BrowserP2pFiatWallet {
       if (done) return done;
     }
     await this._assertNoHalfDoneStep(positionId);
+    if (contractKeyState(pos) === "closed") throw new Error(KEY_CLOSED_TEXT);
 
     let ready = await prepared;
     if (ready && (maxDriftPct != null || ready.vtxoTxid !== pos.vtxoTxid || !this._stillPriced("close", ready.prop.closeSpotUsd, nowSpot))) {
@@ -6298,7 +6374,8 @@ export class BrowserP2pFiatWallet {
         tapTreeHex: pos.contractTapTreeHex,
         pkScriptHex: pos.contractPkScriptHex,
         oracleQuorum: pos.oracleQuorum,
-        serverPubHex: this.serverXOnly ? hex.encode(this.serverXOnly) : null,
+        // the key its contract was made with, which Arkade may have replaced since
+        serverPubHex: contractServerKey(pos) || (this.serverXOnly ? hex.encode(this.serverXOnly) : null),
       });
     } catch (err) {
       console.warn(`dispute leaves for ${pos.positionId}: ${err.message}`);
@@ -6574,6 +6651,7 @@ export class BrowserP2pFiatWallet {
     if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
     if (pos.onchain) throw new Error("Position is already on Bitcoin L1 — use L1 close instead");
     if (this.arkOnline === false) throw new Error("Arkade server is offline — exit from Ark to L1 first");
+    if (arkExitClosed(pos)) throw new Error(KEY_CLOSED_TEXT);
     this._refuseWhileLocked(pos);
     const manifest = pos.disputeManifest;
     if (Number(manifest?.manifest_version) < 5) {
@@ -7307,7 +7385,7 @@ export class BrowserP2pFiatWallet {
           throw new Error(`${op.slice(0, 10)}… was already spent onchain (${(spend.txid || "").slice(0, 12)}…)`);
         }
       }
-      coins.push({ txid: entry.txid, vout: entry.vout, value: entry.value });
+      coins.push({ txid: entry.txid, vout: entry.vout, value: entry.value, serverXOnly: await this._serverKeyOnBitcoin(entry.txid, entry.vout) });
     }
 
     const esploraUrl = this.esploraUrl || getEsploraUrl();

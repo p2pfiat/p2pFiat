@@ -5,6 +5,7 @@
 // What is left to do is stored before and after the payment, so it can be finished later: a payment
 // must not be forgotten because an LP did not answer.
 // Pure and DOM-free (the wallet is passed in), so it can be unit-tested in Node.
+import { contractKeyState } from "./server-key.js";
 
 export const LS_FIAT_SEND = "p2pfiat_fiat_send";
 /** The LPs' smallest and largest position. */
@@ -33,6 +34,7 @@ export function canFundSend(p) {
       p.status === "open" &&
       p.side !== "long" &&
       !p.onchain &&
+      contractKeyState(p) !== "closed" &&
       !p.pendingDispute &&
       !p.disputeBroadcastTxid
   );

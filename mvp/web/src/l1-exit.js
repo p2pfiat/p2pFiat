@@ -117,20 +117,21 @@ export function evaluatePositionExitPolicy({
   tipMedianTime = null,
   nowSecs = Math.floor(Date.now() / 1000),
   stepStuck = false,
+  keyClosed = false, // Arkade signs no more for this contract's server key (server-key.js)
 }) {
   const isL1Position = Boolean(pos?.onchain);
   const hasDispute = Boolean(pos?.disputeScriptHex);
   const hasOffchainDispute = Number(pos?.disputeManifest?.manifest_version || 0) >= 5;
   const canExitArk = !isL1Position;
-  const arkOnlineWarning = canExitArk && arkOnline !== false;
+  const arkOnlineWarning = canExitArk && arkOnline !== false && !keyClosed;
   const chainNow = Number(tipMedianTime || Math.floor(Date.now() / 1000));
   // v9: while this user's long is locked, nothing but moving the coin to Bitcoin is possible
   // Onchain the lock is a delay that the CSV status checks, so the end of the term is read off the
   // same clock as the LP and the card do; the offchain leaves follow Bitcoin's own time.
   const locked = lockedUntil(pos?.disputeManifest, pos?.userPubHex, isL1Position ? nowSecs : chainNow);
   const lockText = locked ? `This long is locked until ${new Date(locked * 1000).toLocaleString()}; it can be closed after that.` : null;
-  const canCoopCloseOnArk = !isL1Position && !locked && !legacy && arkOnline !== false;
-  const canRollOrRenew = !isL1Position && !legacy;
+  const canCoopCloseOnArk = !isL1Position && !locked && !legacy && arkOnline !== false && !keyClosed;
+  const canRollOrRenew = !isL1Position && !legacy && !keyClosed;
 
   // a close or roll the LP left unfinished: it may say it is online, the user need not wait for it
   const lpAllowsForce = Boolean(legacy) || lpState === "offline" || Boolean(closeRefused) || Boolean(stepStuck);
@@ -206,7 +207,7 @@ export function evaluatePositionExitPolicy({
   }
 
   // the unfinished step holds the coin on Arkade: only the exit through Bitcoin can spend it
-  const canForceExitDlcOnArk = hasDispute && !locked && hasOffchainDispute && arkOnline !== false && lpAllowsForce && !stepStuck;
+  const canForceExitDlcOnArk = hasDispute && !locked && hasOffchainDispute && arkOnline !== false && lpAllowsForce && !stepStuck && !keyClosed;
   return {
     isL1Position,
     canExitArk,
@@ -214,14 +215,14 @@ export function evaluatePositionExitPolicy({
     canCoopCloseOnArk,
     canCoopCloseOnL1: false,
     canRollOrRenew,
-    canForceExitDlc: hasDispute && !locked && lpAllowsForce && !stepStuck,
+    canForceExitDlc: hasDispute && !locked && lpAllowsForce && !stepStuck && !keyClosed,
     canForceExitDlcOnArk,
     hasSignedRefund,
     refundUnlockAt,
     refundUnlocked,
     canBroadcastL1Refund: false,
     refundBlockReason: null,
-    requiresArkExitFirst: Boolean(stepStuck) || !hasOffchainDispute || arkOnline === false,
+    requiresArkExitFirst: Boolean(stepStuck) || keyClosed || !hasOffchainDispute || arkOnline === false,
     requiresCsvWait: false,
     phase2Note: false,
     blockReason: !hasDispute
@@ -230,6 +231,8 @@ export function evaluatePositionExitPolicy({
         ? lockText
       : stepStuck
         ? "The unfinished step holds this coin on Arkade: first do step 1 (Exit from Ark), then this button opens."
+      : keyClosed
+        ? "Arkade no longer signs for this contract: first do step 1 (Exit from Ark). On Bitcoin it can be closed with the other side or through the Nostracles."
       : !lpAllowsForce
         ? "LP is online — use Close at Spot first. Force Exit unlocks automatically if Close fails or LP goes offline."
         : null,
@@ -683,7 +686,8 @@ export function importOfflineUnrollBackup(store, rawText, { ownSpendingScriptHex
 
 /**
  * Build and sign an L1 sweep transaction claiming confirmed unrolled DefaultVtxo coins via their
- * unilateral CSV Tapscript exit leaf, paying directly to `destAddress` (the Bitcoin Vault).
+ * unilateral CSV Tapscript exit leaf, paying directly to `destAddress` (the Bitcoin Vault). A coin
+ * made under a key Arkade had before names it as `serverXOnly`.
  */
 export async function buildSpendingCsvSweepTx({
   coins,
@@ -711,12 +715,9 @@ export async function buildSpendingCsvSweepTx({
   }
 
   const delayBig = BigInt(exitDelaySecs);
-  const userArkScript = new DefaultVtxo.Script({
-    pubKey: userKey.pubXOnly,
-    serverPubKey: serverXOnly,
-    csvTimelock: { type: "seconds", value: delayBig },
-  });
-  const exitLeaf = userArkScript.exit();
+  const scriptOf = (serverPubKey) =>
+    new DefaultVtxo.Script({ pubKey: userKey.pubXOnly, serverPubKey, csvTimelock: { type: "seconds", value: delayBig } });
+  const exitLeaf = scriptOf(serverXOnly).exit();
   const csvSequence = timelockToSequence({ type: "seconds", value: delayBig });
 
   let totalIn = 0n;
@@ -737,11 +738,12 @@ export async function buildSpendingCsvSweepTx({
 
   const tx = new Transaction({ version: 2 });
   for (const c of coins) {
+    const userArkScript = scriptOf(c.serverXOnly || serverXOnly);
     tx.addInput({
       txid: c.txid,
       index: Number(c.vout || 0),
       sequence: csvSequence,
-      tapLeafScript: [exitLeaf],
+      tapLeafScript: [userArkScript.exit()],
       witnessUtxo: {
         amount: BigInt(c.value),
         script: userArkScript.pkScript,

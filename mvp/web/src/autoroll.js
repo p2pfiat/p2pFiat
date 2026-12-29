@@ -9,6 +9,7 @@ import {
   medianOf,
   fetchSpotReadings,
 } from "./spot-methodology.js";
+import { contractKeyState } from "./server-key.js";
 
 export { PUBLIC_SPOT_FEEDS, spotFeedsFor, parseFeedSpot, medianOf, fetchSpotReadings };
 
@@ -45,6 +46,7 @@ export function isAutoRollDue(p, nowSecs = Math.floor(Date.now() / 1000)) {
   // a new term locks a v9 long again: only on the user's own tap
   if (p?.side === "long" && longLockOf(p.disputeManifest)) return false;
   if (p?.onchain) return false; // a contract on Bitcoin can only be closed
+  if (contractKeyState(p, nowSecs) === "closed") return false; // Arkade does not sign for it any more
   return Boolean(p && p.status === "open" && p.autoRoll === true && nowSecs >= autoRollDueAt(p, nowSecs));
 }
 

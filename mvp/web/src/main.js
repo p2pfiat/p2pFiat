@@ -134,7 +134,8 @@ import { createAutoRecoverer } from "./auto-recover.js";
 import { coverPrice, coverWarning, estimatedPayoutSats, exitReserveOf, longPnl, marginSats, payoutText, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
-import { autoRenewal, isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
+import { arkExitClosed, contractKeyState, keyCutoffAt } from "./server-key.js";
+import { autoRenewal, estimateRenewIntentFeeSats, isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
 import { AUTO_UNROLL_MAX_COST, autoExitOf, autoUnrollDue, nextAutoUnroll, watchtowerWillExit } from "./auto-unroll.js";
 import { OPEN_MODE_TEXT, OPEN_MODES, anchorNow, getOpenMode, lpOpenModes, manualAnchorOffer, setOpenMode } from "./open-modes.js";
 import { cameraErrorText, startQrScan } from "./qr-scan.js";
@@ -2715,7 +2716,8 @@ function renderPositions() {
       const { fiat: longPnlFiat, pct: longPnlPct } =
         isLong && isOpen ? longPnl(p, pSpot, nowSecs) : { fiat: 0, pct: 0 };
       const longPnlSign = longPnlFiat >= 0 ? "+" : "-";
-      const rollHint = isOpen ? getRollReason(p, nowSecs) : null;
+      const keyClosed = isOpen && contractKeyState(p, nowSecs) === "closed"; // Arkade signs no more for it
+      const rollHint = isOpen && !keyClosed ? getRollReason(p, nowSecs) : null;
       const wtStatusHtml = configuredWt
         ? watchtowerConfirmed(p, configuredWt)
           ? isOpen && !p.onchain && tooDeepForWatchtower(contractCoins[p.vtxoTxid])
@@ -2733,6 +2735,8 @@ function renderPositions() {
       const lockEnd = isOpen ? lockedUntil(p.disputeManifest, p.userPubHex, nowSecs) : 0;
       const closeVerdict = lockEnd
         ? { ok: false, text: `Locked until ${new Date(lockEnd * 1000).toLocaleString()}`, title: "This long cannot be closed before the end of its term" }
+        : keyClosed
+          ? { ok: false, text: "Arkade has a new key: this contract closes through Bitcoin", title: "⚡ Emergency / L1, step 1" }
         : isOpen && !p.onchain
           ? positionCloseVerdict(p)
           : null;
@@ -2748,6 +2752,7 @@ function renderPositions() {
             lpState,
             closeRefused: closeRefusedMap.has(p.positionId),
             stepStuck: Boolean(stuckStep(p, Math.floor(Date.now() / 1000))),
+            keyClosed,
             legacy,
             csvReady: Boolean(csvSt?.ready),
             togetherReady: Boolean(l1Times?.together),
@@ -2898,7 +2903,7 @@ function renderPositions() {
              </div>
              ${l1DrawerHtml}`
           : `<div class="action-row">
-               <button class="btn ${rollHint?.urgent || rollHint?.good ? "primary" : "secondary"} small" data-roll="${p.positionId}" ${legacy || !arkOnlineState ? "disabled" : ""}>Roll Position</button>
+               <button class="btn ${rollHint?.urgent || rollHint?.good ? "primary" : "secondary"} small" data-roll="${p.positionId}" ${legacy || !arkOnlineState || !policy.canRollOrRenew ? "disabled" : ""}>Roll Position</button>
                <button class="btn danger small" data-close="${p.positionId}" ${legacy || !arkOnlineState || !closeVerdict?.ok ? "disabled" : ""} title="${escapeHtml(closeVerdict?.title || "")}">Close at Spot</button>
                ${closeVerdict && !closeVerdict.ok ? `<span class="close-reason" title="${escapeHtml(closeVerdict.title)}">⚠ ${escapeHtml(closeVerdict.text)}${closeVerdict.offerNostracles ? ` · <button class="link-btn warn" data-nostracle-exit="${p.positionId}" title="Opens ⚡ Emergency with the forced exit through the Nostracles, which settles without the LP">Exit with the Nostracles →</button>` : ""}</span>` : ""}
              </div>
@@ -4999,9 +5004,17 @@ function contractExpiryHtml(p) {
     return `<br/><span class="accent-red">⚠ The Arkade operator swept this contract's coin: it cannot be rolled or closed the usual way. You and the LP can still recover it together, through an Arkade batch${appWallet?.needsPayout(p) ? "" : "; the app does that by itself while it is open and the LP is online"}.</span>${renewHtml(p, coin)}`;
   }
   const at = coin.expiresAt;
+  const keyState = contractKeyState(p);
+  if (keyState === "closed") {
+    return `<br/><span class="accent-red">⚠ Arkade has a new key and no longer signs for this contract. Nothing is lost: it goes to Bitcoin before ${fmtTxWhen(at.getTime())} and can be closed there. To do that now: ⚡ Emergency / L1, step 1.</span>`;
+  }
   const exit = coin.steps ? ` · exit takes ${coin.steps} transaction${coin.steps === 1 ? "" : "s"}` : "";
   const left = at.getTime() - Date.now();
   const when = `${fmtTxWhen(at.getTime())} (${left > 0 ? fmtTimeLeft(Math.floor(left / 1000)) : "expired"})`;
+  if (keyState === "old" && left >= EXPIRY_WARN_MS) {
+    const until = keyCutoffAt(p);
+    return `<br/><span>Arkade has a new key. The app moves this contract to it by itself, while it is open and the LP is online${until ? `, before ${fmtTxWhen(until * 1000)}` : ""}. The position does not change.</span>${renewHtml(p, coin)}`;
+  }
   return left < EXPIRY_WARN_MS
     ? `<br/><span class="accent-red">⚠ Arkade coin expires ${when}. The app renews it while it is open and the LP is online.${exit}</span>${renewHtml(p, coin)}`
     : `<br/><span title="After this the Arkade operator may sweep the contract coin">Arkade coin valid until ${when}${exit}</span>${renewHtml(p, coin)}`;
@@ -5207,6 +5220,15 @@ function scheduleBatchAtOpen(pos) {
   }, 1500);
 }
 
+/** What Arkade asks to renew the contract coin of `p` now. */
+function renewFeeSatsOf(p, coin) {
+  try {
+    return estimateRenewIntentFeeSats(appWallet?.info, coin, [], [{ scriptHex: p.contractPkScriptHex, amount: Number(p.totalCollateralSats) }]);
+  } catch {
+    return Infinity;
+  }
+}
+
 async function checkRenewals() {
   if (!appWallet || renewInFlight || walletTx.busy()) return;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
@@ -5218,6 +5240,8 @@ async function checkRenewals() {
       payoutOnly: Boolean(coin?.swept) && appWallet.needsPayout(p),
       legacy: hasLegacyDisputeLeaf(p),
       anchored: !coin?.swept && Boolean(anchorPlanFor(p)),
+      keyState: contractKeyState(p),
+      free: Boolean(coin?.coin) && renewFeeSatsOf(p, coin.coin) === 0,
     });
   };
   const due = Object.values(loadPositions())
@@ -5288,6 +5312,7 @@ async function checkAutoUnrolls() {
         watched: watchtowerWillExit(p, getWatchtowerPubkey(), coin?.steps),
         lastTryAt: Number(tries[p.positionId]?.at || 0) / 1000,
         legacy: hasLegacyDisputeLeaf(p),
+        noRenewal: contractKeyState(p) === "closed",
       }).due;
     })
   );
@@ -5724,6 +5749,12 @@ function blindExitBannerHtml(p) {
       <button class="link-btn" data-blind-settle="${p.positionId}">Try now</button>
     </div>`;
   }
+  if (p.pendingBlindExit.disputeMode === "ark" && arkExitClosed(p)) {
+    return `<div class="autoroll-status warn">
+      ⚠ <strong>Arkade no longer signs for this contract</strong>, so the forced exit settles on Bitcoin, at the price of ${at}.
+      Take the contract there first: ⚡ Emergency / L1, step 1.
+    </div>`;
+  }
   return `<div class="autoroll-status warn" data-blind-banner="${p.positionId}">
       ⏳ <strong>Forced exit ${mode} requested: keep this app open.</strong>
       ${locked} Nostracle${locked === 1 ? "" : "s"} locked the price of ${at}. It settles by itself in
@@ -5806,7 +5837,8 @@ function tickBlindExits() {
     const btn = document.querySelector(`[data-blind-settle="${p.positionId}"]`);
     if (btn && c.slotPassed && btn.disabled && !st?.running) btn.disabled = false;
     // Bitcoin refuses it until the delay is over; one it refused after that is sent again by itself
-    const waits = p.refusedCloseTxid || (p.onchain && !l1CsvCache.get(p.vtxoTxid)?.ready);
+    const noArk = p.pendingBlindExit.disputeMode === "ark" && arkExitClosed(p); // it settles once on Bitcoin
+    const waits = noArk || p.refusedCloseTxid || (p.onchain && !l1CsvCache.get(p.vtxoTxid)?.ready);
     if (c.due && !waits && !st?.running && (st?.attempts || 0) < BLIND_AUTO_ATTEMPTS && Date.now() >= (st?.nextAt || 0)) {
       settleBlindExit(p.positionId);
     }
