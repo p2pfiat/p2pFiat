@@ -2087,12 +2087,9 @@ export class BrowserP2pFiatWallet {
       const myVtxos = await this.ownVtxos();
       const myVtxo = pickCoin(myVtxos.filter((v) => !this._coins.isReserved(v)), quote.lpCollateralSats);
       if (!myVtxo) throw new Error("Maker lacks sufficient spendable Arkade VTXO");
-      if (locked && !outlivesTerm(myVtxo, coinTermSecs(quote))) {
+      if (locked && (!firstExpiry([myVtxo]) || !outlivesTerm(myVtxo, coinTermSecs(quote)))) {
         throw new Error("The other side's coin expires on Arkade too soon for this term; try again in a few minutes");
       }
-      // held from this proposal until open/finalize (or until the reservation expires)
-      this._coins.reserve(myVtxo);
-
       const takerVtxoScript = VtxoScript.decode(hex.decode(params.userInput.tapTreeHex));
       const takerTapLeaf = takerVtxoScript.findLeaf(params.userInput.leafScriptHex);
       const takerArkInput = {
@@ -2148,27 +2145,22 @@ export class BrowserP2pFiatWallet {
       let disputeManifest = null;
       let exitSuite = null;
       if (locked) {
-        try {
-          ({ disputeManifest, exitSuite } = lockedOpenPapers({
-            positionId,
-            txid: arkTx.id,
-            quote,
-            quorum: posQuorum,
-            contract,
-            openedAt,
-            userPubHex: params.userPubHex,
-            lpKey: this.userKey,
-            serverXOnly: this.serverXOnly,
-            exitDelaySecs: this.exitDelaySecs,
-            watchtowerPubHex: params.watchtowerPubHex,
-            // the maker's own watchtower as this quote named it: the taker's app computes the same list
-            watchtowerBackupPubs: p2pBackupWatchtowers(params.watchtowerPubHex, params.watchtowerBackupPubs, quote.makerWatchtowerPubHex),
-            coins: [takerCoin, myVtxo],
-          }));
-        } catch (err) {
-          this._coins.release(myVtxo);
-          throw err;
-        }
+        ({ disputeManifest, exitSuite } = lockedOpenPapers({
+          positionId,
+          txid: arkTx.id,
+          quote,
+          quorum: posQuorum,
+          contract,
+          openedAt,
+          userPubHex: params.userPubHex,
+          lpKey: this.userKey,
+          serverXOnly: this.serverXOnly,
+          exitDelaySecs: this.exitDelaySecs,
+          watchtowerPubHex: params.watchtowerPubHex,
+          // the maker's own watchtower as this quote named it: the taker's app computes the same list
+          watchtowerBackupPubs: p2pBackupWatchtowers(params.watchtowerPubHex, params.watchtowerBackupPubs, quote.makerWatchtowerPubHex),
+          coins: [takerCoin, myVtxo],
+        }));
       } else if (disputeClosure) {
         const userPayoutScriptHex = hex.encode(
           btc.p2tr(takerPubXOnly, undefined, btc.TEST_NETWORK).script
@@ -2274,6 +2266,9 @@ export class BrowserP2pFiatWallet {
         };
       }
 
+      // Held until open/finalize is done (or the proposal expires). Only now: nothing above waits, so
+      // no other request came in between, and a bad request that failed above holds no coin.
+      this._coins.reserve(myVtxo);
       setTimeout(() => {
         if (this._p2pPendingOpens.delete(positionId)) this._coins.release({ txid: myVtxo.txid, vout: myVtxo.vout });
       }, P2P_OPEN_TTL_MS + 1_000);
@@ -2322,6 +2317,10 @@ export class BrowserP2pFiatWallet {
     if (method === "open/finalize") {
       const pend = this._p2pPendingOpens.get(params.positionId);
       if (!pend) throw new Error("Unknown pending P2P open");
+      if (String(senderPubkey || "").toLowerCase() !== String(pend.senderPubkey || "").toLowerCase()) {
+        throw new Error("This open was proposed to someone else");
+      }
+      if (this._p2pOpening) throw new Error("This order is being filled right now"); // an order is filled once
       if (Date.now() - pend.at > P2P_OPEN_TTL_MS) throw new Error("Open proposal expired; request a new quote");
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(params.signedArkTxB64 || "")));
       if (signedArkTx.id !== pend.arkTxid) throw new Error("Signed transaction is not the proposed open");
@@ -2396,7 +2395,6 @@ export class BrowserP2pFiatWallet {
         lpTransport: "nostr-nip17",
       };
       this._p2pPendingOpens.delete(params.positionId); // used
-      if (pend.reservedCoin) this._coins.release(pend.reservedCoin);
       attachTapscriptSig(signedArkTx, 1, this.userKey.pubXOnly, pend.makerLeafHash, pend.makerArkSig);
 
       // Kept before the open is sent: when this app or the reply is lost now, `reconcilePendingPositions`
@@ -2412,46 +2410,18 @@ export class BrowserP2pFiatWallet {
         savePositions(map);
       }
 
-      const sub = await this.arkProvider
-        .submitTx(base64.encode(signedArkTx.toPSBT()), [pend.takerCkUnsignedB64, pend.makerCkUnsignedB64])
-        .catch((err) => {
+      this._p2pOpening = true;
+      try {
+        await this._sendP2pOpen(pend, signedArkTx, takerCkSigned).catch((err) => {
           const map = loadPositions();
-          if (map[makerPos.positionId]) map[makerPos.positionId].openRefused = true; // dropped later, unless Arkade has it
+          if (err?.openRefused && map[makerPos.positionId]) map[makerPos.positionId].openRefused = true; // dropped later, unless Arkade has it
           savePositions(map);
           throw err;
         });
-      const localArkTx = Transaction.fromPSBT(base64.decode(pend.arkTxB64));
-      const localTakerCk = Transaction.fromPSBT(base64.decode(pend.takerCkUnsignedB64));
-      const localMakerCk = Transaction.fromPSBT(base64.decode(pend.makerCkUnsignedB64));
-      const deprecatedServerPubkeys = deprecatedServerXOnlyKeys(this.info);
-      this._verifyAndStoreFinalArkTx({
-        finalArkTxB64: sub.finalArkTx,
-        reportedArkTxid: sub.arkTxid,
-        localArkTx,
-        localCheckpoints: [localTakerCk, localMakerCk],
-        requiredSignersByInput: [[pend.takerPubHex], [this.userKey.pubHex]],
-      });
-      const { serverCk: serverCk0 } = verifyServerSignedCheckpoint({
-        serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, localTakerCk, 0),
-        localCk: localTakerCk,
-        serverXOnly: this.serverXOnly,
-        deprecatedServerPubkeys,
-      });
-      const { serverCk: serverCk1 } = verifyServerSignedCheckpoint({
-        serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, localMakerCk, 1),
-        localCk: localMakerCk,
-        serverXOnly: this.serverXOnly,
-        deprecatedServerPubkeys,
-      });
-      const finalCk0 = combineTapscriptSigs(takerCkSigned, serverCk0);
-      const finalCk1 = combineTapscriptSigs(
-        Transaction.fromPSBT(base64.decode(pend.makerCkSignedB64)),
-        serverCk1
-      );
-      await this.arkProvider.finalizeTx(sub.arkTxid, [
-        base64.encode(finalCk0.toPSBT()),
-        base64.encode(finalCk1.toPSBT()),
-      ]);
+      } finally {
+        this._p2pOpening = false;
+        this._coins.release(pend.reservedCoin); // held until here: Arkade takes 15 to 25 seconds
+      }
 
       const map = loadPositions();
       map[makerPos.positionId] = makerPos;
@@ -2471,6 +2441,47 @@ export class BrowserP2pFiatWallet {
     }
 
     throw new Error(`Unsupported P2P method: ${method}`);
+  }
+
+  /** Hands the open that both users signed to Arkade and completes it. */
+  async _sendP2pOpen(pend, signedArkTx, takerCkSigned) {
+    const sub = await this.arkProvider
+      .submitTx(base64.encode(signedArkTx.toPSBT()), [pend.takerCkUnsignedB64, pend.makerCkUnsignedB64])
+      .catch((err) => {
+        throw Object.assign(err, { openRefused: true });
+      });
+    const localArkTx = Transaction.fromPSBT(base64.decode(pend.arkTxB64));
+    const localTakerCk = Transaction.fromPSBT(base64.decode(pend.takerCkUnsignedB64));
+    const localMakerCk = Transaction.fromPSBT(base64.decode(pend.makerCkUnsignedB64));
+    const deprecatedServerPubkeys = deprecatedServerXOnlyKeys(this.info);
+    this._verifyAndStoreFinalArkTx({
+      finalArkTxB64: sub.finalArkTx,
+      reportedArkTxid: sub.arkTxid,
+      localArkTx,
+      localCheckpoints: [localTakerCk, localMakerCk],
+      requiredSignersByInput: [[pend.takerPubHex], [this.userKey.pubHex]],
+    });
+    const { serverCk: serverCk0 } = verifyServerSignedCheckpoint({
+      serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, localTakerCk, 0),
+      localCk: localTakerCk,
+      serverXOnly: this.serverXOnly,
+      deprecatedServerPubkeys,
+    });
+    const { serverCk: serverCk1 } = verifyServerSignedCheckpoint({
+      serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, localMakerCk, 1),
+      localCk: localMakerCk,
+      serverXOnly: this.serverXOnly,
+      deprecatedServerPubkeys,
+    });
+    const finalCk0 = combineTapscriptSigs(takerCkSigned, serverCk0);
+    const finalCk1 = combineTapscriptSigs(
+      Transaction.fromPSBT(base64.decode(pend.makerCkSignedB64)),
+      serverCk1
+    );
+    await this.arkProvider.finalizeTx(sub.arkTxid, [
+      base64.encode(finalCk0.toPSBT()),
+      base64.encode(finalCk1.toPSBT()),
+    ]);
   }
 
   /** What the other side of a P2P position asks for its renewal is answered here (see renew-answer.js). */
@@ -2937,6 +2948,8 @@ export class BrowserP2pFiatWallet {
         acceptOracles: Boolean(targetOrUrl.acceptOracles),
         ...(Number.isFinite(termSecs) && termSecs > 0 ? { termSecs } : {}),
         ...(targetOrUrl.longLock === true ? { longLock: true } : {}),
+        // an order of another user, by the offer the user saw: a quote cannot make it one
+        ...(targetOrUrl.offer?.makerType === "p2p" || targetOrUrl.p2p === true ? { p2p: true } : {}),
       };
     }
     return { url: getLpUrl(), pubkey: null, preferNip17: false, relays: [] };
@@ -3905,6 +3918,9 @@ export class BrowserP2pFiatWallet {
       throw err;
     }
     checkQuote(q, { notional, side: posSide, currency: cur, termSecs: t.termSecs, longLock: Boolean(t.longLock) });
+    if (!t.p2p && (q.makerType === "p2p" || String(q.quoteId).startsWith("p2pq-"))) {
+      throw new Error("The quote says it comes from another user, but the offer you picked does not — refusing to sign");
+    }
     checkQuoteOracles({
       quoteQuorum: q.oracleQuorum,
       offerQuorum: t.offerQuorum,
@@ -4286,7 +4302,7 @@ export class BrowserP2pFiatWallet {
     const isV6 = manifestVer >= 6;
     const isV5 = manifestVer >= 5;
     // between two users the other side's watchtower guards the coin too (see p2p-open.js)
-    const makerWatchtower = q.makerType === "p2p" ? q.makerWatchtowerPubHex : null;
+    const makerWatchtower = t.p2p && t.longLock && manifestVer >= 9 ? q.makerWatchtowerPubHex : null;
     this._checkLockAgreed(q, prop.disputeManifest);
     const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
       this.userKey.pubXOnly,
@@ -5628,7 +5644,7 @@ export class BrowserP2pFiatWallet {
     if (recover && prop.recover !== true) throw new Error("This LP cannot recover swept contracts yet");
     if (!recover && prop.recover === true) throw new Error("The LP sees another state of the contract coin; try again in a minute");
     const next = this._renewedContract(pos, prop.longExitDelaySecs, lpPubHex);
-    const makerWatchtower = isP2pPosition(pos) ? prop.makerWatchtowerPubHex : null;
+    const makerWatchtower = isP2pPosition(pos) && longLockOf(pos.disputeManifest) ? prop.makerWatchtowerPubHex : null;
     contractOut = { ...contractOut, scriptHex: next.contractPkScriptHex };
     const lpTreeKey = String(prop.lpTreeKeyHex || "").toLowerCase();
     if (!/^0[23][0-9a-f]{64}$/.test(lpTreeKey) || lpTreeKey === treeKey.pubHex) throw new Error("LP sent a bad batch key");
@@ -6620,9 +6636,16 @@ export class BrowserP2pFiatWallet {
    * expires. Returns how many releases were sent.
    */
   async releaseClosedCoins(nowSecs = Math.floor(Date.now() / 1000), watchtowerPubHex = getWatchtowerPubkey()) {
-    if (!watchtowerPubHex) return 0;
     const map = loadPositions();
-    const due = coinsToRelease(map, this.userKey.pubHex, nowSecs);
+    // Who got the package of a coin: the watchtowers its contract names, whatever the settings say by
+    // now (between two users one of them is the other side's own), and the one in the settings.
+    const watching = (p) => {
+      const { primary_pubkey, backup_pubkeys } = p.exitSuite?.bounty || {};
+      return [...new Set([primary_pubkey, watchtowerPubHex, ...(backup_pubkeys || [])].map((k) => String(k || "").toLowerCase()))].filter((k) =>
+        /^[0-9a-f]{64}$/.test(k)
+      );
+    };
+    const due = coinsToRelease(map, this.userKey.pubHex, nowSecs).filter((d) => watching(map[d.positionId]).length > 0);
     if (due.length === 0) return 0;
     const peer = this.getNip17Peer();
     if (peer.sockets.size === 0 && (await peer.connect()) === 0) return 0;
@@ -6631,10 +6654,9 @@ export class BrowserP2pFiatWallet {
       const msg = watchtowerReleaseMessage(d.outpoint, nowSecs, this.userKey.privHex);
       try {
         const p = map[d.positionId];
-        await peer.sendWrapped(watchtowerPubHex, JSON.stringify(msg));
-        // its backups got the package too; between two users one of them is the other side's own
-        const backups = backupWatchtowers(watchtowerPubHex, p.exitSuite?.bounty?.backup_pubkeys || []);
-        await Promise.allSettled(backups.map((b) => peer.sendWrapped(b, JSON.stringify(msg))));
+        const [first, ...others] = watching(p);
+        await peer.sendWrapped(first, JSON.stringify(msg));
+        await Promise.allSettled(others.map((k) => peer.sendWrapped(k, JSON.stringify(msg))));
         map[d.positionId] =
           d.kind === "close"
             ? { ...p, watchtowerReleasedAt: nowSecs }

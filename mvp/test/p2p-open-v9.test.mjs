@@ -29,8 +29,9 @@ globalThis.WebSocket = class {
 const published = [];
 globalThis.fetch = async () => new Response("{}", { status: 503 });
 
-import { base64, hex } from "@scure/base";
-import { Transaction, VtxoScript } from "@arkade-os/sdk";
+import { hex } from "@scure/base";
+import * as btc from "@scure/btc-signer";
+import { VtxoScript } from "@arkade-os/sdk";
 import { randomEvenKey, schnorrSign } from "../src/crypto.mjs";
 import { buildDefaultArkScript } from "../src/contract.mjs";
 import { manifestSigValid, refundSigValid } from "../web/src/contract-check.js";
@@ -119,6 +120,7 @@ function fresh({ sats = 200_000, life = { taker: 6 * DAY, maker: 5 * DAY } } = {
     const w = wallets[name];
     w._coins = createCoinReservations();
     w.activeP2pOrder = null;
+    w._p2pOpening = false;
     w._answerer = undefined;
     const id = (++txid).toString(16).padStart(64, "0");
     ark.coins.set(`${id}:0`, {
@@ -410,6 +412,114 @@ test("an open that got lost on the way is found again by the maker's app, or dro
   stores.maker.set(LS_POSITIONS, JSON.stringify({ [refused.positionId]: { ...refused, pendingSince: refused.pendingSince - 700 } }));
   await as("maker", (w) => w.reconcilePendingPositions());
   assert.deepEqual(records("maker"), {});
+});
+
+test("only an order of another user can name a second watchtower", async () => {
+  const hers = randomEvenKey().pubHex;
+  // an LP's offer (locked or not) whose quote says it comes from a user
+  for (const longLock of [true, false]) {
+    fresh();
+    await post({ longLock, termSecs: longLock ? TERM : DAY });
+    tamper = (m, r) => (m === "quote" ? { ...r, makerWatchtowerPubHex: hers } : r);
+    const lpOffer = { ...offer(), makerType: "lp" };
+    await assert.rejects(take({ offer: lpOffer }), /says it comes from another user/);
+    nothingHappened();
+  }
+  // a version 4 order: its quote cannot name one, nor its refund pay one
+  fresh();
+  await post({ longLock: false, termSecs: DAY });
+  tamper = (m, r) => {
+    if (m === "quote") return { ...r, makerWatchtowerPubHex: hers };
+    if (m !== "open/propose") return r;
+    const bounty = { ...r.exitSuite.bounty, backup_pubkeys: [hers] };
+    const tx = btc.Transaction.fromRaw(hex.decode(r.exitSuite.refund.tx_hex), { allowUnknownInputs: true, allowUnknownOutputs: true, disableScriptCheck: true });
+    tx.updateOutput(2, { script: hex.decode(bountyScriptOf(bounty).pkScriptHex) }, true);
+    return { ...r, exitSuite: { ...r.exitSuite, bounty, refund: { ...r.exitSuite.refund, tx_hex: hex.encode(tx.unsignedTx) } } };
+  };
+  await assert.rejects(take(), /watchtowers this wallet did not choose/);
+  nothingHappened();
+});
+
+test("a bad request holds no coin of the maker", async () => {
+  const bad = [
+    (p) => ({ ...p, userInput: { ...p.userInput, tapTreeHex: "00" } }),
+    (p) => ({ ...p, userInput: { ...p.userInput, leafScriptHex: "51" } }),
+    (p) => ({ ...p, userInput: { ...p.userInput, value: 1 } }),
+    (p) => ({ ...p, userChangeScriptHex: "zz" }),
+    (p) => ({ ...p, watchtowerPubHex: "zz" }),
+  ];
+  for (const longLock of [true, false]) {
+    for (const [i, spoil] of bad.entries()) {
+      if (!longLock && i === 4) continue; // version 4 works without a watchtower
+      fresh();
+      await post({ longLock, termSecs: longLock ? TERM : DAY });
+      forge = (m, p) => (m === "open/propose" ? spoil(p) : p);
+      await assert.rejects(take());
+      assert.equal(wallets.maker._coins.size(), 0, `request ${i}`);
+      nothingHappened();
+    }
+  }
+});
+
+test("while Arkade works on an open, the maker's coin stays held and the order cannot be filled twice", async () => {
+  fresh();
+  await post();
+  const coin = [...ark.coins.values()].find((c) => c.owner === "maker");
+  const real = wallets.maker.arkProvider;
+  let sent = 0;
+  let second;
+  wallets.maker.arkProvider = Object.assign(Object.create(real), {
+    submitTx: async (...args) => {
+      sent += 1;
+      assert.equal(wallets.maker._coins.isReserved(coin), true);
+      await new Promise((r) => setTimeout(r, 20));
+      second = await as("maker", (w) => w._handleP2pMakerRpc("open/finalize", other2, nostr.taker.pubHex)).then(() => null, (e) => e);
+      assert.equal(wallets.maker._coins.isReserved(coin), true);
+      return real.submitTx(...args);
+    },
+  });
+  // a second proposal for the same order, which its taker signed as well
+  const other2 = { positionId: "p2p-second" };
+  tamper = (m, r) => {
+    if (m === "open/propose") wallets.maker._p2pPendingOpens.set(other2.positionId, { ...wallets.maker._p2pPendingOpens.get(r.positionId) });
+    return r;
+  };
+  try {
+    const pos = await take();
+    assert.equal(pos.status, "open");
+  } finally {
+    wallets.maker.arkProvider = real;
+  }
+  assert.equal(sent, 1);
+  assert.match(second?.message, /being filled right now/);
+  assert.equal(wallets.maker._coins.isReserved(coin), false);
+
+  // only the user who asked for a proposal can finish it
+  fresh();
+  await post();
+  tamper = (m, r) => {
+    if (m === "open/propose") wallets.maker._p2pPendingOpens.get(r.positionId).senderPubkey = randomEvenKey().pubHex;
+    return r;
+  };
+  await assert.rejects(take(), /proposed to someone else/);
+  nothingHappened();
+});
+
+test("the watchtowers of a contract are released also when the taker's settings changed since", async () => {
+  const later = randomEvenKey().pubHex;
+  for (const [now, want] of [
+    ["", [watchtowers.taker, watchtowers.maker]],
+    [later, [watchtowers.taker, later, watchtowers.maker]],
+  ]) {
+    fresh();
+    const { id } = await open();
+    await as("taker", (w) => w.closePosition(id));
+    wrapped.length = 0;
+    stores.taker.set("p2pfiat_watchtower_pubkey", now);
+    assert.equal(await as("taker", (w) => w.releaseClosedCoins()), 1);
+    assert.deepEqual(wrapped.map(([, to]) => to), want);
+    assert.equal(await as("taker", (w) => w.releaseClosedCoins()), 0); // once
+  }
 });
 
 test("an order without a lock still makes the contract it made before", async () => {
