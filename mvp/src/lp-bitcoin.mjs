@@ -8,6 +8,7 @@
 // The operator chooses the amount. It goes to the LP's boarding address, from where the LP takes it
 // into Arkade by itself; what is left of the coins used goes to the fee address.
 import * as btc from "@scure/btc-signer";
+import { hex } from "@scure/base";
 import { SingleKey, Transaction, timelockToSequence } from "@arkade-os/sdk";
 import { csvMaturityStatus, SPENDING_SWEEP_VBYTES_PER_IN } from "../web/src/l1-exit.js";
 
@@ -29,16 +30,17 @@ export function chooseBitcoinCoins(coins, amountSats, feeRate) {
   if (!max && !(Number.isSafeInteger(amountSats) && amountSats >= MIN_TO_ARKADE_SATS)) {
     throw new Error(`the amount must be a whole number of at least ${MIN_TO_ARKADE_SATS} sats`);
   }
-  const ready = coins.filter((c) => c.ready).sort((a, b) => (a.kind === b.kind ? b.value - a.value : a.kind === "pool" ? -1 : 1));
   const rate = Math.max(1, Number(feeRate) || 1);
+  // A coin worth less than spending it costs only makes things dearer: it is left out.
+  const ready = coins
+    .filter((c) => c.ready && c.value > VBYTES[c.kind] * rate)
+    .sort((a, b) => (a.kind === b.kind ? b.value - a.value : a.kind === "pool" ? -1 : 1));
   const feeOf = (used, outputs) => Math.ceil((VBYTES.base + outputs * VBYTES.out + used.reduce((n, c) => n + VBYTES[c.kind], 0)) * rate);
   if (max) {
-    // a coin worth less than spending it costs is left out
-    const used = ready.filter((c) => c.value > VBYTES[c.kind] * rate);
-    const feeSats = feeOf(used, 1);
-    const amount = sum(used) - feeSats;
-    if (amount < MIN_TO_ARKADE_SATS) throw new Error(`there is too little on Bitcoin to move: ${sum(used)} sats, and the fee is ${feeSats}`);
-    return { coins: used, amountSats: amount, feeSats, changeSats: 0 };
+    const feeSats = feeOf(ready, 1);
+    const amount = sum(ready) - feeSats;
+    if (amount < MIN_TO_ARKADE_SATS) throw new Error(`there is too little on Bitcoin to move: ${sum(ready)} sats, and the fee is ${feeSats}`);
+    return { coins: ready, amountSats: amount, feeSats, changeSats: 0 };
   }
   const used = [];
   for (const c of ready) {
@@ -73,7 +75,9 @@ export async function buildToArkadeTx({ coins, amountSats, changeSats, lpKey, ex
  * `scripts` are the LP's own scripts on Arkade, one for each server key; `esplora(path, body?)`
  * reads the chain and sends; `feesInUse()` is true while a forced exit needs the fee address.
  */
-export function createLpBitcoin({ scripts, exitDelaySecs, lpKey, feeAddress, getBoardingAddress, network, esplora, indexerProvider, getFeeRate, feesInUse = () => false, now = Date.now }) {
+export function createLpBitcoin({ scripts: allScripts, exitDelaySecs, lpKey, feeAddress, getBoardingAddress, network, esplora, indexerProvider, getFeeRate, feesInUse = () => false, now = Date.now }) {
+  // one for each script: the server may name a key twice, and a coin counts once
+  const scripts = [...new Map(allScripts.map((s) => [hex.encode(s.pkScript), s])).values()];
   const sent = new Map(); // coins used a moment ago; the explorer may still show them
   const feeScript = btc.OutScript.encode(btc.Address(network).decode(feeAddress));
 
@@ -110,11 +114,11 @@ export function createLpBitcoin({ scripts, exitDelaySecs, lpKey, feeAddress, get
     ].filter((c) => !sent.has(`${c.txid}:${c.vout}`));
   }
 
-  async function plan({ amountSats }) {
+  async function plan({ amountSats }, allowFees = true) {
     const [all, feeRate] = await Promise.all([coins(), getFeeRate().catch(() => 2)]);
-    const p = chooseBitcoinCoins(all, amountSats, feeRate);
+    const p = chooseBitcoinCoins(allowFees ? all : all.filter((c) => c.kind !== "fees"), amountSats, feeRate);
     const usedForFees = sum(p.coins.filter((c) => c.kind === "fees"));
-    return { ...p, feeRate, leftForFeesSats: sum(all.filter((c) => c.kind === "fees")) - usedForFees + p.changeSats };
+    return { ...p, feeRate, usesFees: usedForFees > 0, leftForFeesSats: sum(all.filter((c) => c.kind === "fees")) - usedForFees + p.changeSats };
   }
   const shown = ({ coins: used, ...p }) => ({ ...p, coins: used.map(({ kind, txid, vout, value }) => ({ kind, txid, vout, value })) });
 
@@ -141,12 +145,16 @@ export function createLpBitcoin({ scripts, exitDelaySecs, lpKey, feeAddress, get
     },
     /** What moving `amountSats` (or "max") would use and cost. Signs nothing. */
     plan: async (params) => shown(await plan(params)),
-    /** Do it, unless it costs more than `maxFee` sats by now. */
-    async move({ amountSats, maxFee }) {
-      const p = await plan({ amountSats });
+    /**
+     * Do it, unless it costs more than `maxFee` sats by now. The fee address is only used with
+     * `allowFees: true`: when the plan the operator agreed to used it too (`usesFees`).
+     */
+    async move({ amountSats, maxFee, allowFees = false }) {
+      const p = await plan({ amountSats }, allowFees === true);
       if (!(p.feeSats <= Number(maxFee))) throw new Error(`the fee is ${p.feeSats} sats now, more than the ${maxFee} allowed`);
       const boardingAddress = await getBoardingAddress();
       const { txid, rawHex } = await buildToArkadeTx({ ...p, lpKey, exitDelaySecs, boardingAddress, feeAddress, network });
+      if (p.usesFees && feesInUse()) throw new Error("an exit has started and needs the fee address; try again when it is done");
       await esplora("/tx", rawHex);
       for (const c of p.coins) sent.set(`${c.txid}:${c.vout}`, now());
       kept = null;

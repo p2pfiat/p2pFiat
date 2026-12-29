@@ -85,7 +85,6 @@ import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
 import { buildOverview } from "./lp-overview.mjs";
 import { createLpBitcoin } from "./lp-bitcoin.mjs";
-import { btcNetworkFor } from "../web/src/ark-config.js";
 import { createOracleWatch, fetchNewestByAuthor, ORACLE_WATCH_MS } from "./oracle-watch.mjs";
 import { chooseCoin, chooseStrictCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
 import { OPEN_MODES, openChange, planStrictOpen, planUserPaidAnchor } from "../web/src/open-modes.js";
@@ -4143,7 +4142,7 @@ export async function createLpServer({
     lpKey,
     feeAddress: exitBumper.address,
     getBoardingAddress: () => wallet.getBoardingAddress(),
-    network: btcNetworkFor(info.network, btc),
+    network: exitBumper.network, // the one its address is made with
     esplora: esploraFetch,
     indexerProvider,
     getFeeRate: () => onchainProvider.getFeeRate(),
@@ -4213,8 +4212,9 @@ export async function createLpServer({
     bitcoin: () => lpBitcoin.summary(),
     planToArkade: ({ amountSats }) => lpBitcoin.plan({ amountSats }),
     /** Move `amountSats` (or "max") from Bitcoin to Arkade, for at most `maxFee` sats. */
-    toArkade: async ({ amountSats, maxFee }) => {
-      const r = await lpBitcoin.move({ amountSats, maxFee });
+    toArkade: async ({ amountSats, maxFee, allowFees }) => {
+      await forcedExits.whenIdle(); // both spend from the fee address
+      const r = await lpBitcoin.move({ amountSats, maxFee, allowFees });
       console.log(`  LP admin       : ${r.amountSats.toLocaleString()} sats on their way from Bitcoin to Arkade (fee ${r.feeSats}, tx ${r.txid})`);
       return r;
     },

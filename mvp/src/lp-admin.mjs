@@ -111,7 +111,7 @@ export async function run(argv, { dir, print = console.log, confirm, stdin = rea
     const p = await askLp(dir, "planToArkade", { amountSats });
     print(`${sats(p.amountSats)} from Bitcoin to the pool on Arkade, fee ${sats(p.feeSats)}; ${sats(p.leftForFeesSats)} stay for the fees of exits.`);
     if (!(await confirm("Type yes to move it: ", "yes"))) return print("Not moved.");
-    const r = await askLp(dir, "toArkade", { amountSats, maxFee: Math.ceil(p.feeSats * 1.2) });
+    const r = await askLp(dir, "toArkade", { amountSats, maxFee: Math.ceil(p.feeSats * 1.2), allowFees: p.usesFees === true });
     print(`Sent in ${r.txid}. The LP takes it into Arkade by itself, some minutes after it is confirmed.`);
   } else if (command === "status") {
     const r = await askLp(dir, "status");

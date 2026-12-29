@@ -20,7 +20,7 @@ const boarding = btc.p2tr(randomEvenKey().pubXOnly, undefined, NET).address;
 const txid = (n) => String(n).padStart(64, "0");
 
 /** A chain with the LP's coins on it: [n, sats, where, { age, confirmed, arkade }]. */
-function lpOn(coins, { feesInUse = false, feeRate = 2, refuse = false } = {}) {
+function lpOn(coins, { extraScripts = [], onBoarding, feesInUse = false, feeRate = 2, refuse = false } = {}) {
   const at = { pool: addressOf(scripts[0].pkScript), former: addressOf(scripts[1].pkScript), fees: fee.address, boarding };
   const utxos = (address) =>
     coins
@@ -28,8 +28,8 @@ function lpOn(coins, { feesInUse = false, feeRate = 2, refuse = false } = {}) {
       .map(([n, value, , { age = 100_000, confirmed = true } = {}]) => ({ txid: txid(n), vout: n, value, status: confirmed ? { confirmed, block_time: TIP - age } : { confirmed } }));
   const state = { sent: [], asked: 0, feeRate, feesInUse, now: 0 };
   const lp = createLpBitcoin({
-    scripts, exitDelaySecs: DELAY, lpKey, feeAddress: fee.address, network: NET,
-    getBoardingAddress: async () => boarding,
+    scripts: [...scripts, ...extraScripts], exitDelaySecs: DELAY, lpKey, feeAddress: fee.address, network: NET,
+    getBoardingAddress: async () => (onBoarding?.(state), boarding),
     getFeeRate: async () => state.feeRate,
     feesInUse: () => state.feesInUse,
     now: () => state.now,
@@ -103,7 +103,7 @@ test("the chosen amount arrives exactly; the rest goes to the fee address", asyn
 test("the fee address is used last, and not while an exit needs it", async () => {
   const { lp, state } = lpOn([[1, 30_000, "pool"], [10, 20_000, "fees"], [11, 60_000, "fees"]]);
   assert.deepEqual((await lp.plan({ amountSats: 20_000 })).coins.map((c) => c.vout), [1]);
-  const p = await lp.move({ amountSats: 80_000, maxFee: 1_000 });
+  const p = await lp.move({ amountSats: 80_000, maxFee: 1_000, allowFees: true });
   assert.deepEqual(p.coins.map((c) => c.vout), [1, 11]);
   const tx = parse(state.sent[0]);
   const [sig] = tx.getInput(1).finalScriptWitness;
@@ -112,7 +112,7 @@ test("the fee address is used last, and not while an exit needs it", async () =>
 
   state.feesInUse = true;
   state.now = 600_000; // long after the first one
-  await assert.rejects(lp.move({ amountSats: 80_000, maxFee: 1_000 }), /not enough on Bitcoin: 30000 sats can be used/);
+  await assert.rejects(lp.move({ amountSats: 80_000, maxFee: 1_000, allowFees: true }), /not enough on Bitcoin: 30000 sats can be used/);
   assert.equal((await lp.plan({ amountSats: "max" })).coins.length, 1);
   assert.equal(state.sent.length, 1);
 });
@@ -121,7 +121,7 @@ test("a coin just used is not offered again, also when the explorer still shows 
   const { lp, state } = lpOn([[1, 30_000, "pool"], [10, 20_000, "fees"]]);
   await lp.move({ amountSats: 25_000, maxFee: 1_000 });
   assert.equal((await lp.summary()).readySats, 20_000);
-  await assert.rejects(lp.move({ amountSats: 25_000, maxFee: 1_000 }), /not enough on Bitcoin: 20000/);
+  await assert.rejects(lp.move({ amountSats: 25_000, maxFee: 1_000, allowFees: true }), /not enough on Bitcoin: 20000/);
   assert.equal(state.sent.length, 1);
   // refused by the explorer: the coin stays
   const other = lpOn([[1, 30_000, "pool"]], { refuse: true });
@@ -165,6 +165,45 @@ test("the chosen coins always add up", () => {
   }
   // at a high rate, a coin that costs more to spend than it holds stays out of "max"
   assert.ok(!chooseBitcoinCoins(coins, "max", 20).coins.some((c) => c.value === 300));
+});
+
+test("a coin that costs more to spend than it holds is not used for a fixed amount either", () => {
+  const c = (kind, value) => ({ kind, value, ready: true });
+  const coins = [c("pool", 40_000), c("pool", 300), c("fees", 9_000)];
+  for (const amount of [42_000, 44_000]) {
+    const p = chooseBitcoinCoins(coins, amount, 20);
+    assert.deepEqual(p.coins.map((x) => x.value), [40_000, 9_000]);
+    assert.equal(p.amountSats + p.feeSats + p.changeSats, 49_000);
+  }
+});
+
+test("a server key named twice does not count a coin twice", async () => {
+  const { lp, state } = lpOn([[1, 30_000, "pool"]], { extraScripts: [scripts[0], scripts[1]] });
+  assert.equal((await lp.summary()).poolSats, 30_000);
+  await lp.move({ amountSats: "max", maxFee: 1_000 });
+  assert.equal(parse(state.sent[0]).inputsLength, 1);
+});
+
+test("the fee address is only used when the plan the operator agreed to used it", async () => {
+  const { lp, state } = lpOn([[1, 30_000, "pool"], [10, 20_000, "fees"]], { feesInUse: true });
+  const p = await lp.plan({ amountSats: "max" });
+  assert.deepEqual([p.usesFees, p.leftForFeesSats], [false, 20_000]);
+  state.feesInUse = false; // the exit ended while the operator was reading
+  const r = await lp.move({ amountSats: "max", maxFee: Math.ceil(p.feeSats * 1.2), allowFees: p.usesFees });
+  assert.deepEqual([r.amountSats, r.leftForFeesSats], [p.amountSats, 20_000]);
+  assert.equal(parse(state.sent[0]).inputsLength, 1);
+});
+
+test("an exit that starts meanwhile keeps the fee address for itself", async () => {
+  const coins = [[1, 30_000, "pool"], [10, 20_000, "fees"]];
+  const onBoarding = (state) => (state.feesInUse = true);
+  const a = lpOn(coins, { onBoarding });
+  assert.equal((await a.lp.plan({ amountSats: 40_000 })).usesFees, true);
+  await assert.rejects(a.lp.move({ amountSats: 40_000, maxFee: 1_000, allowFees: true }), /an exit has started/);
+  assert.deepEqual(a.state.sent, []);
+  const b = lpOn(coins, { onBoarding });
+  await b.lp.move({ amountSats: 20_000, maxFee: 1_000, allowFees: true });
+  assert.equal(b.state.sent.length, 1, "a coin of the pool may go");
 });
 
 test("the console's question does not go to the chain each time, but does after a move", async () => {
