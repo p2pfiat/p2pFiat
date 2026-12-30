@@ -86,7 +86,7 @@ import { serveAdmin } from "./lp-admin-channel.mjs";
 import { buildOverview } from "./lp-overview.mjs";
 import { createLpBitcoin } from "./lp-bitcoin.mjs";
 import { createOracleWatch, fetchNewestByAuthor, ORACLE_WATCH_MS } from "./oracle-watch.mjs";
-import { chooseCoin, chooseStrictCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
+import { chooseCoin, chooseStrictCoin, chooseTopUpCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
 import { OPEN_MODES, openChange, planStrictOpen, planUserPaidAnchor } from "../web/src/open-modes.js";
 import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
@@ -1067,7 +1067,7 @@ export async function createLpServer({
       ...strictHolds,
     ]);
   /** The LP's coin for a contract of `coinTerm`, as an input of an Arkade transaction. */
-  async function pickLpInput(sats, coinTerm) {
+  async function pickLpInput(sats, coinTerm, choose = chooseCoin) {
     if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
     const allCoins = await coinsWithSteps();
     if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
@@ -1075,7 +1075,7 @@ export async function createLpServer({
     opensInProgress(); // drop what expired
     const promised = reservedLpOutpoints();
     const free = allCoins.filter((c) => !promised.has(`${c.txid}:${c.vout}`));
-    const coin = chooseCoin(free, sats, coinTerm) || chooseCoin(allCoins, sats, coinTerm);
+    const coin = choose(free, sats, coinTerm) || choose(allCoins, sats, coinTerm);
     if (!coin) throw new RpcError(503, `LP lacks a VTXO >= ${sats} sats`);
     // The contract coin expires with the oldest of both coins
     if (!outlivesTerm(coin, coinTerm)) {
@@ -1093,7 +1093,8 @@ export async function createLpServer({
       },
     };
   }
-  // A top-up that the user leaves half done keeps a coin of the LP locked: not more than this many
+  // A top-up that the user leaves half done keeps a coin of the LP locked: not more than this many.
+  // Also once the user left with the old contract through Bitcoin: the coin is still locked then.
   const MAX_HALF_DONE_TOP_UPS = 2;
   const submittingTopUps = new Set(); // on their way to Arkade, so not in the store yet
   const refuseManyTopUps = () => {
@@ -2962,6 +2963,7 @@ export async function createLpServer({
       const useV6 = useV6Server || useV7;
       const useV5 = useV5Server || useV6;
       const termSecs = Number(body.termSecs || pos.termSecs || tiers[0].termSecs);
+      if (topUp && findTierForTerm(termSecs).termSecs !== termSecs) throw new RpcError(400, "this LP does not offer this term");
       const rolledAt = Math.floor(Date.now() / 1000);
       // a v9 contract stays one: the new term locks the long side again
       let longLock = null;
@@ -2986,7 +2988,7 @@ export async function createLpServer({
       if (!disputeClosure) throw new RpcError(400, "this contract has no oracles; close it and lock again");
 
       const rollCoinTerm = coinTermSecs({ termSecs, longLock: Boolean(longLock) });
-      const added = topUp ? await pickLpInput(Number(addedSats), rollCoinTerm) : null;
+      const added = topUp ? await pickLpInput(Number(addedSats), rollCoinTerm, chooseTopUpCoin) : null;
       const outputs = [{ script: newScript.pkScript, amount: newTotal }];
       if (userSurplus >= DUST) outputs.push({ script: userArkScript.pkScript, amount: userSurplus });
       if (lpSurplus >= DUST) outputs.push({ script: lpArkScript.pkScript, amount: lpSurplus });
@@ -3036,6 +3038,8 @@ export async function createLpServer({
           .getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] })
           .catch(() => null)
       )?.vtxos?.[0];
+      // without its expiry there would be no bounty for the user's watchtower in the new contract
+      if (topUp && !rollCoin) throw new RpcError(503, "Arkade does not show the contract coin now; try again in a minute");
       if (rollCoin && !outlivesTerm(rollCoin, rollCoinTerm)) {
         throw new RpcError(400, "the contract coin expires on Arkade too soon for a new term; renew it first");
       }

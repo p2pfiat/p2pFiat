@@ -5822,7 +5822,7 @@ async function renewCoverNow(id, btn) {
         const topped =
           oneStep &&
           (await topUpFirst(id, {
-            topUp: () => appWallet.topUpPosition(id, { minRateBps: Number(quote.fundingRateBpsPerDay), relays: target.relays, onStatus }),
+            topUp: () => appWallet.topUpPosition(id, { minRateBps: Number(quote.fundingRateBpsPerDay), termSecs: target.termSecs, relays: target.relays, onStatus }),
             positions: loadPositions,
             onRefused: (err) => {
               console.warn(`[cover] ${id}: not in one transaction: ${err.message}`);

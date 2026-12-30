@@ -196,13 +196,16 @@ export function topUpSats(pos, { spot, lpEquity, userEquity }) {
   if (Number(lpEquity) - exitReserveOf(pos) <= DUST || Number(userEquity) < needed - tolerance(pos)) {
     throw new Error("the contract no longer covers this position in full");
   }
-  return needed - Number(lpEquity);
+  const added = needed - Number(lpEquity);
+  if (!(added > 0)) throw new Error("the other side still has its full reserve");
+  return added;
 }
 
 /**
  * Throws unless a roll in which the LP adds collateral (`topUp`) keeps the user's whole value in
  * the contract or pays it out, takes nothing out for the LP, and leaves the other side with the
- * full reserve of a new term. Returns how many sats the LP adds.
+ * full reserve of a new term, no more: the watchtower's bounty is a part of the whole contract and
+ * half of it comes from the user. Returns how many sats the LP adds.
  */
 export function checkTopUpSplit(pos, { spot, newTotalSats, userPaidSats, nowSecs, newExitReserveSats = null }) {
   const total = Number(pos.totalCollateralSats);
@@ -221,7 +224,7 @@ export function checkTopUpSplit(pos, { spot, newTotalSats, userPaidSats, nowSecs
   const kept = userShare(pos, Number(spot), carried, newTotal - 2 * newRes) + newRes;
   if (paid + kept < due - tolerance(pos)) refuse(`leaves ${paid + kept} sats of value, the position is worth ${due}`);
   const needed = termCollateralSats(pos, Number(spot)) + newRes;
-  if (newTotal - kept < needed - tolerance(pos)) refuse(`leaves the other side ${newTotal - kept} sats, a new term needs ${needed}`);
+  if (Math.abs(newTotal - kept - needed) > tolerance(pos)) refuse(`leaves the other side ${newTotal - kept} sats, a new term needs ${needed}`);
   if (paid > Math.max(0, due - needed) + tolerance(pos)) refuse(`pays out ${paid} sats of your own collateral`);
   return added;
 }

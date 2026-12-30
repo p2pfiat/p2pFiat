@@ -112,11 +112,18 @@ let lp;
 let dataDir;
 let change = null; // what an LP that is not honest does to its answers
 const sent = [];
-const startLp = () =>
-  createLpServer({ enableHttp: false, dataDir, lpName: "t", lpKeyHex: lpKey.privHex, relays: [], manifestV7: true, manifestV8: true });
-const attach = async () => {
-  lp = await startLp();
+const startLp = (extra = {}) =>
+  createLpServer({ enableHttp: false, dataDir, lpName: "t", lpKeyHex: lpKey.privHex, relays: [], manifestV7: true, manifestV8: true, ...extra });
+const attach = async (extra) => {
+  lp = await startLp(extra);
   lp.wallet.getVtxos = async () => live(pk(scriptOf(lpKey)));
+  // its price is in before a test moves it
+  for (let i = 0; i < 200; i++) {
+    const q = await lp.handleRpc("quote", { notional: 10, currency: "USD", side: "short", termSecs: DAY }).catch(() => null);
+    if (Number(q?.spotPrice ?? q?.spotUsd) === price) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.fail("the LP has no price");
 };
 const wallet = Object.create(W.BrowserP2pFiatWallet.prototype);
 const target = { pubkey: lpKey.pubHex, preferNip17: true, termSecs: DAY };
@@ -199,6 +206,9 @@ test("the LP adds nothing before a real fall, on a long, when it is paused, or w
   moveTo(44_000);
   const terms = { spot: 44_000, lpEquity: pos.lpCollateralSats, userEquity: pos.userCollateralSats };
   assert.throws(() => topUpSats({ ...pos, side: "long" }, terms), /cannot be topped up/);
+  // interest that was too little to pay out makes the pool cover less than the reserve of a new term
+  const small = { side: "short", notional: 1, totalCollateralSats: 3_000, carriedInterestUsd: 1.5, exitReserveSats: 0 };
+  assert.throws(() => topUpSats(small, { spot: 130_000, lpEquity: 1_077, userEquity: 1_923 }), /still has its full reserve/);
   assert.ok((await ask()).topUpSats > 0);
   lp.store.update((d) => void (d.settings = { ...d.settings, paused: true }));
   await assert.rejects(ask(), /not taking new positions/);
@@ -240,6 +250,9 @@ test("the wallet refuses an LP that adds too little or takes something", async (
   const less = (by) => () => checkTopUpSplit(pos, { ...split, newTotalSats: split.newTotalSats - by });
   assert.throws(less(good.topUpSats), /adds no collateral/);
   assert.throws(less(Math.round(good.topUpSats / 2)), /leaves the other side/);
+  // more than a new term needs is no gift: half of the watchtower's 1% comes from the user
+  assert.throws(less(-5_000_000), /leaves the other side/);
+  assert.throws(less(-100), /leaves the other side/);
   assert.throws(() => checkTopUpSplit(pos, { ...split, userPaidSats: 5_000 }), /pays out 5000 sats of your own/);
   assert.throws(() => checkTopUpSplit({ ...pos, side: "long" }, split), /do not add up/);
   assert.throws(() => checkTopUpSplit(pos, { ...split, newExitReserveSats: 6_000 }), /leaves/);
@@ -256,6 +269,44 @@ test("the wallet refuses an LP that adds too little or takes something", async (
   change = null;
   for (const c of live(pk(scriptOf(lpKey)))) c.expiresAt = new Date(Date.now() + 6 * DAY * 1000);
   assert.deepEqual(position(pos.positionId), pos);
+});
+
+test("the new term is that of the offer, and only one that the LP offers", async () => {
+  const pos = await fallen();
+  assert.equal(pos.termSecs, DAY);
+  await assert.rejects(wallet.topUpPosition(pos.positionId, { termSecs: 5_000 }), /does not offer this term/);
+  assert.deepEqual(position(pos.positionId), pos);
+  await lp.close();
+  await attach({ offerTiers: [{ termSecs: DAY, fundingRateBpsPerDay: 3, spreadBps: 5 }, { termSecs: 2 * DAY, fundingRateBpsPerDay: 4, spreadBps: 5 }] });
+  const done = await wallet.topUpPosition(pos.positionId, { termSecs: 2 * DAY, minRateBps: 4 });
+  assert.equal(done.termSecs, 2 * DAY);
+  assert.equal(done.fundingRateBpsPerDay, 4);
+  assert.equal(done.disputeManifest.ends_at - done.disputeManifest.opened_at, 2 * DAY);
+  await lp.close();
+  await attach();
+});
+
+test("the user's watchtower keeps its bounty, or nothing is signed", async () => {
+  const pos = await fallen();
+  assert.ok(pos.disputeManifest.watchtower_bounty_sats > 0);
+  // the LP cannot see the contract coin for a moment
+  const all = indexer.getVtxos;
+  indexer.getVtxos = async (q = {}) => {
+    if (q.outpoints?.some((o) => o.txid === pos.vtxoTxid)) throw new Error("indexer down");
+    return all(q);
+  };
+  await assert.rejects(wallet.topUpPosition(pos.positionId), /does not show the contract coin/);
+  indexer.getVtxos = all;
+  // an LP that went back to contracts without one
+  await lp.close();
+  await attach({ manifestV8: false });
+  await assert.rejects(wallet.topUpPosition(pos.positionId), /no longer pays your watchtower/);
+  assert.deepEqual(position(pos.positionId), pos);
+  assert.equal(coins.get(`${pos.vtxoTxid}:0`).isSpent, false);
+  await lp.close();
+  await attach();
+  const done = await wallet.topUpPosition(pos.positionId);
+  assert.ok(done.disputeManifest.watchtower_bounty_sats > 0);
 });
 
 test("half done, it is finished later, also after a restart of the LP", async () => {

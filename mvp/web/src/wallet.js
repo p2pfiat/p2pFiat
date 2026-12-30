@@ -5193,7 +5193,7 @@ export class BrowserP2pFiatWallet {
 
   async prepareRoll(
     positionId,
-    { expectedSpot = 0, maxSpotDriftPct = SETTLE_MAX_DRIFT_PCT, relays = [], auto = false, topUp = false, minRateBps = null } = {}
+    { expectedSpot = 0, maxSpotDriftPct = SETTLE_MAX_DRIFT_PCT, relays = [], auto = false, topUp = false, minRateBps = null, termSecs: newTermSecs = null } = {}
   ) {
     const map = loadPositions();
     const pos = map[positionId];
@@ -5214,7 +5214,7 @@ export class BrowserP2pFiatWallet {
 
     await this._assertNoHalfDoneStep(positionId);
     // Fetch independent spot and the LP's roll proposal in parallel before locking the queue
-    const termSecs = Number(pos.termSecs || 86_400);
+    const termSecs = Number(newTermSecs || pos.termSecs || 86_400);
     let proposedAt = 0;
     const [liveSpot, prop] = await Promise.all([
       this._independentSpot(pos, expectedSpot),
@@ -5318,10 +5318,10 @@ export class BrowserP2pFiatWallet {
       ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, pos.oracleQuorum, coinExpiresAt),
     });
     checkKeptTerms(prop.disputeManifest, onServerKey(pos, hex.encode(this.serverXOnly), this.exitDelaySecs), { roll: true });
-    // a click asks first (main.js); an automatic roll has nobody to ask
+    // a click asks first (main.js); an automatic roll has nobody to ask, and a top-up can do without
     const losesBounty = dropsBounty(prop.disputeManifest, pos, { watchtowerPubHex: getWatchtowerPubkey() });
-    if (losesBounty && auto) {
-      throw new Error("LP no longer pays your watchtower in the new term — refusing to sign automatically");
+    if (losesBounty && (auto || topUp)) {
+      throw new Error(`LP no longer pays your watchtower in the new term — refusing to sign${auto ? " automatically" : ""}`);
     }
     const rollEndsAt = Number(prop.disputeManifest?.ends_at || nowSecs + termSecs);
     const rollRefundLock = computeRefundLockTime({ endsAt: rollEndsAt, watchtowerStartAt: prop.disputeManifest?.watchtower_start_at });
@@ -5546,17 +5546,18 @@ export class BrowserP2pFiatWallet {
   }
 
   /**
-   * Renew the protection in one transaction: a new term at the price of now, with the LP filling
-   * its side of the contract up again. `prepareMs`: how long the LP may take to answer before
+   * Renew the protection in one transaction: a new term (`termSecs`, that of the LP's offer) at the
+   * price of now, with the LP filling its side of the contract up again. `prepareMs`: how long the
+   * LP may take to answer before
    * anything is signed. Throws when it does not sign along; see `topUpFirst` in renew-cover.js.
    */
-  async topUpPosition(positionId, { minRateBps = 0, relays = [], prepareMs = 20_000, onStatus = null } = {}) {
+  async topUpPosition(positionId, { minRateBps = 0, termSecs = null, relays = [], prepareMs = 20_000, onStatus = null } = {}) {
     tellApp(onStatus, "Asking the other side to renew in one transaction…");
     let timer;
     const late = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error("the other side did not answer in time")), prepareMs);
     });
-    const preparing = this.prepareRoll(positionId, { topUp: true, minRateBps, relays });
+    const preparing = this.prepareRoll(positionId, { topUp: true, minRateBps, termSecs, relays });
     preparing.catch(() => {}); // may still fail after the wait is over
     const prepared = await Promise.race([preparing, late]).finally(() => clearTimeout(timer));
     return this.commitRoll(prepared, { onStatus });
