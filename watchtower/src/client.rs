@@ -251,7 +251,9 @@ impl ChainClient for EsploraClient {
     fn broadcast_package(&self, parent_hex: &str, child_hex: &str) -> BoxFuture<'_, String> {
         let payload = serde_json::json!([parent_hex, child_hex]);
         Box::pin(async move {
-            let url = format!("{}/txs/package", self.base_url);
+            // No limit on unspendable outputs: Arkade makes one of a remainder below its minimum, and
+            // Bitcoin Core refuses that by default. The app asks the same (mvp/web/src/exit-esplora.js).
+            let url = format!("{}/txs/package?maxburnamount=21000000", self.base_url);
             let resp = self
                 .http
                 .post(&url)
@@ -420,5 +422,17 @@ mod tests {
         use ArkVtxoState::*;
         assert_eq!(got, [SpentOffchain, Unspent, Unspent, Unspent, OperatorUnreachable, OperatorUnreachable]);
         assert_eq!(server.join().unwrap()[0], "GET /v1/indexer/vtxos?outpoints=aa:0 HTTP/1.1");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_package_goes_out_without_a_limit_on_unspendable_outputs() {
+        let (url, server) = indexer(vec![
+            ("200 OK", r#"{"package_msg":"success","tx-results":{"w1":{"txid":"t1"}}}"#),
+            ("400 Bad Request", "submitpackage RPC error"),
+        ]);
+        let client = EsploraClient::new(reqwest::Client::new(), url);
+        assert_eq!(client.broadcast_package("aa", "bb").await.unwrap(), "w1");
+        assert!(client.broadcast_package("aa", "bb").await.is_err());
+        assert_eq!(server.join().unwrap()[0], "POST /txs/package?maxburnamount=21000000 HTTP/1.1");
     }
 }

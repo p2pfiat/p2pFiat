@@ -19,7 +19,6 @@ import {
   SingleKey,
   RestArkProvider,
   RestIndexerProvider,
-  EsploraProvider,
   InMemoryWalletRepository,
   InMemoryContractRepository,
   VtxoScript,
@@ -39,6 +38,7 @@ import {
 } from "./crypto.mjs";
 import { buildDefaultArkScript, extractUnrollTxs } from "./contract.mjs";
 import { JsonStore } from "./store.mjs";
+import { ExitEsploraProvider } from "../web/src/exit-esplora.js";
 
 const ARK_URL = process.env.ARK_URL || "https://mutinynet.arkade.sh";
 const ESPLORA_URL = process.env.ESPLORA_URL || "https://mutinynet.com/api";
@@ -63,7 +63,7 @@ async function openUserContext() {
   const userKey = keyFromHex(d.userKeyHex);
   const arkProvider = new RestArkProvider(ARK_URL);
   const indexerProvider = new RestIndexerProvider(ARK_URL);
-  const onchainProvider = new EsploraProvider(ESPLORA_URL);
+  const onchainProvider = new ExitEsploraProvider(ESPLORA_URL);
   const info = await arkProvider.getInfo();
   const serverXOnly = toXOnly(hex.decode(info.signerPubkey));
   const exitDelaySecs = BigInt(info.unilateralExitDelay);
