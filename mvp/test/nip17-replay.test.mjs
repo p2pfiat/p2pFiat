@@ -54,6 +54,33 @@ for (const [name, mod] of [["node", node], ["web", web]]) {
     assert.equal(await got, "late");
   });
 
+  test(`${name}: a request that is sent again while it runs gets the same answer, and runs once`, async () => {
+    // live 2026-12-30: an open between two users took 7 seconds, its repeat was refused as unknown,
+    // and the taker read that it had failed while the contract was opened
+    const [me, peer, stranger] = [randomEvenKey(), randomEvenKey(), randomEvenKey()];
+    const pending = new Set(["p1"]);
+    const p = new mod.Nip17Peer(me, [], {
+      onRequest: async (_method, { id }) => {
+        if (!pending.delete(id)) throw new Error("Unknown pending P2P open");
+        await sleep(40);
+        return { opened: id };
+      },
+    });
+    const replies = [];
+    p.sendWrapped = async (to, text) => void replies.push([to, JSON.parse(text)]);
+    p._openCount = () => 1;
+    const body = { type: "p2pfiat-rpc-req", reqId: "r1", method: "open/finalize", params: { id: "p1" } };
+    const send = (from, b = body) => p._handleMessage(JSON.stringify(["EVENT", "s", mod.wrapGift(from, me.pubHex, JSON.stringify(b))]));
+    await Promise.all([send(peer), sleep(10).then(() => send(peer))]);
+    await send(peer); // and once more when it is done
+    assert.equal(replies.length, 3);
+    for (const [to, r] of replies) assert.deepEqual([to, r.ok, r.result], [peer.pubHex, true, { opened: "p1" }]);
+    // another request, or the same id from somebody else, runs for itself
+    await send(peer, { ...body, reqId: "r2" });
+    await send(stranger);
+    assert.deepEqual(replies.slice(3).map(([to, r]) => [to, r.ok]), [[peer.pubHex, false], [stranger.pubHex, false]]);
+  });
+
   test(`${name}: relays are asked for few stored messages`, async () => {
     const reqs = [];
     const real = globalThis.WebSocket;

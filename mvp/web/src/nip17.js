@@ -295,6 +295,10 @@ export const STORED_WRAPS_LIMIT = 50;
  */
 export const MAX_REQUEST_AGE_SECS = 300;
 
+/** How long and how many replies are kept for a request that is sent again. */
+const REPLY_KEPT_MS = 120_000;
+const REPLIES_KEPT = 256;
+
 export class Nip17Peer {
   constructor(myKey, relays = DEFAULT_RELAYS, { onRequest, onMessage, fallbackRelays = [], directTransport = null } = {}) {
     this.myKey = myKey;
@@ -313,6 +317,7 @@ export class Nip17Peer {
     this._pendingAcks = new Map();
     this.seenWrapIds = new Set();
     this.pendingReqs = new Map();
+    this._recentReqs = new Map(); // requests answered or in progress here, see _runRequest
     // reqId -> { peer, onProgress }; apart from pendingReqs: a direct-lane request has none
     this.progressListeners = new Map();
     this.subId = `nip17-${hex.encode(randomBytes(4))}`;
@@ -757,22 +762,31 @@ export class Nip17Peer {
     if (msg?.type === "p2pfiat-rpc-req" && msg.reqId && msg.method && this.onRequest) {
       const age = Date.now() / 1000 - Number(unwrapped.rumor?.created_at || 0);
       if (!(age <= MAX_REQUEST_AGE_SECS)) return;
-      let reply;
-      try {
-        const result = await this.onRequest(msg.method, msg.params || {}, unwrapped.senderPubkey);
-        reply = { type: "p2pfiat-rpc-res", reqId: msg.reqId, ok: true, result };
-      } catch (err) {
-        reply = {
-          type: "p2pfiat-rpc-res",
-          reqId: msg.reqId,
-          ok: false,
-          error: err?.message || String(err),
-        };
-      }
+      const reply = await this._runRequest(unwrapped.senderPubkey, msg);
       try {
         await this.sendWrapped(unwrapped.senderPubkey, JSON.stringify(reply));
       } catch {}
     }
+  }
+
+  /**
+   * Runs a request once per (sender, reqId, method), as the LP does (`src/nip17.mjs`). A sender that
+   * hears nothing for some seconds sends the same request again, and an open or close takes longer
+   * than that: a second run would refuse what the first is doing.
+   */
+  _runRequest(sender, { reqId, method, params }) {
+    const now = Date.now();
+    for (const [k, v] of this._recentReqs) if (now - v.at > REPLY_KEPT_MS) this._recentReqs.delete(k);
+    const key = `${sender}\0${reqId}\0${method}`;
+    const known = this._recentReqs.get(key);
+    if (known) return known.reply;
+    while (this._recentReqs.size >= REPLIES_KEPT) this._recentReqs.delete(this._recentReqs.keys().next().value);
+    const reply = (async () => this.onRequest(method, params || {}, sender))().then(
+      (result) => ({ type: "p2pfiat-rpc-res", reqId, ok: true, result }),
+      (err) => ({ type: "p2pfiat-rpc-res", reqId, ok: false, error: err?.message || String(err) })
+    );
+    this._recentReqs.set(key, { reply, at: now });
+    return reply;
   }
 
   _sendWrappedDetailed(recipientPubHex, contentStr) {
@@ -958,6 +972,7 @@ export class Nip17Peer {
     for (const t of this._probeTimers.values()) clearTimeout(t);
     this._probeTimers.clear();
     this._pendingAcks.clear();
+    this._recentReqs.clear();
     this._relayBackoffUntil.clear();
     if (this._onVisibility && typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this._onVisibility);
