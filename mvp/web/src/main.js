@@ -136,6 +136,7 @@ import { AUTO_UNROLL_MAX_COST, autoExitOf, autoUnrollDue, exitUnderway, nextAuto
 import { OPEN_MODE_TEXT, OPEN_MODES, anchorNow, getOpenMode, lpOpenModes, manualAnchorOffer, setOpenMode } from "./open-modes.js";
 import { cameraErrorText, startQrScan } from "./qr-scan.js";
 import {
+  MIN_NOTIONAL,
   canFundSend,
   loadFiatSend,
   pendingKind,
@@ -149,8 +150,10 @@ import {
   withFiatSendLock,
 } from "./fiat-send.js";
 import {
+  RENEW_COVER_LIMITS,
   coverAmount,
   coverConfirmText,
+  coverMaxSats,
   coverRecord,
   coverRenewalDue,
   coverRenewalText,
@@ -5525,11 +5528,13 @@ function fiatSendPreview(debit, { margin = 0 } = {}) {
   }
 }
 
+// Offers that just failed to open a renewed position: the next try takes another one, if there is
+const coverFailedOffers = new Set();
 /** Where a position is opened again to renew its protection: the best LP, or null (see renew-cover.js). */
 function coverTarget(pos, notional, offerKey = null) {
   const offer = pickCoverOffer(
     orderBook.getOffers({ pair: `BTC-${(pos.currency || "USD").toUpperCase()}`, side: "short", notionalFiat: notional }),
-    { pos, approved: getEffectiveNostraclePool(), offerKey, keyOf: offerKeyOf }
+    { pos, approved: getEffectiveNostraclePool(), offerKey, failed: coverFailedOffers, keyOf: offerKeyOf }
   );
   return (
     offer && {
@@ -5540,6 +5545,7 @@ function coverTarget(pos, notional, offerKey = null) {
       relays: Array.isArray(offer.nip17Relays) ? offer.nip17Relays : [],
       termSecs: Number(offer.termSecs || 86_400),
       longLock: offer.longLock === true,
+      limits: RENEW_COVER_LIMITS,
       offer,
       acceptOracles: false,
     }
@@ -5553,6 +5559,21 @@ async function awaitCoverTarget(pos, notional, offerKey = null) {
     if (target || i >= 24) return target;
     await new Promise((r) => setTimeout(r, 500));
   }
+}
+
+/**
+ * The most sats the new position may take, once what the close of `positionId` paid is in Spending.
+ * Without that wait it would be opened with whatever little else is there.
+ */
+async function releasedForCover(positionId) {
+  const released = Number(loadPositions()[positionId]?.userPayoutSats);
+  if (!(released > 0)) throw new Error("It is not known yet what closing released; trying again later");
+  for (let i = 0; i < 12; i++) {
+    const sum = (await appWallet.freeCoins()).reduce((s, v) => s + Number(v.value), 0);
+    if (sum >= released * 0.99) return coverMaxSats(released);
+    await new Promise((r) => setTimeout(r, 1_000));
+  }
+  throw new Error("The released bitcoin is not in Spending");
 }
 
 /** Where the rest is locked again: the same LP, with its current offer when there is one. */
@@ -5598,6 +5619,7 @@ function fiatSendWallet(btn, needSats = 0) {
   const owner = fiatOwner();
   return {
     positions: loadPositions,
+    confirmClosed: (id) => appWallet.confirmClosedPosition(id),
     save: (record) => {
       saveFiatSend(owner, record);
       renderFiatSendPending();
@@ -5625,13 +5647,19 @@ function fiatSendWallet(btn, needSats = 0) {
       if (btn) btn.textContent = `Locking the other ${fmtFiat(notional, currency)}…`;
       const target = from.cover ? await awaitCoverTarget(from, notional, from.offerKey) : fiatReopenTarget(from, notional);
       if (!target) throw new Error(`No live LP offer available to open ${fmtFiat(notional, currency)} again`);
+      const maxSats = from.cover ? await releasedForCover(from.positionId) : Infinity;
       const progress = startTxStatus();
       const pos = await appWallet
         .openPosition(notional, target, target.lpName, currency, "short", {
           autoRoll: from.autoRoll,
           fiatSendTag: tag,
           minNotional,
+          maxSats,
           onStatus: progress.set,
+        })
+        .catch((err) => {
+          if (from.cover) coverFailedOffers.add(offerKeyOf(target.offer));
+          throw err;
         })
         .finally(() => progress.stop());
       scheduleBatchAtOpen(pos);
@@ -5694,6 +5722,7 @@ async function finishFiatSend() {
     return renderFiatSendPending();
   }
   fiatSendInFlight = true;
+  fiatSendError = ""; // of the try before this one
   let failure = "";
   let done = false;
   try {
@@ -5750,17 +5779,23 @@ async function renewCoverNow(id, btn) {
     const kept = "Your position stays as it is";
     const { spot } = await fetchGuardSpot(cur, p);
     if (!(spot > 0)) throw new Error(`No live BTC price of your own yet. ${kept}`);
-    const target = await awaitCoverTarget(p, notional);
-    if (!target) throw new Error(`No LP offers to take the other side now. ${kept}`);
-    // before anything moves: the new LP answers, and closing releases enough
-    const quote = await appWallet.checkedQuote(notional, target, cur, "short");
+    // before anything moves: the new LP answers with a quote for what will be opened
+    coverFailedOffers.clear();
+    const quoted = async (value) => {
+      const target = await awaitCoverTarget(p, value);
+      if (!target) throw new Error(`No LP offers to take the other side now. ${kept}`);
+      return { target, quote: await appWallet.checkedQuote(value, target, cur, "short") };
+    };
+    let { target, quote } = await quoted(notional);
     const amount = coverAmount({
       notional,
       quote,
       releasedSats: userEquitySats(p, spot, Math.floor(Date.now() / 1000)),
       spendingSats: (await appWallet.freeCoins()).reduce((sum, v) => sum + Number(v.value), 0),
     });
-    const text = coverConfirmText({ pos: p, amount, offer: target.offer, spot, sym: curSym(cur), fmt: (v) => fmtFiat(v, cur), rate: fmtYield });
+    if (amount < MIN_NOTIONAL) throw new Error(`What closing releases is too little to open again. ${kept}`);
+    if (amount < notional) ({ target, quote } = await quoted(amount));
+    const text = coverConfirmText({ pos: p, amount, offer: target.offer, quote, spot, sym: curSym(cur), fmt: (v) => fmtFiat(v, cur), rate: fmtYield });
     if (!confirm(text)) return;
     coverStep = "Renewing…";
     renderPositions();
@@ -5779,23 +5814,25 @@ async function renewCoverNow(id, btn) {
         const coin = contractCoins[now.vtxoTxid];
         if (coin && !outlivesTerm(coin, coinTermSecs(target))) {
           onStatus("Renewing the contract's coin first: it expires too soon for the new term…");
-          await appWallet.renewPosition(id, { relays: positionLpTarget(p).relays, onStatus }).catch((err) => {
-            if (loadPositions()[id]?.pendingRenew) throw err;
-          });
+          await appWallet.renewPosition(id, { relays: positionLpTarget(now).relays, onStatus });
         }
         return renewCover(record, fiatSendWallet());
       })
     );
-    showToast(
-      `Protection renewed: covered about 50% down from ${curSym(cur)}${Math.round(spot).toLocaleString()} again` +
-        (smaller > 0 ? `; ${fmtFiat(smaller, cur)} could not be opened again and is in Spending.` : "."),
-      8000
-    );
+    showToast(`Protection renewed: ${fmtFiat(amount - smaller, cur)} is covered about 50% down from here again.`, 8000);
     await refresh();
   } catch (err) {
     reportCaught(err, "renewCoverNow");
     const half = loadFiatSend(owner)?.cover;
-    showToast(half ? `Closed, but not opened again yet: ${err.message}. The app keeps trying.` : `Not renewed: ${err.message}`, 9000);
+    const closed = half && loadPositions()[id]?.status === "closed";
+    showToast(
+      closed
+        ? `Closed, but not opened again yet: ${err.message}. The app keeps trying.`
+        : half
+          ? `The renewal is not finished yet: ${err.message}`
+          : `Not renewed: ${err.message}`,
+      9000
+    );
     renderFiatSendPending(half ? err.message : "");
   } finally {
     coverRenewing = null;
@@ -5864,6 +5901,7 @@ async function resumeHalfDoneSteps(nowMs) {
       });
       checkpointResumeLastAttempt.delete(p.positionId);
       if (r === "cleared") {
+        finishFiatSend(); // a renewal that was waiting for this close is over, and says so no more
         const what = p.checkpointInFlight.kind === "roll" ? "roll" : "close";
         showToast(`⚠ Your ${what} of ${p.positionId} did not happen: it never reached Arkade. The position is still open.`, 9000);
         await refresh();

@@ -2951,6 +2951,7 @@ export class BrowserP2pFiatWallet {
         acceptOracles: Boolean(targetOrUrl.acceptOracles),
         ...(Number.isFinite(termSecs) && termSecs > 0 ? { termSecs } : {}),
         ...(targetOrUrl.longLock === true ? { longLock: true } : {}),
+        ...(targetOrUrl.limits ? { limits: targetOrUrl.limits } : {}), // see checkQuote
         // an order of another user, by the offer the user saw: a quote cannot make it one
         ...(targetOrUrl.offer?.makerType === "p2p" || targetOrUrl.p2p === true
           ? { p2p: true, p2pFeeBps: sanitizeP2pSpreadBps(targetOrUrl.offer ? targetOrUrl.offer.spreadBps : targetOrUrl.p2pFeeBps) }
@@ -3547,6 +3548,20 @@ export class BrowserP2pFiatWallet {
   }
 
   /**
+   * Forget a roll or close whose step 1 never reached Arkade: the contract coin is still free. Its
+   * close can never go through either, as its last signature was not given.
+   */
+  _dropUnsentStep(positionId) {
+    const m = loadPositions();
+    const pos = m[positionId];
+    if (!pos) return;
+    const { checkpointInFlight: fl, ...rest } = pos;
+    if (fl?.arkTxid && rest.pendingClose?.closeTxid === fl.arkTxid) delete rest.pendingClose;
+    m[positionId] = rest;
+    savePositions(m);
+  }
+
+  /**
    * No new roll or close while an earlier one is half done: the contract coin is locked, so the
    * new one cannot go through, and saving it would overwrite the only record that can finish the
    * earlier one. A record whose coin is still free is dropped.
@@ -3556,7 +3571,7 @@ export class BrowserP2pFiatWallet {
     const fl = pos?.checkpointInFlight;
     if (!fl?.arkTxid) return;
     if (!(await this._contractCoinSpent(pos).catch(() => true))) {
-      this._setCheckpointInFlight(positionId, null);
+      this._dropUnsentStep(positionId);
       return;
     }
     const e = new Error(
@@ -3575,7 +3590,7 @@ export class BrowserP2pFiatWallet {
   async _afterTwoStepFailure(positionId, pos, err, what) {
     const spent = await this._contractCoinSpent(pos).catch(() => true);
     if (!spent) {
-      this._setCheckpointInFlight(positionId, null);
+      this._dropUnsentStep(positionId);
       throw err;
     }
     this._markStepFailed(positionId);
@@ -3657,7 +3672,7 @@ export class BrowserP2pFiatWallet {
       return "final";
     }
     if (!(await this._contractCoinSpent(pos))) {
-      this._setCheckpointInFlight(positionId, null);
+      this._dropUnsentStep(positionId);
       return "cleared";
     }
     // the user is leaving through Bitcoin: hand the LP nothing more
@@ -3929,6 +3944,7 @@ export class BrowserP2pFiatWallet {
       termSecs: t.termSecs,
       longLock: Boolean(t.longLock),
       p2pFeeBps: t.p2p ? t.p2pFeeBps : null, // the fee the user saw in the order, no other
+      limits: t.limits || null,
     });
     if (!t.p2p && (q.makerType === "p2p" || String(q.quoteId).startsWith("p2pq-"))) {
       throw new Error("The quote says it comes from another user, but the offer you picked does not — refusing to sign");
@@ -3962,18 +3978,19 @@ export class BrowserP2pFiatWallet {
 
   /**
    * A checked quote that one coin can pay. Coins are merged when only their sum is enough; when
-   * not even that is, the amount goes down, to `minNotional` at the least.
+   * not even that is, the amount goes down, to `minNotional` at the least. It goes down as well
+   * when it would take more than `maxSats`.
    */
-  async _quoteForCoins(notional, minNotional, t, cur, posSide) {
+  async _quoteForCoins(notional, minNotional, t, cur, posSide, maxSats = Infinity) {
     let amount = notional;
     for (let tries = 0; tries < 4; tries++) {
       const q = await this.checkedQuote(amount, t, cur, posSide);
       const need = Number(q.userCollateralSats);
       const coins = await this.freeCoins();
-      if (coins.some((v) => Number(v.value) >= need)) return { q, notional: amount };
-      const sum = coins.reduce((s, v) => s + Number(v.value), 0);
+      if (need <= maxSats && coins.some((v) => Number(v.value) >= need)) return { q, notional: amount };
+      const sum = Math.min(maxSats, coins.reduce((s, v) => s + Number(v.value), 0));
       if (sum >= need) {
-        const merged = Math.min(sum, Math.ceil(need * 1.003));
+        const merged = Math.min(sum, Math.ceil(need * 1.003)); // sent to oneself
         await this.wallet.send({ address: await this.wallet.getAddress(), amount: merged });
         for (let i = 0; i < 10; i++) {
           if ((await this.freeCoins()).some((v) => Number(v.value) >= merged)) break;
@@ -3984,7 +4001,11 @@ export class BrowserP2pFiatWallet {
       amount = Math.min(amount - 0.01, Math.floor((amount * sum * 100) / need) / 100);
       amount = Math.round(amount * 100) / 100;
       if (!(amount >= minNotional)) {
-        throw new Error(`Locking ${notional} ${cur} again needs ${need} sats, Spending has ${sum}. Add bitcoin to Spending`);
+        throw new Error(
+          maxSats < Infinity
+            ? `What is left (${sum} sats) is too little to open again`
+            : `Locking ${notional} ${cur} again needs ${need} sats, Spending has ${sum}. Add bitcoin to Spending`
+        );
       }
     }
     throw new Error("The price moves too fast to lock the rest; trying again later");
@@ -3992,7 +4013,8 @@ export class BrowserP2pFiatWallet {
 
   /**
    * `opts.autoRoll` overrides the saved choice. For the rest of a fiat send: `opts.fiatSendTag`
-   * marks the position, and `opts.minNotional` lets it be a little smaller (see _quoteForCoins).
+   * marks the position, and `opts.minNotional` lets it be smaller, `opts.maxSats` when it would cost
+   * more than that (see _quoteForCoins).
    * `opts.prepared` is what prepareOpen() returned (or a promise of it) and `opts.nowSpot` the price
    * the app sees now; `opts.onSent(position)` is called once the signed open is on its way, and
    * `opts.onRestart()` when the LP no longer had the proposal and it starts over after that.
@@ -4214,7 +4236,7 @@ export class BrowserP2pFiatWallet {
       for (let i = 1; ; i++) {
         status(i === 1 ? label : `Asking the LP for a quote again (try ${i} of ${OPEN_TRIES})…`);
         try {
-          if (opts.minNotional) ({ q, notional } = await this._quoteForCoins(notional, opts.minNotional, t, cur, posSide));
+          if (opts.minNotional) ({ q, notional } = await this._quoteForCoins(notional, opts.minNotional, t, cur, posSide, opts.maxSats));
           else q = await this.checkedQuote(notional, t, cur, posSide, { maxDriftPct: opts.maxDriftPct ?? null });
           return;
         } catch (err) {
@@ -4255,7 +4277,8 @@ export class BrowserP2pFiatWallet {
       status("Your coin expires on Arkade too soon for this term; renewing your coins first…");
       this._coins.release(userVtxo);
       await this.refreshCoins();
-      q = await this.checkedQuote(notional, t, cur, posSide); // a renewal outlasts the first quote
+      if (opts.minNotional) await getQuote("Getting a new quote from the LP…"); // a renewal outlasts the first quote
+      else q = await this.checkedQuote(notional, t, cur, posSide);
       userVtxo = this._coins.pick(await this.ownVtxos(), q.userCollateralSats);
       if (userVtxo && !outlivesTerm(userVtxo, coinTermSecs(q))) {
         this._coins.release(userVtxo);
@@ -6315,12 +6338,6 @@ export class BrowserP2pFiatWallet {
       } catch (failure) {
         // the LP no longer had what was prepared, and nothing was submitted: start over
         if (!ready || failure !== err || !isProposalGone(err)) throw failure;
-        // it never reached Arkade, so there is no earlier close left to look for
-        const m = loadPositions();
-        if (m[positionId]?.pendingClose?.closeTxid === arkTx.id) {
-          delete m[positionId].pendingClose;
-          savePositions(m);
-        }
         tellApp(onRestart);
         return this.closePosition(positionId, { onStatus, onSent, onSafeToClose });
       }

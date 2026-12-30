@@ -2,10 +2,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  coverConfirmText, coverFallPct, coverRecord, coverRenewalDue, coverRenewalText, coverAmount, pickCoverOffer, renewCover, resumeCover,
+  coverConfirmText, coverFallPct, coverRecord, coverRenewalDue, coverRenewalText, coverAmount, coverMaxSats, pickCoverOffer, renewCover, resumeCover,
 } from "../web/src/renew-cover.js";
 import { loadFiatSend, pendingKind, saveFiatSend } from "../web/src/fiat-send.js";
-import { coverPrice, userEquitySats } from "../web/src/settle-check.js";
+import { userEquitySats } from "../web/src/settle-check.js";
 
 const SATS = Math.round((100 / 60_000) * 1e8);
 const pos = (extra = {}) => ({
@@ -19,6 +19,9 @@ test("due at 25% below the price at which both sides had the same reserve", () =
   assert.equal(coverRenewalDue(pos(), 44_900), true);
   // a roll at 48,000 sets a new opening price but adds no collateral: still counted from 60,000
   assert.equal(coverRenewalDue(pos({ openSpotPrice: 48_000 }), 44_900), true);
+  // a small position too: the 350 sats that Arkade needs at least do not count as a fall
+  const small = pos({ notional: 1, userCollateralSats: 1000, lpCollateralSats: 1000, totalCollateralSats: 2000, openSpotPrice: 100_000 });
+  assert.ok(Math.abs(coverFallPct(small, 100_000)) < 0.01);
   // opened again at 45,000 with full reserves: not due until 33,750
   const fresh = Math.round((100 / 45_000) * 1e8);
   const renewed = pos({ openSpotPrice: 45_000, userCollateralSats: fresh, lpCollateralSats: fresh, totalCollateralSats: 2 * fresh });
@@ -58,6 +61,8 @@ test("the offer: the best LP within the limits, with known oracles and proven fu
   assert.equal(pick([...bad, offer("x"), offer("y")]), "x");
   assert.equal(pick([offer("x"), offer("y")], { offerKey: "y" }), "y", "the one the user saw");
   assert.equal(pick([offer("x"), offer("y", { canFill: false })], { offerKey: "y" }), "x", "unless it is gone");
+  assert.equal(pick([offer("x"), offer("y")], { offerKey: "x", failed: new Set(["x"]) }), "y", "or just failed");
+  assert.equal(pick([offer("x")], { offerKey: "x", failed: new Set(["x"]) }), "x", "unless it is the only one");
   // a locked long only for a position that had one, and then first
   const locked = pos({ disputeManifest: { manifest_version: 9, side: "short" } });
   assert.equal(pick([offer("l", { longLock: true }), offer("x")]), "x");
@@ -72,7 +77,8 @@ test("opens the whole amount again, or what is left when the price fell through 
   assert.equal(amount(99_000, 700), 100, "Spending pays the spread");
   assert.equal(amount(99_000), 98.8);
   assert.equal(amount(80_000), 79.84);
-  assert.equal(amount(80_000, 1e6), 80.83, "Spending does not make up a loss");
+  assert.equal(amount(80_000, 1e6), 80.63, "Spending does not make up a loss");
+  assert.equal(coverMaxSats(80_000), 80_800, "nor when opening");
   // that amount never needs more sats than there are
   for (const sats of [99_699, 99_000, 80_000, 40_000]) assert.ok(amount(sats) * 1000 <= sats, sats);
   const record = coverRecord(pos(), { amount: 79.84 });
@@ -81,13 +87,15 @@ test("opens the whole amount again, or what is left when the price fell through 
 });
 
 test("the user reads the price, the cover, the yield and the cost first", () => {
-  const show = { fmt: (v) => `$${v.toFixed(2)}`, rate: (b) => `${b} bps`, spot: 45_000 };
+  const quote = { fundingRateBpsPerDay: 0.4, openingFeeBps: 1 };
+  const show = { fmt: (v) => `$${v.toFixed(2)}`, rate: (b) => `${b} bps`, spot: 45_000, quote };
   const text = coverConfirmText({ pos: pos(), offer: offer("x", { lpName: "LP X", spreadBps: 10, fundingRateBpsPerDay: 0.5 }), ...show });
   assert.match(text, /about \$45,000, with LP X/);
   assert.match(text, /down to about \$22,500, now \$30,0/);
-  assert.match(text, /0.5 bps, now 1 bps/);
+  assert.match(text, /0.4 bps, now 1 bps/);
   assert.match(text, /about \$0.10\./);
   assert.doesNotMatch(text, /not returned|locks it/);
+  assert.match(coverConfirmText({ pos: pos(), offer: offer("x", { spreadBps: 0 }), ...show, quote: {} }), /Cost of opening: nothing\./);
   assert.match(coverConfirmText({ pos: pos(), amount: 79.84, offer: offer("x"), ...show }), /about \$79.84 is opened again, not \$100.00/);
   const locked = pos({ disputeManifest: { manifest_version: 9, side: "short" } });
   assert.match(coverConfirmText({ pos: locked, offer: offer("x"), ...show }), /about \$0.01. An opening fee you paid before is not returned.*no offer locks it now/s);
@@ -104,6 +112,11 @@ function fakeWallet(p, fail = {}) {
     record: () => loadFiatSend("me", storage),
     positions: () => map,
     save: (r) => saveFiatSend("me", r, storage),
+    confirmClosed: async (id) => {
+      log.push("look");
+      if (fail.look) throw new Error("no answer");
+      if (fail.wentThrough) map[id].status = "closed";
+    },
     close: async (id) => {
       if (fail.close) throw new Error("refused");
       log.push("close");
@@ -113,7 +126,8 @@ function fakeWallet(p, fail = {}) {
       }
       map[id].status = "closed";
     },
-    open: async ({ notional, tag, from }) => {
+    open: async ({ notional, minNotional, tag, from }) => {
+      assert.equal(minNotional, 1, "what is left is opened, however much the price moved");
       if (fail.open) throw new Error("no offer");
       log.push(`open ${notional} ${from.offerKey}`);
       return (map.n = pos({ positionId: "n", notional, fiatSendTag: tag }));
@@ -142,13 +156,49 @@ test("closed but not opened: kept and finished later, once", async () => {
   assert.deepEqual([w.log, w.record()], [["close", "open 100 null"], null]);
 });
 
-test("a close whose reply was lost is finished, not forgotten", async () => {
+/** A renewal whose close was signed and sent, without an answer. */
+async function unanswered() {
   const w = fakeWallet(pos(), { reply: true });
   await assert.rejects(renewCover(coverRecord(pos()), w), /no reply/);
   assert.ok(w.record());
   w.fail.reply = false;
+  w.log.length = 0;
+  return w;
+}
+
+test("a close whose reply was lost, and that went through: opened again", async () => {
+  const w = await unanswered();
+  w.fail.look = true;
+  await assert.rejects(resumeCover(w.record(), w), /no answer/);
+  assert.ok(w.record(), "not known yet: kept");
+  w.fail.look = false;
+  w.fail.wentThrough = true;
   await resumeCover(w.record(), w);
-  assert.deepEqual([w.map.a.status, w.map.n.status, w.record()], ["closed", "open", null]);
+  assert.deepEqual([w.log, w.map.n.status, w.record()], [["look", "look", "open 100 null"], "open", null]);
+});
+
+test("a later try never closes the position by itself", async () => {
+  // the close did not go through after all
+  let w = await unanswered();
+  assert.equal(await resumeCover(w.record(), w), null);
+  assert.deepEqual([w.log, w.record(), w.map.a.status], [["look"], null, "open"]);
+  // half done: the check of half-done steps finishes it, or finds that it never happened
+  w = await unanswered();
+  w.map.a.checkpointInFlight = { arkTxid: "t" };
+  await assert.rejects(resumeCover(w.record(), w), /not finished yet/);
+  assert.deepEqual([w.log, w.map.a.status, Boolean(w.record())], [[], "open", true]);
+  w.map.a = pos();
+  assert.equal(await resumeCover(w.record(), w), null);
+  assert.deepEqual([w.log, w.record()], [[], null]);
+});
+
+test("a position that left through Bitcoin is not opened again with other sats", async () => {
+  for (const extra of [{ onchain: true }, { pendingDispute: {} }, { status: "closed", settledOnchain: true }]) {
+    const w = await unanswered();
+    Object.assign(w.map.a, extra);
+    assert.equal(await resumeCover(w.record(), w), null);
+    assert.deepEqual([w.log, w.record()], [[], null]);
+  }
 });
 
 test("the app stopped before the close: nothing happens later without the user", async () => {

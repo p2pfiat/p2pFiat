@@ -193,6 +193,13 @@ export function coverPrice(pos, spot) {
   return { price, dropPct: (1 - price / Number(spot)) * 100 };
 }
 
+/** The price at which both sides of a stable position have the same reserve: that of its opening. */
+export function equalReservePrice(pos) {
+  const base = Number(pos?.totalCollateralSats) - 2 * exitReserveOf(pos);
+  const fiat = Number(pos?.notional ?? pos?.notionalUsd) + Number(pos?.carriedInterestUsd || 0);
+  return base > 0 && fiat > 0 ? ((2 * fiat) / base) * 1e8 : null;
+}
+
 /** The price at which a 2x long (a position, or a quote for one) has lost its margin. */
 export function liquidationPriceOf(pos, spot) {
   const total = Number(pos.totalCollateralSats) || Number(pos.userCollateralSats) + Number(pos.lpCollateralSats);
