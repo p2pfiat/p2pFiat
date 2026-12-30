@@ -78,6 +78,9 @@ test("the offers are sorted by what they cost the side the user wants", () => {
   const locked = { makerType: "p2p", takerSide: "long", fundingRateBpsPerDay: 1, longLock: true, termSecs: 90 * 86_400 };
   assert.equal(takerCostBps({ ...locked, spreadBps: -45 }, "long"), 0.5);
   assert.equal(takerCostBps({ ...locked, spreadBps: 45 }, "long"), 1.5);
+  for (const termSecs of [undefined, null, "x", 0, -5]) {
+    assert.equal(takerCostBps({ ...locked, termSecs, spreadBps: 45 }, "long"), 46, "a bad term counts as a day");
+  }
   add("user-gives-fee", { ...locked, spreadBps: -45 });
   assert.equal(order("long")[0], "user-gives-fee");
 });

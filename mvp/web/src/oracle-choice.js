@@ -55,7 +55,7 @@ export function takerCostBps(offer, side) {
   const rate = Number(offer.fundingRateBpsPerDay);
   const fee = Number(offer.spreadBps || 0);
   const paid = offer.makerType === "p2p" || side === "long" ? rate : -rate;
-  return paid + (offer.longLock ? fee / Math.max(1, Number(offer.termSecs) / 86_400) : fee);
+  return paid + (offer.longLock ? fee / Math.max(1, (Number(offer.termSecs) || 0) / 86_400) : fee);
 }
 
 /** The offer to use when the user picked none: the best one whose oracles are all approved. */
