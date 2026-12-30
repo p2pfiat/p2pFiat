@@ -151,6 +151,7 @@ import {
 } from "./fiat-send.js";
 import {
   RENEW_COVER_LIMITS,
+  canTopUp,
   coverAmount,
   coverConfirmText,
   coverMaxSats,
@@ -160,6 +161,7 @@ import {
   pickCoverOffer,
   renewCover,
   resumeCover,
+  topUpFirst,
 } from "./renew-cover.js";
 import { positionSummary, showToFiat, simpleViewHint } from "./simple-view.js";
 import { createOfferPick } from "./offer-pick.js";
@@ -5795,7 +5797,8 @@ async function renewCoverNow(id, btn) {
     });
     if (amount < MIN_NOTIONAL) throw new Error(`What closing releases is too little to open again. ${kept}`);
     if (amount < notional) ({ target, quote } = await quoted(amount));
-    const text = coverConfirmText({ pos: p, amount, offer: target.offer, quote, spot, sym: curSym(cur), fmt: (v) => fmtFiat(v, cur), rate: fmtYield });
+    const oneStep = canTopUp(p, target.offer, amount);
+    const text = coverConfirmText({ pos: p, amount, oneStep, offer: target.offer, quote, spot, sym: curSym(cur), fmt: (v) => fmtFiat(v, cur), rate: fmtYield });
     if (!confirm(text)) return;
     coverStep = "Renewing…";
     renderPositions();
@@ -5816,7 +5819,17 @@ async function renewCoverNow(id, btn) {
           onStatus("Renewing the contract's coin first: it expires too soon for the new term…");
           await appWallet.renewPosition(id, { relays: positionLpTarget(now).relays, onStatus });
         }
-        return renewCover(record, fiatSendWallet());
+        const topped =
+          oneStep &&
+          (await topUpFirst(id, {
+            topUp: () => appWallet.topUpPosition(id, { minRateBps: Number(quote.fundingRateBpsPerDay), termSecs: target.termSecs, relays: target.relays, onStatus }),
+            positions: loadPositions,
+            onRefused: (err) => {
+              console.warn(`[cover] ${id}: not in one transaction: ${err.message}`);
+              onStatus("The other side did not sign along; closing and opening again in two steps…");
+            },
+          }));
+        return topped ? 0 : renewCover(record, fiatSendWallet());
       })
     );
     showToast(`Protection renewed: ${fmtFiat(amount - smaller, cur)} is covered about 50% down from here again.`, 8000);
@@ -5830,7 +5843,9 @@ async function renewCoverNow(id, btn) {
         ? `Closed, but not opened again yet: ${err.message}. The app keeps trying.`
         : half
           ? `The renewal is not finished yet: ${err.message}`
-          : `Not renewed: ${err.message}`,
+          : err?.code === "CHECKPOINT_IN_FLIGHT"
+            ? err.message // half done in one transaction; the app finishes it
+            : `Not renewed: ${err.message}`,
       9000
     );
     renderFiatSendPending(half ? err.message : "");

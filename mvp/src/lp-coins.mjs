@@ -52,6 +52,18 @@ export function chooseCoin(coins, minValue, termSecs, nowSecs = Date.now() / 100
   return choice.sort((a, b) => Number(a.steps ?? 0) - Number(b.steps ?? 0) || Number(a.value) - Number(b.value))[0];
 }
 
+/**
+ * The coin for a top-up of `minValue` sats. A user can leave that half done, which keeps the coin
+ * locked: the smallest one that will do, before one with fewer steps (of those with few enough).
+ */
+export function chooseTopUpCoin(coins, minValue, termSecs, nowSecs = Date.now() / 1000) {
+  const deep = (c) => (Number(c.steps ?? 0) > LP_MAX_STEPS ? 1 : 0);
+  const fit = (coins || []).filter(
+    (c) => isLiveCoin(c, nowSecs) && Number(c.value) >= Number(minValue) && outlivesTerm(c, termSecs, nowSecs)
+  );
+  return fit.sort((a, b) => deep(a) - deep(b) || Number(a.value) - Number(b.value))[0] || pickCoin(coins, minValue, nowSecs);
+}
+
 /** About what renewing all coins costs now; 0 once they are a day old. */
 export function renewFee(coins, nowSecs = Date.now() / 1000) {
   return (coins || [])

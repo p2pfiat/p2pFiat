@@ -160,6 +160,7 @@ import {
   checkClosePayout,
   checkRollSplit,
   checkSpotDrift,
+  checkTopUpSplit,
 } from "./settle-check.js";
 import {
   checkManifest,
@@ -3470,6 +3471,7 @@ export class BrowserP2pFiatWallet {
     step1Extras = {},
     arkTx,
     ck,
+    lpCk = null, // of the coin the LP adds: the LP alone signs that one
     ckHash,
     settleLeafHash,
     partyKeys,
@@ -3505,8 +3507,8 @@ export class BrowserP2pFiatWallet {
       finalArkTxB64: step1.finalArkTxB64,
       reportedArkTxid: step1.arkTxid,
       localArkTx: arkTx,
-      localCheckpoints: [ck],
-      requiredSignersByInput: [partyKeys],
+      localCheckpoints: [ck, ...(lpCk ? [lpCk] : [])],
+      requiredSignersByInput: [partyKeys, ...(lpCk ? [partyKeys.slice(1)] : [])],
     });
     verifyServerSignedCheckpoint({
       serverCkB64: step1.serverCkB64,
@@ -3710,6 +3712,7 @@ export class BrowserP2pFiatWallet {
       step1Extras: fl.step1Extras || {},
       arkTx,
       ck,
+      lpCk: fl.lpCkB64 ? Transaction.fromPSBT(base64.decode(fl.lpCkB64)) : null,
       ckHash,
       settleLeafHash: tapLeafHash(settleScript),
       partyKeys: fl.partyKeys,
@@ -5190,7 +5193,7 @@ export class BrowserP2pFiatWallet {
 
   async prepareRoll(
     positionId,
-    { expectedSpot = 0, maxSpotDriftPct = SETTLE_MAX_DRIFT_PCT, relays = [], auto = false } = {}
+    { expectedSpot = 0, maxSpotDriftPct = SETTLE_MAX_DRIFT_PCT, relays = [], auto = false, topUp = false, minRateBps = null, termSecs: newTermSecs = null } = {}
   ) {
     const map = loadPositions();
     const pos = map[positionId];
@@ -5211,7 +5214,7 @@ export class BrowserP2pFiatWallet {
 
     await this._assertNoHalfDoneStep(positionId);
     // Fetch independent spot and the LP's roll proposal in parallel before locking the queue
-    const termSecs = Number(pos.termSecs || 86_400);
+    const termSecs = Number(newTermSecs || pos.termSecs || 86_400);
     let proposedAt = 0;
     const [liveSpot, prop] = await Promise.all([
       this._independentSpot(pos, expectedSpot),
@@ -5222,6 +5225,7 @@ export class BrowserP2pFiatWallet {
         maxManifestVersion: MAX_MANIFEST_VERSION,
         watchtowerPubHex: getWatchtowerPubkey() || undefined,
         watchtowerBackupPubs: getWatchtowerBackups(),
+        ...(topUp ? { topUp: true } : {}),
       }).then((r) => {
         proposedAt = Date.now();
         return r;
@@ -5230,7 +5234,11 @@ export class BrowserP2pFiatWallet {
     checkSpotDrift("roll", prop.rollSpotUsd, liveSpot, maxSpotDriftPct);
     const arkTx = Transaction.fromPSBT(base64.decode(prop.arkTxB64));
     const ck = Transaction.fromPSBT(base64.decode(prop.ckB64));
-    checkSpends(arkTx, [{ ck, txid: pos.vtxoTxid, vout: pos.vtxoVout || 0 }]);
+    // an LP that does not know top-ups answers with a plain roll
+    if (topUp && !prop.lpCkB64) throw new Error("This LP cannot add its side in one transaction");
+    const lpCk = topUp ? Transaction.fromPSBT(base64.decode(prop.lpCkB64)) : null;
+    const contractCoin = { txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) };
+    const [, lpCoin] = checkSpends(arkTx, [{ ck, ...contractCoin }, ...(lpCk ? [{ ck: lpCk }] : [])]);
     const settleScript = hex.decode(pos.settleScriptHex);
     const settleLeafHash = tapLeafHash(settleScript);
     const contractPkScript = hex.decode(pos.contractPkScriptHex);
@@ -5271,17 +5279,25 @@ export class BrowserP2pFiatWallet {
     const newTotalSats = Number(prop.newTotalCollateralSats);
     const rollExitReserve = Number(prop.disputeManifest?.exit_reserve_sats ?? pos.exitReserveSats ?? 0);
     const split = { newTotalSats, userPaidSats: Number(expectedSurplus), nowSecs };
-    checkRollSplit(pos, { spot: prop.rollSpotUsd, ...split, newExitReserveSats: rollExitReserve });
+    const checkSplit = topUp ? checkTopUpSplit : checkRollSplit;
+    const topUpSats = checkSplit(pos, { spot: prop.rollSpotUsd, ...split, newExitReserveSats: rollExitReserve }) || 0;
     const isLong = pos.side === "long";
     const newRate = isLong ? -Math.abs(Number(prop.fundingRateBpsPerDay)) : Number(prop.fundingRateBpsPerDay);
     const baseRate = rollRateBase(pos, auto);
     checkRollRate(baseRate, newRate);
+    if (minRateBps !== null && !(newRate >= Number(minRateBps))) {
+      throw new Error(`LP pays ${newRate} bps/day in the new term, ${minRateBps} was agreed — refusing to sign`);
+    }
     const carried = carriedAfterRoll(pos, split);
-    const coinExpiresAt =
-      rollManifestVer >= 8 ? await this._expiryOf([{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }]) : null;
-    if (rollManifestVer >= 8 && !coinExpiresAt) throw new Error("Arkade does not say when the coin expires; try again in a minute");
-    if (rollManifestVer >= 9 && !outlivesTerm({ expiresAt: coinExpiresAt * 1000 }, coinTermSecs({ termSecs, longLock: true }))) {
-      throw new Error("The contract coin expires on Arkade too soon for a new term; renew it first");
+    // the new coin expires with the first of the coins it is made from
+    const needsExpiry = rollManifestVer >= 8 || topUp;
+    const coinExpiresAt = needsExpiry ? await this._expiryOf([contractCoin, ...(lpCoin ? [lpCoin] : [])]) : null;
+    if (needsExpiry && !coinExpiresAt) throw new Error("Arkade does not say when the coin expires; try again in a minute");
+    if (
+      (rollManifestVer >= 9 || topUp) &&
+      !outlivesTerm({ expiresAt: coinExpiresAt * 1000 }, coinTermSecs({ termSecs, longLock: rollManifestVer >= 9 }))
+    ) {
+      throw new Error(`The ${topUp ? "new" : "contract"} coin expires on Arkade too soon for a new term; renew it first`);
     }
     if (rollManifestVer >= 9) this._checkLockedBounty(prop.disputeManifest);
     checkManifest(prop.disputeManifest, {
@@ -5302,10 +5318,10 @@ export class BrowserP2pFiatWallet {
       ...this._manifestVersionExpected(lpPubHex, prop.disputeManifest, pos.oracleQuorum, coinExpiresAt),
     });
     checkKeptTerms(prop.disputeManifest, onServerKey(pos, hex.encode(this.serverXOnly), this.exitDelaySecs), { roll: true });
-    // a click asks first (main.js); an automatic roll has nobody to ask
+    // a click asks first (main.js); an automatic roll has nobody to ask, and a top-up can do without
     const losesBounty = dropsBounty(prop.disputeManifest, pos, { watchtowerPubHex: getWatchtowerPubkey() });
-    if (losesBounty && auto) {
-      throw new Error("LP no longer pays your watchtower in the new term — refusing to sign automatically");
+    if (losesBounty && (auto || topUp)) {
+      throw new Error(`LP no longer pays your watchtower in the new term — refusing to sign${auto ? " automatically" : ""}`);
     }
     const rollEndsAt = Number(prop.disputeManifest?.ends_at || nowSecs + termSecs);
     const rollRefundLock = computeRefundLockTime({ endsAt: rollEndsAt, watchtowerStartAt: prop.disputeManifest?.watchtower_start_at });
@@ -5336,6 +5352,8 @@ export class BrowserP2pFiatWallet {
       prop,
       arkTx,
       ck,
+      lpCk,
+      topUpSats,
       settleScript,
       settleLeafHash,
       contractPkScript,
@@ -5369,6 +5387,8 @@ export class BrowserP2pFiatWallet {
       prop,
       arkTx,
       ck,
+      lpCk,
+      topUpSats,
       settleScript,
       settleLeafHash,
       contractPkScript,
@@ -5383,6 +5403,7 @@ export class BrowserP2pFiatWallet {
       carried,
       auto,
     } = prepared;
+    const what = lpCk ? "renewal" : "roll";
 
     const disputeManifest = {
       ...prop.disputeManifest,
@@ -5392,7 +5413,8 @@ export class BrowserP2pFiatWallet {
     };
 
     const ckHash = tapscriptSighash(ck, 0, [contractPkScript], [BigInt(pos.totalCollateralSats)], settleScript);
-    const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
+    const spent = [ck, ...(lpCk ? [lpCk] : [])].map((c) => c.getOutput(0));
+    const arkHash = tapscriptSighash(arkTx, 0, spent.map((o) => o.script), spent.map((o) => o.amount), settleScript);
     attachTapscriptSig(arkTx, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, arkHash));
 
     let preSignedRefundSigHex = null;
@@ -5443,6 +5465,7 @@ export class BrowserP2pFiatWallet {
       carriedInterestUsd: carried,
       lastRollUserSurplusSats: Number(expectedSurplus),
       totalPaidInterestSats: Number(pos.totalPaidInterestSats || 0) + Number(expectedSurplus),
+      ...(topUpSats ? { lpCollateralSats: Number(pos.lpCollateralSats || 0) + topUpSats } : {}),
       disputeManifest,
     };
 
@@ -5470,7 +5493,7 @@ export class BrowserP2pFiatWallet {
       rolled.exitSuite = { ...prop.exitSuite, payouts: signedPayouts, refund: signedRefund };
     }
 
-    status(`Signed the roll; waiting for Arkade, usually 15 to 25 seconds. ${KEEP_OPEN_TEXT}`);
+    status(`Signed the ${what}; waiting for Arkade, usually 15 to 25 seconds. ${KEEP_OPEN_TEXT}`);
     const safe = () => tellApp(onSafeToClose, loadPositions()[positionId] || pos);
     const step1Extras = {
       userManifestSigHex: disputeManifest?.user_manifest_sig_hex,
@@ -5487,6 +5510,7 @@ export class BrowserP2pFiatWallet {
         arkTxid: arkTx.id,
         signedArkTxB64: base64.encode(arkTx.toPSBT()),
         ckB64: base64.encode(ck.toPSBT()),
+        lpCkB64: lpCk ? prop.lpCkB64 : null,
         partyKeys,
         agreedSpot: Number(prop.rollSpotUsd),
         step1Extras,
@@ -5502,6 +5526,7 @@ export class BrowserP2pFiatWallet {
         step1Extras,
         arkTx,
         ck,
+        lpCk,
         ckHash,
         settleLeafHash,
         partyKeys,
@@ -5509,15 +5534,33 @@ export class BrowserP2pFiatWallet {
         onCommitted: safe,
       });
     } catch (err) {
-      await this._afterTwoStepFailure(positionId, pos, err, "roll");
+      await this._afterTwoStepFailure(positionId, pos, err, what);
     }
-    await this._assertWentThrough(arkTx.id, "roll", { positionId, status });
+    await this._assertWentThrough(arkTx.id, what, { positionId, status });
     return this._saveRolled(rolled);
   }
 
   async rollPosition(positionId, opts = {}) {
     const prepared = await this.prepareRoll(positionId, opts);
     return this.commitRoll(prepared);
+  }
+
+  /**
+   * Renew the protection in one transaction: a new term (`termSecs`, that of the LP's offer) at the
+   * price of now, with the LP filling its side of the contract up again. `prepareMs`: how long the
+   * LP may take to answer before
+   * anything is signed. Throws when it does not sign along; see `topUpFirst` in renew-cover.js.
+   */
+  async topUpPosition(positionId, { minRateBps = 0, termSecs = null, relays = [], prepareMs = 20_000, onStatus = null } = {}) {
+    tellApp(onStatus, "Asking the other side to renew in one transaction…");
+    let timer;
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("the other side did not answer in time")), prepareMs);
+    });
+    const preparing = this.prepareRoll(positionId, { topUp: true, minRateBps, termSecs, relays });
+    preparing.catch(() => {}); // may still fail after the wait is over
+    const prepared = await Promise.race([preparing, late]).finally(() => clearTimeout(timer));
+    return this.commitRoll(prepared, { onStatus });
   }
 
   /**

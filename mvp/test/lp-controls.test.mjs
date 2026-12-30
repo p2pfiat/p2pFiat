@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { chooseCoin, MAX_COINS, renewFee, renewSplit, splitAmounts } from "../src/lp-coins.mjs";
+import { chooseCoin, chooseTopUpCoin, MAX_COINS, renewFee, renewSplit, splitAmounts } from "../src/lp-coins.mjs";
 import { positionResult, results } from "../src/lp-result.mjs";
 import { applySettings, checkOffer } from "../src/lp-settings.mjs";
 import { chainHops } from "../web/src/vtxo-refresh.js";
@@ -33,6 +33,16 @@ test("the split plan leaves nothing to the operator and pays output fees", () =>
   const withFee = renewSplit.plan({ subtotal: 406_059n, outputFeeOn: () => 10n });
   assert.equal(sum(withFee) + 10n * BigInt(withFee.length), 406_059n);
   assert.ok(withFee.length <= renewSplit.maxOutputs);
+});
+
+test("a top-up, which a user can leave half done, takes the smallest coin that will do", () => {
+  const coins = [coin("big", 200_000, 0), coin("mid", 50_000, 0), coin("small", 34_000, 2), coin("deep", 20_000, 3)];
+  assert.equal(chooseTopUpCoin(coins, 800, DAY, NOW).txid, "small", "not the one with many exit steps");
+  assert.equal(chooseTopUpCoin(coins, 40_000, DAY, NOW).txid, "mid");
+  assert.equal(chooseTopUpCoin([coins[3], coins[0]], 800, DAY, NOW).txid, "big");
+  assert.equal(chooseTopUpCoin([coins[3]], 800, DAY, NOW).txid, "deep");
+  assert.equal(chooseTopUpCoin([coin("old", 1_000, 0, 1.5), coins[2]], 800, DAY, NOW).txid, "small", "one that outlives the term");
+  assert.equal(chooseTopUpCoin([], 800, DAY, NOW), null);
 });
 
 test("a new position takes the coin with the fewest steps, and spares the largest", () => {

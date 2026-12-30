@@ -86,7 +86,7 @@ import { serveAdmin } from "./lp-admin-channel.mjs";
 import { buildOverview } from "./lp-overview.mjs";
 import { createLpBitcoin } from "./lp-bitcoin.mjs";
 import { createOracleWatch, fetchNewestByAuthor, ORACLE_WATCH_MS } from "./oracle-watch.mjs";
-import { chooseCoin, chooseStrictCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
+import { chooseCoin, chooseStrictCoin, chooseTopUpCoin, LP_MAX_STEPS, renewFee, renewSplit } from "./lp-coins.mjs";
 import { OPEN_MODES, openChange, planStrictOpen, planUserPaidAnchor } from "../web/src/open-modes.js";
 import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
@@ -119,7 +119,7 @@ import {
   computeMinNotionalFiat,
   computeOpenCollateralSplit,
 } from "../web/src/dispute-manifest.js";
-import { accruedFiat, userEquitySats } from "../web/src/settle-check.js";
+import { accruedFiat, topUpSats, userEquitySats } from "../web/src/settle-check.js";
 import { STALE_FINISH_AFTER_MS, normalizeStaleFinishBps, staleFinishRefusal } from "../web/src/stale-finish.js";
 import {
   MAX_BATCH_AT_OPEN_FEE_BPS,
@@ -928,7 +928,11 @@ export async function createLpServer({
     attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, hex.decode(cp.settleLeafHashHex), hex.decode(cp.lpCkSigHex));
     const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
     // finalizeOrQueue persists the fully signed checkpoint first, so the LP's half can go now
-    const finalized = await finalizeOrQueue(cp.arkTxid, [base64.encode(finalCk.toPSBT())], cp.finalizeSpec);
+    const finalized = await finalizeOrQueue(
+      cp.arkTxid,
+      [base64.encode(finalCk.toPSBT()), ...(cp.lpCoinCkB64 ? [cp.lpCoinCkB64] : [])],
+      cp.finalizeSpec
+    );
     store.update((d) => {
       delete d.pendingCheckpoints?.[cpKey];
     });
@@ -948,6 +952,7 @@ export async function createLpServer({
     finalizeSpec,
     refund = null,
     priceGuard = null,
+    lpCoin = null, // the coin the LP adds (a top-up): { ckUnsignedB64, ckSignedB64 }
   }) {
     const localArkTx = Transaction.fromPSBT(base64.decode(localArkTxB64));
     const localCk = Transaction.fromPSBT(base64.decode(ckUnsignedB64));
@@ -959,24 +964,40 @@ export async function createLpServer({
         throw new RpcError(400, "signed checkpoint does not match proposed checkpoint");
       }
     }
-    const sub = await arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [ckUnsignedB64]);
+    const lpCoinCk = lpCoin ? Transaction.fromPSBT(base64.decode(lpCoin.ckUnsignedB64)) : null;
+    const sub = await arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [
+      ckUnsignedB64,
+      ...(lpCoin ? [lpCoin.ckUnsignedB64] : []),
+    ]);
+    const serverCkB64 = serverCheckpointFor(sub.signedCheckpointTxs, localCk, 0);
     let serverCk;
+    let lpCoinCkB64 = null;
     try {
       verifyFinalArkTx({
         finalArkTxB64: sub.finalArkTx,
         reportedArkTxid: sub.arkTxid,
         localArkTx,
-        localCheckpoints: [localCk],
-        requiredSignersByInput: [[userPubHex, lpKey.pubHex]],
+        localCheckpoints: [localCk, ...(lpCoinCk ? [lpCoinCk] : [])],
+        requiredSignersByInput: [[userPubHex, lpKey.pubHex], ...(lpCoinCk ? [[lpKey.pubHex]] : [])],
         serverXOnly,
         deprecatedServerPubkeys,
       });
       ({ serverCk } = verifyServerSignedCheckpoint({
-        serverCkB64: sub.signedCheckpointTxs?.[0],
+        serverCkB64,
         localCk,
         serverXOnly,
         deprecatedServerPubkeys,
       }));
+      if (lpCoinCk) {
+        const { serverCk: signed } = verifyServerSignedCheckpoint({
+          serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, lpCoinCk, 1),
+          localCk: lpCoinCk,
+          serverXOnly,
+          deprecatedServerPubkeys,
+        });
+        const mine = Transaction.fromPSBT(base64.decode(lpCoin.ckSignedB64));
+        lpCoinCkB64 = base64.encode(combineTapscriptSigs(mine, signed).toPSBT());
+      }
     } catch (err) {
       throw new RpcError(502, `Arkade ${what} verification failed: ${err?.message || err}`);
     }
@@ -991,8 +1012,9 @@ export async function createLpServer({
         d.pendingCheckpoints[cpKey] = {
           arkTxid: String(sub.arkTxid).toLowerCase(),
           finalArkTxB64: sub.finalArkTx,
-          serverCkB64: sub.signedCheckpointTxs[0],
+          serverCkB64,
           ckUnsignedB64,
+          ...(lpCoinCkB64 ? { lpCoinCkB64 } : {}),
           lpCkSigHex: hex.encode(lpCkSig),
           settleLeafHashHex: hex.encode(settleLeafHash),
           userPubHex,
@@ -1006,12 +1028,16 @@ export async function createLpServer({
         step: "checkpoint",
         arkTxid: sub.arkTxid,
         finalArkTxB64: sub.finalArkTx,
-        serverCkB64: sub.signedCheckpointTxs[0],
+        serverCkB64,
       };
     }
     attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, settleLeafHash, lpCkSig);
     const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
-    const finalized = await finalizeOrQueue(sub.arkTxid, [base64.encode(finalCk.toPSBT())], specWithFinal);
+    const finalized = await finalizeOrQueue(
+      sub.arkTxid,
+      [base64.encode(finalCk.toPSBT()), ...(lpCoinCkB64 ? [lpCoinCkB64] : [])],
+      specWithFinal
+    );
     return checkpointReply(finalized, refund, sub.arkTxid, sub.finalArkTx);
   }
   // Contract coins being renewed through a batch: renewId -> { pos, treeKey, ... }
@@ -1035,10 +1061,49 @@ export async function createLpServer({
     new Set([
       ...[...pendingOpen.values()].map((p) => p.lpOutpoint),
       ...[...unsettledOpens.values()].map((o) => o.lpOutpoint),
+      ...pendingRoll.values().map((r) => r.lpCoin?.outpoint).filter(Boolean),
       ...[...renewals.values()].map((r) => r.lpFeeOutpoint).filter(Boolean),
       ...[...strictOpens.values()].map((o) => o.lpOutpoint),
       ...strictHolds,
     ]);
+  /** The LP's coin for a contract of `coinTerm`, as an input of an Arkade transaction. */
+  async function pickLpInput(sats, coinTerm, choose = chooseCoin) {
+    if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
+    const allCoins = await coinsWithSteps();
+    if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
+    // a coin promised to another open/renewal in progress is taken only when there is no other
+    opensInProgress(); // drop what expired
+    const promised = reservedLpOutpoints();
+    const free = allCoins.filter((c) => !promised.has(`${c.txid}:${c.vout}`));
+    const coin = choose(free, sats, coinTerm) || choose(allCoins, sats, coinTerm);
+    if (!coin) throw new RpcError(503, `LP lacks a VTXO >= ${sats} sats`);
+    // The contract coin expires with the oldest of both coins
+    if (!outlivesTerm(coin, coinTerm)) {
+      compactLpVtxos().catch(() => {});
+      throw new RpcError(503, "LP is renewing its coins; try again in a few minutes");
+    }
+    return {
+      coin,
+      input: {
+        txid: coin.txid,
+        vout: coin.vout,
+        value: Number(coin.value),
+        tapLeafScript: lpDefaultSettleLeaf,
+        tapTree: lpArkScript.encode(),
+      },
+    };
+  }
+  // A top-up that the user leaves half done keeps a coin of the LP locked: not more than this many.
+  // Also once the user left with the old contract through Bitcoin: the coin is still locked then.
+  const MAX_HALF_DONE_TOP_UPS = 2;
+  const submittingTopUps = new Set(); // on their way to Arkade, so not in the store yet
+  const refuseManyTopUps = () => {
+    dropExpiredCheckpoints();
+    const halfDone = Object.entries(readPendingCheckpoints()).filter(([, c]) => c.lpCoinCkB64);
+    if (new Set([...halfDone.map(([k]) => k), ...submittingTopUps]).size >= MAX_HALF_DONE_TOP_UPS) {
+      throw new RpcError(503, "other renewals with this LP are not finished yet; close and open again instead");
+    }
+  };
   const isRenewing = (positionId) =>
     [...renewals.values()].some((r) => r.started && r.pos.positionId === positionId);
   const refuseWhileExiting = (positionId) => {
@@ -1839,24 +1904,8 @@ export async function createLpServer({
           )
         : null;
 
-      if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
-      const allCoins = await coinsWithSteps();
-      if (settling) throw new RpcError(503, "LP is renewing its coins; try again in a minute");
-      // a coin promised to another open/renewal in progress is taken only when there is no other
-      opensInProgress(); // drop what expired
-      const promised = reservedLpOutpoints();
-      const free = allCoins.filter((c) => !promised.has(`${c.txid}:${c.vout}`));
       const coinTerm = coinTermSecs(quote);
-      const lpVtxo =
-        chooseCoin(free, quote.lpCollateralSats, coinTerm) || chooseCoin(allCoins, quote.lpCollateralSats, coinTerm);
-      if (!lpVtxo) {
-        throw new RpcError(503, `LP lacks a VTXO >= ${quote.lpCollateralSats} sats`);
-      }
-      // The contract coin expires with the oldest of both coins
-      if (!outlivesTerm(lpVtxo, coinTerm)) {
-        compactLpVtxos().catch(() => {});
-        throw new RpcError(503, "LP is renewing its coins; try again in a few minutes");
-      }
+      const { coin: lpVtxo, input: lpArkInput } = await pickLpInput(quote.lpCollateralSats, coinTerm);
       const userCoin = (
         await indexerProvider
           .getVtxos({ outpoints: [{ txid: String(body.userInput.txid), vout: Number(body.userInput.vout) }] })
@@ -1874,13 +1923,6 @@ export async function createLpServer({
         value: Number(body.userInput.value),
         tapLeafScript: userTapLeaf,
         tapTree: userVtxoScript.encode(),
-      };
-      const lpArkInput = {
-        txid: lpVtxo.txid,
-        vout: lpVtxo.vout,
-        value: Number(lpVtxo.value),
-        tapLeafScript: lpDefaultSettleLeaf,
-        tapTree: lpArkScript.encode(),
       };
 
       const outputs = [
@@ -2846,6 +2888,14 @@ export async function createLpServer({
       const cur = (pos.currency || "USD").toUpperCase();
       const side = pos.side === "long" ? "long" : "short";
       const notional = Number(pos.notional ?? pos.notionalUsd);
+      // After a fall of BTC the LP can fill its side up again in the same transaction (see
+      // renew-cover.js). That is new money of the LP, so what holds for a new position holds here.
+      const topUp = body.topUp === true;
+      if (topUp) {
+        refuseWhilePaused();
+        refuseManyTopUps();
+        if (notional > maxNotional) throw new RpcError(400, `at most ${maxNotional} ${cur} per position`);
+      }
       const spot = await requireSpot(cur);
       const rollSpotUsd = spot.price;
       const elapsedSecs = fundedSecs(pos);
@@ -2883,7 +2933,14 @@ export async function createLpServer({
       let newTotal = total;
       let userSurplus = 0n;
       let lpSurplus = 0n;
-      if (userEquity >= targetPerSide && lpEquity >= targetPerSide) {
+      let addedSats = 0n;
+      if (topUp) {
+        addedSats = orRefuse(() =>
+          BigInt(topUpSats(pos, { spot: rollSpotUsd, lpEquity: Number(lpEquity), userEquity: Number(userEquity) }))
+        );
+        userSurplus = userEquity - targetPerSide >= DUST ? userEquity - targetPerSide : 0n;
+        newTotal = total + addedSats - userSurplus;
+      } else if (userEquity >= targetPerSide && lpEquity >= targetPerSide) {
         const candidateUserSurplus = userEquity - targetPerSide;
         const candidateLpSurplus = lpEquity - targetPerSide;
         userSurplus = candidateUserSurplus >= DUST ? candidateUserSurplus : 0n;
@@ -2906,6 +2963,7 @@ export async function createLpServer({
       const useV6 = useV6Server || useV7;
       const useV5 = useV5Server || useV6;
       const termSecs = Number(body.termSecs || pos.termSecs || tiers[0].termSecs);
+      if (topUp && findTierForTerm(termSecs).termSecs !== termSecs) throw new RpcError(400, "this LP does not offer this term");
       const rolledAt = Math.floor(Date.now() / 1000);
       // a v9 contract stays one: the new term locks the long side again
       let longLock = null;
@@ -2929,9 +2987,13 @@ export async function createLpServer({
       );
       if (!disputeClosure) throw new RpcError(400, "this contract has no oracles; close it and lock again");
 
+      const rollCoinTerm = coinTermSecs({ termSecs, longLock: Boolean(longLock) });
+      const added = topUp ? await pickLpInput(Number(addedSats), rollCoinTerm, chooseTopUpCoin) : null;
       const outputs = [{ script: newScript.pkScript, amount: newTotal }];
       if (userSurplus >= DUST) outputs.push({ script: userArkScript.pkScript, amount: userSurplus });
       if (lpSurplus >= DUST) outputs.push({ script: lpArkScript.pkScript, amount: lpSurplus });
+      const lpChange = added ? openChange(0n, BigInt(added.input.value) - addedSats).lp : 0n;
+      if (lpChange > 0n) outputs.push({ script: lpArkScript.pkScript, amount: lpChange });
 
       const { arkTx, checkpoints } = buildOffchainTx(
         [
@@ -2942,13 +3004,28 @@ export async function createLpServer({
             tapLeafScript: settleLeaf,
             tapTree: contractScript.encode(),
           },
+          ...(added ? [added.input] : []),
         ],
         outputs,
         checkpointTapscript
       );
-      const ck = checkpoints[0];
+      const [ck, addedCk] = checkpoints;
       const ckHash = tapscriptSighash(ck, 0, [contractScript.pkScript], [total], settleScript);
-      const arkHash = tapscriptSighash(arkTx, 0, [ck.getOutput(0).script], [ck.getOutput(0).amount], settleScript);
+      const prevScripts = checkpoints.map((c) => c.getOutput(0).script);
+      const prevAmounts = checkpoints.map((c) => c.getOutput(0).amount);
+      const arkHash = tapscriptSighash(arkTx, 0, prevScripts, prevAmounts, settleScript);
+      let lpCoin = null;
+      if (added) {
+        const signed = Transaction.fromPSBT(addedCk.toPSBT());
+        const hash = tapscriptSighash(addedCk, 0, [lpArkScript.pkScript], [BigInt(added.input.value)], lpDefaultLeafScript);
+        attachTapscriptSig(signed, 0, lpKey.pubXOnly, lpDefaultLeafHash, schnorrSign(lpKey, hash));
+        lpCoin = {
+          outpoint: `${added.coin.txid}:${added.coin.vout}`,
+          arkSig: schnorrSign(lpKey, tapscriptSighash(arkTx, 1, prevScripts, prevAmounts, lpDefaultLeafScript)),
+          ckUnsignedB64: base64.encode(addedCk.toPSBT()),
+          ckSignedB64: base64.encode(signed.toPSBT()),
+        };
+      }
 
       // Both LP signatures stay here until the user returns the signed proposal in time
       const lpArkSig = schnorrSign(lpKey, arkHash);
@@ -2961,7 +3038,9 @@ export async function createLpServer({
           .getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }] })
           .catch(() => null)
       )?.vtxos?.[0];
-      if (rollCoin && !outlivesTerm(rollCoin, coinTermSecs({ termSecs, longLock: Boolean(longLock) }))) {
+      // without its expiry there would be no bounty for the user's watchtower in the new contract
+      if (topUp && !rollCoin) throw new RpcError(503, "Arkade does not show the contract coin now; try again in a minute");
+      if (rollCoin && !outlivesTerm(rollCoin, rollCoinTerm)) {
         throw new RpcError(400, "the contract coin expires on Arkade too soon for a new term; renew it first");
       }
       const rollTier = findTierForTerm(termSecs);
@@ -3008,7 +3087,7 @@ export async function createLpServer({
                   : [],
               wipeoutThresholdBps: Number(pos.disputeManifest?.wipeout_threshold_bps ?? pos.wipeoutThresholdBps ?? activeWipeoutBps),
               watchtowerBounty: newBountyTerms(body, Number(newTotal), {
-                expiresAt: batchExpiresAt(rollCoin),
+                expiresAt: added ? firstExpiry([rollCoin, added.coin]) : batchExpiresAt(rollCoin),
                 endsAt: rolledAt + termSecs,
                 openedAt: rolledAt,
               }, longLock),
@@ -3060,6 +3139,8 @@ export async function createLpServer({
         newTotalCollateralSats: Number(newTotal),
         userSurplusSats: Number(userSurplus),
         lpSurplusSats: Number(lpSurplus),
+        addedSats: Number(addedSats),
+        lpCoin,
         termSecs,
         newFundingRateBpsPerDay,
         rolledAt,
@@ -3092,6 +3173,8 @@ export async function createLpServer({
         newTotalCollateralSats: Number(newTotal),
         userSurplusSats: Number(userSurplus),
         lpSurplusSats: Number(lpSurplus),
+        // the user's app needs to see which coin the LP adds; both signatures stay here
+        ...(lpCoin ? { topUpSats: Number(addedSats), lpCkB64: lpCoin.ckUnsignedB64 } : {}),
         termSecs,
         fundingRateBpsPerDay: rollTier.fundingRateBpsPerDay,
         arkTxB64,
@@ -3121,6 +3204,10 @@ export async function createLpServer({
       } catch {
         throw new RpcError(400, "the user's roll signature is missing or invalid");
       }
+      if (pend.lpCoin) {
+        refuseWhilePaused();
+        refuseManyTopUps();
+      }
       const disputeManifest = withUserSig(pend.disputeManifest, body.userManifestSigHex);
       const exitSuite = withUserRefundSig(pend.exitSuite, body.userRefundSigHex, {
         contractPkScriptHex: pend.contract.contractPkScriptHex,
@@ -3129,11 +3216,14 @@ export async function createLpServer({
         userPubHex: pend.pos.userPubHex,
       });
       attachTapscriptSig(signedArkTx, 0, lpKey.pubXOnly, pend.settleLeafHash, pend.lpArkSig);
+      if (pend.lpCoin) attachTapscriptSig(signedArkTx, 1, lpKey.pubXOnly, lpDefaultLeafHash, pend.lpCoin.arkSig);
 
       const cur = store.read().positions[body.positionId];
+      if (pend.lpCoin) submittingTopUps.add(cpKey);
       return submitVerifiedSingleCk({
         cpKey,
         what: "roll",
+        lpCoin: pend.lpCoin,
         priceGuard: {
           currency: (pend.pos.currency || "USD").toUpperCase(),
           userSide: pend.pos.side === "long" ? "long" : "short",
@@ -3164,13 +3254,15 @@ export async function createLpServer({
             disputeManifest,
             exitSuite,
             rollCount: Number(cur.rollCount || 0) + 1,
+            // what the LP put in, for its result (see lp-result.mjs)
+            ...(pend.addedSats ? { lpCollateralSats: Number(cur.lpCollateralSats || 0) + pend.addedSats } : {}),
             lastRollInterestUsd: pend.accruedInterestUsd,
             carriedInterestUsd: pend.newCarriedInterestUsd,
             lastRollUserSurplusSats: pend.userSurplusSats,
             totalPaidInterestSats: Number(cur.totalPaidInterestSats || 0) + Number(pend.userSurplusSats || 0),
           },
         },
-      });
+      }).finally(() => submittingTopUps.delete(cpKey));
     }
 
     async function priceClosePosition(pos, distributableSats) {

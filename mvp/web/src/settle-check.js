@@ -177,6 +177,58 @@ export function checkRollSplit(pos, { spot, newTotalSats, userPaidSats, nowSecs,
   }
 }
 
+/** A top-up is for a real fall of BTC: the LP adds money from this one on. The app asks from 25%. */
+export const TOP_UP_MIN_FALL_PCT = 20;
+
+/**
+ * What the LP adds to a stable position's contract in a new term at `spot`, so that both sides have
+ * the same reserve again; `userEquity` and `lpEquity` are their shares now, in sats with the exit
+ * reserve. Throws when there is nothing to renew, or when the contract no longer holds the user's
+ * whole amount: a new contract for less is a new position.
+ */
+export function topUpSats(pos, { spot, lpEquity, userEquity }) {
+  const price = Number(spot);
+  const base = Number(pos.totalCollateralSats) - 2 * exitReserveOf(pos);
+  const start = equalReservePrice(pos);
+  const needed = termCollateralSats(pos, price) + exitReserveOf(pos);
+  if (pos.side === "long" || !(price > 0) || !(base > 2 * DUST) || !start) throw new Error("this position cannot be topped up");
+  if ((1 - price / start) * 100 < TOP_UP_MIN_FALL_PCT) throw new Error("BTC did not fall far enough to renew the protection");
+  if (Number(lpEquity) - exitReserveOf(pos) <= DUST || Number(userEquity) < needed - tolerance(pos)) {
+    throw new Error("the contract no longer covers this position in full");
+  }
+  const added = needed - Number(lpEquity);
+  if (!(added > 0)) throw new Error("the other side still has its full reserve");
+  return added;
+}
+
+/**
+ * Throws unless a roll in which the LP adds collateral (`topUp`) keeps the user's whole value in
+ * the contract or pays it out, takes nothing out for the LP, and leaves the other side with the
+ * full reserve of a new term, no more: the watchtower's bounty is a part of the whole contract and
+ * half of it comes from the user. Returns how many sats the LP adds.
+ */
+export function checkTopUpSplit(pos, { spot, newTotalSats, userPaidSats, nowSecs, newExitReserveSats = null }) {
+  const total = Number(pos.totalCollateralSats);
+  const newTotal = Number(newTotalSats);
+  const paid = Number(userPaidSats || 0);
+  const res = exitReserveOf(pos);
+  const newRes = newExitReserveSats ?? res;
+  const refuse = (why) => {
+    throw new Error(`LP renewal ${why} — refusing to sign`);
+  };
+  if (pos.side === "long" || paid < 0 || !(newTotal - 2 * newRes > 2 * DUST)) refuse("amounts do not add up");
+  const added = newTotal + paid - total;
+  if (!(added > 0)) refuse("adds no collateral");
+  const due = userShare(pos, Number(spot), accruedFiat(pos, nowSecs), total - 2 * res) + res;
+  const carried = carriedAfterRoll(pos, { newTotalSats, userPaidSats, nowSecs });
+  const kept = userShare(pos, Number(spot), carried, newTotal - 2 * newRes) + newRes;
+  if (paid + kept < due - tolerance(pos)) refuse(`leaves ${paid + kept} sats of value, the position is worth ${due}`);
+  const needed = termCollateralSats(pos, Number(spot)) + newRes;
+  if (Math.abs(newTotal - kept - needed) > tolerance(pos)) refuse(`leaves the other side ${newTotal - kept} sats, a new term needs ${needed}`);
+  if (paid > Math.max(0, due - needed) + tolerance(pos)) refuse(`pays out ${paid} sats of your own collateral`);
+  return added;
+}
+
 /**
  * The price down to which (a stable position) or from which (a 2x long) the contract pool still
  * pays the other side in full, and how far that is from `spot`. Null without the numbers for it.

@@ -1,0 +1,369 @@
+// Renewing the protection in one transaction: the long that is there fills its side of the contract
+// up again. The real wallet code against the real LP, with Arkade simulated.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const mem = new Map();
+globalThis.localStorage = {
+  getItem: (k) => mem.get(k) ?? null,
+  setItem: (k, v) => mem.set(k, String(v)),
+  removeItem: (k) => mem.delete(k),
+};
+
+import * as sdk from "@arkade-os/sdk";
+import { hex, base64 } from "@scure/base";
+import { attachTapscriptSig, randomEvenKey, schnorrSign, tapLeafHash, tapscriptSighash } from "../src/crypto.mjs";
+import { buildDefaultArkScript } from "../src/contract.mjs";
+import { createLpServer } from "../src/lp.mjs";
+import { positionResult } from "../src/lp-result.mjs";
+import { coverFallPct } from "../web/src/renew-cover.js";
+import { checkTopUpSplit, coverPrice, topUpSats, userEquitySats } from "../web/src/settle-check.js";
+import { createCoinReservations } from "../web/src/tx-queue.js";
+const W = await import("../web/src/wallet.js");
+
+const DAY = 86_400;
+const [server, sweeper, user, lpKey] = Array.from({ length: 4 }, () => randomEvenKey());
+const INFO = {
+  signerPubkey: `02${server.pubHex}`,
+  forfeitPubkey: `02${sweeper.pubHex}`,
+  forfeitAddress: "tb1qz5zgustrxzztljhfr5pm8s4m0a4v0pzqzct90v",
+  checkpointTapscript: hex.encode(sdk.CSVMultisigTapscript.encode({ timelock: { type: "seconds", value: 4_096n }, pubkeys: [sweeper.pubXOnly] }).script),
+  network: "mutinynet", unilateralExitDelay: "2048", boardingExitDelay: "604672", dust: "330", fees: { intentFee: {}, txFeeRate: "0" },
+};
+const decode = (b64) => sdk.Transaction.fromPSBT(base64.decode(b64));
+const scriptOf = (key) => buildDefaultArkScript(key.pubXOnly, server.pubXOnly, 2048n);
+const pk = (script) => hex.encode(script.pkScript);
+const coins = new Map();
+const addCoin = (txid, vout, value, script, days = 6) =>
+  coins.set(`${txid}:${vout}`, {
+    txid, vout, value, script, isSpent: false, isSwept: false, isUnrolled: false, virtualStatus: { state: "settled" }, status: { confirmed: true },
+    createdAt: new Date(), expiresAt: new Date(Date.now() + days * DAY * 1000),
+  });
+const live = (script) => [...coins.values()].filter((c) => !c.isSpent && c.script === script);
+
+/** Signs what is signed by every owner, as Arkade does; `finalizeTx` wants every signature of every coin. */
+const submitted = new Map();
+let submitFault = null;
+const arkade = {
+  getInfo: async () => INFO,
+  getPendingTxs: async () => [],
+  submitTx: async (tx, cks) => {
+    if (submitFault) throw submitFault;
+    const parsed = decode(tx);
+    const prev = Array.from({ length: parsed.inputsLength }, (_, i) => parsed.getInput(i).witnessUtxo);
+    assert.equal(prev.reduce((s, w) => s + w.amount, 0n) >= Array.from({ length: parsed.outputsLength }, (_, i) => parsed.getOutput(i).amount).reduce((a, b) => a + b, 0n), true, "no sats from nowhere");
+    for (let i = 0; i < parsed.inputsLength; i++) {
+      const leaf = parsed.getInput(i).tapLeafScript[0][1].slice(0, -1);
+      const owners = sdk.MultisigTapscript.decode(leaf).params.pubkeys.map(hex.encode).filter((k) => k !== server.pubHex.slice(-64));
+      sdk.verifyTapscriptSignatures(parsed, i, owners);
+      const sh = tapscriptSighash(parsed, i, prev.map((w) => w.script), prev.map((w) => w.amount), leaf);
+      attachTapscriptSig(parsed, i, server.pubXOnly, tapLeafHash(leaf), schnorrSign(server, sh));
+    }
+    const signed = cks.map((b64) => {
+      const ck = decode(b64);
+      const input = ck.getInput(0);
+      const spent = coins.get(`${hex.encode(input.txid)}:${input.index}`);
+      if (spent?.isSpent) throw new Error("VTXO_ALREADY_SPENT");
+      if (spent) spent.isSpent = true;
+      const leaf = input.tapLeafScript[0][1].slice(0, -1);
+      const sh = tapscriptSighash(ck, 0, [input.witnessUtxo.script], [input.witnessUtxo.amount], leaf);
+      attachTapscriptSig(ck, 0, server.pubXOnly, tapLeafHash(leaf), schnorrSign(server, sh));
+      return base64.encode(ck.toPSBT());
+    });
+    submitted.set(parsed.id, parsed);
+    // in another order than they were sent: Arkade promises none
+    return { arkTxid: parsed.id, finalArkTx: base64.encode(parsed.toPSBT()), signedCheckpointTxs: signed.reverse() };
+  },
+  finalizeTx: async (txid, cks) => {
+    const tx = submitted.get(txid);
+    assert.equal(cks.length, tx.inputsLength, "a checkpoint for every coin");
+    for (const b64 of cks) {
+      const ck = decode(b64);
+      const leaf = ck.getInput(0).tapLeafScript[0][1].slice(0, -1);
+      sdk.verifyTapscriptSignatures(ck, 0, sdk.MultisigTapscript.decode(leaf).params.pubkeys.map(hex.encode));
+    }
+    for (let i = 0; i < tx.outputsLength; i++) {
+      const o = tx.getOutput(i);
+      if (o.amount > 0n) addCoin(txid, i, Number(o.amount), hex.encode(o.script));
+    }
+  },
+};
+for (const m of Object.keys(arkade)) sdk.RestArkProvider.prototype[m] = (...a) => arkade[m](...a);
+const indexer = {
+  getVtxos: async ({ outpoints } = {}) => ({ vtxos: (outpoints || []).map((o) => coins.get(`${o.txid}:${o.vout}`)).filter(Boolean) }),
+  getVtxoChain: async () => ({ chain: [] }),
+};
+for (const m of Object.keys(indexer)) sdk.RestIndexerProvider.prototype[m] = (...a) => indexer[m](...a);
+let price = 60_000;
+let clockOffset = 0;
+const realNow = Date.now;
+Date.now = () => realNow() + clockOffset;
+globalThis.fetch = async (u) => {
+  const url = String(u?.url || u);
+  if (/coinbase\.com/.test(url)) return Response.json({ data: { amount: String(price) } });
+  if (/bitstamp/.test(url)) return Response.json({ last: String(price) });
+  return new Response("{}", { status: 503 });
+};
+
+let lp;
+let dataDir;
+let change = null; // what an LP that is not honest does to its answers
+const sent = [];
+const startLp = (extra = {}) =>
+  createLpServer({ enableHttp: false, dataDir, lpName: "t", lpKeyHex: lpKey.privHex, relays: [], manifestV7: true, manifestV8: true, ...extra });
+const attach = async (extra) => {
+  lp = await startLp(extra);
+  lp.wallet.getVtxos = async () => live(pk(scriptOf(lpKey)));
+  // its price is in before a test moves it
+  for (let i = 0; i < 200; i++) {
+    const q = await lp.handleRpc("quote", { notional: 10, currency: "USD", side: "short", termSecs: DAY }).catch(() => null);
+    if (Number(q?.spotPrice ?? q?.spotUsd) === price) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.fail("the LP has no price");
+};
+const wallet = Object.create(W.BrowserP2pFiatWallet.prototype);
+const target = { pubkey: lpKey.pubHex, preferNip17: true, termSecs: DAY };
+const callLp = async (_t, method, params) => {
+  sent.push(method);
+  const reply = JSON.parse(JSON.stringify(await lp.handleRpc(method, JSON.parse(JSON.stringify(params)))));
+  return change ? change(method, params, reply) : reply;
+};
+const lpStore = () => JSON.parse(fs.readFileSync(path.join(dataDir, "lp.json")));
+/** A price that the LP's feeds have too: it keeps the last one for a while. */
+const moveTo = (p) => ((price = p), (clockOffset += 200_000));
+const position = (id) => W.loadPositions()[id];
+let next = 0;
+async function fallen({ from = 60_000, to = 44_000, notional = 10 } = {}) {
+  moveTo(from);
+  addCoin((0xa0 + next++).toString(16).repeat(32), 0, 60_000, pk(scriptOf(user)));
+  const pos = await wallet.openPosition(notional, target, "t", "USD", "short", { nowSpot: price });
+  moveTo(to);
+  return position(pos.positionId);
+}
+
+test("start the LP", async () => {
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "lp-top-up-"));
+  for (const c of "123456789") addCoin(c.repeat(64), 0, 400_000, pk(scriptOf(lpKey)));
+  await attach();
+  const { oracleQuorum } = await lp.handleRpc("quote", { notional: 10, currency: "USD", side: "short", termSecs: DAY });
+  W.setWatchtowerPubkey(randomEvenKey().pubHex);
+  Object.assign(wallet, {
+    userKey: W.keyFromHex(user.privHex), serverXOnly: server.pubXOnly, exitDelaySecs: 2048n, info: INFO, userArkScript: scriptOf(user),
+    arkProvider: arkade, indexerProvider: indexer, _coins: createCoinReservations(), _spotGuard: async () => price,
+    _approvedOracles: () => oracleQuorum.oracles.map((o) => ({ pubkey: o.pubkey })),
+    checkpointStepRetryMs: [5], closeConfirmIntervalMs: 1, cachePositionUnroll: async () => {}, registerWithWatchtower: async () => {},
+    wallet: { getVtxos: async () => live(pk(scriptOf(user))), makeGetPendingTxIntentSignature: async () => ({}) },
+    callLp,
+  });
+});
+test.after(() => {
+  lp?.close?.().catch?.(() => {});
+  setTimeout(() => process.exit(process.exitCode || 0), 200).unref();
+});
+
+test("in one transaction the position keeps its value and is covered 50% down again", async () => {
+  const old = await fallen();
+  const worth = userEquitySats(old, price, Math.floor(Date.now() / 1000));
+  assert.ok(coverFallPct(old, price) > 25);
+  const lpBefore = live(pk(scriptOf(lpKey))).reduce((s, c) => s + c.value, 0);
+  sent.length = 0;
+  const pos = await wallet.topUpPosition(old.positionId, { minRateBps: Number(old.fundingRateBpsPerDay) });
+  assert.deepEqual(sent, ["roll/propose", "roll/finalize", "roll/finalize"], "no close and no open");
+  assert.equal(submitted.get(pos.vtxoTxid).inputsLength, 2, "the contract and a coin of the LP");
+  assert.equal(pos.positionId, old.positionId);
+  assert.equal(pos.status, "open");
+  assert.equal(pos.notional, old.notional);
+  assert.equal(pos.openSpotPrice, 44_000);
+  assert.ok(Math.abs(userEquitySats(pos, price, Math.floor(Date.now() / 1000)) - worth) <= 40, "the user's value");
+  assert.ok(Math.abs(coverFallPct(pos, price)) < 0.5);
+  assert.ok(coverPrice(pos, price).dropPct > 48);
+  assert.equal(coins.get(`${pos.vtxoTxid}:0`).value, pos.totalCollateralSats);
+  assert.equal(pos.disputeManifest.total_collateral_sats, pos.totalCollateralSats);
+  // the LP paid exactly what the contract grew by, and keeps the same record
+  const added = pos.totalCollateralSats - old.totalCollateralSats;
+  assert.ok(added > 0);
+  assert.equal(lpBefore - live(pk(scriptOf(lpKey))).reduce((s, c) => s + c.value, 0), added);
+  const there = lpStore().positions[pos.positionId];
+  for (const k of ["vtxoTxid", "totalCollateralSats", "contractPkScriptHex", "openSpotPrice", "lpCollateralSats"]) assert.equal(there[k], pos[k], k);
+  assert.equal(there.lpCollateralSats, old.lpCollateralSats + added);
+  assert.equal(positionResult(there, 0).paidToLpSats, 0, "what it added is no profit of the LP");
+  assert.deepEqual(lpStore().pendingCheckpoints, {});
+  // and it can be closed as any other
+  const closed = await wallet.closePosition(pos.positionId, { nowSpot: price });
+  assert.equal(closed.status, "closed");
+});
+
+test("the LP adds nothing before a real fall, on a long, when it is paused, or when the cover is gone", async () => {
+  const pos = await fallen({ to: 49_000 });
+  const ask = (extra = {}) => lp.handleRpc("roll/propose", { positionId: pos.positionId, manifestVersion: 4, maxManifestVersion: 8, topUp: true, ...extra });
+  await assert.rejects(ask(), /did not fall far enough/);
+  moveTo(29_000);
+  await assert.rejects(ask(), /no longer covers this position in full/);
+  moveTo(44_000);
+  const terms = { spot: 44_000, lpEquity: pos.lpCollateralSats, userEquity: pos.userCollateralSats };
+  assert.throws(() => topUpSats({ ...pos, side: "long" }, terms), /cannot be topped up/);
+  // interest that was too little to pay out makes the pool cover less than the reserve of a new term
+  const small = { side: "short", notional: 1, totalCollateralSats: 3_000, carriedInterestUsd: 1.5, exitReserveSats: 0 };
+  assert.throws(() => topUpSats(small, { spot: 130_000, lpEquity: 1_077, userEquity: 1_923 }), /still has its full reserve/);
+  assert.ok((await ask()).topUpSats > 0);
+  lp.store.update((d) => void (d.settings = { ...d.settings, paused: true }));
+  await assert.rejects(ask(), /not taking new positions/);
+  lp.store.update((d) => void (d.settings.paused = false));
+  const plain = await ask({ topUp: false });
+  assert.equal(plain.lpCkB64, undefined, "a plain roll adds nothing");
+  assert.equal(plain.newTotalCollateralSats, pos.totalCollateralSats);
+});
+
+test("an LP that is old, late or refuses leaves the position untouched", async () => {
+  const pos = await fallen();
+  const same = () => assert.deepEqual(position(pos.positionId), pos);
+  change = (m, p, r) => {
+    if (m !== "roll/propose") return r;
+    const { lpCkB64, topUpSats: _, ...old } = r;
+    return old;
+  };
+  await assert.rejects(wallet.topUpPosition(pos.positionId), /cannot add its side/);
+  same();
+  change = () => new Promise(() => {});
+  await assert.rejects(wallet.topUpPosition(pos.positionId, { prepareMs: 30 }), /did not answer in time/);
+  same();
+  change = null;
+  await assert.rejects(wallet.topUpPosition(pos.positionId, { minRateBps: 99 }), /was agreed/);
+  same();
+  submitFault = new Error("Arkade refuses");
+  await assert.rejects(wallet.topUpPosition(pos.positionId), /Arkade refuses/);
+  submitFault = null;
+  same();
+  assert.equal(coins.get(`${pos.vtxoTxid}:0`).isSpent, false);
+});
+
+test("the wallet refuses an LP that adds too little or takes something", async () => {
+  const pos = await fallen();
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const good = await lp.handleRpc("roll/propose", { positionId: pos.positionId, manifestVersion: 4, maxManifestVersion: 8, topUp: true });
+  const split = { spot: price, newTotalSats: good.newTotalCollateralSats, userPaidSats: good.userSurplusSats, nowSecs };
+  assert.equal(checkTopUpSplit(pos, split), good.topUpSats);
+  const less = (by) => () => checkTopUpSplit(pos, { ...split, newTotalSats: split.newTotalSats - by });
+  assert.throws(less(good.topUpSats), /adds no collateral/);
+  assert.throws(less(Math.round(good.topUpSats / 2)), /leaves the other side/);
+  // more than a new term needs is no gift: half of the watchtower's 1% comes from the user
+  assert.throws(less(-5_000_000), /leaves the other side/);
+  assert.throws(less(-100), /leaves the other side/);
+  assert.throws(() => checkTopUpSplit(pos, { ...split, userPaidSats: 5_000 }), /pays out 5000 sats of your own/);
+  assert.throws(() => checkTopUpSplit({ ...pos, side: "long" }, split), /do not add up/);
+  assert.throws(() => checkTopUpSplit(pos, { ...split, newExitReserveSats: 6_000 }), /leaves/);
+  // a coin that expires too soon would make the new contract expire with it
+  for (const c of live(pk(scriptOf(lpKey)))) c.expiresAt = new Date(Date.now() + 6 * DAY * 1000);
+  change = (m, p, r) => {
+    if (m === "roll/propose") {
+      const i = decode(r.lpCkB64).getInput(0);
+      coins.get(`${hex.encode(i.txid)}:${i.index}`).expiresAt = new Date(Date.now() + 3_600_000);
+    }
+    return r;
+  };
+  await assert.rejects(wallet.topUpPosition(pos.positionId), /expires on Arkade too soon/);
+  change = null;
+  for (const c of live(pk(scriptOf(lpKey)))) c.expiresAt = new Date(Date.now() + 6 * DAY * 1000);
+  assert.deepEqual(position(pos.positionId), pos);
+});
+
+test("the new term is that of the offer, and only one that the LP offers", async () => {
+  const pos = await fallen();
+  assert.equal(pos.termSecs, DAY);
+  await assert.rejects(wallet.topUpPosition(pos.positionId, { termSecs: 5_000 }), /does not offer this term/);
+  assert.deepEqual(position(pos.positionId), pos);
+  await lp.close();
+  await attach({ offerTiers: [{ termSecs: DAY, fundingRateBpsPerDay: 3, spreadBps: 5 }, { termSecs: 2 * DAY, fundingRateBpsPerDay: 4, spreadBps: 5 }] });
+  const done = await wallet.topUpPosition(pos.positionId, { termSecs: 2 * DAY, minRateBps: 4 });
+  assert.equal(done.termSecs, 2 * DAY);
+  assert.equal(done.fundingRateBpsPerDay, 4);
+  assert.equal(done.disputeManifest.ends_at - done.disputeManifest.opened_at, 2 * DAY);
+  await lp.close();
+  await attach();
+});
+
+test("the user's watchtower keeps its bounty, or nothing is signed", async () => {
+  const pos = await fallen();
+  assert.ok(pos.disputeManifest.watchtower_bounty_sats > 0);
+  // the LP cannot see the contract coin for a moment
+  const all = indexer.getVtxos;
+  indexer.getVtxos = async (q = {}) => {
+    if (q.outpoints?.some((o) => o.txid === pos.vtxoTxid)) throw new Error("indexer down");
+    return all(q);
+  };
+  await assert.rejects(wallet.topUpPosition(pos.positionId), /does not show the contract coin/);
+  indexer.getVtxos = all;
+  // an LP that went back to contracts without one
+  await lp.close();
+  await attach({ manifestV8: false });
+  await assert.rejects(wallet.topUpPosition(pos.positionId), /no longer pays your watchtower/);
+  assert.deepEqual(position(pos.positionId), pos);
+  assert.equal(coins.get(`${pos.vtxoTxid}:0`).isSpent, false);
+  await lp.close();
+  await attach();
+  const done = await wallet.topUpPosition(pos.positionId);
+  assert.ok(done.disputeManifest.watchtower_bounty_sats > 0);
+});
+
+test("half done, it is finished later, also after a restart of the LP", async () => {
+  const pos = await fallen();
+  change = (m, p, r) => {
+    if (m === "roll/finalize") throw new Error("connection lost");
+    return r;
+  };
+  await assert.rejects(wallet.topUpPosition(pos.positionId), (e) => e.code === "CHECKPOINT_IN_FLIGHT" && /renewal has not happened/.test(e.message));
+  change = null;
+  const half = position(pos.positionId);
+  assert.equal(half.vtxoTxid, pos.vtxoTxid, "still the old contract");
+  assert.ok(half.checkpointInFlight.lpCkB64);
+  assert.ok(Object.values(lpStore().pendingCheckpoints)[0].lpCoinCkB64, "the LP kept its own signature");
+  await lp.close();
+  await attach();
+  assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId, { nowSpot: price }), "finished");
+  const done = position(pos.positionId);
+  assert.equal(done.vtxoTxid, half.checkpointInFlight.arkTxid);
+  assert.equal(done.checkpointInFlight, undefined);
+  assert.ok(Math.abs(coverFallPct(done, price)) < 0.5);
+  assert.equal(lpStore().positions[pos.positionId].vtxoTxid, done.vtxoTxid);
+  assert.equal(coins.get(`${done.vtxoTxid}:0`).value, done.totalCollateralSats);
+});
+
+test("three at the same moment lock no more than two coins either", async () => {
+  const all = [await fallen(), await fallen(), await fallen()];
+  change = (m, p, r) => {
+    if (m === "roll/finalize") throw new Error("connection lost");
+    return r;
+  };
+  const prepared = [];
+  for (const pos of all) prepared.push(await wallet.prepareRoll(pos.positionId, { topUp: true }));
+  const errors = await Promise.all(prepared.map((p) => wallet.commitRoll(p).then(() => null, (e) => e)));
+  change = null;
+  assert.equal(Object.values(lpStore().pendingCheckpoints).filter((c) => c.lpCoinCkB64).length, 2, errors.map((e) => e?.message).join(" | "));
+  for (const pos of all.filter((p) => position(p.positionId).checkpointInFlight)) {
+    assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId, { nowSpot: price, maxLossBps: 10_000 }), "finished");
+  }
+  assert.deepEqual(lpStore().pendingCheckpoints, {});
+});
+
+test("users who leave it half done lock at most two coins of the LP", async () => {
+  const held = [];
+  for (let i = 0; i < 2; i++) {
+    const pos = await fallen();
+    change = (m, p, r) => {
+      if (m === "roll/finalize") throw new Error("connection lost");
+      return r;
+    };
+    await assert.rejects(wallet.topUpPosition(pos.positionId), (e) => e.code === "CHECKPOINT_IN_FLIGHT");
+    change = null;
+    held.push(pos);
+  }
+  const third = await fallen();
+  await assert.rejects(wallet.topUpPosition(third.positionId), /not finished yet/);
+  assert.deepEqual(position(third.positionId), third);
+  assert.equal(await wallet.resumeCheckpointInFlight(held[0].positionId, { nowSpot: price, maxLossBps: 10_000 }), "finished");
+  assert.equal((await wallet.topUpPosition(third.positionId)).status, "open");
+});

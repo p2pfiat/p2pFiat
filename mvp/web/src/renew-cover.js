@@ -2,7 +2,11 @@
 // money is gone. A roll adds no collateral, so the position is closed and opened again at the price
 // of now, against a new long: both sides then have the same reserve again.
 //
-// The steps, and finishing them after an interruption, are those of a send that sends nothing (see
+// When the new long is the one there was, it is first asked to do both in one transaction, by adding
+// its side to the contract (`topUpFirst`): one price, and the user is never in bitcoin. Nothing
+// depends on it: without its signature the position is closed and opened again in two steps.
+//
+// Those steps, and finishing them after an interruption, are those of a send that sends nothing (see
 // fiat-send.js). Pure and DOM-free (the wallet is passed in), so it can be unit-tested in Node.
 import { canFundSend, MIN_NOTIONAL, settleFiatSend } from "./fiat-send.js";
 import { longLockOf } from "./long-lock.js";
@@ -64,7 +68,46 @@ export function pickCoverOffer(
   const fits = untried.length ? untried : all;
   const seen = offerKey && fits.find((o) => keyOf(o) === offerKey);
   if (seen) return seen;
-  return (longLockOf(pos?.disputeManifest) && fits.find((o) => o.longLock)) || fits.find((o) => !o.longLock) || null;
+  const best = (longLockOf(pos?.disputeManifest) && fits.find((o) => o.longLock)) || fits.find((o) => !o.longLock) || null;
+  // at the same terms the long there is comes first: with it, one transaction can do
+  const asGood = (o) =>
+    Boolean(o.longLock) === Boolean(best.longLock) &&
+    Number(o.fundingRateBpsPerDay) >= Number(best.fundingRateBpsPerDay) &&
+    Number(o.spreadBps || 0) <= Number(best.spreadBps || 0);
+  return (best && fits.find((o) => sameLong(pos, o) && asGood(o))) || best;
+}
+
+const low = (x) => String(x || "").toLowerCase();
+/** Whether `offer` is of the LP that is on the other side of `pos` now. */
+const sameLong = (pos, offer) => Boolean(offer?.pubkey) && low(offer.pubkey) === low(pos?.lpPubkey || pos?.lpPubHex);
+
+/**
+ * Whether the renewal can be tried in one transaction: with the LP that is there, for the whole
+ * `amount`, and with the long side as free or as locked as it is now.
+ */
+export function canTopUp(pos, offer, amount) {
+  return (
+    !pos.p2p &&
+    offer.makerType !== "p2p" &&
+    sameLong(pos, offer) &&
+    Number(amount) === Number(pos.notional ?? pos.notionalUsd) &&
+    Boolean(longLockOf(pos.disputeManifest)) === Boolean(offer.longLock)
+  );
+}
+
+/**
+ * One transaction with the long there is: `wallet.topUp()` resolves to the renewed position. Null
+ * when that did not work and the position is untouched, so that the two steps can follow. Throws
+ * when it is half done: then those would come on top of it.
+ */
+export async function topUpFirst(positionId, wallet) {
+  try {
+    return await wallet.topUp();
+  } catch (err) {
+    if (!untouched(wallet.positions()[positionId])) throw err;
+    wallet.onRefused?.(err);
+    return null;
+  }
 }
 
 /**
@@ -154,7 +197,7 @@ export async function resumeCover(record, wallet) {
 }
 
 /** What the user agrees to before anything happens; the rate and the fee are those of the LP's `quote`. */
-export function coverConfirmText({ pos, amount = Number(pos.notional ?? pos.notionalUsd), offer, quote, spot, fmt, rate, sym = "$" }) {
+export function coverConfirmText({ pos, amount = Number(pos.notional ?? pos.notionalUsd), offer, quote, spot, fmt, rate, sym = "$", oneStep = false }) {
   const notional = Number(pos.notional ?? pos.notionalUsd);
   const feeBps = Math.max(Number(offer.spreadBps || 0), String(quote.feePayerRole || "user") === "user" ? Number(quote.openingFeeBps || 0) : 0);
   const fee = (amount * feeBps) / 10_000;
@@ -168,7 +211,8 @@ export function coverConfirmText({ pos, amount = Number(pos.notional ?? pos.noti
     `• Your yield: ${rate(Number(quote.fundingRateBpsPerDay ?? 3))}, now ${rate(Number(pos.fundingRateBpsPerDay ?? 3))}.`,
     `• Cost of opening: ${fee === 0 ? "nothing" : fee < 0.01 ? "less than " + fmt(0.01) : "about " + fmt(fee)}${longLockOf(pos.disputeManifest) ? ". An opening fee you paid before is not returned" : ""}.`,
     ...(longLockOf(pos.disputeManifest) && !offer.longLock ? ["• The new other side can close at any time: no offer locks it now."] : []),
-    "• If BTC falls between closing and opening, the new position is smaller. Spending adds at most 1%.",
-    "• Between the two steps, about a minute, this amount is in bitcoin. Keep the app open.",
+    ...(oneStep ? ["• First tried in one transaction, so that your amount is never in bitcoin. If the other side does not sign along, in two steps:"] : []),
+    "• Between closing and opening, about a minute, this amount is in bitcoin. If BTC falls meanwhile, the new position is smaller. Spending adds at most 1%.",
+    "• Keep the app open.",
   ].join("\n");
 }
