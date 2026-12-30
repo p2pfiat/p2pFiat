@@ -154,7 +154,8 @@ import {
   withFiatSendLock,
 } from "./fiat-send.js";
 import { positionSummary, showToFiat, simpleViewHint } from "./simple-view.js";
-import { pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
+import { createOfferPick } from "./offer-pick.js";
+import { offerFitsSide, pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
 import { collectScanInputs } from "./position-scan.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
 import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
@@ -989,8 +990,7 @@ let vaultIsMax = false;
 const orderBook = new LocalOrderBook();
 orderBook.lockedOrders = LOCKED_P2P_ORDERS;
 let relaySub = null;
-let manualOfferKey = null;
-let manualOfferQuorum = null;
+const offerPick = createOfferPick();
 const syncedLpKeys = new Set();
 const lpStatusFeedCache = new Map();
 
@@ -1661,6 +1661,8 @@ function closedToastText(id, closed) {
 }
 
 function getActiveTradeNotionalFiat() {
+  const ofOrder = offerPick.notional($("usd-input")?.value, activeSide, orderBook.offers);
+  if (ofOrder) return ofOrder; // exactly that, whatever the price does meanwhile
   const raw = Number($("usd-input")?.value || 0);
   if (activeSide === "long") {
     const sp = spots[activeCurrency] || spots.USD || 60000;
@@ -1669,19 +1671,23 @@ function getActiveTradeNotionalFiat() {
   return raw;
 }
 
-/** `unattended`: nobody is there to agree to a high open fee, so an order that asks one is passed over. */
+/**
+ * The offer to use now. `unattended`: for the app itself, which opens the stable side with an amount
+ * of its own, so never an order of another user: that has a fixed amount and perhaps a high fee.
+ */
 function getSelectedLp({ unattended = false } = {}) {
   const amt = getActiveTradeNotionalFiat();
-  const offers = orderBook.getOffers({ pair: activePair(), notionalFiat: amt });
-  const wanted = manualOfferKey ? offers.find((o) => offerKeyOf(o) === manualOfferKey) : null;
-  const picked = unattended && openFeeText(wanted, amt) ? null : wanted;
+  const offers = orderBook
+    .getOffers({ pair: activePair(), notionalFiat: amt })
+    .filter((o) => (unattended ? o.makerType !== "p2p" : offerFitsSide(o, activeSide)));
+  const picked = offerPick.key ? offers.find((o) => offerKeyOf(o) === offerPick.key) : null;
   const chosen = picked || pickAutoOffer(offers, getEffectiveNostraclePool());
   if (!chosen) {
     return { url: getLpUrl(), lpName: "Fallback LP", pubkey: null, fromOrderbook: false };
   }
   return {
     // picking an offer accepts the oracles shown at that moment, not what it says later
-    acceptOracles: Boolean(picked) && sameQuorum(manualOfferQuorum, picked.oracleQuorum),
+    acceptOracles: Boolean(picked) && sameQuorum(offerPick.quorum, picked.oracleQuorum),
     url: chosen.endpointUrl || "",
     lpName: chosen.lpName || chosen.pubkey.slice(0, 10),
     pubkey: chosen.pubkey,
@@ -1994,6 +2000,7 @@ function renderNostracles() {
 }
 
 function renderOrderBook() {
+  if (offerPick.dropIfGone(orderBook.offers)) fetchQuoteUi(); // the quote shown is of that order
   const amt = getActiveTradeNotionalFiat();
   const pair = activePair();
   const sym = curSym();
@@ -2017,12 +2024,13 @@ function renderOrderBook() {
     `;
   }
 
-  $("ob-auto-btn").textContent = manualOfferKey ? "Switch to Auto Best" : "Auto Best ✓";
+  const best = pickAutoOffer(offers.filter((o) => offerFitsSide(o, activeSide)), getEffectiveNostraclePool());
+  $("ob-auto-btn").textContent = offerPick.key ? "Switch to Auto Best" : "Auto Best ✓";
 
   const obToggle = $("ob-toggle-btn");
   if (obToggle) {
     const isOpen = !$("orderbook-drawer")?.classList.contains("hidden");
-    const bestLabel = pickAutoOffer(offers, getEffectiveNostraclePool())?.lpName || selected.lpName;
+    const bestLabel = best?.lpName || selected.lpName;
     const countTxt = offers.length > 0 ? `${offers.length} offer${offers.length === 1 ? "" : "s"} · Best: ${bestLabel}` : "fallback LP";
     obToggle.textContent = isOpen ? `Hide Order Book (${countTxt}) ▴` : `Compare Offers (${countTxt}) ▾`;
   }
@@ -2033,7 +2041,6 @@ function renderOrderBook() {
     return;
   }
 
-  const best = pickAutoOffer(offers, getEffectiveNostraclePool());
   container.innerHTML = offers
     .map((o) => {
       const oKey = offerKeyOf(o);
@@ -2093,11 +2100,13 @@ function renderOrderBook() {
         showToast("This is your own live P2P order — waiting for a peer to match it");
         return;
       }
-      manualOfferKey = oKey;
-      manualOfferQuorum = clicked?.oracleQuorum || null;
+      const input = offerPick.choose(oKey, clicked);
       if (clicked?.makerType === "p2p") {
         activeSide = clicked.takerSide === "long" ? "long" : "short";
-        if (clicked.exactNotional) $("usd-input").value = clicked.exactNotional;
+        if (input) {
+          clearAmountChips(); // or the next applyCurrencyUi puts their amount back
+          $("usd-input").value = input;
+        }
         applyCurrencyUi();
       }
       renderOrderBook();
@@ -6571,6 +6580,8 @@ async function fetchQuoteUi() {
   }
 }
 
+const clearAmountChips = () => document.querySelectorAll(".chip[data-usd]").forEach((c) => c.classList.remove("active"));
+
 function applyCurrencyUi() {
   const sym = curSym();
   const isLong = activeSide === "long";
@@ -8934,7 +8945,7 @@ async function boot() {
     fetchQuoteUi();
   };
   $("ob-auto-btn").onclick = () => {
-    manualOfferKey = null;
+    offerPick.clear();
     renderOrderBook();
     refresh();
     fetchQuoteUi();
@@ -8993,8 +9004,9 @@ async function boot() {
 
   document.querySelectorAll(".chip[data-usd]").forEach((chip) => {
     chip.onclick = () => {
-      document.querySelectorAll(".chip[data-usd]").forEach((c) => c.classList.remove("active"));
+      clearAmountChips();
       chip.classList.add("active");
+      offerPick.amountOrSideChanged();
       $("usd-input").value =
         activeSide === "long" ? chip.getAttribute("data-sats") || "5000" : chip.getAttribute("data-usd");
       renderOrderBook();
@@ -9003,7 +9015,11 @@ async function boot() {
   });
 
   // while typing already: the click on the button may follow at once
-  $("usd-input").oninput = () => prepareOpenSoon();
+  $("usd-input").oninput = () => {
+    clearAmountChips();
+    offerPick.amountOrSideChanged();
+    prepareOpenSoon();
+  };
   $("usd-input").onchange = () => {
     renderOrderBook();
     fetchQuoteUi();
@@ -9012,7 +9028,7 @@ async function boot() {
   document.querySelectorAll(".cur-btn").forEach((btn) => {
     btn.onclick = () => {
       activeCurrency = btn.getAttribute("data-cur") || "USD";
-      manualOfferKey = null;
+      offerPick.clear();
       applyCurrencyUi();
       applyLiveSpot(activeCurrency);
       renderHistory(lastHistory);
@@ -9271,6 +9287,7 @@ async function boot() {
     btn.onclick = () => {
       const next = btn.getAttribute("data-side") === "long" ? "long" : "short";
       if (next !== activeSide) {
+        offerPick.amountOrSideChanged();
         const sp = spots[activeCurrency] || spots.USD || 60000;
         const curVal = Number($("usd-input").value || 0);
         if (next === "long") {

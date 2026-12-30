@@ -192,6 +192,18 @@ export function lockedOpenPapers({
   return { disputeManifest, exitSuite };
 }
 
+/**
+ * What the amount field must say to take `offer`, whose amount is fixed: a long is entered in sats.
+ * Null for an offer without a fixed amount, or without a price to turn it into sats.
+ */
+export function orderAmountInput(offer) {
+  const notional = Number(offer?.exactNotional || 0);
+  if (offer?.makerType !== "p2p" || !(notional > 0)) return null;
+  if (offer.takerSide !== "long") return String(notional);
+  const sats = Math.round((notional / Number(offer.spotPrice)) * 1e8);
+  return sats > 0 && Number.isFinite(sats) ? String(sats) : null;
+}
+
 /** Asked before an order with such a fee is taken, or null. `offer`: as the order book has it. */
 export function openFeeText(offer, notionalFiat, symbol = "$") {
   const bps = offer?.makerType === "p2p" ? sanitizeP2pSpreadBps(offer.spreadBps) : 0;
