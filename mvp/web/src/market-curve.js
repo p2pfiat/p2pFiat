@@ -77,17 +77,22 @@ export function rateAt(curve, days) {
   return { apr, from: Math.abs(near[0] - days) <= days / 10 ? [near[0]] : [a[0], b[0]] };
 }
 
-const months = (days) => {
-  const n = Math.max(1, Math.round(days / MONTH_DAYS));
-  return `${n} month${n === 1 ? "" : "s"}`;
+/** The term of a contract in words: below six weeks in days, or two of them would both be "1 month". */
+const quoteTerm = (days) => {
+  const inDays = days < 42;
+  const n = Math.round(inDays ? days : days / MONTH_DAYS);
+  return `${n} ${inDays ? "day" : "month"}${n === 1 ? "" : "s"}`;
 };
 
 /** What to tell the user about where a rate comes from; "" when a contract of that term exists. */
 export function rateNote(rate, days) {
   if (!rate) return "";
-  if (rate.from.length === 2) return `interpolated from ${months(rate.from[0]).split(" ")[0]} and ${months(rate.from[1])}`;
+  if (rate.from.length === 2) {
+    const [a, b] = rate.from.map(quoteTerm);
+    return `interpolated from ${a.split(" ")[1] === b.split(" ")[1] ? a.split(" ")[0] : a} and ${b}`;
+  }
   if (Math.abs(rate.from[0] - days) <= days / 10) return "";
-  return `${rate.from[0] > days ? "shortest" : "longest"} quote: ${months(rate.from[0])}`;
+  return `${rate.from[0] > days ? "shortest" : "longest"} quote: ${quoteTerm(rate.from[0])}`;
 }
 
 /**

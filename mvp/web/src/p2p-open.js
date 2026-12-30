@@ -15,20 +15,28 @@ import { coinTermSecs, outlivesTerm } from "./vtxo-refresh.js";
 import { WATCHTOWER_MIN_BOUNTY_SATS, backupWatchtowers, bountyForCollateral, firstExpiry } from "./watchtower-bounty.js";
 
 const DAY = 86_400;
-/** The terms that lock the long side, in days: 1 to 6 months, each a twelfth of a year. */
-export const LOCKED_TERM_DAYS = Array.from({ length: 6 }, (_, i) => Math.round(((i + 1) * 365) / 12));
+const count = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+export const monthsText = (n) => count(n, "month");
+/**
+ * The terms that lock the long side: 1 to 4 weeks, then 2 to 9 months, each a twelfth of a year.
+ * Not much longer: with the refund's 60 days after it, the lock must stay under MAX_LONG_LOCK_SECS.
+ */
+const LOCKED_TERMS = new Map([
+  ...[1, 2, 3, 4].map((n) => [n * 7, count(n, "week")]),
+  ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => [Math.round((n * 365) / 12), monthsText(n)]),
+]);
+/** The same in days, shortest first. */
+export const LOCKED_TERM_DAYS = [...LOCKED_TERMS.keys()];
 
 /** Whether this build offers and shows orders with a locked term. Off unless the build says so. */
 export const LOCKED_P2P_ORDERS = import.meta.env?.VITE_P2P_LOCKED_TERMS === "1";
 
 export function isLockedTerm(termSecs) {
-  return LOCKED_TERM_DAYS.includes(Number(termSecs) / DAY);
+  return LOCKED_TERMS.has(Number(termSecs) / DAY);
 }
 
-export const monthsText = (n) => `${n} month${n === 1 ? "" : "s"}`;
-
-/** "3 months" for a locked term, else "". */
-export const lockedTermText = (termSecs) => (isLockedTerm(termSecs) ? monthsText(LOCKED_TERM_DAYS.indexOf(Number(termSecs) / DAY) + 1) : "");
+/** "2 weeks" or "3 months" for a locked term, else "". */
+export const lockedTermText = (termSecs) => LOCKED_TERMS.get(Number(termSecs) / DAY) || "";
 
 /** `priceP2pQuote` for an order with a locked term: also with the exit reserve of both sides. */
 export function priceLockedP2pQuote(order) {
@@ -68,10 +76,10 @@ export function p2pBackupWatchtowers(primary, backups = [], makerWatchtower = nu
 
 /** Why this user cannot post an order with a locked term, or null. */
 export function lockedOrderRefusal({ termSecs, totalCollateralSats, watchtowerPubHex }) {
-  if (!isLockedTerm(termSecs)) return "A term that locks the long side is 1 to 6 whole months";
-  if (!watchtowerKeyOf(watchtowerPubHex)) return "A term this long needs a watchtower: set one in Settings first";
+  if (!isLockedTerm(termSecs)) return "A term that locks the long side is 1 to 4 whole weeks or 2 to 9 whole months";
+  if (!watchtowerKeyOf(watchtowerPubHex)) return "A term that locks the long side needs a watchtower: set one in Settings first";
   if (Number(bountyForCollateral(totalCollateralSats)) < WATCHTOWER_MIN_BOUNTY_SATS) {
-    return "This amount is too small for a term this long: it cannot pay a watchtower";
+    return "This amount is too small for a term that locks the long side: it cannot pay a watchtower";
   }
   return null;
 }
@@ -131,7 +139,7 @@ export function lockedOpenPapers({
   coins,
 }) {
   const watchtower = watchtowerKeyOf(watchtowerPubHex);
-  if (!watchtower) throw new Error("A term this long needs a watchtower: set one in Settings first");
+  if (!watchtower) throw new Error("A term that locks the long side needs a watchtower: set one in Settings first");
   const { contractScript, exitClosure, disputeClosure, longLock } = contract;
   const { endsAt } = longLock;
   const userPubXOnly = hex.decode(userPubHex);
@@ -171,7 +179,7 @@ export function lockedOpenPapers({
     longExitDelaySecs: longLock.delaySecs,
   });
   // the taker's app refuses it as well
-  if (!(disputeManifest.watchtower_bounty_sats > 0)) throw new Error("This contract cannot pay a watchtower, which a term this long needs");
+  if (!(disputeManifest.watchtower_bounty_sats > 0)) throw new Error("This contract cannot pay a watchtower, which a locked term needs");
   const exitSuite = buildRefundSuite({
     vtxoTxid: txid,
     totalCollateralSats: quote.totalCollateralSats,
