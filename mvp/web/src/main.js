@@ -127,7 +127,7 @@ import { confirmingKind, stepShown, stuckStep, SAFE_TO_CLOSE_TEXT, WATCHTOWER_LA
 import { CLOSE_PREPARED_MAX_AGE_MS, OPEN_PREPARED_MAX_AGE_MS, createCombineAhead, createPreparer } from "./prepared.js";
 import { createRollCoordinator } from "./roll-flow.js";
 import { createAutoRecoverer } from "./auto-recover.js";
-import { coverPrice, coverWarning, estimatedPayoutSats, exitReserveOf, longPnl, marginSats, payoutText, userEquitySats } from "./settle-check.js";
+import { coverWarning, estimatedPayoutSats, exitReserveOf, liquidationPriceOf, longPnl, marginSats, payoutText, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
 import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
 import { arkExitClosed, contractKeyState, keyCutoffAt } from "./server-key.js";
@@ -1666,6 +1666,9 @@ function getActiveTradeNotionalFiat() {
   return raw;
 }
 
+/** Whether `o` is the live order of this wallet, which it cannot take itself. */
+const isOwnOrder = (o) => o.makerType === "p2p" && o.pubkey === appWallet?.nostrKey?.pubHex;
+
 /**
  * The offer to use now. `unattended`: for the app itself, which opens the stable side with an amount
  * of its own, so never an order of another user: that has a fixed amount and perhaps a high fee.
@@ -1673,8 +1676,8 @@ function getActiveTradeNotionalFiat() {
 function getSelectedLp({ unattended = false } = {}) {
   const amt = getActiveTradeNotionalFiat();
   const offers = orderBook
-    .getOffers({ pair: activePair(), notionalFiat: amt })
-    .filter((o) => (unattended ? o.makerType !== "p2p" : offerFitsSide(o, activeSide)));
+    .getOffers({ pair: activePair(), side: unattended ? "short" : activeSide, notionalFiat: amt })
+    .filter((o) => (unattended ? o.makerType !== "p2p" : offerFitsSide(o, activeSide) && !isOwnOrder(o)));
   const picked = offerPick.key ? offers.find((o) => offerKeyOf(o) === offerPick.key) : null;
   const chosen = picked || pickAutoOffer(offers, getEffectiveNostraclePool());
   if (!chosen) {
@@ -2018,7 +2021,7 @@ function renderOrderBook() {
   const amt = getActiveTradeNotionalFiat();
   const pair = activePair();
   const sym = curSym();
-  const offers = orderBook.getOffers({ pair, notionalFiat: amt });
+  const offers = orderBook.getOffers({ pair, side: activeSide, notionalFiat: amt });
   const oracle = orderBook.getOrderbookPrice({ pair });
   const selected = getSelectedLp();
   renderNostracles(selected.offer?.oracleQuorum);
@@ -2038,7 +2041,7 @@ function renderOrderBook() {
     `;
   }
 
-  const best = pickAutoOffer(offers.filter((o) => offerFitsSide(o, activeSide)), getEffectiveNostraclePool());
+  const best = pickAutoOffer(offers.filter((o) => offerFitsSide(o, activeSide) && !isOwnOrder(o)), getEffectiveNostraclePool());
   $("ob-auto-btn").textContent = offerPick.key ? "Switch to Auto Best" : "Auto Best ✓";
 
   const obToggle = $("ob-toggle-btn");
@@ -2066,7 +2069,7 @@ function renderOrderBook() {
           : `<span class="pill err">PoF 0 sats</span>`
         : `<span class="pill muted-pill">Checking PoF…</span>`;
       const isP2p = o.makerType === "p2p";
-      const isMine = appWallet?.nostrKey?.pubHex && o.pubkey === appWallet.nostrKey.pubHex;
+      const isMine = isOwnOrder(o);
       const transportPill = isP2p
         ? `<span class="pill best">P2P Peer</span>`
         : !o.endpointUrl
@@ -2111,7 +2114,7 @@ function renderOrderBook() {
       if (e.target.closest?.("[data-oracle-link]")) return; // opens the oracle's feed
       const oKey = row.getAttribute("data-offer-key");
       const clicked = offers.find((o) => offerKeyOf(o) === oKey);
-      if (clicked?.makerType === "p2p" && appWallet?.nostrKey?.pubHex === clicked.pubkey) {
+      if (clicked && isOwnOrder(clicked)) {
         showToast("This is your own live P2P order — waiting for a peer to match it");
         return;
       }
@@ -2261,7 +2264,7 @@ function tickInterest() {
       const valFiat = pSpot > 0 ? (estSats / 1e8) * pSpot : pNotional;
       const initSats = Number(marginSats(p) || 0);
       const entryP = Number(p.openSpotPrice ?? p.openSpotUsd ?? pSpot) * fx;
-      const liqP = Number(p.liquidationPrice || Math.round((p.openSpotPrice ?? p.openSpotUsd ?? pSpot) * 0.5)) * fx;
+      const liqP = liquidationPriceOf(p, pSpot) * fx;
       longCount++;
       longSatsTotal += estSats;
       longInitSatsTotal += initSats;
@@ -2527,6 +2530,7 @@ function getRollReason(pos, nowSecs) {
   const posCur = (pos.currency || "USD").toUpperCase();
   const liveOffers = orderBook.getOffers({
     pair: `BTC-${posCur}`,
+    side: pos.side === "long" ? "long" : "short",
     notionalFiat: Number(pos.notional ?? pos.notionalUsd ?? 0),
   });
   return formatRollReason(pos, liveOffers, nowSecs);
@@ -2726,7 +2730,7 @@ function renderPositions() {
         ? estimatePositionSats(p, pSpot)
         : p.userPayoutSats || p.userCollateralSats;
       // from what is in the pool: a roll after a price drop adds no collateral
-      const liqPrice = isLong ? Math.round(coverPrice(p, pSpot)?.price || Number(p.liquidationPrice || Number(p.openSpotPrice ?? p.openSpotUsd) * 0.5)) : 0;
+      const liqPrice = isLong ? liquidationPriceOf(p, pSpot) : 0;
       const coverWarn = isOpen && !p.onchain ? coverWarning(p, pSpot, pSym) : null;
       const { fiat: longPnlFiat, pct: longPnlPct } =
         isLong && isOpen ? longPnl(p, pSpot, nowSecs) : { fiat: 0, pct: 0 };
@@ -6509,7 +6513,7 @@ async function fetchQuoteUi() {
     const funding = q.fundingRateBpsPerDay ?? (side === "long" ? -3 : 3);
     const liqLine =
       side === "long"
-        ? ` · <strong>2× Leverage</strong> · Liq: <strong>${sym}${Number(q.liquidationPrice || Math.round(sp * 0.5)).toLocaleString()}</strong>`
+        ? ` · <strong>2× Leverage</strong> · Liq: <strong>${sym}${liquidationPriceOf(q, sp).toLocaleString()}</strong>`
         : "";
     const notionalFiat = Number(q.notional ?? q.notionalUsd ?? (side === "long" ? (amt / 1e8) * sp : amt));
     // of another user's order: the fee it shows, which the open is checked against

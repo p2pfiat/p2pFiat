@@ -7,6 +7,7 @@
 
 import { containsMarkup } from "./markup.js";
 import { isP2pFeeBps, sanitizeP2pSpreadBps } from "./p2p-close.js";
+import { offerFitsSide, takerCostBps } from "./oracle-choice.js";
 import { parseIrohRoute, rememberIrohRoute } from "./iroh-transport.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -498,8 +499,10 @@ export class LocalOrderBook {
     }
   }
 
+  /** The offers, best first. `side` is what the user wants: the orders that match it come first. */
   getOffers({
     pair = null,
+    side = null,
     minSats = 0,
     notionalUsd = 0,
     notionalFiat = 0,
@@ -549,12 +552,13 @@ export class LocalOrderBook {
       });
     }
 
+    const fits = (o) => !side || offerFitsSide(o, side);
     list.sort((a, b) => {
+      if (fits(a) !== fits(b)) return fits(a) ? -1 : 1;
       if (a.canFill !== b.canFill) return a.canFill ? -1 : 1;
       if (a.pofVerified !== b.pofVerified) return a.pofVerified ? -1 : 1;
-      const netCostA = a.spreadBps - a.fundingRateBpsPerDay;
-      const netCostB = b.spreadBps - b.fundingRateBpsPerDay;
-      if (netCostA !== netCostB) return netCostA - netCostB;
+      const costDiff = takerCostBps(a, side) - takerCostBps(b, side);
+      if (costDiff !== 0) return costDiff;
       const liqDiff = b.effectiveLiquiditySats - a.effectiveLiquiditySats;
       if (liqDiff !== 0) return liqDiff;
       return b.createdAt - a.createdAt;

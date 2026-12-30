@@ -8,6 +8,7 @@ import {
   pickAutoOffer,
   reviewQuorum,
   sameQuorum,
+  takerCostBps,
 } from "../web/src/oracle-choice.js";
 import { containsMarkup, stripMarkup } from "../web/src/markup.js";
 import { LocalOrderBook, verifyOfferEvent } from "../web/src/offerbook.js";
@@ -56,6 +57,29 @@ test("an order of another user fits only the side it asks for, an LP both", () =
     assert.equal(offerFitsSide({}, side), true);
     assert.equal(offerFitsSide(null, side), true);
   }
+});
+
+test("the offers are sorted by what they cost the side the user wants", () => {
+  const book = new LocalOrderBook();
+  book.lockedOrders = true;
+  const add = (id, o) =>
+    book.offers.set(id, { id, pubkey: id, pair: "BTC-USD", spreadBps: 0, termSecs: 86_400, availableLiquiditySats: 1e6, expiresAt: 9e9, createdAt: 1, ...o });
+  const order = (side) => book.getOffers({ side, nowSecs: 1 }).map((o) => o.id);
+  // an LP states what the stable side gets, another user what they get themselves
+  add("lp-2", { fundingRateBpsPerDay: 2 });
+  add("lp-3", { fundingRateBpsPerDay: 3 });
+  add("user-pays-4", { makerType: "p2p", takerSide: "short", fundingRateBpsPerDay: -4 });
+  add("user-pays-1", { makerType: "p2p", takerSide: "short", fundingRateBpsPerDay: -1 });
+  add("user-asks-1", { makerType: "p2p", takerSide: "long", fundingRateBpsPerDay: 1 });
+  add("user-asks-4", { makerType: "p2p", takerSide: "long", fundingRateBpsPerDay: 4 });
+  assert.deepEqual(order("short").slice(0, 4), ["user-pays-4", "lp-3", "lp-2", "user-pays-1"], "the highest yield first");
+  assert.deepEqual(order("long").slice(0, 4), ["user-asks-1", "lp-2", "lp-3", "user-asks-4"], "the lowest interest first");
+  // the opening fee of a locked term counts per day: 45 bps over 90 days is half a bp a day
+  const locked = { makerType: "p2p", takerSide: "long", fundingRateBpsPerDay: 1, longLock: true, termSecs: 90 * 86_400 };
+  assert.equal(takerCostBps({ ...locked, spreadBps: -45 }, "long"), 0.5);
+  assert.equal(takerCostBps({ ...locked, spreadBps: 45 }, "long"), 1.5);
+  add("user-gives-fee", { ...locked, spreadBps: -45 });
+  assert.equal(order("long")[0], "user-gives-fee");
 });
 
 test("the quote must use the oracles of the offer that was taken", () => {

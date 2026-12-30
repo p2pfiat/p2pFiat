@@ -101,7 +101,7 @@ Before admitting an event into its `LocalOrderBook`, every client **MUST** verif
 ### Best-Offer Selection
 For a requested `notionalUsd`:
 1. Filter active verified offers where `minNotionalUsd <= notionalUsd <= maxNotionalUsd` and `availableLiquiditySats >= requiredLpSats`.
-2. Rank ascending by total cost score: `spreadBps + fundingRateBpsPerDay` (tie-breaker: higher `availableLiquiditySats`, then newer `createdAt`).
+2. Rank ascending by what the offer costs the taker: `spreadBps` plus the rate the taker pays, in bps per day (tie-breaker: higher `availableLiquiditySats`, then newer `createdAt`). An LP's `fundingRateBpsPerDay` is what the stable side gets, so a stable taker subtracts it and a long taker adds it. In an order of another user it is what the maker gets, so the taker always adds it. For an order with `longLock`, `spreadBps` is first divided by the days of its term.
 
 ---
 
@@ -122,7 +122,7 @@ Under `proofMode: "arkade-default-vtxo"` (default for Arkade rails), any client 
 ### PoF-Aware Ranking
 When selecting the best LP for a requested `notionalUsd` (`requiredSats`):
 1. Verified LPs with `maxVtxoSats >= requiredSats` always rank above unfunded or unverified LPs.
-2. Within the same fundability tier, rank ascending by `spreadBps + fundingRateBpsPerDay`, tie-breaking by higher `verifiedLiquiditySats`.
+2. Within the same fundability tier, rank ascending by the cost to the taker (section 4), tie-breaking by higher `verifiedLiquiditySats`.
 
 ---
 
