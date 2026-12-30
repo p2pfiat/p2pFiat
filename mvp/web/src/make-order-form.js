@@ -30,6 +30,7 @@ import { createRateChart } from "./rate-chart.js";
 const DAY = 86_400;
 const SNAP = 0.11; // the line sticks to the market rate
 const TAKE_ROWS = 3;
+const COSTLY = 2; // so many points worse than the market rate is worth a warning
 const FAR = 5; // an order this many points from the market rate does not stretch the chart: it is shown at the edge
 
 const $ = (id) => document.getElementById(id);
@@ -176,7 +177,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
     $("p2p-fee-fair").hidden = capped; // it is not in the middle then
     const s = feeFor(v);
     $("p2p-fee-best-btn").hidden = !s;
-    if (s) $("p2p-fee-best-btn").textContent = `${s.kind === "best" ? "Most competitive" : "Fair fee"}: ${pct(s.feeBps / 100, 2)}`;
+    if (s) $("p2p-fee-best-btn").textContent = `Most competitive: ${pct(s.feeBps / 100, 2)}`;
     const days = paybackDays(rate ?? 0, fee);
     $("p2p-fee-note").textContent = !days ? "" : short ? `The yield has paid it back after about ${aboutText(days)}.` : "Paid to you at the start.";
     const other = short ? "long" : "short";
@@ -235,7 +236,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
     $("p2p-rate-value").textContent = rate === null ? "—" : `${pct(rate)} APR`;
     const s = v.suggestion;
     $("p2p-best-btn").hidden = !s;
-    if (s) $("p2p-best-btn").textContent = `${s.kind === "best" ? "Most competitive" : "Market rate"}: ${pct(s.apr)}`;
+    if (s) $("p2p-best-btn").textContent = `Most competitive: ${pct(s.apr)}`;
     const history = rates.weeks.map((w) => ({ at: w.at, apr: rateAt(w.curve, v.terms.days).apr }));
     const seen = [...v.takeable, ...v.competing].map((o) => o.apr).filter((apr) => !mkt || Math.abs(apr - mkt.apr) <= FAR);
     chart.render({
@@ -262,8 +263,10 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
     $("p2p-res-total").textContent = `${money(res.total, v.symbol)} · ${pct(Math.abs(res.apr))} APR`;
 
     const [tone, text] = message(v);
-    $("p2p-guidance").className = `roll-hint ${tone}`;
-    $("p2p-guidance").textContent = text;
+    const costs = mkt && rate !== null ? (short ? mkt.apr - rate : rate - mkt.apr) : 0;
+    const costly = costs >= COSTLY ? ` ${short ? "You ask" : "You pay"} ${pct(costs)} a year ${short ? "less" : "more"} than the market rate.` : "";
+    $("p2p-guidance").className = `roll-hint ${costly ? "warn" : tone}`;
+    $("p2p-guidance").textContent = text + costly;
     $("p2p-take-box").hidden = !v.takeable.length;
     $("p2p-take-list").replaceChildren(...v.takeable.slice(0, TAKE_ROWS).map((o) => takeRow(o, v)));
   }
