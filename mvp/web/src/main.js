@@ -27,13 +27,8 @@ import {
   streamPublicSpotFeeds,
   subscribeNostracleSpots,
 } from "./live-spot.js";
-import {
-  COINGLASS_FUNDING_URL,
-  DERIBIT_FUNDING_URL,
-  fetchLiveForwardRates,
-  priceFromBpsPerDay,
-  computeP2pImpliedPricing,
-} from "./forward-rates.js";
+import { createMakeOrderForm } from "./make-order-form.js";
+import { loadMarketRates } from "./market-curve.js";
 import {
   AUTO_ROLL_MAX_DRIFT_PCT,
   AUTO_ROLL_RETRY_MS,
@@ -114,7 +109,7 @@ import {
   fetchCuratedNostracleList,
   fetchCuratedWatchtowerList,
 } from "./nostracle-client.js";
-import { isP2pPosition, priceP2pQuote, sanitizeP2pSpreadBps } from "./p2p-close.js";
+import { isP2pPosition, priceP2pQuote } from "./p2p-close.js";
 import { closeProgress, isPositionGoneError, positionsToResume } from "./close-recovery.js";
 import {
   STALE_FINISH_AFTER_MS,
@@ -1999,7 +1994,26 @@ function renderNostracles() {
   });
 }
 
+let makeOrderForm = null;
+
+/** The user picks this offer of the order book. An order of another user sets the side and amount too. */
+function pickOffer(offerKey, offer) {
+  const input = offerPick.choose(offerKey, offer);
+  if (offer?.makerType === "p2p") {
+    activeSide = offer.takerSide === "long" ? "long" : "short";
+    if (input) {
+      clearAmountChips(); // or the next applyCurrencyUi puts their amount back
+      $("usd-input").value = input;
+    }
+    applyCurrencyUi();
+  }
+  renderOrderBook();
+  refresh();
+  fetchQuoteUi();
+}
+
 function renderOrderBook() {
+  makeOrderForm?.refresh();
   if (offerPick.dropIfGone(orderBook.offers)) fetchQuoteUi(); // the quote shown is of that order
   const amt = getActiveTradeNotionalFiat();
   const pair = activePair();
@@ -2100,18 +2114,7 @@ function renderOrderBook() {
         showToast("This is your own live P2P order — waiting for a peer to match it");
         return;
       }
-      const input = offerPick.choose(oKey, clicked);
-      if (clicked?.makerType === "p2p") {
-        activeSide = clicked.takerSide === "long" ? "long" : "short";
-        if (input) {
-          clearAmountChips(); // or the next applyCurrencyUi puts their amount back
-          $("usd-input").value = input;
-        }
-        applyCurrencyUi();
-      }
-      renderOrderBook();
-      refresh();
-      fetchQuoteUi();
+      pickOffer(oKey, clicked);
     };
   });
 }
@@ -9051,94 +9054,6 @@ async function boot() {
     };
   });
 
-  let p2pSide = "short"; // independent side for P2P Order Book maker form
-  let liveForwardState = { data: null, fetchedAtMs: 0, loading: false };
-
-  function renderLiveForwardRateEl() {
-    const el = $("p2p-live-forward");
-    if (!el) return;
-    const linksHtml =
-      `<span class="p2p-live-links">` +
-      `<a href="${COINGLASS_FUNDING_URL}" target="_blank" rel="noopener noreferrer">CoinGlass ↗</a>` +
-      ` · ` +
-      `<a href="${DERIBIT_FUNDING_URL}" target="_blank" rel="noopener noreferrer">Deribit ↗</a>` +
-      `</span>`;
-    const d = liveForwardState.data;
-    if (d?.ok) {
-      const aprStr = `${d.aprPct >= 0 ? "+" : ""}${d.aprPct.toFixed(2)}% APR`;
-      const bpsStr = `${d.bpsPerDay >= 0 ? "+" : ""}${d.bpsPerDay.toFixed(1)} bps/d`;
-      const dirTxt =
-        d.direction === "longs_pay"
-          ? "Longs pay Shorts"
-          : d.direction === "shorts_pay"
-          ? "Shorts pay Longs"
-          : "Flat funding";
-      const srcTxt = d.sources.map((s) => escapeHtml(s)).join(" · ");
-      el.innerHTML =
-        `Live BTC forward (${srcTxt}): <strong>${aprStr}</strong> (${bpsStr} · ${dirTxt}) · ${linksHtml}`;
-      const liveBtn = $("p2p-preset-live");
-      if (liveBtn) liveBtn.textContent = `📈 Live (${d.aprPct.toFixed(1)}%)`;
-    } else if (liveForwardState.loading) {
-      el.innerHTML = `Live BTC forward rate: loading (Deribit · Binance · OKX)… · ${linksHtml}`;
-    } else {
-      el.innerHTML = `Live BTC forward rate unavailable — check ${linksHtml}`;
-    }
-  }
-
-  async function refreshLiveForwardRate({ force = false } = {}) {
-    const age = Date.now() - liveForwardState.fetchedAtMs;
-    if (!force && liveForwardState.data?.ok && age < 60_000) {
-      renderLiveForwardRateEl();
-      return liveForwardState.data;
-    }
-    if (liveForwardState.loading) return liveForwardState.data;
-    liveForwardState.loading = true;
-    renderLiveForwardRateEl();
-    try {
-      const data = await fetchLiveForwardRates();
-      liveForwardState.data = data;
-      liveForwardState.fetchedAtMs = Date.now();
-      return data;
-    } finally {
-      liveForwardState.loading = false;
-      renderLiveForwardRateEl();
-    }
-  }
-
-  function getP2pNotionalFiat(spotPrice) {
-    const raw = Number($("p2p-amt-input")?.value || 0);
-    if (p2pSide === "long") {
-      // Input is in sats for 2x Long BTC margin -> convert to fiat notional
-      return spotPrice > 0 ? (raw / 1e8) * spotPrice : 0;
-    }
-    return raw;
-  }
-
-  function getBestMarketImplied(termDays) {
-    const cur = activeCurrency;
-    const sp = spots[cur] || spots.USD || 60000;
-    const amt = getP2pNotionalFiat(sp) || 5;
-    const lpOffers = orderBook
-      .getOffers({ pair: activePair(), notionalFiat: amt })
-      .filter((o) => o.makerType !== "p2p");
-    const best = lpOffers[0];
-    const lpName = best?.lpName || "Market";
-    const lpSpread = Number(best?.spreadBps ?? 10);
-    const lpFunding = Number(best?.fundingRateBpsPerDay ?? 3);
-
-    if (p2pSide === "short") {
-      // Stable user (1x Short BTC): earns funding over term minus entry spread
-      const netBps = lpFunding * termDays - lpSpread;
-      const bestPrice = Math.round(sp * (1 + netBps / 10_000));
-      return { spot: sp, bestPrice, netBps, lpName, cur };
-    } else {
-      // 2x Long BTC user: pays spread + funding over term
-      const costBps = lpSpread + lpFunding * termDays;
-      const bestPrice = Math.round(sp * (1 + costBps / 10_000));
-      return { spot: sp, bestPrice, netBps: -costBps, lpName, cur };
-    }
-  }
-
   // terms that lock the long side: in this build or not (see p2p-open.js)
   if (LOCKED_P2P_ORDERS) {
     const names = { 28: "4 weeks", 90: "3 months", 180: "6 months" };
@@ -9148,140 +9063,29 @@ async function boot() {
       $("p2p-term-select").add(opt);
     }
   }
-  const p2pTermLocks = () => $("p2p-term-select")?.selectedOptions?.[0]?.dataset.locks === "1";
 
-  function applyP2pSideUi() {
-    const cur = activeCurrency;
-    const sp = spots[cur] || spots.USD || 60000;
-    const isLong = p2pSide === "long";
-    $("p2p-side-short").textContent = `🛡 ${cur} backed by BTC (1× Short BTC)`;
-    $("p2p-side-short").classList.toggle("active", !isLong);
-    $("p2p-side-long").classList.toggle("active", isLong);
-    const raw = Number($("p2p-amt-input")?.value || 0);
-    if (isLong) {
-      const approxFiat = sp > 0 && raw > 0 ? ` (≈ ${fmtFiat((raw / 1e8) * sp, cur)})` : "";
-      $("p2p-amt-label").textContent = `Margin (sats)${approxFiat}`;
-      $("p2p-amt-input").step = "1000";
-      $("p2p-amt-input").min = "1000";
-    } else {
-      const approxSats = sp > 0 && raw > 0 ? ` (≈ ${Math.round((raw / sp) * 1e8).toLocaleString()} sats)` : "";
-      $("p2p-amt-label").textContent = `Amount (${cur})${approxSats}`;
-      $("p2p-amt-input").step = "1";
-      $("p2p-amt-input").min = "1";
-    }
-    $("p2p-side-explain").innerHTML = isLong
-      ? `<strong>🚀 2× Long BTC (Leveraged):</strong> Put up BTC sats as margin for 2× upside (liq. ~50% below entry). Matched with a BTC-backed ${cur} peer.`
-      : `<strong>🛡 ${cur} backed by BTC (1× Short BTC):</strong> Lock fixed ${cur} value &amp; earn yield regardless of BTC price. Matched with a 2× Long BTC peer.`;
-    if (p2pTermLocks()) {
-      $("p2p-side-explain").innerHTML += isLong
-        ? `<br/><strong>🔒 You cannot close before the end of this term.</strong> The other side can close at any time.`
-        : `<br/><strong>🔒 The other side cannot close before the end of this term.</strong> You can close at any time.`;
-    }
-  }
-
-  function applyP2pPreset(preset) {
-    applyP2pSideUi();
-    const termDays = Number($("p2p-term-select")?.value || 1);
-    const mkt = getBestMarketImplied(termDays);
-    let price;
-    if (preset === "live" && liveForwardState.data?.ok) {
-      price = priceFromBpsPerDay({
-        side: p2pSide,
-        spot: mkt.spot,
-        bpsPerDay: liveForwardState.data.bpsPerDay,
-        termDays,
-      });
-    } else {
-      const stepBps = preset === "beat" ? 5 : preset === "better" ? 10 : 0;
-      let deltaSign = 0;
-      if (preset === "beat") deltaSign = p2pSide === "short" ? -1 : 1;
-      if (preset === "better") deltaSign = p2pSide === "short" ? 1 : -1;
-      price = Math.round(mkt.bestPrice * (1 + (deltaSign * stepBps) / 10_000));
-    }
-    $("p2p-price-input").value = price;
-    document.querySelectorAll(".p2p-preset").forEach((b) => {
-      b.classList.toggle("active", b.getAttribute("data-p2p-preset") === preset);
-    });
-    updateP2pPricingUi();
-    if (preset === "live" && !liveForwardState.data?.ok) {
-      refreshLiveForwardRate({ force: true }).then((d) => {
-        if (d?.ok && $("p2p-preset-live")?.classList.contains("active")) {
-          applyP2pPreset("live");
-        }
-      });
-    }
-  }
-
-  function updateP2pPricingUi() {
-    const form = $("p2p-order-form");
-    if (!form) return;
-    applyP2pSideUi();
-    const termDays = Math.max(1, Number($("p2p-term-select")?.value || 1));
-    const mkt = getBestMarketImplied(termDays);
-    const amt = getP2pNotionalFiat(mkt.spot);
-    const sym = curSym(mkt.cur);
-    $("p2p-price-label").textContent = `Your Implied Entry Price (${mkt.cur} · ${termDays}d term)`;
-    $("p2p-market-ref").innerHTML =
-      `Spot: <strong>${sym}${mkt.spot.toLocaleString()}</strong> · Best Market (${escapeHtml(mkt.lpName)}, ${termDays}d): <strong>${sym}${mkt.bestPrice.toLocaleString()}</strong>`;
-
-    let userPrice = Number($("p2p-price-input").value || 0);
-    if (!userPrice || userPrice <= 0) {
-      userPrice = mkt.bestPrice;
-      $("p2p-price-input").value = userPrice;
-    }
-
-    const pricing = computeP2pImpliedPricing({
-      side: p2pSide,
-      spot: mkt.spot,
-      userPrice,
-      bestMarketPrice: mkt.bestPrice,
-      termDays,
-      notionalFiat: amt,
-    });
-    const makerBpsPerDay = pricing.makerBpsPerDay;
-    const netSign = pricing.netFiat >= 0 ? "+" : "-";
-    const pctStr = `${pricing.makerTotalBps >= 0 ? "+" : ""}${(pricing.makerTotalBps / 100).toFixed(2)}%`;
-    const aprLabel = fmtYield(makerBpsPerDay);
-
-    const spreadBps = sanitizeP2pSpreadBps($("p2p-spread-input")?.value || 0);
-    const aprBox = $("p2p-implied-apr");
-    if (aprBox) {
-      aprBox.className = `p2p-implied-apr ${pricing.isCost ? "cost" : "yield"}`;
-      const mainApr = `${pricing.displayAprPct.toFixed(2)}% APR`;
-      const bpsText = `${makerBpsPerDay >= 0 ? "+" : ""}${makerBpsPerDay.toFixed(2)} bps/d`;
-      const cptyLabel = p2pSide === "short" ? "Counterparty 2× Long cost" : `Counterparty ${mkt.cur} yield`;
-      const cptyApr = `${pricing.counterpartyAprPct >= 0 ? "+" : ""}${pricing.counterpartyAprPct.toFixed(2)}% APR`;
-      aprBox.innerHTML =
-        `<div class="p2p-implied-apr-main">` +
-        `<span>${pricing.metricLabel}</span>` +
-        `<strong>${mainApr} <span class="muted">(${bpsText})</span></strong>` +
-        `</div>` +
-        `<div class="p2p-implied-apr-sub muted">` +
-        `Net (${termDays}d): ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr}) · ${cptyLabel}: ${cptyApr} · ${spreadBps > 0 ? `${(spreadBps / 100).toFixed(2)}% open fee` : "0% open fee (all-in P2P rate)"}` +
-        `</div>`;
-    }
-
-    const guide = $("p2p-guidance");
-    const attrPct = (Math.abs(pricing.attractivenessBps) / 100).toFixed(2);
-    const feeTxt = spreadBps > 0 ? ` · Open fee: ${spreadBps} bps (${(spreadBps / 100).toFixed(2)}%)` : "";
-    if (pricing.attractivenessBps >= 2) {
-      guide.className = "roll-hint good";
-      guide.innerHTML =
-        `🟢 <strong>More attractive than ${escapeHtml(mkt.lpName)}</strong> (+${attrPct}% better for counterparty) — likely to match quickly!<br/>` +
-        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel}${feeTxt})</span>`;
-    } else if (pricing.attractivenessBps <= -2) {
-      guide.className = "roll-hint";
-      guide.innerHTML =
-        `🟠 <strong>Less attractive than ${escapeHtml(mkt.lpName)}</strong> (${attrPct}% better for you) — may wait longer to fill.<br/>` +
-        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel}${feeTxt})</span>`;
-    } else {
-      guide.className = "roll-hint";
-      guide.innerHTML =
-        `🟡 <strong>In line with best market offer</strong> (${escapeHtml(mkt.lpName)}) — fair market price.<br/>` +
-        `<span class="muted">Net over ${termDays}d: ${netSign}${sym}${Math.abs(pricing.netFiat).toFixed(3)} (${pctStr} · ${aprLabel}${feeTxt})</span>`;
-    }
-    return { makerBpsPerDay, spreadBps, termSecs: termDays * 86_400, longLock: p2pTermLocks(), spot: mkt.spot };
-  }
+  makeOrderForm = createMakeOrderForm({
+    market: () => ({
+      currency: activeCurrency,
+      symbol: curSym(),
+      spot: spots[activeCurrency] || spots.USD || 60000,
+      offers: orderBook.getOffers({ pair: activePair() }),
+      ownPubkey: appWallet?.nostrKey?.pubHex || "",
+    }),
+    loadRates: (opts) => loadMarketRates({ storage: localStorage, ...opts }),
+    onTake(offer, side, amount) {
+      makeOrderForm.close();
+      if (offer.makerType !== "p2p") {
+        const sp = spots[activeCurrency] || spots.USD || 60000;
+        activeSide = side;
+        clearAmountChips();
+        applyCurrencyUi();
+        if (amount > 0) $("usd-input").value = side === "long" ? Math.round((amount / sp) * 1e8) : amount;
+      }
+      pickOffer(offerKeyOf(offer), offer);
+      $("quote-box").scrollIntoView({ block: "center", behavior: "smooth" });
+    },
+  });
 
   document.querySelectorAll(".side-btn[data-side]").forEach((btn) => {
     btn.onclick = () => {
@@ -9303,69 +9107,25 @@ async function boot() {
     };
   });
 
-  document.querySelectorAll("[data-p2p-side]").forEach((btn) => {
-    btn.onclick = () => {
-      const next = btn.getAttribute("data-p2p-side") === "long" ? "long" : "short";
-      if (next !== p2pSide) {
-        const sp = spots[activeCurrency] || spots.USD || 60000;
-        const curVal = Number($("p2p-amt-input").value || 0);
-        if (next === "long") {
-          $("p2p-amt-input").value = sp > 0 && curVal > 0 ? Math.max(1000, Math.round((curVal / sp) * 1e8)) : 5000;
-        } else {
-          $("p2p-amt-input").value = sp > 0 && curVal > 0 ? Math.max(1, Math.round((curVal / 1e8) * sp)) : 5;
-        }
-      }
-      p2pSide = next;
-      applyP2pPreset("match");
-    };
-  });
-
   $("p2p-order-toggle").onclick = () => {
-    const form = $("p2p-order-form");
-    const wasHidden = form.classList.contains("hidden");
-    form.classList.toggle("hidden");
-    if (wasHidden) {
-      const sp = spots[activeCurrency] || spots.USD || 60000;
-      const usdVal = Number($("usd-input").value || 5);
-      $("p2p-amt-input").value = p2pSide === "long" ? Math.max(1000, Math.round((usdVal / sp) * 1e8)) : usdVal;
-      refreshLiveForwardRate();
-      applyP2pPreset("match");
-    }
+    if (makeOrderForm.isOpen()) return makeOrderForm.close();
+    makeOrderForm.open({ amount: getActiveTradeNotionalFiat() || 5, side: activeSide });
   };
-  $("p2p-amt-input").oninput = () => updateP2pPricingUi();
-  $("p2p-term-select").onchange = () => applyP2pPreset("match");
-  $("p2p-spread-input")?.addEventListener("input", () => updateP2pPricingUi());
-  $("p2p-price-input").oninput = () => {
-    document.querySelectorAll(".p2p-preset").forEach((b) => b.classList.remove("active"));
-    updateP2pPricingUi();
-  };
-  document.querySelectorAll(".p2p-preset").forEach((btn) => {
-    btn.onclick = () => applyP2pPreset(btn.getAttribute("data-p2p-preset"));
-  });
 
   $("p2p-publish-btn").onclick = async () => {
     const expirySecs = Number($("p2p-expiry-select").value || 900);
-    const cur = activeCurrency;
-    const pricing = updateP2pPricingUi();
-    const amt = Number(getP2pNotionalFiat(pricing.spot).toFixed(2));
-    if (amt <= 0) {
-      showToast(p2pSide === "long" ? "Enter a valid margin in sats" : "Enter a valid fiat amount");
+    const { error, ...order } = makeOrderForm.order();
+    if (error) {
+      showToast(error);
       return;
     }
-    if (pricing.longLock && p2pSide === "long" && !window.confirm(lockLongText(pricing.termSecs))) return;
+    if (order.longLock && order.side === "long" && !window.confirm(lockLongText(order.termSecs))) return;
     const btn = $("p2p-publish-btn");
     btn.disabled = true;
     btn.textContent = "Publishing to Order Book…";
     try {
       const res = await appWallet.postP2pOrder({
-        side: p2pSide,
-        currency: cur,
-        notional: amt,
-        spotPrice: pricing.spot,
-        spreadBps: pricing.spreadBps,
-        fundingRateBpsPerDay: Number(pricing.makerBpsPerDay.toFixed(2)),
-        termSecs: pricing.termSecs,
-        longLock: pricing.longLock,
+        ...order,
         expirySecs,
         displayName: nostrProfile?.name || "",
         onOrderFilled: async (pos) => {
@@ -9377,7 +9137,7 @@ async function boot() {
           await refresh();
         },
       });
-      $("p2p-order-form").classList.add("hidden");
+      makeOrderForm.close();
       renderMyP2pOrderBanner();
       showToast(`P2P Order live on ${res.accepted}/${res.total} relays — keep tab open to match!`, 5000);
     } catch (e) {
@@ -9385,7 +9145,7 @@ async function boot() {
       showToast(`Post order failed: ${e.message}`, 5000);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Publish P2P Order";
+      btn.textContent = "Publish Order";
     }
   };
 

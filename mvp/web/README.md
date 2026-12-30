@@ -26,6 +26,7 @@ flowchart TD
 | [`src/wallet.js`](src/wallet.js) | Self-custody core: `@arkade-os/sdk` VTXO management, `@arkade-os/boltz-swap` Lightning send/receive, pure L1 P2TR Vault signing (`@scure/btc-signer`), DLC contract co-signing, automatic Watchtower registration, and browser-to-browser P2P Maker RPC. |
 | [`src/nostr-account.js`](src/nostr-account.js) | Unified `nsec1…` backup key management & domain-separated HKDF-SHA256 derivation (`salt="p2pfiat/v1"`, `info="arkade-spending-key"` and `info="btc-l1-vault"`), plus optional Nostr profile (`kind: 0`) sync. |
 | [`src/offerbook.js`](src/offerbook.js) | Multi-relay Nostr `kind: 30078` order book discovery and maker offer publishing (5 default relays). |
+| [`src/make-order-form.js`](src/make-order-form.js) | The Make Order form, with [`make-order.js`](src/make-order.js) (what to suggest, which orders compete), [`rate-chart.js`](src/rate-chart.js) (the chart with the draggable rate) and [`market-curve.js`](src/market-curve.js) (market rate per term from Deribit's dated BTC futures, over its public WebSocket). |
 | [`src/nip17.js`](src/nip17.js) | Pure ESM NIP-44 v2 + NIP-59/17 Gift-Wrapped encrypted RPC peer for serverless LP & Watchtower communication. |
 | [`src/nostracle-client.js`](src/nostracle-client.js) | Reads the curated NIP-51 `kind: 30000` (`d: "p2pfiat-nostracles"`) oracle list, scans live Nostracle reputation (`kind: 88/89/1`), verifies kormir adaptor points, and supports user-added custom Nostracles. |
 

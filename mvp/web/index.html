@@ -484,36 +484,29 @@
 
         <div class="ob-footer-bar">
           <button id="ob-toggle-btn" class="link-btn">Compare Offers (loading…) ▾</button>
-          <button id="p2p-order-toggle" class="link-btn">+ Post Order</button>
+          <button id="p2p-order-toggle" class="link-btn">+ Make Order</button>
         </div>
 
         <div id="my-p2p-order-banner" class="incoming-banner hidden" style="margin-top:8px;margin-bottom:0;border-color:rgba(34,197,94,0.45);background:rgba(34,197,94,0.08)"></div>
 
         <div id="p2p-order-form" class="p2p-order-form hidden">
           <div class="card-head" style="margin-bottom:8px">
-            <strong style="font-size:0.86rem">Post P2P Order</strong>
+            <strong style="font-size:0.86rem">Make Order</strong>
             <button class="close-x" data-close-panel="p2p-order-form" aria-label="Close">✕</button>
           </div>
-          <div class="side-toggle" role="group" aria-label="P2P Order Side" style="margin-bottom:8px">
-            <button id="p2p-side-short" class="side-btn active" data-p2p-side="short">🛡 USD backed by BTC (1× Short BTC)</button>
-            <button id="p2p-side-long" class="side-btn" data-p2p-side="long">🚀 2× Long BTC (Leveraged)</button>
+          <div class="side-toggle" role="group" aria-label="What I want" style="margin-bottom:8px">
+            <button id="p2p-side-short" class="side-btn active" data-p2p-side="short" type="button">I want USD yield</button>
+            <button id="p2p-side-long" class="side-btn" data-p2p-side="long" type="button">I want to go long BTC</button>
           </div>
-          <div id="p2p-side-explain" class="muted" style="font-size:0.75rem;margin-bottom:8px">
-            <strong>USD backed by BTC (Short BTC):</strong> Lock fixed fiat value &amp; earn yield. Matched with a 2× Long BTC peer.
-          </div>
-          <div id="p2p-market-ref" class="muted" style="font-size:0.76rem;margin-bottom:6px;line-height:1.4">
-            Loading best market price…
-          </div>
-          <div id="p2p-live-forward" class="p2p-live-forward muted">
-            Live BTC forward rate: loading…
-          </div>
-          <div class="p2p-form-grid" style="margin-bottom:8px">
+          <div id="p2p-side-explain" class="order-note"></div>
+          <div id="p2p-lock-note" class="order-note" hidden></div>
+          <div class="p2p-form-grid" style="margin:8px 0 12px">
             <div class="field" style="margin-bottom:0">
-              <label id="p2p-amt-label">Amount (USD)</label>
+              <label id="p2p-amt-label" for="p2p-amt-input">Amount (USD)</label>
               <input id="p2p-amt-input" type="number" min="1" step="1" value="5" />
             </div>
             <div class="field" style="margin-bottom:0">
-              <label>Contract Term</label>
+              <label for="p2p-term-select">Contract Term</label>
               <select id="p2p-term-select" class="select-input">
                 <option value="1" selected>1 day</option>
                 <option value="7">7 days</option>
@@ -521,34 +514,48 @@
               </select>
             </div>
           </div>
-          <div class="field" style="margin-bottom:8px">
-            <label for="p2p-spread-input">Open Fee (bps, optional · default 0)</label>
-            <input id="p2p-spread-input" type="number" min="0" max="500" step="1" value="0" placeholder="0" />
-            <div class="muted" style="font-size:0.71rem;margin-top:3px">
-              0 = no upfront fee · compensates you if your peer cooperates to close early
-            </div>
+          <div class="order-line">
+            <span id="p2p-rate-label">Yield I get, annualised</span>
+            <strong id="p2p-rate-value" class="order-value">—</strong>
           </div>
-          <div class="field" style="margin-bottom:8px">
-            <label id="p2p-price-label">Your Implied Entry Price (USD)</label>
-            <div class="preset-row" style="margin-bottom:6px">
-              <button class="chip p2p-preset" data-p2p-preset="beat">⚡ Fast Fill</button>
-              <button class="chip p2p-preset active" data-p2p-preset="match">⚖ Match Market</button>
-              <button class="chip p2p-preset" data-p2p-preset="better">💎 Better Price</button>
-              <button class="chip p2p-preset" data-p2p-preset="live" id="p2p-preset-live" title="Price at live BTC perpetual funding rate">📈 Live Rate</button>
+          <div class="order-line order-note">
+            <span>Drag the orange line</span>
+            <button id="p2p-best-btn" class="link-btn" type="button" hidden></button>
+          </div>
+          <div id="p2p-rate-chart" class="rate-chart"></div>
+          <div class="order-note">
+            Source: <a id="p2p-rate-source" class="tx-link" target="_blank" rel="noopener noreferrer">Deribit, BTC futures ↗</a><span id="p2p-rate-note"></span>
+          </div>
+          <div class="order-legend order-note">
+            <span><i class="mark take"></i>You can take now</span>
+            <span><i class="mark compete"></i>Competes with you</span>
+          </div>
+          <div class="p2p-form-grid" style="margin:12px 0">
+            <div class="field" style="margin-bottom:0">
+              <label for="p2p-spread-input">Open fee you receive (bps)</label>
+              <input id="p2p-spread-input" type="number" min="0" max="500" step="1" value="0" title="Paid by the one who takes your order; 100 bps = 1%" />
             </div>
-            <div class="p2p-form-grid">
-              <input id="p2p-price-input" type="number" step="10" placeholder="Implied BTC entry price" />
-              <select id="p2p-expiry-select" class="select-input" title="Order Open For">
-                <option value="900" selected>Open 15m</option>
-                <option value="3600">Open 1h</option>
-                <option value="14400">Open 4h</option>
+            <div class="field" style="margin-bottom:0">
+              <label for="p2p-expiry-select">Order open for</label>
+              <select id="p2p-expiry-select" class="select-input">
+                <option value="900" selected>15 minutes</option>
+                <option value="3600">1 hour</option>
+                <option value="14400">4 hours</option>
               </select>
             </div>
           </div>
-          <div id="p2p-implied-apr" class="p2p-implied-apr"></div>
-          <div id="p2p-guidance" class="roll-hint" style="margin-bottom:10px"></div>
+          <div class="order-result">
+            <div class="order-line"><span id="p2p-res-interest-label"></span><span id="p2p-res-interest"></span></div>
+            <div class="order-line"><span>Open fee</span><span id="p2p-res-fee"></span></div>
+            <div class="order-line"><strong id="p2p-res-total-label"></strong><strong id="p2p-res-total" class="order-value"></strong></div>
+          </div>
+          <div id="p2p-guidance" class="roll-hint" role="status" style="margin-bottom:10px"></div>
+          <div id="p2p-take-box" hidden style="margin-bottom:10px">
+            <div class="order-note">You can take now</div>
+            <div id="p2p-take-list"></div>
+          </div>
           <div class="action-row">
-            <button id="p2p-publish-btn" class="btn primary small">Publish P2P Order</button>
+            <button id="p2p-publish-btn" class="btn primary small" type="button">Publish Order</button>
           </div>
         </div>
 

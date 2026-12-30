@@ -541,52 +541,69 @@ body {
   grid-template-columns: 1fr 1fr;
   gap: 8px;
 }
-.p2p-live-forward {
-  font-size: 0.75rem;
-  margin-bottom: 8px;
-  line-height: 1.4;
+.p2p-order-form .side-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #241300;
 }
-.p2p-live-links a {
-  color: var(--accent);
-  text-decoration: none;
-  font-weight: 600;
-}
-.p2p-live-links a:hover {
-  text-decoration: underline;
-}
-.p2p-implied-apr {
-  margin-bottom: 8px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: #141c2b;
-  border: 1px solid var(--card-border);
-}
-.p2p-implied-apr.yield {
-  border-color: rgba(34, 197, 94, 0.45);
-  background: rgba(34, 197, 94, 0.08);
-}
-.p2p-implied-apr.cost {
-  border-color: rgba(247, 147, 26, 0.45);
-  background: rgba(247, 147, 26, 0.08);
-}
-.p2p-implied-apr-main {
+.order-line {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
   gap: 8px;
   font-size: 0.82rem;
 }
-.p2p-implied-apr.yield .p2p-implied-apr-main strong {
-  color: var(--green);
+.order-value { font-size: 1.05rem; }
+.order-note {
+  color: var(--muted);
+  font-size: 0.74rem;
+  line-height: 1.4;
 }
-.p2p-implied-apr.cost .p2p-implied-apr-main strong {
-  color: var(--accent);
+.order-legend {
+  display: flex;
+  gap: 16px;
+  margin-top: 4px;
 }
-.p2p-implied-apr-sub {
-  font-size: 0.72rem;
-  margin-top: 2px;
-  line-height: 1.35;
+.order-legend .mark {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 6px;
 }
+.order-legend .take { background: #34d399; transform: rotate(45deg); }
+.order-legend .compete { background: #facc15; border-radius: 50%; }
+.order-result {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #141c2b;
+  border: 1px solid var(--card-border);
+}
+.take-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--card-border);
+  font-size: 0.8rem;
+}
+.take-row > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.take-row small { display: block; color: var(--muted); }
+.take-row .btn { flex: 0 0 auto; }
+/* the svg is drawn to the width of this box, so it must not hold the box open */
+.rate-chart { position: relative; height: 196px; margin: 4px 0; }
+.rate-chart svg { position: absolute; inset: 0; }
+.rate-chart text { fill: var(--muted); font-size: 11px; }
+.rate-chart .grid { stroke: var(--card-border); }
+.rate-chart .market { fill: none; stroke: #5b9dff; stroke-width: 2; stroke-linejoin: round; }
+.rate-chart .market-now { fill: #5b9dff; }
+.rate-chart .take { fill: #34d399; }
+.rate-chart .compete { fill: #facc15; }
+.rate-line { cursor: ns-resize; touch-action: none; outline: none; }
+.rate-line line { stroke: var(--accent); stroke-width: 2; }
+.rate-line [data-knob] { fill: var(--accent); }
+.rate-chart .rate-line text { fill: #241300; font-size: 12px; font-weight: 700; }
+.rate-line:focus-visible [data-knob] { stroke: var(--text); stroke-width: 2; }
 .ob-footer-bar {
   display: flex;
   justify-content: space-between;
