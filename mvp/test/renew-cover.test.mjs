@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  coverConfirmText, coverFallPct, coverRecord, coverRenewalDue, coverRenewalText, coverAmount, coverMaxSats, pickCoverOffer, renewCover, resumeCover,
+  canTopUp, coverConfirmText, coverFallPct, coverRecord, coverRenewalDue, coverRenewalText, coverAmount, coverMaxSats, pickCoverOffer, renewCover, resumeCover, topUpFirst,
 } from "../web/src/renew-cover.js";
 import { loadFiatSend, pendingKind, saveFiatSend } from "../web/src/fiat-send.js";
 import { userEquitySats } from "../web/src/settle-check.js";
@@ -206,4 +206,46 @@ test("the app stopped before the close: nothing happens later without the user",
   w.save(coverRecord(pos()));
   assert.equal(await resumeCover(w.record(), w), null);
   assert.deepEqual([w.log, w.record(), w.map.a.status], [[], null, "open"]);
+});
+
+test("one transaction only with the same long, for the whole amount and with the same lock", () => {
+  const own = offer("own", { pubkey: "LP" });
+  assert.equal(canTopUp(pos(), own, 100), true);
+  assert.equal(canTopUp(pos(), own, 80), false, "a smaller position is a new one");
+  assert.equal(canTopUp(pos(), offer("other", { pubkey: "x" }), 100), false);
+  assert.equal(canTopUp(pos(), offer("unknown"), 100), false);
+  assert.equal(canTopUp(pos({ lpPubkey: undefined, lpPubHex: "lp" }), own, 100), true);
+  assert.equal(canTopUp(pos({ p2p: true }), own, 100), false);
+  const locked = pos({ disputeManifest: { manifest_version: 9, side: "short", lp_pubkey_hex: pk("1"), user_pubkey_hex: pk("2"), long_exit_delay_secs: 9, ends_at: 9 } });
+  assert.equal(canTopUp(locked, own, 100), false, "the lock would go");
+  assert.equal(canTopUp(locked, offer("own", { pubkey: "lp", longLock: true }), 100), true);
+});
+
+test("at the same terms the long there is comes first, at worse ones not", () => {
+  const pick = (own) => pickCoverOffer([offer("best", { pubkey: "x" }), offer("own", { pubkey: "lp", ...own })], { pos: pos(), approved })?.offerKey;
+  assert.equal(pick({}), "own");
+  assert.equal(pick({ fundingRateBpsPerDay: 0.9 }), "best");
+  assert.equal(pick({ spreadBps: 2 }), "best");
+  assert.equal(pick({ longLock: true }), "best");
+});
+
+test("without the other side's signature two steps follow, but never on top of a half-done one", async () => {
+  const at = (p) => () => ({ a: p });
+  const refused = [];
+  const topUp = async () => {
+    throw new Error("no");
+  };
+  const fails = (p) => topUpFirst("a", { topUp, positions: at(p), onRefused: (e) => refused.push(e.message) });
+  assert.equal(await topUpFirst("a", { topUp: async () => "renewed", positions: at(pos()) }), "renewed");
+  assert.equal(await fails(pos()), null);
+  assert.deepEqual(refused, ["no"]);
+  await assert.rejects(fails(pos({ checkpointInFlight: { arkTxid: "t" } })), /no/);
+  await assert.rejects(fails(pos({ status: "closed" })), /no/);
+  assert.equal(refused.length, 1);
+});
+
+test("the confirmation says that one transaction is tried first, and what happens otherwise", () => {
+  const show = { pos: pos(), offer: offer("own"), quote: {}, spot: 45_000, fmt: (v) => `$${v.toFixed(2)}`, rate: (b) => `${b}` };
+  assert.match(coverConfirmText({ ...show, oneStep: true }), /First tried in one transaction.*in two steps:\n• Between closing and opening/s);
+  assert.doesNotMatch(coverConfirmText(show), /one transaction/);
 });

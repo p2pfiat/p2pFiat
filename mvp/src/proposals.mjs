@@ -60,6 +60,11 @@ export function createProposals({ what, ttlMs = PROPOSAL_TTL_MS } = {}) {
       }
       return p;
     },
+    /** The proposals that can still be finished, e.g. for the coins they promise. */
+    values(now = Date.now()) {
+      prune(now);
+      return [...pending.values()];
+    },
     /** Proposals that can still be finished. */
     count(now = Date.now()) {
       prune(now);
