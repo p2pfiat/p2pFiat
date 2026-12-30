@@ -93,6 +93,7 @@ import {
 import { KEEP_OPEN_TEXT } from "./confirming.js";
 import { forgetSignedCoin, loadSignedCoins, rememberSignedCoin, signedCoinDue } from "./signed-coins.js";
 import {
+  isP2pFeeBps,
   sanitizeP2pSpreadBps,
   priceP2pQuote,
   counterpartyPubHex,
@@ -1853,6 +1854,7 @@ export class BrowserP2pFiatWallet {
     const takerSide = makerSide === "long" ? "short" : "long";
     const cleanSpread = sanitizeP2pSpreadBps(spreadBps);
     if (longLock && !lockedOrders) throw new Error("Orders that lock the long side are not available yet");
+    if (!isP2pFeeBps(cleanSpread, { takerSide, longLock })) throw new Error("Only a long who is locked for the term can be paid an opening fee");
     const priced = (longLock ? priceLockedP2pQuote : priceP2pQuote)({ side: takerSide, notional, spotPrice, spreadBps: cleanSpread });
     const requiredSats = priced.lpCollateralSats;
     if (longLock) {

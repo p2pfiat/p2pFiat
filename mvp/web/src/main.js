@@ -2084,7 +2084,8 @@ function renderOrderBook() {
         activeSide === "long" ? -Number(o.fundingRateBpsPerDay || 0) : Number(o.fundingRateBpsPerDay || 0);
       const rateLabel = activeSide === "long" ? "Funding" : "Yield";
       const termTxt = fmtTermShort(o.termSecs);
-      const feeTxt = Number(o.spreadBps || 0) > 0 ? ` · Fee ${(Number(o.spreadBps) / 100).toFixed(2)}%` : "";
+      const fee = Number(o.spreadBps || 0);
+      const feeTxt = fee > 0 ? ` · Fee ${(fee / 100).toFixed(2)}%` : fee < 0 ? ` · Opening fee to you ${(-fee / 100).toFixed(2)}%` : "";
       const metaLine = isP2p
         ? `Exact ${fmtFiat(o.exactNotional ?? o.minNotionalUsd, o.currency)} · Term <strong>${termTxt}</strong> · Match → <strong>${takerSideLabel}</strong> · ${fmtYield(-Number(o.fundingRateBpsPerDay || 0))}${feeTxt}${o.longLock ? " · 🔒 the long side cannot close before the end of the term" : ""}`
         : `Entry <strong>${sym}${entryPrice.toLocaleString()}</strong> · Term <strong>${termTxt}</strong> · <span class="${shownRate >= 0 ? "accent-green" : "accent-red"}">${rateLabel} ${fmtYield(shownRate)}</span> · ${o.pofVerified ? `Max VTXO ${Number(o.maxVtxoSats).toLocaleString()} sats` : `Claimed ${Number(o.availableLiquiditySats).toLocaleString()} sats`}`;
@@ -6517,8 +6518,8 @@ async function fetchQuoteUi() {
         ? priceP2pQuote({ side, notional: notionalFiat, spotPrice: sp, spreadBps: selected.offer.spreadBps })
         : null;
     const effEntry = Number(p2pPrice?.effectiveSpot ?? q.effectiveSpotUsd ?? sp);
-    const spreadBps = Math.max(0, Number(p2pPrice?.spreadBps ?? q.spreadBps ?? 0));
-    const spreadPct = (spreadBps / 100).toFixed(2);
+    const spreadBps = p2pPrice ? p2pPrice.spreadBps : Math.max(0, Number(q.spreadBps ?? 0)); // below 0: the user gets it
+    const spreadPct = (Math.abs(spreadBps) / 100).toFixed(2);
     const fmtSmallFiat = (v) => {
       const abs = Math.abs(v);
       const dec = abs > 0 && abs < 0.01 ? 4 : abs < 0.1 ? 3 : 2;
@@ -6558,7 +6559,9 @@ async function fetchQuoteUi() {
           : `<span style="color:var(--accent)"><strong>${fmtSmallFiat(netTermFiat)} net</strong>${
               breakEvenDays ? ` (break-even ~${breakEvenDays}d)` : ""
             }</span>`
-        : `<span class="accent-red"><strong>${fmtSmallFiat(netTermFiat)}</strong> total cost over ${termLabel}</span>`;
+        : netTermFiat > 0
+          ? `<span class="accent-green"><strong>+${fmtSmallFiat(netTermFiat)} net</strong> over ${termLabel}</span>`
+          : `<span class="accent-red"><strong>${fmtSmallFiat(netTermFiat)}</strong> total cost over ${termLabel}</span>`;
     const v7Fees = describeV7Fees(q, { notionalFiat, fmtFiat: fmtSmallFiat });
     const v7FeeHtml = v7Fees.length
       ? `<div class="v7-fees"><strong>Contract fees</strong>${v7Fees
@@ -6571,7 +6574,7 @@ async function fetchQuoteUi() {
     $("quote-box").innerHTML = `
       LP: <strong>${escapeHtml(q.lpName || selected.lpName)}</strong> · Entry: <strong>${sym}${effEntry.toLocaleString()}</strong> · Term: <strong>${termLabel}</strong>${liqLine}<br/>
       ${q.longLock ? `<span class="warn">🔒 ${side === "long" ? `You cannot close this long for ${termLabel}; the other side can close at any time.` : `The other side is locked for ${termLabel}; you can close at any time.`}</span><br/>` : ""}
-      Entry fee: <strong>${fmtSmallFiat(entryFeeFiat)}</strong> (${spreadPct}%) · <span class="${funding >= 0 ? "accent-green" : "accent-red"}"><strong>${fmtYield(funding)}</strong></span><br/>
+      ${spreadBps < 0 ? "Opening fee you get" : "Entry fee"}: <strong>${fmtSmallFiat(Math.abs(entryFeeFiat))}</strong> (${spreadPct}%) · <span class="${funding >= 0 ? "accent-green" : "accent-red"}"><strong>${fmtYield(funding)}</strong></span><br/>
       ${termLabel} ${side === "long" ? "funding" : "yield"}: <strong class="${termYieldFiat >= 0 ? "accent-green" : "accent-red"}">${termYieldFiat >= 0 ? "+" : ""}${fmtSmallFiat(termYieldFiat)}</strong> · ${netHint}<br/>
       <span class="muted">Your margin: ${q.userCollateralSats.toLocaleString()} sats · LP matches: ${q.lpCollateralSats.toLocaleString()} sats</span>${v7FeeHtml}${mismatchBanner}
     `;

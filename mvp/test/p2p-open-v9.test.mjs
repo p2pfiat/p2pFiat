@@ -34,7 +34,7 @@ import * as btc from "@scure/btc-signer";
 import { VtxoScript } from "@arkade-os/sdk";
 import { randomEvenKey, schnorrSign } from "../src/crypto.mjs";
 import { buildDefaultArkScript } from "../src/contract.mjs";
-import { manifestSigValid, quoteFeesExpected, refundSigValid } from "../web/src/contract-check.js";
+import { checkQuote, manifestSigValid, quoteFeesExpected, refundSigValid } from "../web/src/contract-check.js";
 import { CONTRACT_FIELDS } from "../web/src/contract-papers.js";
 import { computeDisputeManifestHash, disputeLeavesFromTapTree } from "../web/src/dispute-manifest.js";
 import { evaluatePositionExitPolicy } from "../web/src/l1-exit.js";
@@ -543,6 +543,53 @@ test("an open fee that the order shows is paid at the start, up to 5%", async ()
   }
 });
 
+test("a short who posts a locked order can pay the long who takes it", async () => {
+  for (const [side, spreadBps] of [["short", -1], ["short", -88], ["short", -500], ["long", 88]]) {
+    fresh();
+    const name = `${side} ${spreadBps}`;
+    const { id, pos, m } = await open({ side, spreadBps, fundingRateBpsPerDay: 0 });
+    assert.equal(pos.spreadBps, spreadBps, name);
+    assert.equal(m.totalCollateralSats, pos.totalCollateralSats, name);
+    // closed at once at the same price, the short is down by the fee and the long up by the same
+    const [closer, short, long] = side === "short" ? ["maker", m, pos] : ["taker", pos, m];
+    assert.deepEqual([short.side, long.side], ["short", "long"]);
+    const closed = await as(closer, (w) => w.closePosition(id));
+    const cost = pos.userCollateralSats - closed.userPayoutSats;
+    const fee = ((50 / SPOT) * 1e8 * Math.abs(spreadBps)) / 10_000;
+    assert.ok(cost > 0 && Math.abs(cost - fee) <= fee * 0.06 + 3, `${name}: ${cost} for a fee of ${fee}`);
+  }
+});
+
+test("nobody is paid an opening fee without the lock", async () => {
+  for (const over of [{ side: "short", longLock: false, termSecs: DAY }, { side: "long", longLock: false, termSecs: DAY }, { side: "long" }]) {
+    fresh();
+    await assert.rejects(post({ ...over, spreadBps: -10 }), /Only a long who is locked/);
+  }
+  // nor does an order that shows it get into the order book, or into a quote
+  fresh();
+  await post({ side: "short", fundingRateBpsPerDay: 0, spreadBps: -100 });
+  const { id: _id, sig: _sig, pubkey, ...e } = published.findLast((x) => x.kind === 38384);
+  const showing = (over) => {
+    const signed = { ...e, pubkey, content: JSON.stringify({ ...JSON.parse(e.content), ...over }) };
+    signed.id = computeEventId(signed);
+    return verifyOfferEvent({ ...signed, sig: hex.encode(schnorrSign(nostr.maker, hex.decode(signed.id))) });
+  };
+  assert.equal(showing({}).spreadBps, -100);
+  for (const bad of [{ longLock: undefined }, { takerSide: "short", makerSide: "long" }, { makerSide: "long" }, { takerSide: undefined, spreadBps: 0 }, { makerType: "lp" }, { spreadBps: -501 }, { spreadBps: -1.5 }]) {
+    assert.equal(showing(bad), null, JSON.stringify(bad));
+  }
+  const o = offer();
+  await assert.rejects(take({ longLock: false }), /locks the long side/);
+  assert.equal(openFeeText(o, 50), null, "the taker gets it: nothing to ask");
+  nothingHappened();
+  let q;
+  tamper = (m, r) => (m === "quote" ? (q = r) : r);
+  await take();
+  const agreed = { notional: 50, side: "long", currency: "USD", termSecs: TERM, p2pFeeBps: -100 };
+  checkQuote(q, { ...agreed, longLock: true });
+  assert.throws(() => checkQuote({ ...q, longLock: false }, agreed), /wrong open fee/);
+});
+
 test("a quote with another fee than the order shows is refused, however small the difference", async () => {
   const cases = [
     [(q) => ({ ...q, spreadBps: q.spreadBps + 1 }), /open fee: the order shows 1%/],
@@ -552,6 +599,14 @@ test("a quote with another fee than the order shows is refused, however small th
     [(q) => ({ ...q, userCollateralSats: q.userCollateralSats + 100, totalCollateralSats: q.totalCollateralSats + 100 }), /wrong collateral/],
     [(q) => ({ ...q, lpCollateralSats: q.lpCollateralSats - 100, totalCollateralSats: q.totalCollateralSats - 100 }), /wrong LP collateral/],
   ];
+  // a promised fee that the quote turns round, forgets or makes smaller
+  for (const [cheat, why] of [[(q) => ({ ...q, spreadBps: 100 }), /shows -1%/], [(q) => ({ ...q, spreadBps: 0 }), /open fee/], [(q) => ({ ...q, spreadBps: -99 }), /open fee/], ...cases.slice(3)]) {
+    fresh();
+    await post({ side: "short", spreadBps: -100, fundingRateBpsPerDay: 0 });
+    tamper = (m, r) => (m === "quote" ? cheat(r) : r);
+    await assert.rejects(take(), why);
+    nothingHappened();
+  }
   for (const longLock of [true, false]) {
     for (const side of ["long", "short"]) {
       for (const [cheat, why] of cases) {

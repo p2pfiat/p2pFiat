@@ -7,23 +7,33 @@ export const MAX_P2P_SPREAD_BPS = 500;
 export const P2P_CLOSE_TTL_MS = 90_000;
 const DUST_SATS = 350n;
 
-/** Clamps user-entered P2P open fee (in bps) to `[0, MAX_P2P_SPREAD_BPS]`. */
+/**
+ * The open fee of a P2P order as whole bps, at most `MAX_P2P_SPREAD_BPS` either way. The taker pays it
+ * to the maker; below zero the maker pays it to the taker.
+ */
 export function sanitizeP2pSpreadBps(spreadBps) {
   const n = Number(spreadBps);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.min(MAX_P2P_SPREAD_BPS, Math.round(n));
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-MAX_P2P_SPREAD_BPS, Math.min(MAX_P2P_SPREAD_BPS, Math.round(n))) + 0; // + 0: no "-0"
 }
 
 /** Kept by each side of a locked P2P contract for the costs of a forced exit; paid back at a normal close. */
 export const P2P_EXIT_RESERVE_BPS = 200;
-/** Whether `bps` is an open fee that an order between users can have. */
-export const isP2pFeeBps = (bps) => Number.isInteger(bps) && bps >= 0 && bps <= MAX_P2P_SPREAD_BPS;
+/**
+ * Whether `bps` is an open fee that an order between users can have. A maker only pays the taker for
+ * being locked: a long who takes the fee and can close at once would be paid for nothing.
+ */
+export function isP2pFeeBps(bps, { takerSide, longLock = false } = {}) {
+  if (!Number.isInteger(bps) || Math.abs(bps) > MAX_P2P_SPREAD_BPS) return false;
+  return bps >= 0 || (longLock === true && takerSide === "long");
+}
 /** An order with a higher open fee than this (0.5%) is only taken after the user agreed to the fee. */
 export const P2P_FEE_ASK_BPS = 50;
 
 /**
  * Computes P2P quote collateral & effective entry price given taker `side`, `notional`,
- * `spotPrice`, and optional maker Open Fee (`spreadBps`).
+ * `spotPrice`, and optional Open Fee (`spreadBps`, see `sanitizeP2pSpreadBps`). The fee is in the entry
+ * price: a long who gets one enters below the spot price, a long who pays one above it.
  */
 export function priceP2pQuote({ side = "short", notional, spotPrice, spreadBps = 0 }) {
   const takerSide = side === "long" ? "long" : "short";

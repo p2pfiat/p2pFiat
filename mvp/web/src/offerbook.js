@@ -6,7 +6,7 @@
  */
 
 import { containsMarkup } from "./markup.js";
-import { isP2pFeeBps } from "./p2p-close.js";
+import { isP2pFeeBps, sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { parseIrohRoute, rememberIrohRoute } from "./iroh-transport.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -166,7 +166,7 @@ export function buildP2pOrderEvent(
   const now = Math.floor(Date.now() / 1000);
   const expiresAt = cancel ? now + 30 : now + Math.max(60, Number(expirySecs || 900));
   const takerSide = makerSide === "long" ? "short" : "long";
-  const cleanSpread = Math.max(0, Math.min(500, Math.round(Number(spreadBps || 0))));
+  const cleanSpread = sanitizeP2pSpreadBps(spreadBps);
   const bidPrice = Math.round(Number(spotPrice) * (1 - cleanSpread / 10_000));
   const askPrice = Math.round(Number(spotPrice) * (1 + cleanSpread / 10_000));
   const contentObj = {
@@ -287,8 +287,10 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
     const spotVal = Number(content.spotPrice ?? content.spotUsd);
     if (!Number.isFinite(spotVal) || spotVal <= 0) return null;
     if (!Number.isFinite(content.availableLiquiditySats) || content.availableLiquiditySats < 0) return null;
-    if (!Number.isFinite(content.spreadBps) || content.spreadBps < 0) return null;
-    if (content.makerType === "p2p" && !isP2pFeeBps(content.spreadBps)) return null;
+    if (!Number.isFinite(content.spreadBps)) return null;
+    // an order has a maker on one side and a taker on the other
+    if (content.makerType === "p2p" && !["long,short", "short,long"].includes(`${content.makerSide},${content.takerSide}`)) return null;
+    if (content.makerType === "p2p" ? !isP2pFeeBps(content.spreadBps, content) : content.spreadBps < 0) return null;
     if (!Number.isFinite(content.fundingRateBpsPerDay)) return null;
 
     const pair = content.pair || "BTC-USD";

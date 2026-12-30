@@ -69,6 +69,7 @@ Any self-custodial wallet or institutional Liquidity Provider (LP) can publish s
 - `spotUsd`: LP's current reference BTC/USD spot price.
 - `bidUsd` / `askUsd`: implied two-way quote around `spotUsd` given `spreadBps` (`bid = round(spot * (1 - spreadBps / 10000))`, `ask = round(spot * (1 + spreadBps / 10000))`).
 - `spreadBps`: execution spread charged by the LP (non-negative bps).
+  In an order of a user (`makerType: "p2p"`) it is the open fee, a whole number up to 500 that the taker pays to the maker. It is part of the entry price: `spot * (1 + spreadBps / 10000)` for a taker who goes long, `spot * (1 - spreadBps / 10000)` for one who goes short. **Below zero** (down to -500) the maker pays the taker. Only an order with `longLock: true` and `takerSide: "long"` can have that; clients ignore any other. So the short pays the long for being locked, whoever placed the order.
 - `fundingRateBpsPerDay`: **signed** daily interest rate from the USD-stable user's perspective (`> 0` = user **earns** yield in contango/bull markets, e.g. `+3 bps/day ≈ +10.95% APR`; `< 0` = user pays funding in backwardation).
 - `endpointUrl`: Optional HTTP/HTTPS negotiation endpoint (`POST /quote`, `POST /open/propose`, `POST /open/finalize`, `POST /close/propose`, `POST /close/finalize`). May be empty (`""`) for serverless P2P LPs.
 - `transports`: Array of supported negotiation transports, e.g. `["http", "nostr-nip17"]` or `["nostr-nip17", "iroh"]` (serverless P2P over Nostr Gift-Wrapped DMs).

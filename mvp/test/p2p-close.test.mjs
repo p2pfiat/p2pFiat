@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   MAX_P2P_SPREAD_BPS,
+  isP2pFeeBps,
   P2P_CLOSE_TTL_MS,
   sanitizeP2pSpreadBps,
   priceP2pQuote,
@@ -58,9 +59,11 @@ function makeP2pPair({ spreadBps = 20, notional = 100, spot = 100_000, takerSide
   return { takerPos, makerPos, priced };
 }
 
-test("sanitizeP2pSpreadBps clamps [0, MAX_P2P_SPREAD_BPS] and rejects junk", () => {
+test("sanitizeP2pSpreadBps clamps to MAX_P2P_SPREAD_BPS either way and rejects junk", () => {
   assert.equal(sanitizeP2pSpreadBps(0), 0);
-  assert.equal(sanitizeP2pSpreadBps(-10), 0);
+  assert.equal(sanitizeP2pSpreadBps(-10), -10);
+  assert.equal(sanitizeP2pSpreadBps(-9999), -MAX_P2P_SPREAD_BPS);
+  assert.ok(Object.is(sanitizeP2pSpreadBps(-0.2), 0), "no -0");
   assert.equal(sanitizeP2pSpreadBps("abc"), 0);
   assert.equal(sanitizeP2pSpreadBps(15.4), 15);
   assert.equal(sanitizeP2pSpreadBps(9999), MAX_P2P_SPREAD_BPS);
@@ -83,6 +86,23 @@ test("priceP2pQuote applies optional open fee symmetrically for Taker Short and 
   assert.equal(longFee.effectiveSpot, 100_200);
   assert.equal(longFee.userCollateralSats, 99_800);
   assert.equal(longFee.liquidationPrice, 50_100);
+});
+
+test("the short pays the long the same way, whoever placed the order", () => {
+  // a maker who is short pays the taker, a taker who is short pays the maker: one entry price
+  const [byMaker, byTaker] = [{ side: "long", spreadBps: -88 }, { side: "short", spreadBps: 88 }].map((o) => priceP2pQuote({ notional: 100, spotPrice: 100_000, ...o }));
+  assert.equal(byMaker.effectiveSpot, 99_120);
+  for (const k of ["effectiveSpot", "userCollateralSats", "lpCollateralSats", "totalCollateralSats"]) assert.equal(byMaker[k], byTaker[k], k);
+});
+
+test("a maker only pays a long who is locked", () => {
+  const locked = { takerSide: "long", longLock: true };
+  for (const bps of [-500, -1, 0, 1, 500]) assert.equal(isP2pFeeBps(bps, locked), true, String(bps));
+  for (const bps of [-501, 501, 0.5, NaN, undefined, "10"]) assert.equal(isP2pFeeBps(bps, locked), false, String(bps));
+  for (const o of [undefined, {}, { takerSide: "long" }, { takerSide: "long", longLock: "yes" }, { takerSide: "short", longLock: true }]) {
+    assert.equal(isP2pFeeBps(-1, o), false, JSON.stringify(o));
+    assert.equal(isP2pFeeBps(500, o), true);
+  }
 });
 
 test("authorizeP2pCloseRequest accepts both directions and blocks unauthorized/non-P2P/exiting requests", () => {
