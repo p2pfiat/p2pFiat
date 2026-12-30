@@ -28,7 +28,6 @@ import {
   Ramps,
   RestArkProvider,
   RestIndexerProvider,
-  EsploraProvider,
   InMemoryWalletRepository,
   InMemoryContractRepository,
   VtxoScript,
@@ -90,6 +89,7 @@ import { chooseCoin, chooseStrictCoin, chooseTopUpCoin, LP_MAX_STEPS, renewFee, 
 import { OPEN_MODES, openChange, planStrictOpen, planUserPaidAnchor } from "../web/src/open-modes.js";
 import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
+import { ExitEsploraProvider } from "../web/src/exit-esplora.js";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { KEY_CLOSED_TEXT, contractKeyState, movedSats, onScript, onServerKey, setServerKeys } from "../web/src/server-key.js";
 import { FREE_REFRESH_SECS, chainHops, coinTermSecs, outlivesTerm, refreshPlan, secsLeft } from "../web/src/vtxo-refresh.js";
@@ -685,7 +685,7 @@ export async function createLpServer({
   bootLog("1/4", `Starting ${lpName} (Arkade: ${ARK_URL}, relays: ${relays.length})...`);
   const arkProvider = timeArkadeCalls(new RestArkProvider(ARK_URL));
   const indexerProvider = new RestIndexerProvider(ARK_URL);
-  const onchainProvider = new EsploraProvider(ESPLORA_URL);
+  const onchainProvider = new ExitEsploraProvider(ESPLORA_URL);
   const info = await arkProvider.getInfo();
   saveArkInfo(dataDir, ARK_URL, info);
   setBountyNetwork(info.network || "mutinynet"); // the app does the same
@@ -4244,7 +4244,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.met
     arkUrl: ARK_URL,
     arkProvider: new RestArkProvider(ARK_URL),
     indexerProvider: new RestIndexerProvider(ARK_URL),
-    onchainProvider: new EsploraProvider(ESPLORA_URL),
+    onchainProvider: new ExitEsploraProvider(ESPLORA_URL),
     esplora: esploraFetch,
     getSpot: async (cur) => {
       const spot = await fetchBtcSpot(cur);

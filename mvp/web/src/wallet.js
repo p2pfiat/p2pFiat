@@ -11,7 +11,6 @@ import {
   Ramps,
   RestArkProvider,
   RestIndexerProvider,
-  EsploraProvider,
   DefaultVtxo,
   VtxoScript,
   Transaction,
@@ -114,6 +113,7 @@ import {
   priceLockedP2pQuote,
 } from "./p2p-open.js";
 import { contractFields, withUserRefundSig, withUserSig } from "./contract-papers.js";
+import { ExitEsploraProvider } from "./exit-esplora.js";
 import {
   hasLegacyDisputeLeaf,
   LEGACY_POSITION_TEXT,
@@ -1092,7 +1092,7 @@ export class BrowserP2pFiatWallet {
     const nostrKey = identity.rpcKey;
     const arkProvider = new RestArkProvider(arkUrl);
     const indexerProvider = new RestIndexerProvider(arkUrl);
-    const onchainProvider = new EsploraProvider(esploraUrl);
+    const onchainProvider = new ExitEsploraProvider(esploraUrl);
 
     let info;
     let arkOnline = false;
