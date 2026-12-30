@@ -110,6 +110,7 @@ import {
   fetchCuratedWatchtowerList,
 } from "./nostracle-client.js";
 import { isP2pPosition, priceP2pQuote } from "./p2p-close.js";
+import { lateExitText } from "./late-step.js";
 import { closeProgress, isPositionGoneError, positionsToResume } from "./close-recovery.js";
 import {
   STALE_FINISH_AFTER_MS,
@@ -3003,7 +3004,7 @@ function renderPositions() {
                     );
                   })()
                 : p.settledOnchain
-                ? `Settled onchain → User: ${Number(p.userPayoutSats || 0).toLocaleString()} sats, paid to the Bitcoin Vault`
+                ? `Settled onchain → User: ${Number(p.userPayoutSats || 0).toLocaleString()} sats${p.latePayout ? `<br/>⛓ ${escapeHtml(lateExitText(p.latePayout.state, p.latePayout))}` : ", paid to the Bitcoin Vault"}`
                 : `Closed at ${pSym}${p.closeSpotUsd} → User: ${p.userPayoutSats} sats${p.accruedInterestUsd ? ` (incl. ${fmtInterestFiat(p.accruedInterestUsd, pCur)} ${isLong ? "funding" : "yield"})` : ""}`
             }
             ${positionTxLinksHtml(p)}${isOpen ? positionOraclesHtml(p) + contractExpiryHtml(p) : ""}
@@ -5357,6 +5358,8 @@ async function checkRenewals() {
 /** What the user reads about the app's own exit of the coin of `p`, or "". */
 function autoExitText(p) {
   const e = autoExitOf(p);
+  const late = e?.late ? lateExitText(e.state, e) : "";
+  if (late) return late;
   const sats = (n) => Number(n || 0).toLocaleString();
   switch (e?.state) {
     case "unrolling":
@@ -5377,6 +5380,21 @@ function autoExitText(p) {
   }
 }
 
+async function bringLatePayout(id) {
+  const before = loadPositions()[id]?.latePayout?.state;
+  renewInFlight = true;
+  try {
+    const res = await walletTx.run(`Moving the payout of ${id} to Bitcoin`, () => appWallet.latePayoutStep(id));
+    if (res.state !== before) showToast(`⛓ ${id}: ${lateExitText(res.state, res)}`, 9000);
+  } catch (err) {
+    reportCaught(err, "bringLatePayout");
+    console.warn(`[auto-exit] payout of ${id}:`, err?.message || err);
+  } finally {
+    renewInFlight = false;
+  }
+  renderPositions();
+}
+
 /** Once a minute: one step for one position. */
 async function checkAutoUnrolls() {
   if (!appWallet || renewInFlight || walletTx.busy()) return;
@@ -5395,6 +5413,9 @@ async function checkAutoUnrolls() {
       }).due;
     })
   );
+  // the payout of a close that the LP finished on Bitcoin: in turn with the others
+  const payout = appWallet.latePayoutsDue()[0];
+  if (payout && (!due || Number(payout.latePayout.at || 0) <= Number(autoExitOf(due)?.at || 0))) return bringLatePayout(payout.positionId);
   if (!due) return;
   const id = due.positionId;
   const before = autoExitText(due);

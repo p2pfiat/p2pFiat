@@ -76,6 +76,7 @@ import {
   pendingCloseRecord,
 } from "./close-recovery.js";
 import { batchEventText, cleanupPlan } from "./coin-cleanup.js";
+import { lateRolledPosition, latePayoutOf, latePayoutsDue, lateStep } from "./late-step.js";
 import { STALE_FINISH_AFTER_MS, loadStaleFinishMaxLossBps, staleFinishRefusal } from "./stale-finish.js";
 import {
   coinsToCombine,
@@ -339,6 +340,7 @@ const LEAVING_MS = 10 * 60_000;
 /** A P2P maker finishes an open only within this: the price is fixed from the proposal on. */
 const P2P_OPEN_TTL_MS = 30_000;
 
+const LS_FINAL_ARK_TXS = "p2pfiat_final_ark_txs_v1"; // the last ark txs with all signatures
 const LS_KEY = "p2pfiat_user_privkey_hex";
 const LS_POSITIONS = "p2pfiat_user_positions";
 const LS_LP_URL = "p2pfiat_lp_url";
@@ -1630,6 +1632,9 @@ export class BrowserP2pFiatWallet {
         if (cur.l1Exit) {
           cur.l1Exit = { ...cur.l1Exit, stage: "waiting_csv", confirmedAt: cur.l1Exit.confirmedAt || Date.now() };
         }
+      } else if (this._followLateStep(cur, spend)) {
+        changed = true;
+        continue;
       } else {
         const paid = (script) =>
           tx.vout.filter((o) => o.scriptpubkey === script).reduce((sum, o) => sum + Number(o.value), 0);
@@ -1649,6 +1654,54 @@ export class BrowserP2pFiatWallet {
       changed = true;
     }
     return changed;
+  }
+
+  /**
+   * `spend` took the contract of `pos` on Bitcoin. When that is the checkpoint of a roll or close
+   * that was left half done, the LP finished it there (see late-step.js): go on with the new contract,
+   * or close with the agreed payout. The last transaction is the app's own to send: checkAutoUnrolls().
+   */
+  _followLateStep(pos, spend) {
+    let kept = [];
+    try {
+      kept = JSON.parse(localStorage.getItem(LS_FINAL_ARK_TXS) || "[]");
+    } catch {}
+    const late = lateStep(pos, spend.txid, Array.isArray(kept) ? kept : []);
+    if (!late) return false;
+    const fl = pos.checkpointInFlight;
+    const entry = { outpoint: `${late.arkTxid}:0`, txid: late.arkTxid, vout: 0, value: late.payoutSats, chain: late.chain, psbtsByTxid: late.psbtsByTxid, cachedAt: Date.now() };
+    const map = loadPositions();
+    if (late.kind === "roll") {
+      this.unrollStore?.upsertPosition({ ...entry, kind: "position", positionId: pos.positionId });
+      map[pos.positionId] = lateRolledPosition(fl.rolled, late);
+    } else {
+      const latePayout = latePayoutOf(late, hex.encode(this.userArkScript.pkScript));
+      if (latePayout && this.unrollStore) {
+        const vtxo = { ...entry, kind: "spending" };
+        this.unrollStore.upsertSpending(vtxo);
+        const { psbtsByTxid: _kept, ...coin } = vtxo;
+        this.unrollStore.setSpendingExit(entry.outpoint, { stage: "unrolling", stepsDone: 0, vtxo: coin });
+      }
+      map[pos.positionId] = {
+        ...this._closedByStep(pos, fl, Number(spend.status?.block_time) || Math.floor(Date.now() / 1000)),
+        settledOnchain: true,
+        ...(latePayout ? { latePayout } : {}),
+      };
+    }
+    savePositions(map);
+    backupExitCacheToNostr(this).catch(() => {});
+    return true;
+  }
+
+  /** `pos` as closed by its half-done close `fl`, which went through. */
+  _closedByStep(pos, fl, closedAt) {
+    return closedPositionFrom(pos, {
+      closeSpotUsd: fl.agreedSpot,
+      ...(pos.pendingClose?.closeTxid === fl.arkTxid ? pos.pendingClose : {}),
+      closeTxid: fl.arkTxid,
+      userPayoutSats: Number(Transaction.fromPSBT(base64.decode(fl.signedArkTxB64)).getOutput(0).amount),
+      closedAt,
+    });
   }
 
   /**
@@ -3516,6 +3569,9 @@ export class BrowserP2pFiatWallet {
       serverXOnly: this.serverXOnly,
       deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
     });
+    // from here on the LP can finish this without the user, also on Bitcoin (see late-step.js)
+    const flight = loadPositions()[idParams?.positionId]?.checkpointInFlight;
+    if (flight?.arkTxid === arkTx.id) this._setCheckpointInFlight(idParams.positionId, { ...flight, finalArkTxB64: step1.finalArkTxB64 });
     attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
     tellApp(onLastSignature);
     try {
@@ -3661,13 +3717,7 @@ export class BrowserP2pFiatWallet {
       const m = loadPositions();
       const cur = m[positionId];
       if (!cur) return null;
-      m[positionId] = closedPositionFrom(cur, {
-        closeSpotUsd: fl.agreedSpot,
-        ...(cur.pendingClose?.closeTxid === fl.arkTxid ? cur.pendingClose : {}),
-        closeTxid: fl.arkTxid,
-        userPayoutSats: Number(Transaction.fromPSBT(base64.decode(fl.signedArkTxB64)).getOutput(0).amount),
-        closedAt: Math.floor(Date.now() / 1000),
-      });
+      m[positionId] = this._closedByStep(cur, fl, Math.floor(Date.now() / 1000));
       savePositions(m);
       return m[positionId];
     };
@@ -3740,7 +3790,6 @@ export class BrowserP2pFiatWallet {
       deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
     });
     try {
-      const LS_FINAL_ARK_TXS = "p2pfiat_final_ark_txs_v1";
       const existing = JSON.parse(localStorage.getItem(LS_FINAL_ARK_TXS) || "[]");
       const next = [
         { arkTxid: localArkTx.id, finalArkTxB64: verified.finalArkTxB64, savedAt: Date.now() },
@@ -7725,6 +7774,7 @@ export class BrowserP2pFiatWallet {
    *   "locked"     a transaction that is not finished holds the coin; its LP gets a little longer
    *   "gone"       nothing to do any more: the coin was settled, renewed or swept
    *   "unsure"     Arkade is offline and an earlier transaction may have spent the coin
+   *   "lost"       the operator took the coin of a step that the LP finished on Bitcoin
    * Once a step is onchain the exit is finished whatever it costs: halfway, the coin is lost.
    */
   async autoUnrollStep(positionId, { maxCostSats = Infinity } = {}) {
@@ -7734,7 +7784,7 @@ export class BrowserP2pFiatWallet {
     const coinId = pos.vtxoTxid;
     const outpoint = `${coinId}:${Number(pos.vtxoVout || 0)}`;
     const save = (patch) => this._saveAutoExit(positionId, coinId, patch);
-    save({}); // its turn is now, also when this step fails
+    const prevFundAt = Number(save({}).fundAt || 0); // its turn is now, also when this step fails
 
     const r = this.arkOnline === false ? null : await this.indexerProvider.getVtxos({ outpoints: [{ txid: coinId, vout: Number(pos.vtxoVout || 0) }] }).catch(() => null);
     const coin = r?.vtxos?.[0];
@@ -7757,7 +7807,7 @@ export class BrowserP2pFiatWallet {
     const plan = await this.planUnroll({ outpoint, kind: "position", positionId });
     if (!plan.alreadyConfirmed && !autoExitBegun(pos)) {
       if (plan.estimatedFeeSats > maxCostSats) return save({ state: "too_costly", costSats: plan.estimatedFeeSats });
-      const wait = await this._fundUnroll(positionId, coinId, plan.estimatedFeeSats);
+      const wait = await this._fundUnroll(save, prevFundAt, plan.estimatedFeeSats);
       if (wait) return wait;
     }
     const before = loadPositions()[positionId]?.l1Exit;
@@ -7765,11 +7815,13 @@ export class BrowserP2pFiatWallet {
     try {
       res = await this.executeUnrollStep({ outpoint, kind: "position", positionId });
     } catch (err) {
+      const refused = await this._refusedLateStep(err, autoExitOf(pos), coinId);
+      if (refused) return save({ state: refused });
       if (!/insufficient funds/i.test(String(err?.message || err))) throw err;
       // it costs more than the wallet holds: that may be more than the user's share is worth
       if (!autoExitBegun(pos) && plan.bumperBalanceSats >= maxCostSats) return save({ state: "too_costly", costSats: plan.bumperBalanceSats });
       // the fee rate rose on the way, or this transaction is larger than estimated
-      return (await this._fundUnroll(positionId, coinId, plan.estimatedFeeSats, { refused: true })) || save({ state: "retry" });
+      return (await this._fundUnroll(save, prevFundAt, plan.estimatedFeeSats, { refused: true })) || save({ state: "retry" });
     }
     if (res.done) return save({ state: "onchain" });
     if (res.waitingConfirm) {
@@ -7786,7 +7838,54 @@ export class BrowserP2pFiatWallet {
       else delete map[positionId].l1Exit;
       savePositions(map);
     }
-    return save({ state: "retry" });
+    return save({ state: (await this._lateStepLost(autoExitOf(pos), coinId)) ? "lost" : "retry" });
+  }
+
+  /** Whether another transaction took the coin that the last one of a late step needs (see late-step.js). */
+  async _lateStepLost(exit, arkTxid) {
+    if (!exit?.ckTxid) return false;
+    const res = await fetch(`${this.esploraUrl || getEsploraUrl()}/tx/${exit.ckTxid}/outspend/0`).catch(() => null);
+    const spend = res?.ok ? await res.json().catch(() => null) : null;
+    return Boolean(spend?.spent && spend.status?.confirmed && spend.txid !== arkTxid);
+  }
+
+  /** The state when Bitcoin refused the last transaction of a late step because a coin it spends is not there; else null. */
+  async _refusedLateStep(err, exit, arkTxid) {
+    if (!exit?.ckTxid || !/missingorspent|missing-inputs|orphan/i.test(String(err?.message || err))) return null;
+    return (await this._lateStepLost(exit, arkTxid)) ? "lost" : "retry";
+  }
+
+  /** Closed positions whose payout this wallet still has to put on Bitcoin (see late-step.js). */
+  latePayoutsDue() {
+    return latePayoutsDue(loadPositions());
+  }
+
+  /** One step of that, with the states of autoUnrollStep(). When it is done, the payout is claimed under Spending. */
+  async latePayoutStep(positionId) {
+    const save = (patch) => {
+      const map = loadPositions();
+      const pos = map[positionId];
+      if (!pos?.latePayout) return { state: "gone" };
+      pos.latePayout = { ...pos.latePayout, at: Date.now(), ...patch };
+      savePositions(map);
+      return pos.latePayout;
+    };
+    const latePayout = save({}); // its turn is now, also when this step fails
+    const { outpoint, fundAt } = latePayout;
+    if (!outpoint) return { state: "gone" };
+    let res;
+    try {
+      res = await this.executeUnrollStep({ outpoint, kind: "spending" });
+    } catch (err) {
+      const refused = await this._refusedLateStep(err, latePayout, outpoint.split(":")[0]);
+      if (refused) return save({ state: refused });
+      if (!/insufficient funds/i.test(String(err?.message || err))) throw err;
+      const rate = Math.max(1, Number(await this.esploraProvider.getFeeRate().catch(() => 2)) || 2);
+      return (await this._fundUnroll(save, fundAt, estimateUnrollCostSats(1, rate), { refused: true })) || save({ state: "retry" });
+    }
+    if (res.done) return save({ state: "onchain" });
+    if (res.waitingConfirm || (await this._txKnown(res.txid))) return save({ state: "unrolling" });
+    return save({ state: (await this._lateStepLost(latePayout, outpoint.split(":")[0])) ? "lost" : "retry" });
   }
 
   /**
@@ -7804,11 +7903,11 @@ export class BrowserP2pFiatWallet {
   }
 
   /**
-   * See that the Vault can pay `costSats` of unroll fees: null when it can, else the saved state.
+   * See that the Vault can pay `costSats` of unroll fees: null when it can, else the state that
+   * `save(patch)` saved. `fundAt`: when sats were last moved for this exit.
    * What is missing comes from Spending, through an Arkade batch, which needs only the operator.
    */
-  async _fundUnroll(positionId, coinId, costSats, { refused = false } = {}) {
-    const save = (patch) => this._saveAutoExit(positionId, coinId, patch);
+  async _fundUnroll(save, fundAt, costSats, { refused = false } = {}) {
     const vb = await this.getVaultBalance();
     if (vb.error) throw new Error("the balance of the Bitcoin Vault could not be read");
     const sum = (payout, confirmed) =>
@@ -7821,8 +7920,7 @@ export class BrowserP2pFiatWallet {
     });
     if (plan.state === "ready") return null;
     if (plan.state === "wait") return save({ state: "funding" });
-    const prev = autoExitOf(loadPositions()[positionId]);
-    if (Date.now() - Number(prev?.fundAt || 0) < FUND_RETRY_MS) return save({}); // as it was
+    if (Date.now() - Number(fundAt || 0) < FUND_RETRY_MS) return save({}); // as it was
     const short = { state: "no_funds", needSats: plan.sats, address: this.vaultPayment.address };
     if (plan.state === "short") return save(short);
     save({ state: "funding", fundAt: Date.now() });
@@ -7830,7 +7928,7 @@ export class BrowserP2pFiatWallet {
       const fundTxid = await this.moveArkadeToVault(plan.all ? "all" : plan.sats);
       return save({ state: "funding", movedSats: plan.sats, fundTxid: String(fundTxid || "") });
     } catch (err) {
-      console.warn(`[auto-exit] ${positionId}: moving fees to the Vault failed:`, err?.message || err);
+      console.warn(`[auto-exit] moving fees to the Vault failed:`, err?.message || err);
       return save(short);
     }
   }

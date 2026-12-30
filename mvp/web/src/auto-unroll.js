@@ -82,6 +82,7 @@ export function autoUnrollDue(pos, { expiresAt, swept = false, watched = false, 
   const no = { due: false, start: 0 };
   if (pos?.status !== "open" || pos.onchain || !pos.vtxoTxid || swept || legacy) return no;
   const last = autoExitOf(pos);
+  if (last?.state === "lost") return no;
   if (last?.state === "gone" && nowSecs * 1000 - Number(last.at || 0) < GONE_RETRY_MS) return no;
   if (autoExitBegun(pos)) return { due: true, start: 0 };
   const stuck = halfDone(pos, nowSecs * 1000);
