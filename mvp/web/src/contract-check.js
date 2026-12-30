@@ -520,7 +520,7 @@ export function checkOpenOutputs(tx, expected) {
 
 /**
  * Throws unless a quote's collateral matches its notional, price, and any v7 fee/reserve bounds.
- * `p2pFeeBps`: for an order of another user, the open fee that order shows (0 for none). It is part
+ * `p2pFeeBps`: for an order of another user, the open fee that order shows (0 for none, below 0 when the user gets it). It is part
  * of the entry price, as in `priceP2pQuote`, so the collateral must then be exactly that: the only
  * other part is the exit reserve of a locked contract, which its manifest gives back.
  */
@@ -538,7 +538,7 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   if (Boolean(q.longLock) !== Boolean(longLock)) refuse(longLock ? "term: it does not lock the long side" : "term: it locks the long side");
   const spot = Number(q.spotPrice ?? q.spotUsd);
   const p2p = p2pFeeBps !== null;
-  if (p2p && !isP2pFeeBps(p2pFeeBps)) refuse("open fee");
+  if (p2p && !isP2pFeeBps(p2pFeeBps, { takerSide: side, longLock })) refuse("open fee");
   const openFeeBps = Number(q.openingFeeBps || 0);
   if (p2p && (Number(q.spreadBps || 0) !== p2pFeeBps || openFeeBps !== 0)) refuse(`open fee: the order shows ${p2pFeeBps / 100}%`);
   const entry = p2p ? Math.round(spot * (1 + ((side === "long" ? 1 : -1) * p2pFeeBps) / 10_000)) : spot;

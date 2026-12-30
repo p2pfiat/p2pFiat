@@ -570,8 +570,16 @@ body {
   height: 9px;
   margin-right: 6px;
 }
-.order-legend .take { background: #34d399; transform: rotate(45deg); }
-.order-legend .compete { background: #facc15; border-radius: 50%; }
+.order-line .link-btn { flex: 0 0 auto; white-space: nowrap; }
+.order-fee { margin-top: 14px; }
+.order-fee input[type="range"] { display: block; width: 100%; margin: 4px 0; accent-color: var(--accent); }
+/* as wide as the way that the middle of the slider's knob can go */
+.order-fee-marks { position: relative; height: 12px; margin: 4px 8px 0; }
+.order-fee-marks .mark { position: absolute; bottom: 0; width: 9px; height: 9px; margin-left: -4.5px; }
+.order-fee-scale { display: grid; grid-template-columns: 1fr auto 1fr; }
+.order-fee-scale > :last-child { text-align: right; }
+.mark.take { background: #34d399; transform: rotate(45deg); }
+.mark.compete { background: #facc15; border-radius: 50%; }
 .order-result {
   margin-bottom: 8px;
   padding: 8px 10px;

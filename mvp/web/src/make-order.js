@@ -1,9 +1,10 @@
 // The rate of a user's own order: how it compares with the other orders, and what to suggest.
 // Rates are yearly percentages that the long side pays to the short side, whoever placed the order.
+// An open fee (`feeBps`) goes from the taker to the maker; below zero from the maker to the taker.
 // Pure and DOM-free so it can be unit-tested in Node.
 
 import { rateAt } from "./market-curve.js";
-import { priceP2pQuote } from "./p2p-close.js";
+import { MAX_P2P_SPREAD_BPS, priceP2pQuote } from "./p2p-close.js";
 
 const DAY = 86_400;
 const STEP = 0.1; // the smallest change of a rate in the form
@@ -25,7 +26,7 @@ export function offerApr(offer) {
 const usable = (offers) =>
   offers
     .map((offer) => ({ offer, apr: offerApr(offer), days: Number(offer.termSecs || DAY) / DAY, feeBps: Number(offer.spreadBps || 0) }))
-    .filter((o) => Number.isFinite(o.apr) && Math.abs(o.apr) <= MAX_APR && o.days > 0 && o.feeBps >= 0);
+    .filter((o) => Number.isFinite(o.apr) && Math.abs(o.apr) <= MAX_APR && o.days > 0 && (o.feeBps >= 0 || o.offer.longLock === true));
 
 /**
  * True when the maker has the coin for this offer (`amount`: for an LP; an order has its own amount).
@@ -42,7 +43,8 @@ export function isFunded(offer, { amount, spot }) {
 /**
  * Splits the order book for someone who wants to be `side`: what he can take now, and what competes
  * with his own order for the same counterparties. An LP takes both sides, so it is in both lists.
- * `longLock`: he chose a term in which the long cannot close.
+ * `longLock`: he chose a term in which the long cannot close. Such an order only competes with others
+ * that lock the long: without the lock it is something else, worth less to a short and more to a long.
  */
 export function splitOffers(offers, { side, days, longLock = false, ownPubkey = "" }) {
   // canFill false: no coins behind it, so it cannot be taken and competes with nobody
@@ -57,11 +59,11 @@ export function splitOffers(offers, { side, days, longLock = false, ownPubkey = 
     takeable: others
       .filter((o) => (o.offer.makerType !== "p2p" || o.offer.takerSide === side) && fits(o))
       .sort((a, b) => (side === "short" ? takerApr(b, "short") - takerApr(a, "short") : takerApr(a, "long") - takerApr(b, "long"))),
-    competing: others.filter((o) => o.offer.makerType !== "p2p" || o.offer.makerSide === side),
+    competing: others.filter((o) => Boolean(o.offer.longLock) === longLock && (o.offer.makerType !== "p2p" || o.offer.makerSide === side)),
   };
 }
 
-/** The rate after the open fee, which the taker pays, seen by a taker who is `takerSide`. */
+/** The rate after the open fee, seen by a taker who is `takerSide`. */
 export function takerApr({ apr, days, feeBps }, takerSide) {
   const fee = (feeBps * 365) / 100 / days;
   return takerSide === "long" ? apr + fee : apr - fee;
@@ -119,11 +121,67 @@ export function suggestRate(competing, { side, days, market = null, feeBps = 0 }
   let v = Math.floor(most / STEP + 1e-6) * STEP;
   if (v + fee >= s * best.net - EPS) v -= STEP; // as good as the best is not first in line
   const apr = roundRate(s * v);
-  if (s * apr < s * mkt - Math.max(1, Math.abs(mkt) / 2)) return atMarket;
+  if (tooFar(apr, mkt, s)) return atMarket;
   return { apr, kind: "best" };
 }
 
-/** What the order brings its maker over the term. The taker pays the open fee to the maker. */
+/** Whether a rate after fees is far worse for the user than the market. `s`: 1 when he gets it, -1 when he pays it. */
+const tooFar = (net, mkt, s) => s * net < s * mkt - Math.max(1, Math.abs(mkt) / 2);
+
+// ---- The opening fee of a locked term: from the short to the long, whoever placed the order. It pays
+// for the lock, and is a part of the yield over the whole term.
+
+/** The yield over the term in bps, as far as it can be an opening fee. */
+export const wholeFeeBps = (apr, days) => Math.max(0, Math.min(MAX_P2P_SPREAD_BPS, Math.round((apr * days * 100) / 365)));
+/** Half of the yield. */
+export const fairFeeBps = (apr, days) => Math.round(wholeFeeBps(apr, days) / 2);
+/** The same fee as an order states it: from the taker to the maker. */
+export const lockedFeeBps = (side, bps) => (side === "short" ? -bps : bps) + 0;
+
+/** The rate of a locked order after its opening fee, the same for both sides. */
+const netApr = (side, apr, bps, days) => takerApr({ apr, days, feeBps: lockedFeeBps(side, bps) }, side === "short" ? "long" : "short");
+
+/** The part of the yield that the short gives away in this offer, 0 to 1. `makerSide`: the maker's side. */
+export function feeShare({ apr, days, feeBps }, makerSide) {
+  const all = (apr * days * 100) / 365;
+  const given = lockedFeeBps(makerSide, feeBps);
+  return all > 0 ? Math.max(0, Math.min(1, given / all)) : given > 0 ? 1 : 0;
+}
+
+/**
+ * The opening fee that goes with the rate `apr` that the user chose: { feeBps, kind }, feeBps from short to long.
+ * - "best": just enough to be first in line (for a long: 0 when his rate is too low for that). He never starts with more than the fair fee, or one
+ *   order that asks everything would steer the others.
+ * - "fair": half of the yield, because nothing competes or because being first costs far too much.
+ */
+export function suggestFee(competing, { side, days, market = null, apr }) {
+  const fair = { feeBps: fairFeeBps(apr, days), kind: "fair" };
+  const best = bestCompeting(competing, { side, days, market });
+  if (!best) return fair;
+  const [short, whole] = [side === "short", wholeFeeBps(apr, days)];
+  const equal = ((apr - best.net) * days * 100) / 365; // with this fee it is as good as the best
+  const feeBps = short ? Math.max(0, Math.floor(equal + 1e-6) + 1) : Math.max(0, Math.min(fair.feeBps, Math.ceil(equal - 1e-6) - 1));
+  const mkt = rateAt(market, days)?.apr;
+  if (short && feeBps > 0 && (feeBps > whole || (mkt !== undefined && tooFar(netApr(side, apr, feeBps, days), mkt, 1)))) return fair;
+  return { feeBps, kind: "best" };
+}
+
+/** What an order with a locked term starts with: { apr, feeBps, kind } (as above), or null without a market rate. */
+export function suggestLocked(competing, { side, days, market = null }) {
+  const mkt = rateAt(market, days)?.apr;
+  if (mkt === undefined) return null;
+  const best = bestCompeting(competing, { side, days, market });
+  // the rate of the best order, but not worse for the user than the market: that is what the fee is for
+  let apr = roundRate(!best ? mkt : side === "short" ? Math.max(best.apr, mkt) : Math.min(best.apr, mkt));
+  // a long without any fee may still have to pay more than that
+  if (best && side === "long" && apr <= best.net + EPS) apr = roundRate((Math.floor(best.net / STEP + 1e-6) + 1) * STEP);
+  const fee = suggestFee(competing, { side, days, market, apr });
+  if (fee.kind === "best" && !tooFar(netApr(side, apr, fee.feeBps, days), mkt, side === "short" ? 1 : -1)) return { apr, ...fee };
+  const atMarket = roundRate(mkt);
+  return { apr: atMarket, feeBps: fairFeeBps(atMarket, days), kind: "market" };
+}
+
+/** What the order brings its maker over the term. */
 export function orderResult({ side, apr, days, feeBps = 0, notional }) {
   const interest = ((side === "short" ? 1 : -1) * notional * apr * days) / 36_500;
   const fee = (notional * feeBps) / 10_000;

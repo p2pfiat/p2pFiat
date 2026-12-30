@@ -530,8 +530,25 @@
             <span><i class="mark take"></i>You can take now</span>
             <span><i class="mark compete"></i>Competes with you</span>
           </div>
+          <div id="p2p-fee-box" class="order-fee" hidden>
+            <div class="order-line">
+              <label id="p2p-fee-label" for="p2p-fee-input">Opening fee I am willing to give</label>
+              <strong id="p2p-fee-value" class="order-value">—</strong>
+            </div>
+            <div class="order-line order-note">
+              <span id="p2p-fee-note"></span>
+              <button id="p2p-fee-best-btn" class="link-btn" type="button" hidden></button>
+            </div>
+            <div id="p2p-fee-marks" class="order-fee-marks"></div>
+            <input id="p2p-fee-input" type="range" min="0" max="100" step="1" value="50" />
+            <div class="order-fee-scale order-note">
+              <span>0</span>
+              <button id="p2p-fee-fair" class="link-btn" type="button">fair</button>
+              <span id="p2p-fee-all"></span>
+            </div>
+          </div>
           <div class="p2p-form-grid" style="margin:12px 0">
-            <div class="field" style="margin-bottom:0">
+            <div id="p2p-spread-field" class="field" style="margin-bottom:0">
               <label for="p2p-spread-input">Open fee you receive (bps)</label>
               <input id="p2p-spread-input" type="number" min="0" max="500" step="1" value="0" title="Paid by the one who takes your order; 100 bps = 1%" />
             </div>
@@ -546,7 +563,7 @@
           </div>
           <div class="order-result">
             <div class="order-line"><span id="p2p-res-interest-label"></span><span id="p2p-res-interest"></span></div>
-            <div class="order-line"><span>Open fee</span><span id="p2p-res-fee"></span></div>
+            <div class="order-line"><span id="p2p-res-fee-label">Open fee</span><span id="p2p-res-fee"></span></div>
             <div class="order-line"><strong id="p2p-res-total-label"></strong><strong id="p2p-res-total" class="order-value"></strong></div>
           </div>
           <div id="p2p-guidance" class="roll-hint" role="status" style="margin-bottom:10px"></div>
