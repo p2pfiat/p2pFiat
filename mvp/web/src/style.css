@@ -571,8 +571,9 @@ body {
   margin-right: 6px;
 }
 .order-line .link-btn { flex: 0 0 auto; white-space: nowrap; }
-.order-fee { margin-top: 14px; }
-.order-fee input[type="range"] { display: block; width: 100%; margin: 4px 0; accent-color: var(--accent); }
+.order-slider { margin: 14px 0; }
+.order-rules { margin: 0 0 12px; padding-left: 16px; }
+.order-slider input[type="range"] { display: block; width: 100%; margin: 4px 0; accent-color: var(--accent); }
 /* as wide as the way that the middle of the slider's knob can go */
 .order-fee-marks { position: relative; height: 12px; margin: 4px 8px 0; }
 .order-fee-marks .mark { position: absolute; bottom: 0; width: 9px; height: 9px; margin-left: -4.5px; }

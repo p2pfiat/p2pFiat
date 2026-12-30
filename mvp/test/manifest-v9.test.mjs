@@ -240,7 +240,14 @@ test("the refund at the last price comes after both sides could settle at a fres
     }).refund;
   assert.ok(refundDelaySecs(suite(wait).tx_hex) >= c.delaySecs + 60 * DAY);
   assert.ok(refundDelaySecs(suite(null).tx_hex) < c.delaySecs + 60 * DAY, "without it, it would come sooner");
-  assert.throws(() => refundSequence(330 * DAY), /too long/);
+  // Bitcoin counts to 388 days: with a longer lock the extra wait gets shorter, but never too short
+  const extra = (days) => (refundSequence(days * DAY) & 0xffff) * 512 - days * DAY;
+  assert.ok(extra(327) >= 60 * DAY - 512);
+  assert.ok(extra(335) > 53 * DAY);
+  assert.ok(extra(365) > 23 * DAY);
+  for (const days of [330, 365]) assert.equal(refundSequence(days * DAY) >> 16, 1 << 6, "still a delay in seconds");
+  assert.throws(() => refundSequence(368 * DAY), /too long/);
+  assert.throws(() => refundSequence(NaN), /too long/);
 });
 
 test("the transactions the Nostracles are asked to sign carry the lock of their leaf", async () => {

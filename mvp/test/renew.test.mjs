@@ -1526,7 +1526,7 @@ test("v9: the LP quotes a lock only for a term it offers and can lock, and only 
   const start = (manifestV9) =>
     createLpServer({
       enableHttp: false, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "lp-v9-quote-")), lpName: "v9-quote", lpKeyHex: lpKey.privHex,
-      relays: [], manifestV7: true, manifestV8: true, manifestV9, offerTiers: [28, 300, 340].map((d) => ({ termSecs: d * DAY, fundingRateBpsPerDay: 1, spreadBps: 5 })),
+      relays: [], manifestV7: true, manifestV8: true, manifestV9, offerTiers: [28, 365, 370].map((d) => ({ termSecs: d * DAY, fundingRateBpsPerDay: 1, spreadBps: 5 })),
     });
   const ask = (server, days, extra = {}) =>
     server.handleRpc("quote", { notional: 10, currency: "USD", side: "short", termSecs: days * DAY, longLock: true, maxManifestVersion: 9, ...extra });
@@ -1541,11 +1541,11 @@ test("v9: the LP quotes a lock only for a term it offers and can lock, and only 
   const off = await start(false);
   try {
     assert.equal((await ask(on, 28)).longLock, true);
-    assert.equal((await ask(on, 300)).longLock, true);
+    assert.equal((await ask(on, 365)).longLock, true);
     assert.equal((await ask(on, 28, { longLock: undefined })).longLock, undefined, "never unasked");
     await assert.rejects(ask(on, 27), /does not offer this term/);
-    await assert.rejects(ask(on, 340), /too long to lock/);
-    await ask(on, 340, { longLock: undefined });
+    await assert.rejects(ask(on, 370), /too long to lock/);
+    await ask(on, 370, { longLock: undefined });
     await assert.rejects(ask(on, 28, { maxManifestVersion: 8 }), /no terms that lock/);
     await assert.rejects(ask(off, 28), /no terms that lock/);
   } finally {

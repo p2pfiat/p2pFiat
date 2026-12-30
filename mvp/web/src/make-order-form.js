@@ -1,5 +1,6 @@
-// The Make Order form: side, amount, term, rate (dragged in the chart) and open fee. With a term that
-// locks the long side the fee goes from the short to the long: a slider from nothing to the whole yield.
+// The Make Order form: side, amount, term, rate (dragged in the chart) and open fee. With terms that
+// lock the long side (`lockedTerms`) the term is a slider of 1 to 12 months, and the fee goes from the
+// short to the long: a slider from nothing to the whole yield.
 // main.js gives it the data and does the publishing and taking.
 
 import {
@@ -23,25 +24,27 @@ import {
 } from "./make-order.js";
 import { MARKET_SOURCE_URL, rateAt, rateNote } from "./market-curve.js";
 import { sanitizeP2pSpreadBps } from "./p2p-close.js";
+import { LOCKED_TERM_DAYS, lockedTermText, monthsText } from "./p2p-open.js";
 import { createRateChart } from "./rate-chart.js";
 
 const DAY = 86_400;
 const SNAP = 0.11; // the line sticks to the market rate
 const TAKE_ROWS = 3;
+const FAR = 5; // an order this many points from the market rate does not stretch the chart: it is shown at the edge
 
 const $ = (id) => document.getElementById(id);
 const pct = (v, digits = 1) => `${(v + 0).toFixed(digits)}%`;
-const termText = (days) => {
-  const whole = Math.round(days);
-  return { 28: "4 weeks", 90: "3 months", 180: "6 months" }[whole] || `${whole} day${whole === 1 ? "" : "s"}`;
-};
+const daysText = (days) => `${Math.round(days)} day${Math.round(days) === 1 ? "" : "s"}`;
+const termText = (days, locked) => (locked && lockedTermText(days * DAY)) || daysText(days);
+const aboutText = (days) => (days < 60 ? daysText(days) : monthsText(Math.round((days * 12) / 365)));
 
 /**
+ * - `lockedTerms`: whether the terms lock the long side
  * - `market()`: { currency, symbol, spot, offers, ownPubkey } as of now
  * - `loadRates({ onToday })`: see loadMarketRates
  * - `onTake(offer, side, amount)`: the user takes an offer of the book instead
  */
-export function createMakeOrderForm({ market, loadRates, onTake }) {
+export function createMakeOrderForm({ lockedTerms = false, market, loadRates, onTake }) {
   let side = "short";
   let rate = null; // the user's APR; null: nothing to go by, he must set it
   let own = false; // set by the user himself, so a change of the term leaves it alone
@@ -53,10 +56,10 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
 
   const isOpen = () => !$("p2p-order-form").classList.contains("hidden");
   const amount = () => Number(Number($("p2p-amt-input").value || 0).toFixed(2));
-  const days = () => Math.max(1, Number($("p2p-term-select").value || 1));
-  const locks = () => $("p2p-term-select").selectedOptions[0]?.dataset.locks === "1";
+  const months = () => Number($("p2p-months-input").value);
+  const days = () => (lockedTerms ? LOCKED_TERM_DAYS[months() - 1] : Math.max(1, Number($("p2p-term-select").value || 1)));
   const lockedFee = () => Math.round(share * wholeFeeBps(rate ?? 0, days())); // from short to long
-  const feeBps = () => (locks() ? lockedFeeBps(side, lockedFee()) : Math.max(0, sanitizeP2pSpreadBps($("p2p-spread-input").value || 0)));
+  const feeBps = () => (lockedTerms ? lockedFeeBps(side, lockedFee()) : Math.max(0, sanitizeP2pSpreadBps($("p2p-spread-input").value || 0)));
   const chart = createRateChart($("p2p-rate-chart"), {
     onChange(value, { snap }) {
       const mkt = rateAt(rates.today, days())?.apr;
@@ -84,8 +87,8 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
       (o) => isFunded(o, { amount: amt, spot: m.spot }) && (o.makerType === "p2p" || !(amt > 0) || !(amt < o.minNotionalUsd || amt > o.maxNotionalUsd)),
     );
     const terms = { side, days: days(), market: rates.today };
-    const suggestOrder = (l) => (locks() ? suggestLocked(l, terms) : suggestRate(l, { ...terms, feeBps: feeBps() }));
-    const split = splitOffers(offers, { ...terms, longLock: locks(), ownPubkey: m.ownPubkey });
+    const suggestOrder = (l) => (lockedTerms ? suggestLocked(l, terms) : suggestRate(l, { ...terms, feeBps: feeBps() }));
+    const split = splitOffers(offers, { ...terms, longLock: lockedTerms, ownPubkey: m.ownPubkey });
     split.takeable.sort((a, b) => fits(b, amt) - fits(a, amt)); // first those for this amount
     return { ...m, ...split, terms, amt, suggestion: suggestOrder(split.competing) };
   }
@@ -99,11 +102,11 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     const { suggestion } = look();
     rate = suggestion?.apr ?? null;
     own = false;
-    if (locks() && !ownFee) setFee(suggestion?.feeBps ?? 0);
+    if (lockedTerms && !ownFee) setFee(suggestion?.feeBps ?? 0);
   }
 
   /** The fee that goes with the rate that is set now. */
-  const feeFor = (v) => (locks() && rate !== null ? suggestFee(v.competing, { ...v.terms, apr: rate }) : null);
+  const feeFor = (v) => (lockedTerms && rate !== null ? suggestFee(v.competing, { ...v.terms, apr: rate }) : null);
 
   function suggestOnlyFee() {
     setFee(feeFor(look())?.feeBps ?? 0);
@@ -113,7 +116,7 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
   /** A change of the term or the market: new suggestions for what the user did not set himself. */
   function suggestAgain() {
     if (!own) suggest();
-    else if (locks() && !ownFee) suggestOnlyFee();
+    else if (lockedTerms && !ownFee) suggestOnlyFee();
   }
 
   /** The open fee of an offer, as the taker sees it; "" without one. */
@@ -124,7 +127,7 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     row.className = "take-row";
     const text = document.createElement("span");
     const exact = offer.makerType === "p2p" ? `exactly ${money(Number(offer.exactNotional || 0), v.symbol)}` : "any amount";
-    text.textContent = `${offer.lpName || "LP"} · ${lockText(offer)}${termText(d)} · ${exact}`;
+    text.textContent = `${offer.lpName || "LP"} · ${lockText(offer)}${termText(d, offer.longLock)} · ${exact}`;
     const sub = document.createElement("small");
     sub.textContent = `${pct(apr)} APR, ${fee ? `${feeText(fee)} → ${pct(takerApr({ apr, days: d, feeBps: fee }, side))} APR after the fee` : "no open fee"}`;
     text.append(sub);
@@ -155,10 +158,10 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
 
   /** The slider for the opening fee of a locked term, with the other orders above it. */
   function renderFee(v, title) {
-    $("p2p-fee-box").hidden = !locks();
-    $("p2p-spread-field").hidden = locks();
-    $("p2p-res-fee-label").textContent = locks() ? "Opening fee" : "Open fee";
-    if (!locks()) return;
+    $("p2p-fee-box").hidden = !lockedTerms;
+    $("p2p-spread-field").hidden = lockedTerms;
+    $("p2p-res-fee-label").textContent = lockedTerms ? "Opening fee" : "Open fee";
+    if (!lockedTerms) return;
     const short = side === "short";
     const whole = wholeFeeBps(rate ?? 0, v.terms.days);
     const capped = yieldBps(rate ?? 0, v.terms.days) > whole;
@@ -175,7 +178,7 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     $("p2p-fee-best-btn").hidden = !s;
     if (s) $("p2p-fee-best-btn").textContent = `${s.kind === "best" ? "Most competitive" : "Fair fee"}: ${pct(s.feeBps / 100, 2)}`;
     const days = paybackDays(rate ?? 0, fee);
-    $("p2p-fee-note").textContent = !days ? "" : short ? `The yield has paid it back after about ${termText(days)}.` : "Paid to you at the start.";
+    $("p2p-fee-note").textContent = !days ? "" : short ? `The yield has paid it back after about ${aboutText(days)}.` : "Paid to you at the start.";
     const other = short ? "long" : "short";
     const mark = (o, cls, maker) => {
       const el = document.createElement("i");
@@ -187,13 +190,28 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     $("p2p-fee-marks").replaceChildren(...v.takeable.map((o) => mark(o, "take", other)), ...v.competing.map((o) => mark(o, "compete", side)));
   }
 
+  /** What locked terms mean for each side: who can close when, and how it ends. */
+  function rules(T) {
+    return side === "short"
+      ? [
+          `🔒 The other side cannot close for ${T}. You can close at any time, but you do not get the opening fee back.`,
+          "You are protected as long as BTC does not fall more than about 44%. Then the position ends early, in bitcoin.",
+          `After ${T} the yield stops.`,
+        ]
+      : [
+          `🔒 You cannot close for ${T}, in rare cases up to a month longer. The other side can close at any time; you keep the opening fee.`,
+          "If BTC falls about 44%, the position ends and most of your money is gone.",
+          `After ${T} you pay nothing more and can close when you like.`,
+        ];
+  }
+
   function render() {
     if (!isOpen()) return;
     const v = look();
     const short = side === "short";
-    const T = termText(v.terms.days);
+    const T = termText(v.terms.days, lockedTerms);
     const mkt = rateAt(rates.today, v.terms.days);
-    const title = (o) => `${o.offer.lpName || "LP"}, ${lockText(o.offer)}${termText(o.days)}: ${pct(o.apr)} APR${o.feeBps ? `, ${o.feeBps > 0 ? "open" : "opening"} fee ${pct(Math.abs(o.feeBps) / 100, 2)}` : ""}`;
+    const title = (o) => `${o.offer.lpName || "LP"}, ${lockText(o.offer)}${termText(o.days, o.offer.longLock)}: ${pct(o.apr)} APR${o.feeBps ? `, ${o.feeBps > 0 ? "open" : "opening"} fee ${pct(Math.abs(o.feeBps) / 100, 2)}` : ""}`;
 
     $("p2p-side-short").textContent = `I want ${v.currency} yield`;
     for (const s of ["short", "long"]) {
@@ -202,11 +220,15 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     }
     $("p2p-side-explain").textContent = short
       ? `Your ${v.currency} value stays fixed, whatever BTC does. The other side goes 2× long BTC.`
-      : `Your BTC is the margin for 2× long (liquidated about 50% below entry). The other side gets ${v.currency} yield.`;
-    $("p2p-lock-note").hidden = !locks();
-    $("p2p-lock-note").textContent = short
-      ? "🔒 The other side cannot close before the end of this term. You can close at any time, but you do not get the opening fee back."
-      : "🔒 You cannot close before the end of this term. The other side can close at any time; you keep the opening fee.";
+      : `Your BTC is the margin for 2× long (liquidated about ${lockedTerms ? 44 : 50}% below entry). The other side gets ${v.currency} yield.`;
+    $("p2p-term-field").hidden = lockedTerms;
+    $("p2p-months-box").hidden = $("p2p-rules").hidden = !lockedTerms;
+    if (lockedTerms) {
+      $("p2p-months-label").textContent = short ? "I want to be protected for" : "I stay long for at most";
+      $("p2p-months-value").textContent = T;
+      $("p2p-months-input").setAttribute("aria-valuetext", T);
+      $("p2p-rules").replaceChildren(...rules(T).map((text) => Object.assign(document.createElement("li"), { textContent: text })));
+    }
     $("p2p-amt-label").textContent = `Amount (${v.currency})${v.amt > 0 && v.spot > 0 ? ` ≈ ${Math.round((v.amt / v.spot) * 1e8).toLocaleString("en-US")} sats` : ""}`;
 
     $("p2p-rate-label").textContent = short ? "Yield I get, annualised" : "Interest I pay, annualised";
@@ -215,9 +237,10 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     $("p2p-best-btn").hidden = !s;
     if (s) $("p2p-best-btn").textContent = `${s.kind === "best" ? "Most competitive" : "Market rate"}: ${pct(s.apr)}`;
     const history = rates.weeks.map((w) => ({ at: w.at, apr: rateAt(w.curve, v.terms.days).apr }));
+    const seen = [...v.takeable, ...v.competing].map((o) => o.apr).filter((apr) => !mkt || Math.abs(apr - mkt.apr) <= FAR);
     chart.render({
       nowMs: Date.now(),
-      range: chartRange([...history.map((w) => w.apr), mkt?.apr, ...[...v.takeable, ...v.competing].map((o) => o.apr)], rate),
+      range: chartRange([...history.map((w) => w.apr), mkt?.apr, ...seen], rate),
       weeks: history,
       today: mkt?.apr ?? null,
       label: mkt ? `Market rate${v.currency === "USD" ? "" : " (USD)"}, ${T}: ${pct(mkt.apr)}` : loading ? "Loading the market rate…" : "Market rate not available",
@@ -252,7 +275,7 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
   $("p2p-rate-source").href = MARKET_SOURCE_URL;
   $("p2p-amt-input").oninput = change(false);
   $("p2p-spread-input").oninput = change(false);
-  $("p2p-term-select").onchange = change(true);
+  $("p2p-term-select").onchange = $("p2p-months-input").oninput = change(true);
   $("p2p-best-btn").onclick = () => {
     suggest();
     render();
@@ -328,7 +351,7 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
         spreadBps: feeBps(),
         fundingRateBpsPerDay: aprToBpsPerDay(side === "short" ? rate : -rate) + 0,
         termSecs: days() * DAY,
-        longLock: locks(),
+        longLock: lockedTerms,
       };
     },
   };

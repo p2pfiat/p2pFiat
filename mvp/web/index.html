@@ -499,13 +499,12 @@
             <button id="p2p-side-long" class="side-btn" data-p2p-side="long" type="button">I want to go long BTC</button>
           </div>
           <div id="p2p-side-explain" class="order-note"></div>
-          <div id="p2p-lock-note" class="order-note" hidden></div>
           <div class="p2p-form-grid" style="margin:8px 0 12px">
             <div class="field" style="margin-bottom:0">
               <label id="p2p-amt-label" for="p2p-amt-input">Amount (USD)</label>
               <input id="p2p-amt-input" type="number" min="1" step="1" value="5" />
             </div>
-            <div class="field" style="margin-bottom:0">
+            <div id="p2p-term-field" class="field" style="margin-bottom:0">
               <label for="p2p-term-select">Contract Term</label>
               <select id="p2p-term-select" class="select-input">
                 <option value="1" selected>1 day</option>
@@ -513,6 +512,14 @@
                 <option value="30">30 days</option>
               </select>
             </div>
+          </div>
+          <div id="p2p-months-box" class="order-slider" hidden>
+            <div class="order-line">
+              <label id="p2p-months-label" for="p2p-months-input">I want to be protected for</label>
+              <strong id="p2p-months-value" class="order-value"></strong>
+            </div>
+            <input id="p2p-months-input" type="range" min="1" max="12" step="1" value="3" />
+            <div class="order-line order-note"><span>1</span><span>12</span></div>
           </div>
           <div class="order-line">
             <span id="p2p-rate-label">Yield I get, annualised</span>
@@ -530,7 +537,7 @@
             <span><i class="mark take"></i>You can take now</span>
             <span><i class="mark compete"></i>Competes with you</span>
           </div>
-          <div id="p2p-fee-box" class="order-fee" hidden>
+          <div id="p2p-fee-box" class="order-slider" hidden>
             <div class="order-line">
               <label id="p2p-fee-label" for="p2p-fee-input">Opening fee I am willing to give</label>
               <strong id="p2p-fee-value" class="order-value">—</strong>
@@ -571,6 +578,7 @@
             <div class="order-note">You can take now</div>
             <div id="p2p-take-list"></div>
           </div>
+          <ul id="p2p-rules" class="order-rules order-note" hidden></ul>
           <div class="action-row">
             <button id="p2p-publish-btn" class="btn primary small" type="button">Publish Order</button>
           </div>
