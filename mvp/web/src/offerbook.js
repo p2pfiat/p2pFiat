@@ -288,6 +288,8 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
     if (!Number.isFinite(spotVal) || spotVal <= 0) return null;
     if (!Number.isFinite(content.availableLiquiditySats) || content.availableLiquiditySats < 0) return null;
     if (!Number.isFinite(content.spreadBps)) return null;
+    // an order has a maker on one side and a taker on the other
+    if (content.makerType === "p2p" && !["long,short", "short,long"].includes(`${content.makerSide},${content.takerSide}`)) return null;
     if (content.makerType === "p2p" ? !isP2pFeeBps(content.spreadBps, content) : content.spreadBps < 0) return null;
     if (!Number.isFinite(content.fundingRateBpsPerDay)) return null;
 

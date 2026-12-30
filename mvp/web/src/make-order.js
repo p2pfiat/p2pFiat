@@ -131,10 +131,14 @@ const tooFar = (net, mkt, s) => s * net < s * mkt - Math.max(1, Math.abs(mkt) / 
 // ---- The opening fee of a locked term: from the short to the long, whoever placed the order. It pays
 // for the lock, and is a part of the yield over the whole term.
 
-/** The yield over the term in bps, as far as it can be an opening fee. */
-export const wholeFeeBps = (apr, days) => Math.max(0, Math.min(MAX_P2P_SPREAD_BPS, Math.round((apr * days * 100) / 365)));
+/** The yield over the term in bps. */
+export const yieldBps = (apr, days) => Math.max(0, Math.round((apr * days * 100) / 365));
+/** The part of it that an order can give as an opening fee. */
+export const wholeFeeBps = (apr, days) => Math.min(MAX_P2P_SPREAD_BPS, yieldBps(apr, days));
 /** Half of the yield. */
-export const fairFeeBps = (apr, days) => Math.round(wholeFeeBps(apr, days) / 2);
+export const fairFeeBps = (apr, days) => Math.min(MAX_P2P_SPREAD_BPS, Math.round(yieldBps(apr, days) / 2));
+/** The days after which the yield has paid an opening fee of `bps` back. */
+export const paybackDays = (apr, bps) => (bps > 0 && apr > 0 ? Math.ceil((bps * 365) / (apr * 100) - 1e-9) : 0);
 /** The same fee as an order states it: from the taker to the maker. */
 export const lockedFeeBps = (side, bps) => (side === "short" ? -bps : bps) + 0;
 
@@ -147,6 +151,14 @@ export function feeShare({ apr, days, feeBps }, makerSide) {
   const given = lockedFeeBps(makerSide, feeBps);
   return all > 0 ? Math.max(0, Math.min(1, given / all)) : given > 0 ? 1 : 0;
 }
+
+/**
+ * Whether a locked order would cost the user too much to start with, so that one absurd order does not
+ * steer the others. With a fair fee both sides are at half of the market rate. A short may go down to a
+ * quarter of it to be first in line; a long does not pay more than the market (and one step, to be ahead
+ * of others who pay just that).
+ */
+const lockedTooFar = (side, net, mkt) => (side === "short" ? net < (mkt > 0 ? mkt / 4 : mkt - 1) - EPS : net > mkt + STEP + EPS);
 
 /**
  * The opening fee that goes with the rate `apr` that the user chose: { feeBps, kind }, feeBps from short to long.
@@ -162,7 +174,7 @@ export function suggestFee(competing, { side, days, market = null, apr }) {
   const equal = ((apr - best.net) * days * 100) / 365; // with this fee it is as good as the best
   const feeBps = short ? Math.max(0, Math.floor(equal + 1e-6) + 1) : Math.max(0, Math.min(fair.feeBps, Math.ceil(equal - 1e-6) - 1));
   const mkt = rateAt(market, days)?.apr;
-  if (short && feeBps > 0 && (feeBps > whole || (mkt !== undefined && tooFar(netApr(side, apr, feeBps, days), mkt, 1)))) return fair;
+  if (short && feeBps > 0 && (feeBps > whole || (mkt !== undefined && lockedTooFar(side, netApr(side, apr, feeBps, days), mkt)))) return fair;
   return { feeBps, kind: "best" };
 }
 
@@ -171,12 +183,19 @@ export function suggestLocked(competing, { side, days, market = null }) {
   const mkt = rateAt(market, days)?.apr;
   if (mkt === undefined) return null;
   const best = bestCompeting(competing, { side, days, market });
-  // the rate of the best order, but not worse for the user than the market: that is what the fee is for
-  let apr = roundRate(!best ? mkt : side === "short" ? Math.max(best.apr, mkt) : Math.min(best.apr, mkt));
-  // a long without any fee may still have to pay more than that
-  if (best && side === "long" && apr <= best.net + EPS) apr = roundRate((Math.floor(best.net / STEP + 1e-6) + 1) * STEP);
+  // The market rate; the fee makes the difference. Not the rate of the best order: a high rate with a high
+  // fee is worth the same to the other side, but the short does not get the fee back when he leaves early.
+  let apr = roundRate(mkt);
+  if (best) {
+    const above = roundRate((Math.floor(best.net / STEP + 1e-6) + 1) * STEP);
+    const below = roundRate((Math.ceil(best.net / STEP - 1e-6) - 1) * STEP);
+    // others ask more than the market, or there is no yield to give a fee from
+    if (side === "short") apr = apr > 0 ? Math.max(apr, below) : Math.min(apr, below);
+    // even without a fee, the market rate is not enough
+    else if (apr <= best.net + EPS) apr = above;
+  }
   const fee = suggestFee(competing, { side, days, market, apr });
-  if (fee.kind === "best" && !tooFar(netApr(side, apr, fee.feeBps, days), mkt, side === "short" ? 1 : -1)) return { apr, ...fee };
+  if (fee.kind === "best" && !lockedTooFar(side, netApr(side, apr, fee.feeBps, days), mkt)) return { apr, ...fee };
   const atMarket = roundRate(mkt);
   return { apr: atMarket, feeBps: fairFeeBps(atMarket, days), kind: "market" };
 }

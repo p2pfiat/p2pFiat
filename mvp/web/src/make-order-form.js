@@ -5,11 +5,13 @@
 import {
   aprToBpsPerDay,
   chartRange,
+  fairFeeBps,
   feeShare,
   isFirstInLine,
   isFunded,
   lockedFeeBps,
   orderResult,
+  paybackDays,
   roundRate,
   splitOffers,
   suggestFee,
@@ -17,6 +19,7 @@ import {
   suggestRate,
   takerApr,
   wholeFeeBps,
+  yieldBps,
 } from "./make-order.js";
 import { MARKET_SOURCE_URL, rateAt, rateNote } from "./market-curve.js";
 import { sanitizeP2pSpreadBps } from "./p2p-close.js";
@@ -158,6 +161,7 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     if (!locks()) return;
     const short = side === "short";
     const whole = wholeFeeBps(rate ?? 0, v.terms.days);
+    const capped = yieldBps(rate ?? 0, v.terms.days) > whole;
     const fee = lockedFee();
     const text = pct(fee / 100, 2);
     $("p2p-fee-label").textContent = short ? "Opening fee I am willing to give" : "Opening fee I want to get";
@@ -165,11 +169,12 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     $("p2p-fee-input").disabled = !(whole > 0);
     $("p2p-fee-input").value = String(Math.round(share * 100));
     $("p2p-fee-input").setAttribute("aria-valuetext", text);
-    $("p2p-fee-all").textContent = `${short ? "all my yield" : "all the interest"} ${pct(whole / 100, 2)}`;
+    $("p2p-fee-all").textContent = `${capped ? "at most" : short ? "all my yield" : "all the interest"} ${pct(whole / 100, 2)}`;
+    $("p2p-fee-fair").hidden = capped; // it is not in the middle then
     const s = feeFor(v);
     $("p2p-fee-best-btn").hidden = !s;
     if (s) $("p2p-fee-best-btn").textContent = `${s.kind === "best" ? "Most competitive" : "Fair fee"}: ${pct(s.feeBps / 100, 2)}`;
-    const days = fee > 0 ? Math.ceil(share * v.terms.days) : 0;
+    const days = paybackDays(rate ?? 0, fee);
     $("p2p-fee-note").textContent = !days ? "" : short ? `The yield has paid it back after about ${termText(days)}.` : "Paid to you at the start.";
     const other = short ? "long" : "short";
     const mark = (o, cls, maker) => {
@@ -262,7 +267,10 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     render();
   };
   $("p2p-fee-input").oninput = () => chooseFee(Number($("p2p-fee-input").value) / 100);
-  $("p2p-fee-fair").onclick = () => chooseFee(0.5);
+  $("p2p-fee-fair").onclick = () => {
+    setFee(fairFeeBps(rate ?? 0, days()));
+    chooseFee(share);
+  };
   for (const btn of document.querySelectorAll("[data-p2p-side]")) {
     btn.onclick = () => {
       side = btn.getAttribute("data-p2p-side") === "long" ? "long" : "short";

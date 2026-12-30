@@ -11,6 +11,7 @@ import {
   lockedFeeBps,
   offerApr,
   orderResult,
+  paybackDays,
   roundRate,
   splitOffers,
   suggestFee,
@@ -167,6 +168,10 @@ test("the opening fee is a part of the yield, from the short to the long, whoeve
   assert.equal(fairFeeBps(3.65, 100), 50);
   assert.equal(wholeFeeBps(-1, 100), 0);
   assert.equal(wholeFeeBps(40, 180), 500, "an order can show no more");
+  assert.equal(fairFeeBps(15, 180), 370, "half of the yield, not of what an order can show");
+  assert.equal(paybackDays(3.65, 50), 50);
+  assert.equal(paybackDays(15, 500), 122);
+  assert.equal(paybackDays(-1, 50) + paybackDays(3, 0), 0);
   assert.ok(Object.is(lockedFeeBps("short", 0), 0));
   for (const maker of ["short", "long"]) {
     const [o] = splitOffers([locked(maker, 3.65, 45)], { side: maker, days: 90, longLock: true }).competing;
@@ -189,30 +194,42 @@ test("a locked order starts at the market with a fair fee, or just ahead of the 
   for (const side of ["short", "long"]) assert.deepEqual(suggestLocked([], lockedTerms(side)), { apr: 3.7, feeBps: fairFeeBps(3.7, 90), kind: "market" });
   assert.equal(suggestLocked([], lockedTerms("short", { market: null })), null);
   const cases = [
-    ["short", [locked("short", 3.9, 39)], { apr: 3.9, feeBps: 40 }],
-    ["short", [locked("short", 3.7, 0), locked("short", 3.9, 39)], { apr: 3.9, feeBps: 40 }],
-    // a lower rate or a higher fee is the same to the other side: keep the market rate and give more
+    ["short", [locked("short", 3.7, 39)], { apr: 3.7, feeBps: 40 }],
+    ["short", [locked("short", 3.7, 0), locked("short", 3.7, 39)], { apr: 3.7, feeBps: 40 }],
+    // another rate with another fee is the same to the other side: keep the market rate
+    ["short", [locked("short", 3.9, 39)], { apr: 3.7, feeBps: 35 }],
     ["short", [locked("short", 3.5, 39)], { apr: 3.7, feeBps: 44 }],
+    ["short", [locked("short", 15, 300)], { apr: 3.7, feeBps: 22 }],
+    ["short", [locked("short", 20, 400)], { apr: 3.7, feeBps: 0 }],
+    // the others ask more than the market
+    ["short", [locked("short", 4.5, 0)], { apr: 4.4, feeBps: 0 }],
+    // the start value of an earlier order can be beaten
+    ["short", [locked("short", 3.7, 46)], { apr: 3.7, feeBps: 47 }],
+    ["short", [locked("short", 3, 39)], { apr: 3.7, feeBps: 57 }],
     ["long", [locked("long", 3.7, 39)], { apr: 3.7, feeBps: 38 }],
     // the others give more than the market and ask nothing
-    ["long", [locked("long", 4, 0)], { apr: 4.1, feeBps: 2 }],
     ["long", [locked("long", 3.7, 0)], { apr: 3.8, feeBps: 2 }],
+    ["long", [locked("long", 3, 0)], { apr: 3.7, feeBps: 17 }],
   ];
   for (const [side, offers, want] of cases) {
     const s = suggestLocked(rivals(side, offers), lockedTerms(side));
     assert.deepEqual(s, { ...want, kind: "best" });
     assert.ok(firstWith(side, offers, s), JSON.stringify(want));
     // one basis point less is not enough
-    assert.equal(firstWith(side, offers, { ...s, feeBps: s.feeBps + (side === "short" ? -1 : 1) }), false);
+    if (s.feeBps > 0) assert.equal(firstWith(side, offers, { ...s, feeBps: s.feeBps + (side === "short" ? -1 : 1) }), false);
   }
+  // no yield to give a fee from: a lower rate then
+  const negative = { side: "short", days: 90, market: [[90, -0.3]] };
+  assert.deepEqual(suggestLocked(rivals("short", [locked("short", -0.3, 0)]), negative), { apr: -0.4, feeBps: 0, kind: "best" });
 });
 
 test("one absurd locked order does not steer the others", () => {
   const market = { apr: 3.7, feeBps: fairFeeBps(3.7, 90), kind: "market" };
   assert.deepEqual(suggestLocked(rivals("short", [locked("short", 3.7, 90)]), lockedTerms("short")), market); // gives everything
   assert.deepEqual(suggestLocked(rivals("short", [locked("short", 0.1, 0)]), lockedTerms("short")), market);
-  assert.deepEqual(suggestLocked(rivals("short", [locked("short", 3, 39)]), lockedTerms("short")), market); // would leave less than half
+  assert.deepEqual(suggestLocked(rivals("short", [locked("short", 3.7, 70)]), lockedTerms("short")), market); // leaves less than a quarter
   assert.deepEqual(suggestLocked(rivals("long", [locked("long", 30, 0)]), lockedTerms("long")), market); // pays a fortune
+  assert.deepEqual(suggestLocked(rivals("long", [locked("long", 5.4, 0)]), lockedTerms("long")), market); // pays more than the market
   // a long who asks everything: a fair fee is still first in line
   assert.deepEqual(suggestLocked(rivals("long", [locked("long", 3.7, 91)]), lockedTerms("long")), { ...market, kind: "best" });
   assert.deepEqual(suggestLocked(rivals("long", [locked("long", 9, 500)]), lockedTerms("long")), { ...market, kind: "best" });

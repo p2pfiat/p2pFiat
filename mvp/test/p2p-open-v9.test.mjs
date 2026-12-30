@@ -575,7 +575,7 @@ test("nobody is paid an opening fee without the lock", async () => {
     return verifyOfferEvent({ ...signed, sig: hex.encode(schnorrSign(nostr.maker, hex.decode(signed.id))) });
   };
   assert.equal(showing({}).spreadBps, -100);
-  for (const bad of [{ longLock: undefined }, { takerSide: "short", makerSide: "long" }, { makerType: "lp" }, { spreadBps: -501 }, { spreadBps: -1.5 }]) {
+  for (const bad of [{ longLock: undefined }, { takerSide: "short", makerSide: "long" }, { makerSide: "long" }, { takerSide: undefined, spreadBps: 0 }, { makerType: "lp" }, { spreadBps: -501 }, { spreadBps: -1.5 }]) {
     assert.equal(showing(bad), null, JSON.stringify(bad));
   }
   const o = offer();
