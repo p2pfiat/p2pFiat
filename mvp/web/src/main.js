@@ -2568,6 +2568,7 @@ function positionCloseVerdict(p, check = positionLpChecks.get(p.positionId)) {
   return closeAtSpotVerdict(check, liveSpot.getSpot(cur), {
     limitPct: effectiveSpotDriftPct(loadPriceNegotiation(), MAX_PRICE_TOLERANCE_PCT),
     sym: curSym(cur),
+    p2p: isP2pPosition(p),
   });
 }
 

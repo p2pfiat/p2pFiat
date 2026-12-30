@@ -113,3 +113,64 @@ for (const [name, mod] of [["node", node], ["web", web]]) {
     }
   });
 }
+
+/** A peer that asks `method`, and a way to let the other user's app answer it. */
+function asker(method, timeoutMs) {
+  const [me, peer] = [randomEvenKey(), randomEvenKey()];
+  const p = new web.Nip17Peer(me, []);
+  let reqId = "";
+  p._sendWrappedDetailed = (_to, payload) => {
+    reqId = (typeof payload === "string" ? JSON.parse(payload) : payload).reqId;
+    return { wrapId: "w", sentAt: Date.now(), sentRelays: [], sentSeqs: new Map() };
+  };
+  p.ensureConnected = async () => 1;
+  p._openCount = () => 1;
+  p.otherCopyMs = 400;
+  const reply = p.request(peer.pubHex, method, {}, timeoutMs, { retryDelaysMs: [] });
+  reply.catch(() => {});
+  const answer = async (body) => {
+    await sleep(5);
+    const res = JSON.stringify({ type: "p2pfiat-rpc-res", reqId, ...body });
+    await p._handleMessage(JSON.stringify(["EVENT", "s", web.wrapGift(peer, me.pubHex, res)]));
+  };
+  return { reply, answer };
+}
+const refuse = (error) => ({ ok: false, error });
+
+test("an app that is open twice: the copy without the order does not speak for the one that has it", async () => {
+  // live 2026-12-30: "No active P2P order" of one copy came first, and the Open button stayed off
+  for (const [method, error] of [
+    ["health", "No active P2P order"],
+    ["open/propose", "Unknown or expired P2P quoteId"],
+    ["open/finalize", "Unknown pending P2P open"],
+    ["close/propose", "Unknown positionId"],
+    ["close/finalize", "Signed close transaction does not match proposed transaction"],
+  ]) {
+    const a = asker(method, 2_000);
+    await a.answer(refuse(error));
+    await a.answer(refuse(error));
+    await a.answer({ ok: true, result: method });
+    assert.equal(await a.reply, method);
+  }
+});
+
+test("without another copy the refusal stands: soon, and at a finalize when the time is up", async () => {
+  const soon = asker("health", 60_000);
+  const t0 = Date.now();
+  await soon.answer(refuse("No active P2P order"));
+  await assert.rejects(soon.reply, /No active P2P order/);
+  assert.ok(Date.now() - t0 >= 390 && Date.now() - t0 < 5_000);
+  assert.ok(web.OTHER_COPY_MS >= 10_000 && web.OTHER_COPY_MS < 25_000, "long enough to look up a coin, shorter than a request");
+
+  const late = asker("open/finalize", 300);
+  await late.answer(refuse("Unknown pending P2P open"));
+  await assert.rejects(late.reply, /Unknown pending P2P open/);
+
+  // any other refusal is one at once, also after the copy without the order
+  const real = asker("quote", 60_000);
+  const t1 = Date.now();
+  await real.answer(refuse("No active P2P order"));
+  await real.answer(refuse("P2P quote expired"));
+  await assert.rejects(real.reply, /P2P quote expired/);
+  assert.ok(Date.now() - t1 < 1_500);
+});

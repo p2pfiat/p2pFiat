@@ -50,6 +50,8 @@ export function nextFailingSince(prevFailingSince, verdict, nowMs = Date.now()) 
 /**
  * `check`: `{ state: "checking" | "unreachable" | "answered", lpSpot, lpSpotAgeMs, error }`.
  * `own`: the live-spot result `{ price, source, stale }`.
+ * `opts.p2p`: a position with another user. Their app names no price beforehand: it takes its own when
+ * the close is asked, and the wallet checks that one. So its answer and an own price are enough.
  * Returns `{ ok, text, title }`; `text` is shown next to the button when `ok` is false.
  */
 export function closeAtSpotVerdict(check, own, opts = {}) {
@@ -64,7 +66,7 @@ export function closeAtSpotVerdict(check, own, opts = {}) {
   return v;
 }
 
-function baseVerdict(check, own, { limitPct = 0.5, sym = "$" } = {}) {
+function baseVerdict(check, own, { limitPct = 0.5, sym = "$", p2p = false } = {}) {
   if (!check || check.state === "checking") {
     return { ok: false, kind: "connecting", text: "Connecting to the LP…", title: "Opening a NIP-17 connection to the LP" };
   }
@@ -76,6 +78,10 @@ function baseVerdict(check, own, { limitPct = 0.5, sym = "$" } = {}) {
       title: `The LP did not answer over NIP-17${check.error ? ` (${check.error})` : ""}. Use ⚡ Emergency below if it stays offline.`,
     };
   }
+  const ownSpot = Number(own?.price || 0);
+  const independent = ownSpot > 0 && INDEPENDENT_SPOT_SOURCES.includes(own?.source) && !own?.stale;
+  const noOwnPrice = { ok: false, kind: "noown", text: "No own price yet", title: "The app has no recent price of its own to check the other price against" };
+  if (p2p) return independent ? { ok: true, kind: "ok", text: "", title: "The other user's app answers" } : noOwnPrice;
   const lpSpot = Number(check.lpSpot || 0);
   if (!(lpSpot > 0)) {
     return { ok: false, kind: "nolpprice", text: "No price from the LP yet", title: "The LP answered without a price for this currency" };
@@ -89,11 +95,7 @@ function baseVerdict(check, own, { limitPct = 0.5, sym = "$" } = {}) {
       title: `The LP's last price is ${Math.round(lpAge / 60_000)} min old: its price feeds do not answer, so it would refuse the close. Checked again every 10 s.`,
     };
   }
-  const ownSpot = Number(own?.price || 0);
-  const independent = ownSpot > 0 && INDEPENDENT_SPOT_SOURCES.includes(own?.source) && !own?.stale;
-  if (!independent) {
-    return { ok: false, kind: "noown", text: "No own price yet", title: "The app has no recent price of its own to check the LP's price against" };
-  }
+  if (!independent) return noOwnPrice;
   const diffPct = (Math.abs(lpSpot - ownSpot) / ownSpot) * 100;
   const fmt = (v) => `${sym}${Math.round(v).toLocaleString("en-US")}`;
   if (diffPct > limitPct) {

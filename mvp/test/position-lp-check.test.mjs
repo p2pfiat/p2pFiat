@@ -68,3 +68,13 @@ test("after a minute of failing on the LP's side, the Nostracle exit is offered"
   // and it never offers the exit for the app's own missing price
   assert.equal(closeAtSpotVerdict({ state: "answered", lpSpot: 50_100, failingSince: t0 }, { price: 0 }, { nowMs: t0 + 5 * 60_000 }).offerNostracles, false);
 });
+
+test("a position with another user: their app names no price beforehand, its answer is enough", () => {
+  // live 2026-12-30: "No price from the LP yet" kept the short side of such a position from closing
+  const check = { state: "answered", lpSpot: 0 };
+  assert.equal(closeAtSpotVerdict(check, own, { p2p: true }).ok, true);
+  assert.equal(closeAtSpotVerdict(check, own).ok, false);
+  assert.equal(closeAtSpotVerdict(check, { price: 0, source: "none" }, { p2p: true }).text, "No own price yet");
+  assert.equal(closeAtSpotVerdict({ state: "checking" }, own, { p2p: true }).ok, false);
+  assert.equal(closeAtSpotVerdict({ state: "unreachable" }, own, { p2p: true }).ok, false);
+});

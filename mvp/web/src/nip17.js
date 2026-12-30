@@ -299,9 +299,25 @@ export const MAX_REQUEST_AGE_SECS = 300;
 const REPLY_KEPT_MS = 120_000;
 const REPLIES_KEPT = 256;
 
+/**
+ * What a user's app answers when it does not have the order, proposal or position that is asked for.
+ * That user may have the app open twice (two tabs, two devices): each copy answers, and only one has it.
+ */
+const NOT_HERE = new RegExp(
+  "^(no active p2p order|unknown pending p2p open|unknown or expired p2p|unknown positionid" +
+    "|unknown or already finalized p2p close|signed close transaction does not match proposed|p2p close checkpoint arktxid mismatch)",
+  "i"
+);
+/**
+ * How long to wait for the other copy after such an answer. Refusing is instant, but the copy that has it
+ * first looks things up on Arkade, maybe in a tab in the background. A finalize takes as long as Arkade does.
+ */
+export const OTHER_COPY_MS = 10_000;
+
 export class Nip17Peer {
   constructor(myKey, relays = DEFAULT_RELAYS, { onRequest, onMessage, fallbackRelays = [], directTransport = null } = {}) {
     this.myKey = myKey;
+    this.otherCopyMs = OTHER_COPY_MS;
     // (recipientPubHex) => { exchange(bytes, timeoutMs) } | null: a faster lane to some peers (iroh)
     this.directTransport = directTransport;
     this.relays = [...relays];
@@ -745,6 +761,7 @@ export class Nip17Peer {
     if (msg?.type === "p2pfiat-rpc-res" && msg.reqId && this.pendingReqs.has(msg.reqId)) {
       const pend = this.pendingReqs.get(msg.reqId);
       if (pend.expectedPeer && pend.expectedPeer !== unwrapped.senderPubkey) return;
+      if (!msg.ok && pend.notHere && NOT_HERE.test(msg.error)) return pend.notHere(new Error(msg.error));
       this.pendingReqs.delete(msg.reqId);
       clearTimeout(pend.timer);
       if (msg.ok) pend.resolve(msg.result);
@@ -924,11 +941,13 @@ export class Nip17Peer {
           }
         } catch {}
       };
-      const timer = setTimeout(() => {
+      let refusal = null; // of a copy of the other app that does not have what is asked for
+      const giveUp = () => {
+        if (!this.pendingReqs.delete(reqId)) return;
         cleanup();
-        this.pendingReqs.delete(reqId);
-        reject(new Error(`NIP-17 RPC timeout for ${method}`));
-      }, timeoutMs);
+        reject(refusal || new Error(`NIP-17 RPC timeout for ${method}`));
+      };
+      const timer = setTimeout(giveUp, timeoutMs);
       this.pendingReqs.set(reqId, {
         resolve: (val) => {
           cleanup();
@@ -940,6 +959,11 @@ export class Nip17Peer {
         },
         timer,
         expectedPeer: recipientPubHex,
+        notHere: (err) => {
+          if (refusal) return;
+          refusal = err;
+          if (!method.endsWith("/finalize")) retryTimers.push(setTimeout(giveUp, this.otherCopyMs));
+        },
       });
       try {
         sendOnce();
