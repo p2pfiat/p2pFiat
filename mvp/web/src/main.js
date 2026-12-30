@@ -5368,6 +5368,8 @@ function autoExitText(p) {
       return `This contract's coin must go to Bitcoin before it expires, and the network fees cannot be paid from Spending. Send about ${sats(e.needSats)} sats onchain to your Bitcoin Vault: ${e.address}`;
     case "too_costly":
       return `This contract's coin expires soon. Moving it to Bitcoin costs about ${sats(e.costSats)} sats, more than half of your share, so the app does not do that by itself.`;
+    case "locked":
+      return "This contract's coin expires soon, and a roll or close that the other side did not finish holds it. If that is not finished within about 10 minutes, the app moves the contract to Bitcoin. Keep the app open.";
     case "unsure":
       return "This contract's coin expires soon, but Arkade is offline and an earlier transaction may have spent it already.";
     default:

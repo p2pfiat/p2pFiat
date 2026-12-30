@@ -6,6 +6,7 @@
 // contract. The app does it, at the user's own cost, when there is no watchtower that will, or when
 // it had half of its time and did not finish. Pure, so it can be unit-tested in Node.
 import { positionBountySats, watchtowerConfirmed, watchtowerStartAt, WATCHTOWER_MAX_STEPS, WATCHTOWER_MIN_BOUNTY_SATS } from "./watchtower-bounty.js";
+import { STALE_FINISH_AFTER_MS } from "./stale-finish.js";
 
 /** The app pays at most this part of the user's share of the contract; the LP keeps the same limit. */
 export const AUTO_UNROLL_MAX_COST = 0.5;
@@ -24,6 +25,15 @@ export const FUND_RETRY_MS = 10 * 60_000;
 /** The app's own exit of the present coin of `pos`, or null: a renewal or roll makes a new coin. */
 export function autoExitOf(pos) {
   return pos?.autoExit?.coin && pos.autoExit.coin === pos.vtxoTxid ? pos.autoExit : null;
+}
+
+/**
+ * True when a roll or close of `pos` was not finished in the time a normal one takes, so that it
+ * holds the coin on Arkade. Nothing else can use the coin there: it cannot be renewed any more.
+ */
+export function halfDone(pos, nowMs = Date.now()) {
+  const fl = pos?.checkpointInFlight;
+  return Boolean(fl?.arkTxid) && nowMs - Number(fl.startedAt || 0) * 1000 >= STALE_FINISH_AFTER_MS;
 }
 
 /** True once a transaction of the app's own exit is onchain: from then on it is finished. */
@@ -65,7 +75,8 @@ export function autoUnrollStart(pos, expiresAt, { watched = false } = {}) {
  * Whether the app puts the coin of `pos` onchain now: { due, start }. Renewing comes first, as it
  * costs nothing: until half of the time is gone, only after a renewal failed (`lastTryAt`, unix
  * seconds) that was tried since `start`. `noRenewal`: Arkade renews it no more (see server-key.js),
- * so there is nothing to wait for. A coin being settled offchain is left to that.
+ * so there is nothing to wait for; the same goes for a coin that a half-done roll or close holds.
+ * A coin being settled offchain is left to that, as long as that is not half done.
  */
 export function autoUnrollDue(pos, { expiresAt, swept = false, watched = false, lastTryAt = 0, legacy = false, noRenewal = false, nowSecs = Date.now() / 1000 } = {}) {
   const no = { due: false, start: 0 };
@@ -73,12 +84,13 @@ export function autoUnrollDue(pos, { expiresAt, swept = false, watched = false, 
   const last = autoExitOf(pos);
   if (last?.state === "gone" && nowSecs * 1000 - Number(last.at || 0) < GONE_RETRY_MS) return no;
   if (autoExitBegun(pos)) return { due: true, start: 0 };
-  if (pos.pendingDispute || pos.pendingBlindExit || pos.pendingClose) return no;
+  const stuck = halfDone(pos, nowSecs * 1000);
+  if (pos.pendingDispute || pos.pendingBlindExit || (pos.pendingClose && !stuck)) return no;
   const expires = Math.floor(Number(expiresAt || 0));
   if (!(expires > nowSecs)) return no;
   const start = autoUnrollStart(pos, expires, { watched });
   if (!start || nowSecs < start) return { due: false, start };
-  return { due: noRenewal || Number(lastTryAt) >= start || nowSecs >= start + (expires - start) / 2, start };
+  return { due: noRenewal || stuck || Number(lastTryAt) >= start || nowSecs >= start + (expires - start) / 2, start };
 }
 
 /**

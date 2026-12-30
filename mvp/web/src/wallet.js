@@ -7709,6 +7709,7 @@ export class BrowserP2pFiatWallet {
    *   "no_funds"   `needSats` more are needed at `address`, and Spending cannot pay them
    *   "too_costly" the fees (`costSats`) are above `maxCostSats`
    *   "onchain"    done: the contract is on Bitcoin
+   *   "locked"     a transaction that is not finished holds the coin; its LP gets a little longer
    *   "gone"       nothing to do any more: the coin was settled, renewed or swept
    *   "unsure"     Arkade is offline and an earlier transaction may have spent the coin
    * Once a step is onchain the exit is finished whatever it costs: halfway, the coin is lost.
@@ -7724,7 +7725,19 @@ export class BrowserP2pFiatWallet {
 
     const r = this.arkOnline === false ? null : await this.indexerProvider.getVtxos({ outpoints: [{ txid: coinId, vout: Number(pos.vtxoVout || 0) }] }).catch(() => null);
     const coin = r?.vtxos?.[0];
-    if (coin && !coin.isUnrolled && (coin.isSpent || coin.isSwept)) return save({ state: "gone" });
+    if (coin && !coin.isUnrolled && (coin.isSpent || coin.isSwept)) {
+      const fl = pos.checkpointInFlight;
+      const own = spentByTx(coin, fl?.arkTxid);
+      if (coin.isSwept || !(await this._heldByUnfinishedTx(coin))) {
+        // it went through after all, maybe while the coin was leaving: go on with what it made
+        if (own && !coin.isSwept) await this.resumeCheckpointInFlight(positionId).catch(() => {});
+        return save({ state: "gone" });
+      }
+      // "Spent", but by a transaction that never became final: the contract is still this coin, and
+      // is lost when it expires here. An honest LP finishes the step within minutes.
+      const lockedAt = own ? Number(fl.startedAt || 0) * 1000 : Number(autoExitOf(pos)?.lockedAt || 0) || Date.now();
+      if (!autoExitBegun(pos) && Date.now() - lockedAt < STALE_FINISH_AFTER_MS) return save({ state: "locked", lockedAt });
+    }
     if (!coin && !autoExitBegun(pos) && (pos.checkpointInFlight || pos.pendingRenew)) return save({ state: "unsure" });
 
     const plan = await this.planUnroll({ outpoint, kind: "position", positionId });
@@ -7760,6 +7773,16 @@ export class BrowserP2pFiatWallet {
       savePositions(map);
     }
     return save({ state: "retry" });
+  }
+
+  /**
+   * Whether Arkade calls `coin` spent only because of a transaction that was submitted and never
+   * finished: such a transaction has no coins of its own. (Output 0 may be too small to be one.)
+   */
+  async _heldByUnfinishedTx(coin) {
+    if (!coin?.isSpent || !coin.arkTxId || coin.settledBy) return false;
+    const r = await this.indexerProvider.getVtxos({ outpoints: [0, 1].map((vout) => ({ txid: coin.arkTxId, vout })) });
+    return (r?.vtxos || []).length === 0;
   }
 
   /** Whether Bitcoin's network has this transaction, confirmed or not. */
