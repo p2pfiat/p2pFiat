@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aprToBpsPerDay, bpsPerDayToApr, chartRange, isFirstInLine, offerApr, orderResult, roundRate, splitOffers, suggestRate, takerApr } from "../web/src/make-order.js";
+import { aprToBpsPerDay, bpsPerDayToApr, chartRange, isFirstInLine, isFunded, offerApr, orderResult, roundRate, splitOffers, suggestRate, takerApr } from "../web/src/make-order.js";
 
 const DAY = 86_400;
 const MARKET = [[30, 3.5], [90, 3.7], [180, 3.9]];
@@ -35,11 +35,14 @@ test("what can be taken and what competes, per side; an LP is both, the own orde
 });
 
 test("only offers of the same term can be taken; a lock is a minimum for the short and a maximum for the long", () => {
-  const terms = (offers, side, days) => splitOffers(offers, { side, days }).takeable.map((o) => o.days);
+  const terms = (offers, side, days, longLock) => splitOffers(offers, { side, days, longLock }).takeable.map((o) => o.days);
   assert.deepEqual(terms([lp(4, { days: 1 }), lp(4)], "short", 7), [7]);
   const locked = [28, 90, 180].map((days) => lp(4, { days, longLock: true }));
   assert.deepEqual(terms(locked, "short", 90).sort(), [180, 90]);
-  assert.deepEqual(terms(locked, "long", 90).sort(), [28, 90]);
+  assert.deepEqual(terms(locked, "long", 90, true).sort(), [28, 90]);
+  assert.deepEqual(terms(locked, "long", 90), [], "a long who did not choose a lock gets none");
+  assert.deepEqual(terms([lp(4, { days: 90 })], "short", 90, true), [], "a short who wants the lock gets it");
+  assert.deepEqual(terms([lp(4, { days: 90 })], "long", 90, true), [90], "no lock is fine for a long");
   const empty = splitOffers([lp(4, { canFill: false }), user("short", 1, { canFill: false })], { side: "short", days: 7 });
   assert.deepEqual(empty, { takeable: [], competing: [] }, "an order without coins behind it counts for nothing");
 });
@@ -96,6 +99,40 @@ test("one absurd order does not steer the suggestion; without a market rate ther
   assert.equal(suggest("short", [], null), null);
 });
 
+test("a high open fee: such an order is no competition and does not steer the suggestion", () => {
+  const suggest = (side, offers) => suggestRate(splitOffers(offers, { side, days: 7 }).competing, { side, days: 7, market: MARKET });
+  assert.deepEqual(suggest("short", [user("short", 2, { spread: 500 }), user("short", 4)]), { apr: 3.9, kind: "best" });
+  assert.deepEqual(suggest("long", [user("long", 5.2, { spread: 500 }), user("long", 3)]), { apr: 3.1, kind: "best" });
+  // also when it is the only one
+  assert.deepEqual(suggest("short", [user("short", 2, { spread: 500 })]), { apr: 3.5, kind: "best" });
+  assert.deepEqual(suggest("long", [user("long", 5.2, { spread: 500 })]), { apr: 3.5, kind: "best" });
+});
+
+test("the open fee of an order is spread over its own term, not over the user's", () => {
+  const first = (offer, days, apr, market = MARKET) => isFirstInLine(splitOffers([offer], { side: "short", days }).competing, { side: "short", days, market, apr });
+  for (const market of [MARKET, null]) {
+    // 0.1% for 1 day is 36.5% a year
+    assert.equal(first(lp(3.5, { days: 1, spread: 10 }), 30, 30, market), true);
+    // 0.5% for 30 days is 6.1% a year
+    assert.equal(first(lp(3.5, { days: 30, spread: 50 }), 1, 9, market), true);
+    assert.equal(first(lp(3.5, { days: 30, spread: 50 }), 1, 10, market), false);
+  }
+});
+
+test("funded: an LP for the user's amount, an order for its own amount at its own price", () => {
+  const at = { amount: 100, spot: 50_000 }; // 200,000 sats
+  const looked = (maxVtxoSats) => ({ pofVerified: true, maxVtxoSats, availableLiquiditySats: 9e9 });
+  assert.equal(isFunded(lp(3, looked(199_000)), at), false);
+  assert.equal(isFunded(lp(3, looked(200_000)), at), true);
+  assert.equal(isFunded(lp(3, { availableLiquiditySats: 0 }), at), false, "not looked up yet: its own claim");
+  assert.equal(isFunded(lp(3, { availableLiquiditySats: 200_000 }), at), true);
+  const order = (x) => user("short", 3, { exactNotional: 10, spotPrice: 50_000, ...x });
+  assert.equal(isFunded(order(looked(20_000)), { amount: 100, spot: 45_000 }), true, "the price fell after it was posted");
+  assert.equal(isFunded(order({ ...looked(19_050), spreadBps: 500 }), at), true, "the taker's open fee is not in the coin");
+  assert.equal(isFunded(order(looked(19_000)), at), false);
+  assert.equal(isFunded(user("short", 3, looked(20_000)), at), false, "no amount");
+});
+
 test("a negative market rate works too", () => {
   const { competing } = splitOffers([user("short", -0.5)], { side: "short", days: 30 });
   assert.deepEqual(suggestRate(competing, { side: "short", days: 30, market: [[30, -0.3]] }), { apr: -0.6, kind: "best" });
@@ -117,4 +154,10 @@ test("chart range: whole percents, 0 to 6 at least, and never stretched by an od
   assert.deepEqual(chartRange([3.5, 2]), { min: 0, max: 6 });
   assert.deepEqual(chartRange([-0.55, 11.2, NaN, undefined]), { min: -1, max: 12 });
   assert.deepEqual(chartRange([99, -99]), { min: -20, max: 40 });
+  assert.deepEqual(chartRange([3.5], 3.5), { min: 0, max: 6 });
+  assert.deepEqual(chartRange([3.5], 6), { min: 0, max: 9 }, "room to go on above");
+  assert.deepEqual(chartRange([3.5], 9), { min: 0, max: 12 });
+  assert.deepEqual(chartRange([3.5], 0), { min: -3, max: 6 }, "and below");
+  assert.deepEqual(chartRange([], 40), { min: 0, max: 40 });
+  assert.deepEqual(chartRange([], -20), { min: -20, max: 6 });
 });

@@ -1,6 +1,8 @@
 // The chart of the order form: the market rate of the past year, the other orders as markers, and
 // the user's own rate as a line that he drags (or moves with the arrow keys).
 
+import { RATE_LIMITS } from "./make-order.js";
+
 const HEIGHT = 196;
 const TOP = 22; // room for the label of the market line
 const BOTTOM = 20;
@@ -10,8 +12,11 @@ const YEAR_MS = 365 * 86_400_000;
 
 const pct = (v) => `${v.toFixed(1)}%`;
 
-/** `onChange(rate, { snap })` is called while the user moves the line (`snap`: by dragging); the rate is within the shown range. */
-export function createRateChart(host, { onChange }) {
+/**
+ * `onChange(rate, { snap })` is called while the user moves the line (`snap`: by dragging).
+ * `onRelease()` after dragging: during a drag the scale stands still, so only then it can grow.
+ */
+export function createRateChart(host, { onChange, onRelease }) {
   host.innerHTML =
     `<svg height="${HEIGHT}"><g data-back></g>` +
     `<g data-line role="slider" tabindex="0" class="rate-line"><rect data-hit y="-22" height="44" x="${LEFT}" fill="transparent"/>` +
@@ -65,7 +70,7 @@ export function createRateChart(host, { onChange }) {
     const text = line.querySelector("text");
     text.setAttribute("x", width - HANDLE / 2);
     text.textContent = rate === null ? "Set" : pct(rate);
-    for (const [k, v] of Object.entries({ label: name, valuemin: range.min, valuemax: range.max, valuenow: at.toFixed(1), valuetext: rate === null ? "Not set" : `${pct(rate)} a year` })) {
+    for (const [k, v] of Object.entries({ label: name, valuemin: RATE_LIMITS.min, valuemax: RATE_LIMITS.max, valuenow: at.toFixed(1), valuetext: rate === null ? "Not set" : `${pct(rate)} a year` })) {
       line.setAttribute(`aria-${k}`, v);
     }
   }
@@ -83,19 +88,25 @@ export function createRateChart(host, { onChange }) {
     const { min, max } = shown.range;
     onChange(clamp(max - ((pointerY(e) - grip - TOP) / (HEIGHT - TOP - BOTTOM)) * (max - min)), { snap: true });
   });
-  for (const end of ["pointerup", "pointercancel"]) line.addEventListener(end, () => (dragging = false));
+  for (const end of ["pointerup", "pointercancel"]) {
+    line.addEventListener(end, () => {
+      if (!dragging) return;
+      dragging = false;
+      onRelease();
+    });
+  }
   line.addEventListener("touchstart", (e) => e.preventDefault(), { passive: false }); // drag, do not scroll the page
   line.addEventListener("keydown", (e) => {
     const step = { ArrowUp: 0.1, ArrowRight: 0.1, ArrowDown: -0.1, ArrowLeft: -0.1, PageUp: 1, PageDown: -1 }[e.key];
     if (!step) return;
     e.preventDefault();
-    onChange(clamp((shown.rate ?? 0) + step), { snap: false });
+    onChange(Math.max(RATE_LIMITS.min, Math.min(RATE_LIMITS.max, (shown.rate ?? 0) + step)), { snap: false });
   });
   new ResizeObserver(draw).observe(host);
 
   return {
     render(state) {
-      shown = state;
+      shown = dragging ? { ...state, range: shown.range } : state;
       draw();
     },
   };

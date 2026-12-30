@@ -148,7 +148,12 @@ test("no made-up rate: without Deribit there is none, and an old one is not show
       throw new Error("blocked");
     }
   }
-  for (const WebSocketImpl of [deribit({ down: true }).WebSocketImpl, deribit({ silent: true }).WebSocketImpl, Refused]) {
+  class ClosesAtOnce extends deribit().WebSocketImpl {
+    send() {
+      throw new Error("closed");
+    }
+  }
+  for (const WebSocketImpl of [ClosesAtOnce, deribit({ down: true }).WebSocketImpl, deribit({ silent: true }).WebSocketImpl, Refused]) {
     const storage = memory();
     assert.deepEqual(await loadMarketRates({ WebSocketImpl, storage, nowMs: NOW, timeoutMs: 50 }), { today: null, weeks: [] });
     await loadMarketRates({ WebSocketImpl: deribit().WebSocketImpl, storage, nowMs: NOW });

@@ -163,7 +163,11 @@ function connect({ WebSocketImpl, timeoutMs }) {
       const id = ++lastId;
       return new Promise((resolve) => {
         waiting.set(id, resolve);
-        ws.send(JSON.stringify({ jsonrpc: "2.0", id, method: `public/${method}`, params }));
+        try {
+          ws.send(JSON.stringify({ jsonrpc: "2.0", id, method: `public/${method}`, params }));
+        } catch {
+          giveUp(); // closed in the meantime
+        }
       });
     },
   };

@@ -3,11 +3,13 @@
 // Pure and DOM-free so it can be unit-tested in Node.
 
 import { rateAt } from "./market-curve.js";
+import { priceP2pQuote } from "./p2p-close.js";
 
 const DAY = 86_400;
 const STEP = 0.1; // the smallest change of a rate in the form
 const MAX_APR = 100; // more than this is no serious order
 const EPS = 1e-9;
+export const RATE_LIMITS = { min: -20, max: 40 }; // what the user can set
 
 export const aprToBpsPerDay = (apr) => Math.round((apr * 10_000) / 365) / 100;
 export const bpsPerDayToApr = (bps) => (Number(bps) * 365) / 100;
@@ -26,13 +28,28 @@ const usable = (offers) =>
     .filter((o) => Number.isFinite(o.apr) && Math.abs(o.apr) <= MAX_APR && o.days > 0 && o.feeBps >= 0);
 
 /**
+ * True when the maker has the coin for this offer (`amount`: for an LP; an order has its own amount).
+ * Until the coin is looked up on Arkade, the maker's own claim counts.
+ */
+export function isFunded(offer, { amount, spot }) {
+  const coin = offer.pofVerified ? offer.maxVtxoSats : offer.availableLiquiditySats;
+  if (offer.makerType !== "p2p") return !(coin < (amount / spot) * 1e8);
+  const [notional, at] = [Number(offer.exactNotional), Number(offer.spotPrice) || spot];
+  // priced as the maker did when he posted it: the coin may be exactly enough
+  return notional > 0 && !(coin < priceP2pQuote({ side: offer.takerSide, notional, spotPrice: at, spreadBps: offer.spreadBps }).lpCollateralSats);
+}
+
+/**
  * Splits the order book for someone who wants to be `side`: what he can take now, and what competes
  * with his own order for the same counterparties. An LP takes both sides, so it is in both lists.
+ * `longLock`: he chose a term in which the long cannot close.
  */
-export function splitOffers(offers, { side, days, ownPubkey = "" }) {
+export function splitOffers(offers, { side, days, longLock = false, ownPubkey = "" }) {
   // canFill false: no coins behind it, so it cannot be taken and competes with nobody
   const others = usable(offers.filter((o) => o.canFill !== false && (!ownPubkey || o.pubkey !== ownPubkey)));
   const fits = (o) => {
+    // a short who wants the lock gets it, a long who does not want it stays free
+    if (side === "short" ? longLock && !o.offer.longLock : !longLock && o.offer.longLock) return false;
     if (!o.offer.longLock) return Math.abs(o.days - days) < 0.01;
     return side === "short" ? o.days >= days : o.days <= days; // the lock: a minimum for the short, a maximum for the long
   };
@@ -50,18 +67,26 @@ export function takerApr({ apr, days, feeBps }, takerSide) {
   return takerSide === "long" ? apr + fee : apr - fee;
 }
 
-/** Orders of other terms are compared by their distance to the market rate of their own term. */
+/**
+ * Orders of other terms are compared by their distance to the market rate of their own term.
+ * They keep their own term, because their open fee is spread over that.
+ */
 const atTerm = (o, days, market) => {
   const [own, mine] = [rateAt(market, o.days), rateAt(market, days)];
-  return own && mine ? { ...o, apr: o.apr - own.apr + mine.apr, days } : { ...o, days };
+  return own && mine ? { ...o, apr: o.apr - own.apr + mine.apr } : o;
 };
 
-/** The best that a counterparty can get elsewhere: { apr (without fees), net (after the fee) }, or null. */
+/** The offer that a counterparty would take instead: { apr (without the fee), net (after the fee) }, or null. */
 function bestCompeting(competing, { side, days, market }) {
-  if (!competing.length) return null;
-  const pick = side === "short" ? Math.min : Math.max; // a long wants to pay little, a short to get much
-  const moved = competing.map((o) => atTerm(o, days, market));
-  return { apr: pick(...moved.map((o) => o.apr)), net: pick(...moved.map((o) => takerApr(o, side === "short" ? "long" : "short"))) };
+  const taker = side === "short" ? "long" : "short";
+  const s = taker === "short" ? 1 : -1; // a long wants to pay little, a short to get much
+  let best = null;
+  for (const o of competing) {
+    const moved = atTerm(o, days, market);
+    const [apr, net] = [moved.apr, takerApr(moved, taker)];
+    if (!best || s * (net - best.net) > EPS || (Math.abs(net - best.net) <= EPS && s * (apr - best.apr) > 0)) best = { apr, net };
+  }
+  return best;
 }
 
 /** True when this order is better for the other side than every competing one. */
@@ -88,7 +113,9 @@ export function suggestRate(competing, { side, days, market = null, feeBps = 0 }
   const fee = (feeBps * 365) / 100 / days;
   // seen from the user: the higher `s * apr`, the better for him
   const s = side === "short" ? 1 : -1;
-  const most = Math.min(s * best.apr, s * best.net - fee);
+  // an open fee makes an offer look good at first sight, but it is no competition: do not ask more
+  // than its rate because of that fee, nor less than the market
+  const most = Math.min(Math.max(s * best.apr, s * mkt), s * best.net - fee);
   let v = Math.floor(most / STEP + 1e-6) * STEP;
   if (v + fee >= s * best.net - EPS) v -= STEP; // as good as the best is not first in line
   const apr = roundRate(s * v);
@@ -104,8 +131,14 @@ export function orderResult({ side, apr, days, feeBps = 0, notional }) {
   return { interest, fee, total, apr: notional > 0 ? (total / notional) * (36_500 / days) : 0 };
 }
 
-/** The lowest and highest rate on the chart: whole percents that show everything, within reason. */
-export function chartRange(values) {
-  const seen = values.filter((v) => Number.isFinite(v)).map((v) => Math.max(-20, Math.min(40, v)));
-  return { min: Math.min(0, Math.floor(Math.min(0, ...seen))), max: Math.max(6, Math.ceil(Math.max(0, ...seen))) };
+/**
+ * The lowest and highest rate on the chart: whole percents that show everything, within reason.
+ * With the user's own `rate` near an edge there is more room beyond it, so he can always go on.
+ */
+export function chartRange(values, rate = null) {
+  const seen = [...values, rate ?? 0].filter((v) => Number.isFinite(v)).map((v) => Math.max(RATE_LIMITS.min, Math.min(RATE_LIMITS.max, v)));
+  const range = { min: Math.floor(Math.min(0, ...seen)), max: Math.ceil(Math.max(6, ...seen)) };
+  if (rate !== null && rate < range.min + 0.5) range.min = Math.max(RATE_LIMITS.min, range.min - 3);
+  if (rate !== null && rate > range.max - 0.5) range.max = Math.min(RATE_LIMITS.max, range.max + 3);
+  return range;
 }

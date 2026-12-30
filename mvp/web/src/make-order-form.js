@@ -1,7 +1,7 @@
 // The Make Order form: side, amount, term, rate (dragged in the chart) and open fee.
 // main.js gives it the data and does the publishing and taking.
 
-import { aprToBpsPerDay, chartRange, isFirstInLine, orderResult, roundRate, splitOffers, suggestRate, takerApr } from "./make-order.js";
+import { aprToBpsPerDay, chartRange, isFirstInLine, isFunded, orderResult, roundRate, splitOffers, suggestRate, takerApr } from "./make-order.js";
 import { MARKET_SOURCE_URL, rateAt, rateNote } from "./market-curve.js";
 import { sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { createRateChart } from "./rate-chart.js";
@@ -28,9 +28,10 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
   let own = false; // set by the user himself, so a change of the term leaves it alone
   let rates = { today: null, weeks: [] };
   let loading = false;
+  let opened = 0; // counts how often it was opened: only the last loads
 
   const isOpen = () => !$("p2p-order-form").classList.contains("hidden");
-  const amount = () => Number($("p2p-amt-input").value || 0);
+  const amount = () => Number(Number($("p2p-amt-input").value || 0).toFixed(2));
   const days = () => Math.max(1, Number($("p2p-term-select").value || 1));
   const locks = () => $("p2p-term-select").selectedOptions[0]?.dataset.locks === "1";
   const feeBps = () => sanitizeP2pSpreadBps($("p2p-spread-input").value || 0);
@@ -41,6 +42,7 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
       own = true;
       render();
     },
+    onRelease: () => render(),
   });
 
   function money(v, symbol) {
@@ -48,18 +50,20 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     return symbol + abs.toLocaleString("en-US", abs > 0 && abs < 1 ? { minimumFractionDigits: 4, maximumFractionDigits: 4 } : { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
 
+  /** Whether it can be taken for this amount: an order of a user has one exact amount. */
+  const fits = ({ offer }, amt) => offer.makerType !== "p2p" || Number(offer.exactNotional) === amt;
+  const lockText = (offer) => (offer.longLock ? "🔒 " : "");
+
   function look() {
     const m = market();
     const amt = amount();
     // an LP's offer only counts when it takes this amount; an order of a user has its own amount
-    const offers = m.offers.filter((o) => {
-      const isOrder = o.makerType === "p2p";
-      const needSats = ((isOrder ? Number(o.exactNotional || 0) : amt) / m.spot) * 1e8;
-      if (o.pofVerified && o.maxVtxoSats < needSats) return false;
-      return isOrder || !(amt > 0) || !(amt < o.minNotionalUsd || amt > o.maxNotionalUsd);
-    });
+    const offers = m.offers.filter(
+      (o) => isFunded(o, { amount: amt, spot: m.spot }) && (o.makerType === "p2p" || !(amt > 0) || !(amt < o.minNotionalUsd || amt > o.maxNotionalUsd)),
+    );
     const terms = { side, days: days(), market: rates.today };
-    const split = splitOffers(offers, { ...terms, ownPubkey: m.ownPubkey });
+    const split = splitOffers(offers, { ...terms, longLock: locks(), ownPubkey: m.ownPubkey });
+    split.takeable.sort((a, b) => fits(b, amt) - fits(a, amt)); // first those for this amount
     return { ...m, ...split, terms, amt, suggestion: suggestRate(split.competing, { ...terms, feeBps: feeBps() }) };
   }
 
@@ -73,7 +77,7 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     row.className = "take-row";
     const text = document.createElement("span");
     const exact = offer.makerType === "p2p" ? `exactly ${money(Number(offer.exactNotional || 0), v.symbol)}` : "any amount";
-    text.textContent = `${offer.lpName || "LP"} · ${termText(d)} · ${exact}`;
+    text.textContent = `${offer.lpName || "LP"} · ${lockText(offer)}${termText(d)} · ${exact}`;
     const sub = document.createElement("small");
     sub.textContent = `${pct(apr)} APR${fee > 0 ? `, open fee ${pct(fee / 100, 2)} → ${pct(takerApr({ apr, days: d, feeBps: fee }, side))} APR after the fee` : ", no open fee"}`;
     text.append(sub);
@@ -92,9 +96,8 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     const mine = { apr: rate, days: v.terms.days, feeBps: feeBps() };
     const net = takerApr(mine, side === "short" ? "long" : "short");
     const asGood = v.takeable.some((o) => {
-      const fits = o.offer.makerType !== "p2p" || Number(o.offer.exactNotional) === v.amt;
       const theirs = takerApr(o, side);
-      return fits && (side === "short" ? theirs >= net : theirs <= net);
+      return fits(o, v.amt) && (side === "short" ? theirs >= net : theirs <= net);
     });
     if (asGood) return ["good", "An offer below is at least as good for you: take it, no need to wait."];
     if (!v.competing.length) return ["", "No other orders like yours right now."];
@@ -109,7 +112,7 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     const short = side === "short";
     const T = termText(v.terms.days);
     const mkt = rateAt(rates.today, v.terms.days);
-    const title = (o) => `${o.offer.lpName || "LP"}, ${termText(o.days)}: ${pct(o.apr)} APR${o.feeBps > 0 ? `, open fee ${pct(o.feeBps / 100, 2)}` : ""}`;
+    const title = (o) => `${o.offer.lpName || "LP"}, ${lockText(o.offer)}${termText(o.days)}: ${pct(o.apr)} APR${o.feeBps > 0 ? `, open fee ${pct(o.feeBps / 100, 2)}` : ""}`;
 
     $("p2p-side-short").textContent = `I want ${v.currency} yield`;
     for (const s of ["short", "long"]) {
@@ -133,7 +136,7 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
     const history = rates.weeks.map((w) => ({ at: w.at, apr: rateAt(w.curve, v.terms.days).apr }));
     chart.render({
       nowMs: Date.now(),
-      range: chartRange([...history.map((w) => w.apr), mkt?.apr, rate, ...[...v.takeable, ...v.competing].map((o) => o.apr)].filter((x) => x !== null)),
+      range: chartRange([...history.map((w) => w.apr), mkt?.apr, ...[...v.takeable, ...v.competing].map((o) => o.apr)], rate),
       weeks: history,
       today: mkt?.apr ?? null,
       label: mkt ? `Market rate${v.currency === "USD" ? "" : " (USD)"}, ${T}: ${pct(mkt.apr)}` : loading ? "Loading the market rate…" : "Market rate not available",
@@ -186,10 +189,12 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
       side = startSide === "long" ? "long" : "short";
       $("p2p-amt-input").value = amt;
       $("p2p-order-form").classList.remove("hidden");
+      const id = ++opened;
       loading = true;
       suggest();
       render();
       const use = (r) => {
+        if (id !== opened) return;
         const first = !rates.today && r.today;
         rates = r;
         if (first && !own) suggest(); // only now there is a market rate; later it must not move by itself
@@ -198,8 +203,10 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
       try {
         use(await loadRates({ onToday: use }));
       } finally {
-        loading = false;
-        render();
+        if (id === opened) {
+          loading = false;
+          render();
+        }
       }
     },
     close: () => $("p2p-order-form").classList.add("hidden"),
@@ -218,7 +225,7 @@ export function createMakeOrderForm({ market, loadRates, onTake }) {
       return {
         side,
         currency,
-        notional: Number(amount().toFixed(2)),
+        notional: amount(),
         spotPrice: spot,
         spreadBps: feeBps(),
         fundingRateBpsPerDay: aprToBpsPerDay(side === "short" ? rate : -rate) + 0,
