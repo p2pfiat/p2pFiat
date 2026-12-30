@@ -15,8 +15,8 @@ import { coinTermSecs, outlivesTerm } from "./vtxo-refresh.js";
 import { WATCHTOWER_MIN_BOUNTY_SATS, backupWatchtowers, bountyForCollateral, firstExpiry } from "./watchtower-bounty.js";
 
 const DAY = 86_400;
-/** The terms that lock the long side: 4 weeks, 3 months, 6 months. */
-export const LOCKED_TERM_DAYS = [28, 90, 180];
+/** The terms that lock the long side, in days: 1 to 6 months, each a twelfth of a year. */
+export const LOCKED_TERM_DAYS = Array.from({ length: 6 }, (_, i) => Math.round(((i + 1) * 365) / 12));
 
 /** Whether this build offers and shows orders with a locked term. Off unless the build says so. */
 export const LOCKED_P2P_ORDERS = import.meta.env?.VITE_P2P_LOCKED_TERMS === "1";
@@ -24,6 +24,11 @@ export const LOCKED_P2P_ORDERS = import.meta.env?.VITE_P2P_LOCKED_TERMS === "1";
 export function isLockedTerm(termSecs) {
   return LOCKED_TERM_DAYS.includes(Number(termSecs) / DAY);
 }
+
+export const monthsText = (n) => `${n} month${n === 1 ? "" : "s"}`;
+
+/** "3 months" for a locked term, else "". */
+export const lockedTermText = (termSecs) => (isLockedTerm(termSecs) ? monthsText(LOCKED_TERM_DAYS.indexOf(Number(termSecs) / DAY) + 1) : "");
 
 /** `priceP2pQuote` for an order with a locked term: also with the exit reserve of both sides. */
 export function priceLockedP2pQuote(order) {
@@ -63,7 +68,7 @@ export function p2pBackupWatchtowers(primary, backups = [], makerWatchtower = nu
 
 /** Why this user cannot post an order with a locked term, or null. */
 export function lockedOrderRefusal({ termSecs, totalCollateralSats, watchtowerPubHex }) {
-  if (!isLockedTerm(termSecs)) return "A term that locks the long side is 4 weeks, 3 months or 6 months";
+  if (!isLockedTerm(termSecs)) return "A term that locks the long side is 1 to 6 whole months";
   if (!watchtowerKeyOf(watchtowerPubHex)) return "A term this long needs a watchtower: set one in Settings first";
   if (Number(bountyForCollateral(totalCollateralSats)) < WATCHTOWER_MIN_BOUNTY_SATS) {
     return "This amount is too small for a term this long: it cannot pay a watchtower";
@@ -213,5 +218,5 @@ export function openFeeText(offer, notionalFiat, symbol = "$") {
 
 /** Asked before a long is locked for a term. `termSecs` from now. */
 export function lockLongText(termSecs, nowMs = Date.now()) {
-  return `You will be long and locked until about ${new Date(nowMs + Number(termSecs) * 1000).toLocaleString()}: you cannot close before that. The other side can close at any time.\n\nGo on?`;
+  return `You will be long and locked until about ${new Date(nowMs + Number(termSecs) * 1000).toLocaleString()}: you cannot close before that. In rare cases it takes up to a month longer. The other side can close at any time.\n\nGo on?`;
 }

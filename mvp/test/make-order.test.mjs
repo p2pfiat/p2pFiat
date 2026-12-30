@@ -56,10 +56,10 @@ test("what can be taken and what competes, per side; an LP is both, the own orde
 test("only offers of the same term can be taken; a lock is a minimum for the short and a maximum for the long", () => {
   const terms = (offers, side, days, longLock) => splitOffers(offers, { side, days, longLock }).takeable.map((o) => o.days);
   assert.deepEqual(terms([lp(4, { days: 1 }), lp(4)], "short", 7), [7]);
-  const locked = [28, 90, 180].map((days) => lp(4, { days, longLock: true }));
-  assert.deepEqual(terms(locked, "short", 90).sort(), [180, 90]);
-  assert.deepEqual(terms(locked, "long", 90, true).sort(), [28, 90]);
-  assert.deepEqual(terms(locked, "long", 90), [], "a long who did not choose a lock gets none");
+  const locked = [30, 91, 183].map((days) => lp(4, { days, longLock: true }));
+  assert.deepEqual(terms(locked, "short", 91).sort(), [183, 91]);
+  assert.deepEqual(terms(locked, "long", 91, true).sort(), [30, 91]);
+  assert.deepEqual(terms(locked, "long", 91), [], "a long who did not choose a lock gets none");
   assert.deepEqual(terms([lp(4, { days: 90 })], "short", 90, true), [], "a short who wants the lock gets it");
   assert.deepEqual(terms([lp(4, { days: 90 })], "long", 90, true), [90], "no lock is fine for a long");
   const empty = splitOffers([lp(4, { canFill: false }), user("short", 1, { canFill: false })], { side: "short", days: 7 });

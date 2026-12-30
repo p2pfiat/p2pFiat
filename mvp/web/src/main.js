@@ -51,7 +51,7 @@ import {
 } from "./autoroll.js";
 import { l1CloseLabel, l1CloseTimes, l1PositionText } from "./l1-position.js";
 import { lockAgainText, ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
-import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, lockLongText, openFeeText } from "./p2p-open.js";
+import { LOCKED_P2P_ORDERS, lockLongText, lockedTermText, openFeeText } from "./p2p-open.js";
 import {
   BrowserP2pFiatWallet,
   ARK_SERVER_PRESETS,
@@ -2083,7 +2083,7 @@ function renderOrderBook() {
       const shownRate =
         activeSide === "long" ? -Number(o.fundingRateBpsPerDay || 0) : Number(o.fundingRateBpsPerDay || 0);
       const rateLabel = activeSide === "long" ? "Funding" : "Yield";
-      const termTxt = fmtTermShort(o.termSecs);
+      const termTxt = (o.longLock && lockedTermText(o.termSecs)) || fmtTermShort(o.termSecs);
       const fee = Number(o.spreadBps || 0);
       const feeTxt = fee > 0 ? ` · Fee ${(fee / 100).toFixed(2)}%` : fee < 0 ? ` · Opening fee to you ${(-fee / 100).toFixed(2)}%` : "";
       const metaLine = isP2p
@@ -6546,7 +6546,7 @@ async function fetchQuoteUi() {
       ? `<br/><span class="accent-red">⚠ <strong>Price warning:</strong> LP ${sym}${sp.toLocaleString()} vs wallet ${sym}${walletSpot.toLocaleString()} (${driftCost.diffPct.toFixed(2)}% &gt; ${warnLimitPct}% threshold · ~${fmtSmallFiat(driftCost?.impliedCostFiat || 0)} impact)</span> <button type="button" class="link-btn" id="quote-open-price-settings">⚙ Change ${warnLimitPct}% in Settings</button>`
       : "";
     const termSecs = Number(q.termSecs ?? selected.termSecs ?? 86400);
-    const termLabel = fmtTermShort(termSecs);
+    const termLabel = (q.longLock && lockedTermText(termSecs)) || fmtTermShort(termSecs);
     const entryFeeFiat = notionalFiat * (spreadBps / 10_000);
     const termYieldFiat = notionalFiat * (funding / 10_000) * (termSecs / 86_400);
     const netTermFiat = termYieldFiat - entryFeeFiat;
@@ -9057,17 +9057,8 @@ async function boot() {
     };
   });
 
-  // terms that lock the long side: in this build or not (see p2p-open.js)
-  if (LOCKED_P2P_ORDERS) {
-    const names = { 28: "4 weeks", 90: "3 months", 180: "6 months" };
-    for (const days of LOCKED_TERM_DAYS) {
-      const opt = new Option(`🔒 ${names[days]}, locked`, String(days));
-      opt.dataset.locks = "1";
-      $("p2p-term-select").add(opt);
-    }
-  }
-
   makeOrderForm = createMakeOrderForm({
+    lockedTerms: LOCKED_P2P_ORDERS, // in this build or not
     market: () => ({
       currency: activeCurrency,
       symbol: curSym(),

@@ -34,7 +34,7 @@ import * as btc from "@scure/btc-signer";
 import { VtxoScript } from "@arkade-os/sdk";
 import { randomEvenKey, schnorrSign } from "../src/crypto.mjs";
 import { buildDefaultArkScript } from "../src/contract.mjs";
-import { checkQuote, manifestSigValid, quoteFeesExpected, refundSigValid } from "../web/src/contract-check.js";
+import { checkQuote, manifestSigValid, quoteFeesExpected, refundDelaySecs, refundSigValid } from "../web/src/contract-check.js";
 import { CONTRACT_FIELDS } from "../web/src/contract-papers.js";
 import { computeDisputeManifestHash, disputeLeavesFromTapTree } from "../web/src/dispute-manifest.js";
 import { evaluatePositionExitPolicy } from "../web/src/l1-exit.js";
@@ -42,7 +42,7 @@ import { l1CloseTimes } from "../web/src/l1-position.js";
 import { longLockOf, ownExitDelaySecs, ownLockedUntil } from "../web/src/long-lock.js";
 import { LocalOrderBook, computeEventId, verifyOfferEvent } from "../web/src/offerbook.js";
 import { pickAutoOffer } from "../web/src/oracle-choice.js";
-import { LOCKED_P2P_ORDERS, checkTakerCoin, openFeeText, orderAmountInput, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
+import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, checkTakerCoin, lockedTermText, openFeeText, orderAmountInput, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
 import { buildQuorumForPreset } from "../web/src/offerbook.js";
 import { setServerKeys } from "../web/src/server-key.js";
 import { createCoinReservations } from "../web/src/tx-queue.js";
@@ -51,7 +51,7 @@ import * as W from "../web/src/wallet.js";
 import { FakeArk, INFO, server } from "./fixtures/fake-ark.mjs";
 
 const DAY = 86_400;
-const TERM = 28 * DAY;
+const TERM = 91 * DAY; // 3 months
 const SPOT = 90_000;
 const EXIT_DELAY = Number(INFO.unilateralExitDelay);
 const LS_POSITIONS = "p2pfiat_user_positions";
@@ -232,6 +232,43 @@ test("the long cannot close through the other app, the short can, and that relea
   }
 });
 
+test("a term of 6 months lasts: half a year of renewals, with the lock until its last day", async () => {
+  const clock = Date.now;
+  try {
+    for (const makerSide of ["long", "short"]) {
+      fresh();
+      const { id, m } = await open({ side: makerSide, fundingRateBpsPerDay: makerSide === "long" ? -2 : 2, termSecs: 183 * DAY });
+      const { ends_at: end, long_exit_delay_secs: firstLock } = m.disputeManifest;
+      const long = makerSide === "long" ? "maker" : "taker";
+      assert.ok(firstLock >= 183 * DAY);
+      let coin = m.vtxoTxid;
+      const step = makerSide === "long" ? 25 : 80; // once in the rhythm of mainnet, once quicker
+      for (let day = 25; day < 183; day += step) {
+        Date.now = () => clock() + day * DAY * 1000;
+        ark.coins.get(`${coin}:0`).expiresAt = new Date(Date.now() + 2 * DAY * 1000);
+        await as("taker", (w) => w.renewPosition(id));
+        await new Promise((r) => setTimeout(r, 100));
+        const [a, b] = [records("taker")[id], records("maker")[id]];
+        assert.notEqual(a.vtxoTxid, coin, `day ${day}`);
+        assert.deepEqual([b.vtxoTxid, b.disputeManifest], [a.vtxoTxid, a.disputeManifest]);
+        coin = a.vtxoTxid;
+        assert.equal(a.disputeManifest.ends_at, end);
+        const [lock, left] = [a.disputeManifest.long_exit_delay_secs, end - Date.now() / 1000];
+        assert.ok(lock >= left - 1 && lock < left + 1_024, `day ${day}: locked for the rest of the term`);
+        const extra = refundDelaySecs(a.exitSuite.refund.tx_hex) - lock;
+        assert.ok(extra >= 60 * DAY - 512, `day ${day}: the refund comes later`);
+        await assert.rejects(as(long, (w) => w.closePosition(id)), /locked until/);
+      }
+      Date.now = () => (end + 60) * 1000;
+      ark.coins.get(`${coin}:0`).expiresAt = new Date(Date.now() + 2 * DAY * 1000);
+      assert.equal((await as(long, (w) => w.closePosition(id))).status, "closed");
+      Date.now = clock;
+    }
+  } finally {
+    Date.now = clock;
+  }
+});
+
 test("a renewal keeps the lock and both watchtowers", async () => {
   for (const makerSide of ["long", "short"]) {
     fresh();
@@ -269,9 +306,9 @@ test("such orders are off: not posted, not shown, never picked by the app itself
   assert.equal(pickAutoOffer([o, plain], approved), plain);
 });
 
-test("an order needs one of the three terms, a watchtower, an amount that pays it, and a coin that lasts", async () => {
+test("an order needs a term of whole months, a watchtower, an amount that pays it, and a coin that lasts", async () => {
   fresh();
-  await assert.rejects(post({ termSecs: 7 * DAY }), /4 weeks, 3 months or 6 months/);
+  for (const days of [7, 28, 90, 213, 365]) await assert.rejects(post({ termSecs: days * DAY }), /1 to 6 whole months/);
   await assert.rejects(post({ notional: 1 }), /too small/);
   stores.maker.set("p2pfiat_watchtower_pubkey", "");
   await assert.rejects(post(), /needs a watchtower/);
@@ -280,7 +317,9 @@ test("an order needs one of the three terms, a watchtower, an amount that pays i
   fresh({ sats: 20_000 });
   await assert.rejects(post(), /Need a spendable Arkade VTXO/);
   assert.equal(published.length, 0);
-  for (const days of [28, 90, 180]) {
+  assert.deepEqual([LOCKED_TERM_DAYS.length, LOCKED_TERM_DAYS[0], LOCKED_TERM_DAYS[5]], [6, 30, 183]);
+  assert.deepEqual([30, 91, 183, 365].map((d) => lockedTermText(d * DAY)), ["1 month", "3 months", "6 months", ""]);
+  for (const days of LOCKED_TERM_DAYS) {
     fresh();
     const { m } = await open({ termSecs: days * DAY });
     assert.equal(m.disputeManifest.ends_at - m.disputeManifest.opened_at, days * DAY);
