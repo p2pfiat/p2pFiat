@@ -14,7 +14,7 @@ import { attachTapscriptSig, randomEvenKey, schnorrSign, tapLeafHash } from "../
 import { buildDefaultArkScript } from "../src/contract.mjs";
 import { createLpServer } from "../src/lp.mjs";
 import { checkKeptTerms, dropsBounty } from "../web/src/contract-check.js";
-import { checkRollSplit, coverPrice, coverWarning } from "../web/src/settle-check.js";
+import { checkRollSplit, coverPrice, coverWarning, liquidationPriceOf } from "../web/src/settle-check.js";
 import { createRollCoordinator } from "../web/src/roll-flow.js";
 import { formatRollReason, worseRateText } from "../web/src/autoroll.js";
 import { computeDisputeManifestHash } from "../web/src/dispute-manifest.js";
@@ -114,6 +114,14 @@ test("a roll of an older contract takes no new fee or reserve", () => {
     () => checkKeptTerms({ ...agreed, exit_reserve_sats: 0, early_exit_fee_bps: 50 }, pos, { roll: true }),
     /early exit fee/
   );
+});
+
+test("a quote and the position made from it show the same liquidation price", () => {
+  const quote = { side: "long", notional: 100, userCollateralSats: 167_000, lpCollateralSats: 167_000, liquidationPrice: 1 };
+  const pos = { ...quote, totalCollateralSats: 334_000 };
+  assert.equal(liquidationPriceOf(quote, 60_000), liquidationPriceOf(pos, 60_000));
+  assert.ok(Math.abs(liquidationPriceOf(quote, 60_000) - 30_000) < 100, "half the entry price, whatever the LP says");
+  assert.equal(liquidationPriceOf({ liquidationPrice: 31_000 }, 60_000), 31_000, "an old position without the amounts");
 });
 
 test("the card warns once the pool covers clearly less than a new contract", () => {

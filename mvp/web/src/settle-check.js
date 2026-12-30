@@ -193,6 +193,13 @@ export function coverPrice(pos, spot) {
   return { price, dropPct: (1 - price / Number(spot)) * 100 };
 }
 
+/** The price at which a 2x long (a position, or a quote for one) has lost its margin. */
+export function liquidationPriceOf(pos, spot) {
+  const total = Number(pos.totalCollateralSats) || Number(pos.userCollateralSats) + Number(pos.lpCollateralSats);
+  const c = coverPrice({ ...pos, side: "long", totalCollateralSats: total }, spot);
+  return Math.round(c?.price ?? Number(pos.liquidationPrice || Number(pos.openSpotPrice ?? pos.openSpotUsd ?? spot) * 0.5));
+}
+
 /** Under this distance the pool covers noticeably less than the 50% fall of a new contract. */
 export const COVER_WARN_PCT = 40;
 

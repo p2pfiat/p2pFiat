@@ -195,12 +195,12 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
     return side === "short"
       ? [
           `🔒 The other side cannot close for ${T}. You can close at any time, but you do not get the opening fee back.`,
-          "You are protected as long as BTC does not fall more than about 44%. Then the position ends early, in bitcoin.",
+          "You are protected as long as BTC does not fall more than about 50%. Below that you get all the bitcoin in the position, which is then worth less than your amount. Nothing closes it for you, so close in time.",
           `After ${T} the yield stops.`,
         ]
       : [
           `🔒 You cannot close for ${T}, in rare cases up to a month longer. The other side can close at any time; you keep the opening fee.`,
-          "If BTC falls about 44%, the position ends and most of your money is gone.",
+          "If BTC falls about 50%, your money is gone. The other side can close before that.",
           `After ${T} you pay nothing more and can close when you like.`,
         ];
   }
@@ -220,7 +220,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
     }
     $("p2p-side-explain").textContent = short
       ? `Your ${v.currency} value stays fixed, whatever BTC does. The other side goes 2× long BTC.`
-      : `Your BTC is the margin for 2× long (liquidated about ${lockedTerms ? 44 : 50}% below entry). The other side gets ${v.currency} yield.`;
+      : `Your BTC is the margin for 2× long (used up about 50% below entry). The other side gets ${v.currency} yield.`;
     $("p2p-term-field").hidden = lockedTerms;
     $("p2p-months-box").hidden = $("p2p-rules").hidden = !lockedTerms;
     if (lockedTerms) {

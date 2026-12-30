@@ -46,6 +46,18 @@ export function reviewQuorum(q, approved = []) {
 /** Whether `offer` can be taken as `side`: an LP takes both, an order of another user only one. */
 export const offerFitsSide = (offer, side) => offer?.makerType !== "p2p" || offer.takerSide === side;
 
+/**
+ * What taking `offer` as `side` costs, in bps of the amount for a day; below 0 it pays. An LP states
+ * the rate the stable side gets, another user the rate they get themselves. The opening fee of a
+ * locked term counts per day of that term.
+ */
+export function takerCostBps(offer, side) {
+  const rate = Number(offer.fundingRateBpsPerDay);
+  const fee = Number(offer.spreadBps || 0);
+  const paid = offer.makerType === "p2p" || side === "long" ? rate : -rate;
+  return paid + (offer.longLock ? fee / Math.max(1, (Number(offer.termSecs) || 0) / 86_400) : fee);
+}
+
 /** The offer to use when the user picked none: the best one whose oracles are all approved. */
 export function pickAutoOffer(offers, approved) {
   // a term that locks the long side, or a high open fee of another user, is for the user to pick
