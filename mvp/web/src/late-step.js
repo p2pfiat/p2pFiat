@@ -59,9 +59,9 @@ export function lateRolledPosition(rolled, late, nowMs = Date.now()) {
   };
 }
 
-/** What a late close still has to bring to Bitcoin, or null when that is not a coin of this wallet. */
-export function latePayoutOf(late, userScriptHex) {
-  if (late.payoutScriptHex !== String(userScriptHex || "").toLowerCase() || late.payoutSats < DUST_SATS) return null;
+/** What a late close still has to bring to Bitcoin, or null when that is not a coin at one of `userScripts` (hex). */
+export function latePayoutOf(late, userScripts) {
+  if (!userScripts.includes(late.payoutScriptHex) || late.payoutSats < DUST_SATS) return null;
   return { outpoint: `${late.arkTxid}:0`, ckTxid: late.ckTxid, sats: late.payoutSats, state: "unrolling", at: 0 };
 }
 
@@ -75,6 +75,14 @@ export function latePayoutsDue(positions) {
 }
 
 const sats = (n) => Number(n || 0).toLocaleString();
+
+/** The payout line of a position that was settled on Bitcoin. `claimed`: its late payout is in the Vault. */
+export function settledOnBitcoinText(pos, { claimed = false } = {}) {
+  const paid = Number(pos.userPayoutSats || 0);
+  if (pos.latePayout && !claimed) return `User: ${sats(paid)} sats. ${lateExitText(pos.latePayout.state, pos.latePayout)}`;
+  if (paid > 0 && paid < DUST_SATS) return `User: ${sats(paid)} sats, too small to be paid out on Bitcoin`;
+  return `User: ${sats(paid)} sats, paid to the Bitcoin Vault`;
+}
 
 /** What the user reads about a roll or close that was finished on Bitcoin, or "". */
 export function lateExitText(state, { late = "close", needSats = 0, address = "" } = {}) {

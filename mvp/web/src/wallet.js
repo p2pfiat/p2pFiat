@@ -1573,7 +1573,8 @@ export class BrowserP2pFiatWallet {
     for (const p of open) {
       const op = `${p.vtxoTxid}:${Number(p.vtxoVout || 0)}`;
       if (confirmedMap.has(op)) continue;
-      const active = Boolean(p.onchain || p.l1Exit?.stage === "unrolling");
+      // a half-done roll or close: the LP can put the contract on Bitcoin and finish it there
+      const active = Boolean(p.onchain || p.l1Exit?.stage === "unrolling" || p.checkpointInFlight?.ckB64);
       if (!active && this.arkOnline !== false) continue;
       // A confirmed coin stays confirmed: only its spend (below) still needs looking at
       if (p.onchain && p.onchainBlockTime) {
@@ -1675,7 +1676,9 @@ export class BrowserP2pFiatWallet {
       this.unrollStore?.upsertPosition({ ...entry, kind: "position", positionId: pos.positionId });
       map[pos.positionId] = lateRolledPosition(fl.rolled, late);
     } else {
-      const latePayout = latePayoutOf(late, hex.encode(this.userArkScript.pkScript));
+      // a close signed before the Arkade server changed its key pays to the script with the former one
+      const mine = [this.userArkScript, ...deprecatedServerXOnlyKeys(this.info).map((k) => this._ownArkScript(k))].map((x) => hex.encode(x.pkScript));
+      const latePayout = latePayoutOf(late, mine);
       if (latePayout && this.unrollStore) {
         const vtxo = { ...entry, kind: "spending" };
         this.unrollStore.upsertSpending(vtxo);
@@ -7810,6 +7813,8 @@ export class BrowserP2pFiatWallet {
       const wait = await this._fundUnroll(save, prevFundAt, plan.estimatedFeeSats);
       if (wait) return wait;
     }
+    const notYet = await this._beforeLateStep(autoExitOf(pos), coinId, save, prevFundAt, plan.estimatedFeeSats);
+    if (notYet) return notYet;
     const before = loadPositions()[positionId]?.l1Exit;
     let res;
     try {
@@ -7849,9 +7854,20 @@ export class BrowserP2pFiatWallet {
     return Boolean(spend?.spent && spend.status?.confirmed && spend.txid !== arkTxid);
   }
 
+  /**
+   * What must happen before the last transaction of a late step is sent: the saved state, or null
+   * when it can go, or is on the network already. The wallet would pay its fee with sats that are not
+   * confirmed when it has no others, and Bitcoin refuses that; so its fee must be there, confirmed.
+   */
+  async _beforeLateStep(exit, arkTxid, save, fundAt, costSats) {
+    if (!exit?.ckTxid || (await this._txKnown(arkTxid))) return null;
+    if (await this._lateStepLost(exit, arkTxid)) return save({ state: "lost" }); // no sats for a coin that is gone
+    return this._fundUnroll(save, fundAt, costSats);
+  }
+
   /** The state when Bitcoin refused the last transaction of a late step because a coin it spends is not there; else null. */
   async _refusedLateStep(err, exit, arkTxid) {
-    if (!exit?.ckTxid || !/missingorspent|missing-inputs|orphan/i.test(String(err?.message || err))) return null;
+    if (!exit?.ckTxid || !/missingorspent|missing-inputs|orphan|txn-mempool-conflict/i.test(String(err?.message || err))) return null;
     return (await this._lateStepLost(exit, arkTxid)) ? "lost" : "retry";
   }
 
@@ -7873,19 +7889,22 @@ export class BrowserP2pFiatWallet {
     const latePayout = save({}); // its turn is now, also when this step fails
     const { outpoint, fundAt } = latePayout;
     if (!outpoint) return { state: "gone" };
+    const arkTxid = outpoint.split(":")[0];
+    const costSats = estimateUnrollCostSats(1, Math.max(1, Number(await this.esploraProvider.getFeeRate().catch(() => 2)) || 2));
+    const notYet = await this._beforeLateStep(latePayout, arkTxid, save, fundAt, costSats);
+    if (notYet) return notYet;
     let res;
     try {
       res = await this.executeUnrollStep({ outpoint, kind: "spending" });
     } catch (err) {
-      const refused = await this._refusedLateStep(err, latePayout, outpoint.split(":")[0]);
+      const refused = await this._refusedLateStep(err, latePayout, arkTxid);
       if (refused) return save({ state: refused });
       if (!/insufficient funds/i.test(String(err?.message || err))) throw err;
-      const rate = Math.max(1, Number(await this.esploraProvider.getFeeRate().catch(() => 2)) || 2);
-      return (await this._fundUnroll(save, fundAt, estimateUnrollCostSats(1, rate), { refused: true })) || save({ state: "retry" });
+      return (await this._fundUnroll(save, fundAt, costSats, { refused: true })) || save({ state: "retry" });
     }
     if (res.done) return save({ state: "onchain" });
     if (res.waitingConfirm || (await this._txKnown(res.txid))) return save({ state: "unrolling" });
-    return save({ state: (await this._lateStepLost(latePayout, outpoint.split(":")[0])) ? "lost" : "retry" });
+    return save({ state: (await this._lateStepLost(latePayout, arkTxid)) ? "lost" : "retry" });
   }
 
   /**

@@ -8,7 +8,7 @@ import { Transaction } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import { keyFromHex } from "../src/crypto.mjs";
 import { autoExitBegun, autoUnrollDue } from "../web/src/auto-unroll.js";
-import { lateExitText } from "../web/src/late-step.js";
+import { lateExitText, latePayoutOf, settledOnBitcoinText } from "../web/src/late-step.js";
 import { createOfflineUnrollStore } from "../web/src/l1-exit.js";
 
 const mem = new Map();
@@ -95,7 +95,10 @@ test("a renewal with a coin of the LP says that it also needs that coin on Bitco
   const p = loadPositions().p;
   assert.deepEqual([p.status, p.vtxoTxid, p.totalCollateralSats, p.autoExit.late], ["open", ark.id, 3_900, "renewal"]);
   // until the LP's own coin is there, Bitcoin refuses the last transaction
+  const known = globalThis.fetch;
+  globalThis.fetch = async (url) => (url.includes(ark.id) || url.includes(ck.id) ? { ok: false, status: 404 } : known(url));
   Object.assign(w, {
+    getVaultBalance: async () => ({ utxos: [{ value: 5_000, status: { confirmed: true } }] }),
     _mayLeave: () => true,
     planUnroll: async () => ({ alreadyConfirmed: false, estimatedFeeSats: 300, bumperBalanceSats: 5_000 }),
     executeUnrollStep: async () => {
@@ -118,29 +121,36 @@ test("a close the LP finishes on Bitcoin: closed for the agreed payout, which th
 
   // the last transaction still has to be sent; its fee may have to come from Spending first
   const asked = [];
-  let broke = true;
+  let vault = [];
+  let sent = 0;
+  const base = globalThis.fetch;
+  globalThis.fetch = async (url) => (url.includes(ark.id) || url.includes(ck.id) ? { ok: false, status: 404 } : base(url));
   Object.assign(w, {
     arkOnline: true,
     vaultPayment: { address: "tb1pvault" },
     esploraProvider: { getFeeRate: async () => 2 },
-    getVaultBalance: async () => ({ utxos: [] }),
+    getVaultBalance: async () => ({ utxos: vault }),
     wallet: { getBalance: async () => ({ available: 50_000 }) },
     moveArkadeToVault: async (sats) => (asked.push(sats), "f0"),
     executeUnrollStep: async (a) => {
       assert.deepEqual(a, { outpoint: op, kind: "spending" });
-      if (broke) throw new Error("Insufficient funds");
+      sent++;
       return { done: true };
     },
   });
   assert.deepEqual(w.latePayoutsDue().map((x) => x.positionId), ["p"]);
   assert.equal((await w.latePayoutStep("p")).state, "funding");
+  // on their way: a fee paid with sats that are not confirmed is refused, so nothing is sent yet
+  vault = [{ value: asked[0], status: { confirmed: false } }];
   assert.equal((await w.latePayoutStep("p")).state, "funding");
-  assert.equal(asked.length, 1, "moved once");
-  broke = false;
+  assert.deepEqual([asked.length, sent], [1, 0], "moved once");
+  vault = [{ value: asked[0], status: { confirmed: true } }];
   assert.equal((await w.latePayoutStep("p")).state, "onchain");
   assert.equal(w.latePayoutsDue().length, 0);
   p = loadPositions().p;
-  assert.deepEqual([p.status, p.userPayoutSats], ["closed", 2_000]);
+  assert.deepEqual([p.status, p.userPayoutSats, sent], ["closed", 2_000, 1]);
+  assert.match(settledOnBitcoinText(p), /2.000 sats\. The payout is on Bitcoin\. When its waiting time is over/);
+  assert.match(settledOnBitcoinText(p, { claimed: true }), /2.000 sats, paid to the Bitcoin Vault$/);
 });
 
 test("a payout too small to be a coin is not chased", async () => {
@@ -148,6 +158,7 @@ test("a payout too small to be a coin is not chased", async () => {
   const w = wallet(pos, ck.id);
   await w.checkOnchainContracts();
   assert.deepEqual([loadPositions().p.status, loadPositions().p.userPayoutSats, w.latePayoutsDue().length], ["closed", 100, 0]);
+  assert.match(settledOnBitcoinText(loadPositions().p), /100 sats, too small to be paid out on Bitcoin$/);
 });
 
 test("the last transaction is found in the wallet's own list when the record does not have it", async () => {
@@ -174,15 +185,62 @@ test("when the operator took the coin first, the app says so and stops trying", 
     Object.assign(w, {
       _mayLeave: () => true,
       planUnroll: async () => ({ alreadyConfirmed: false, estimatedFeeSats: 300, bumperBalanceSats: 5_000 }),
-      executeUnrollStep: async () => {
-        throw new Error(`Package rejected (transaction failed) — ${ark.id}: bad-txns-inputs-missingorspent`);
-      },
+      esploraProvider: { getFeeRate: async () => 2 },
+      getVaultBalance: async () => assert.fail("no sats are asked for a coin that is gone"),
+      executeUnrollStep: async () => assert.fail("nothing is sent"),
     });
     const res = kind === "roll" ? await w.autoUnrollStep("p") : await w.latePayoutStep("p");
     assert.equal(res.state, "lost");
     if (kind === "roll") assert.equal(autoUnrollDue(loadPositions().p, { nowSecs: AT + 60 }).due, false);
     else assert.equal(w.latePayoutsDue().length, 0);
   }
+});
+
+test("the last transaction of a roll waits for a fee that is confirmed, unless it is on the network", async () => {
+  const { ck, ark, pos } = step("roll");
+  const w = wallet(pos, ck.id);
+  await w.checkOnchainContracts();
+  const base = globalThis.fetch;
+  let there = false;
+  globalThis.fetch = async (url) => (url.includes(ck.id) || (url.includes(ark.id) && !there) ? { ok: false, status: 404 } : base(url));
+  let vault = [{ value: 400, status: { confirmed: false } }]; // change of the old contract's exit
+  const moved = [];
+  let sent = 0;
+  Object.assign(w, {
+    arkOnline: true,
+    indexerProvider: { getVtxos: async () => ({ vtxos: [] }) },
+    _mayLeave: () => true,
+    planUnroll: async () => ({ alreadyConfirmed: false, estimatedFeeSats: 700, bumperBalanceSats: 400 }),
+    vaultPayment: { address: "tb1pvault" },
+    getVaultBalance: async () => ({ utxos: vault }),
+    wallet: { getBalance: async () => ({ available: 50_000 }) },
+    moveArkadeToVault: async (sats) => (moved.push(sats), "f0"),
+    executeUnrollStep: async () => (sent++, { txid: ark.id, waitingConfirm: there }),
+  });
+  assert.equal((await w.autoUnrollStep("p")).state, "funding");
+  assert.deepEqual([moved.length, sent], [1, 0], "the sats come from Spending at once");
+  vault = [{ value: 2_000, status: { confirmed: true } }];
+  assert.equal((await w.autoUnrollStep("p")).state, "retry");
+  assert.equal(sent, 1);
+  there = true; // sent by the LP, or by this app before
+  vault = [];
+  assert.equal((await w.autoUnrollStep("p")).state, "unrolling");
+  assert.deepEqual([moved.length, sent], [1, 2]);
+});
+
+test("a half-done step is looked up on Bitcoin also while Arkade does not say that the coin left", async () => {
+  const { ck, ark, pos } = step("roll");
+  const { onchain, onchainBlockTime, l1Exit, autoExit, ...onArkade } = pos;
+  const w = wallet(onArkade, ck.id);
+  Object.assign(w, { arkOnline: true, indexerProvider: { getVtxos: async () => ({ vtxos: [] }) } });
+  await w.checkOnchainContracts();
+  assert.equal(loadPositions().p.vtxoTxid, ark.id);
+});
+
+test("a close from before a change of Arkade's key pays to the script with the former key", () => {
+  const late = { arkTxid: "a", ckTxid: "c", payoutSats: 2_000, payoutScriptHex: MINE };
+  assert.equal(latePayoutOf(late, [NEXT]), null);
+  assert.equal(latePayoutOf(late, [NEXT, MINE]).sats, 2_000);
 });
 
 test("any other transaction that spends the contract closes it as before", async () => {

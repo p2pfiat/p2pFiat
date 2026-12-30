@@ -110,7 +110,7 @@ import {
   fetchCuratedWatchtowerList,
 } from "./nostracle-client.js";
 import { isP2pPosition, priceP2pQuote } from "./p2p-close.js";
-import { lateExitText } from "./late-step.js";
+import { lateExitText, settledOnBitcoinText } from "./late-step.js";
 import { closeProgress, isPositionGoneError, positionsToResume } from "./close-recovery.js";
 import {
   STALE_FINISH_AFTER_MS,
@@ -3004,7 +3004,7 @@ function renderPositions() {
                     );
                   })()
                 : p.settledOnchain
-                ? `Settled onchain → User: ${Number(p.userPayoutSats || 0).toLocaleString()} sats${p.latePayout ? `<br/>⛓ ${escapeHtml(lateExitText(p.latePayout.state, p.latePayout))}` : ", paid to the Bitcoin Vault"}`
+                ? `Settled onchain → ${escapeHtml(settledOnBitcoinText(p, { claimed: appWallet?.unrollStore?.getSpendingExit(p.latePayout?.outpoint)?.stage === "claimed" }))}`
                 : `Closed at ${pSym}${p.closeSpotUsd} → User: ${p.userPayoutSats} sats${p.accruedInterestUsd ? ` (incl. ${fmtInterestFiat(p.accruedInterestUsd, pCur)} ${isLong ? "funding" : "yield"})` : ""}`
             }
             ${positionTxLinksHtml(p)}${isOpen ? positionOraclesHtml(p) + contractExpiryHtml(p) : ""}
@@ -5428,7 +5428,7 @@ async function checkAutoUnrolls() {
     );
     const now = loadPositions()[id];
     if (res.state === "onchain") {
-      showToast(`⛓ ${id} is on Bitcoin now: its coin was not renewed in time. The position itself did not change.`, 9000);
+      showToast(`⛓ ${id} is on Bitcoin now${res.late ? ", with the new contract" : ": its coin was not renewed in time. The position itself did not change"}.`, 9000);
       contractExpiryAt = 0;
       await refreshContractExpiry();
     } else if (now && autoExitText(now) && autoExitText(now) !== before) {
