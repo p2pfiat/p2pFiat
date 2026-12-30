@@ -1,5 +1,5 @@
 // The Make Order form: side, amount, term, rate (dragged in the chart) and open fee. With terms that
-// lock the long side (`lockedTerms`) the term is a slider of 1 to 6 months, and the fee goes from the
+// lock the long side (`lockedTerms`) the term is a slider of 1 week to 9 months, and the fee goes from the
 // short to the long: a slider from nothing to the whole yield.
 // main.js gives it the data and does the publishing and taking.
 
@@ -57,8 +57,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
 
   const isOpen = () => !$("p2p-order-form").classList.contains("hidden");
   const amount = () => Number(Number($("p2p-amt-input").value || 0).toFixed(2));
-  const months = () => Number($("p2p-months-input").value);
-  const days = () => (lockedTerms ? LOCKED_TERM_DAYS[months() - 1] : Math.max(1, Number($("p2p-term-select").value || 1)));
+  const days = () => (lockedTerms ? LOCKED_TERM_DAYS[Number($("p2p-lock-input").value)] : Math.max(1, Number($("p2p-term-select").value || 1)));
   const lockedFee = () => Math.round(share * wholeFeeBps(rate ?? 0, days())); // from short to long
   const feeBps = () => (lockedTerms ? lockedFeeBps(side, lockedFee()) : Math.max(0, sanitizeP2pSpreadBps($("p2p-spread-input").value || 0)));
   const chart = createRateChart($("p2p-rate-chart"), {
@@ -223,11 +222,11 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
       ? `Your ${v.currency} value stays fixed, whatever BTC does. The other side goes 2× long BTC.`
       : `Your BTC is the margin for 2× long (used up about 50% below entry). The other side gets ${v.currency} yield.`;
     $("p2p-term-field").hidden = lockedTerms;
-    $("p2p-months-box").hidden = $("p2p-rules").hidden = !lockedTerms;
+    $("p2p-lock-box").hidden = $("p2p-rules").hidden = !lockedTerms;
     if (lockedTerms) {
-      $("p2p-months-label").textContent = short ? "I want to be protected for" : "I stay long for at most";
-      $("p2p-months-value").textContent = T;
-      $("p2p-months-input").setAttribute("aria-valuetext", T);
+      $("p2p-lock-label").textContent = short ? "I want to be protected for" : "I stay long for at most";
+      $("p2p-lock-value").textContent = T;
+      $("p2p-lock-input").setAttribute("aria-valuetext", T);
       $("p2p-rules").replaceChildren(...rules(T).map((text) => Object.assign(document.createElement("li"), { textContent: text })));
     }
     $("p2p-amt-label").textContent = `Amount (${v.currency})${v.amt > 0 && v.spot > 0 ? ` ≈ ${Math.round((v.amt / v.spot) * 1e8).toLocaleString("en-US")} sats` : ""}`;
@@ -278,7 +277,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
   $("p2p-rate-source").href = MARKET_SOURCE_URL;
   $("p2p-amt-input").oninput = change(false);
   $("p2p-spread-input").oninput = change(false);
-  $("p2p-term-select").onchange = $("p2p-months-input").oninput = change(true);
+  $("p2p-term-select").onchange = $("p2p-lock-input").oninput = change(true);
   $("p2p-best-btn").onclick = () => {
     suggest();
     render();

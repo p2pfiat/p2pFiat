@@ -5068,8 +5068,8 @@ export class BrowserP2pFiatWallet {
     if (!(Number(manifest.watchtower_bounty_sats) > 0)) {
       throw new Error(
         getWatchtowerPubkey()
-          ? "This contract pays no watchtower, which a term this long needs — refusing to sign"
-          : "A term this long needs a watchtower: set one in Settings first"
+          ? "This contract pays no watchtower, which a locked term needs — refusing to sign"
+          : "A term that locks the long side needs a watchtower: set one in Settings first"
       );
     }
   }
