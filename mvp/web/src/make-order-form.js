@@ -1,5 +1,5 @@
 // The Make Order form: side, amount, term, rate (dragged in the chart) and open fee. With terms that
-// lock the long side (`lockedTerms`) the term is a slider of 1 to 12 months, and the fee goes from the
+// lock the long side (`lockedTerms`) the term is a slider of 1 to 6 months, and the fee goes from the
 // short to the long: a slider from nothing to the whole yield.
 // main.js gives it the data and does the publishing and taking.
 

@@ -232,18 +232,18 @@ test("the long cannot close through the other app, the short can, and that relea
   }
 });
 
-test("a term of 12 months lasts: a year of renewals, with the lock until its last day", async () => {
+test("a term of 6 months lasts: half a year of renewals, with the lock until its last day", async () => {
   const clock = Date.now;
   try {
     for (const makerSide of ["long", "short"]) {
       fresh();
-      const { id, m } = await open({ side: makerSide, fundingRateBpsPerDay: makerSide === "long" ? -2 : 2, termSecs: 365 * DAY });
+      const { id, m } = await open({ side: makerSide, fundingRateBpsPerDay: makerSide === "long" ? -2 : 2, termSecs: 183 * DAY });
       const { ends_at: end, long_exit_delay_secs: firstLock } = m.disputeManifest;
       const long = makerSide === "long" ? "maker" : "taker";
-      assert.ok(firstLock >= 365 * DAY);
+      assert.ok(firstLock >= 183 * DAY);
       let coin = m.vtxoTxid;
       const step = makerSide === "long" ? 25 : 80; // once in the rhythm of mainnet, once quicker
-      for (let day = 25; day < 365; day += step) {
+      for (let day = 25; day < 183; day += step) {
         Date.now = () => clock() + day * DAY * 1000;
         ark.coins.get(`${coin}:0`).expiresAt = new Date(Date.now() + 2 * DAY * 1000);
         await as("taker", (w) => w.renewPosition(id));
@@ -256,7 +256,7 @@ test("a term of 12 months lasts: a year of renewals, with the lock until its las
         const [lock, left] = [a.disputeManifest.long_exit_delay_secs, end - Date.now() / 1000];
         assert.ok(lock >= left - 1 && lock < left + 1_024, `day ${day}: locked for the rest of the term`);
         const extra = refundDelaySecs(a.exitSuite.refund.tx_hex) - lock;
-        assert.ok(extra >= (left > 328 * DAY ? 23 : 60) * DAY - 512, `day ${day}: the refund comes later`);
+        assert.ok(extra >= 60 * DAY - 512, `day ${day}: the refund comes later`);
         await assert.rejects(as(long, (w) => w.closePosition(id)), /locked until/);
       }
       Date.now = () => (end + 60) * 1000;
@@ -308,7 +308,7 @@ test("such orders are off: not posted, not shown, never picked by the app itself
 
 test("an order needs a term of whole months, a watchtower, an amount that pays it, and a coin that lasts", async () => {
   fresh();
-  for (const days of [7, 28, 90, 366, 395]) await assert.rejects(post({ termSecs: days * DAY }), /1 to 12 whole months/);
+  for (const days of [7, 28, 90, 213, 365]) await assert.rejects(post({ termSecs: days * DAY }), /1 to 6 whole months/);
   await assert.rejects(post({ notional: 1 }), /too small/);
   stores.maker.set("p2pfiat_watchtower_pubkey", "");
   await assert.rejects(post(), /needs a watchtower/);
@@ -317,8 +317,8 @@ test("an order needs a term of whole months, a watchtower, an amount that pays i
   fresh({ sats: 20_000 });
   await assert.rejects(post(), /Need a spendable Arkade VTXO/);
   assert.equal(published.length, 0);
-  assert.deepEqual([LOCKED_TERM_DAYS.length, LOCKED_TERM_DAYS[0], LOCKED_TERM_DAYS[11]], [12, 30, 365]);
-  assert.deepEqual([30, 91, 365, 90].map((d) => lockedTermText(d * DAY)), ["1 month", "3 months", "12 months", ""]);
+  assert.deepEqual([LOCKED_TERM_DAYS.length, LOCKED_TERM_DAYS[0], LOCKED_TERM_DAYS[5]], [6, 30, 183]);
+  assert.deepEqual([30, 91, 183, 365].map((d) => lockedTermText(d * DAY)), ["1 month", "3 months", "6 months", ""]);
   for (const days of LOCKED_TERM_DAYS) {
     fresh();
     const { m } = await open({ termSecs: days * DAY });

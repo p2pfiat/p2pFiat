@@ -42,26 +42,17 @@ export const DEFAULT_REFUND_MINER_FEE_SATS = 500n;
 /** Hard upper bound on refund miner fee so a malicious counterparty cannot fee-burn the pool. */
 export const MAX_REFUND_MINER_FEE_SATS = 5_000n;
 const DUST = 350n;
-// The least that the refund waits longer than the dispute leaves; see refundSequence
-const MIN_REFUND_EXTRA_DELAY_SECS = Math.min(21 * 86_400, REFUND_EXTRA_DELAY_SECS);
 
 const low = (v) => String(v ?? "").trim().toLowerCase();
 
 /**
  * Input sequence of the refund: how long the dispute leaves wait (`lastDisputeDelaySecs`) plus the
  * extra wait, in BIP68 units of 512 s.
- *
- * Bitcoin counts to about 388 days. With more than 328 days left of a term that locks the long side,
- * the extra wait is what is left of that: 23 days for a new contract of 12 months. The short side can
- * settle long before, and the long has those days after its lock. Each renewal of the coin makes the
- * lock shorter, so the full extra wait is back within the first months.
  */
 export function refundSequence(exitDelaySecs) {
-  const lock = Math.floor(Number(exitDelaySecs) / 512);
-  if (!(lock + Math.ceil(MIN_REFUND_EXTRA_DELAY_SECS / 512) <= 0xffff)) {
-    throw new Error("the term is too long: the refund after it cannot be locked");
-  }
-  return (1 << 22) | Math.min(0xffff, lock + Math.ceil(REFUND_EXTRA_DELAY_SECS / 512));
+  const steps = Math.floor(Number(exitDelaySecs) / 512) + Math.ceil(REFUND_EXTRA_DELAY_SECS / 512);
+  if (steps > 0xffff) throw new Error("the term is too long: the refund after it cannot be locked");
+  return (1 << 22) | steps;
 }
 
 /** Seconds a refund waits after its coin confirmed, read from the signed transaction; 0 without a time lock. */
