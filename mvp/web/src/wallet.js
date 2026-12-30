@@ -3648,8 +3648,10 @@ export class BrowserP2pFiatWallet {
    * LP can hold it back and finalize later, at a price that has moved against the user; this is so
    * for every two-step close or roll, also an on-time one. An honest LP refuses step 1 whenever it
    * would refuse step 2, so this wallet then signs nothing.
+   *
+   * `applyOnly`: apply a step that went through, and else do nothing: no signature, no request.
    */
-  async resumeCheckpointInFlight(positionId, { nowSpot = null, maxLossBps = loadStaleFinishMaxLossBps(), nowMs = Date.now() } = {}) {
+  async resumeCheckpointInFlight(positionId, { applyOnly = false, nowSpot = null, maxLossBps = loadStaleFinishMaxLossBps(), nowMs = Date.now() } = {}) {
     const pos = loadPositions()[positionId];
     const fl = pos?.checkpointInFlight;
     // on Bitcoin already: a late finish must not hide it, checkOnchainContracts() judges it
@@ -3669,10 +3671,11 @@ export class BrowserP2pFiatWallet {
       savePositions(m);
       return m[positionId];
     };
-    if (await this._outpointExists(fl.arkTxid, 0)) {
+    if (await this._txFinal(fl.arkTxid)) {
       apply();
       return "final";
     }
+    if (applyOnly) return null;
     if (!(await this._contractCoinSpent(pos))) {
       this._dropUnsentStep(positionId);
       return "cleared";
@@ -3718,7 +3721,7 @@ export class BrowserP2pFiatWallet {
       partyKeys: fl.partyKeys,
       step1DelaysMs: [], // the caller tries again later; do not hold up other transactions
     });
-    if (!(await this._outpointExists(fl.arkTxid, 0).catch(() => false))) {
+    if (!(await this._txFinal(fl.arkTxid).catch(() => false))) {
       throw new Error("The LP finished the step, but the transaction is not visible on Arkade yet; trying again later");
     }
     apply();
@@ -3758,6 +3761,16 @@ export class BrowserP2pFiatWallet {
   async _outpointExists(txid, vout = 0) {
     if (!txid) return false;
     const r = await this.indexerProvider.getVtxos({ outpoints: [{ txid, vout: Number(vout) }] });
+    return (r?.vtxos || []).length > 0;
+  }
+
+  /**
+   * True when Arkade finished the transaction: only then it has coins. Output 0 of a close can be
+   * too small to be one, so either of the first two will do.
+   */
+  async _txFinal(txid) {
+    if (!txid) return false;
+    const r = await this.indexerProvider.getVtxos({ outpoints: [0, 1].map((vout) => ({ txid, vout })) });
     return (r?.vtxos || []).length > 0;
   }
 
@@ -7694,7 +7707,7 @@ export class BrowserP2pFiatWallet {
   _saveAutoExit(positionId, coin, patch) {
     const map = loadPositions();
     const pos = map[positionId];
-    if (!pos || pos.vtxoTxid !== coin) return { state: "gone" };
+    if (!pos || pos.status !== "open" || pos.vtxoTxid !== coin) return { state: "gone" };
     pos.autoExit = { ...(autoExitOf(pos) || {}), coin, at: Date.now(), ...patch };
     savePositions(map);
     return pos.autoExit;
@@ -7709,6 +7722,7 @@ export class BrowserP2pFiatWallet {
    *   "no_funds"   `needSats` more are needed at `address`, and Spending cannot pay them
    *   "too_costly" the fees (`costSats`) are above `maxCostSats`
    *   "onchain"    done: the contract is on Bitcoin
+   *   "locked"     a transaction that is not finished holds the coin; its LP gets a little longer
    *   "gone"       nothing to do any more: the coin was settled, renewed or swept
    *   "unsure"     Arkade is offline and an earlier transaction may have spent the coin
    * Once a step is onchain the exit is finished whatever it costs: halfway, the coin is lost.
@@ -7724,7 +7738,20 @@ export class BrowserP2pFiatWallet {
 
     const r = this.arkOnline === false ? null : await this.indexerProvider.getVtxos({ outpoints: [{ txid: coinId, vout: Number(pos.vtxoVout || 0) }] }).catch(() => null);
     const coin = r?.vtxos?.[0];
-    if (coin && !coin.isUnrolled && (coin.isSpent || coin.isSwept)) return save({ state: "gone" });
+    if (coin && !coin.isUnrolled && (coin.isSpent || coin.isSwept)) {
+      const fl = pos.checkpointInFlight;
+      const own = spentByTx(coin, fl?.arkTxid);
+      if (coin.isSwept || !(await this._heldByUnfinishedTx(coin))) {
+        // it went through after all, maybe while the coin was leaving: go on with what it made
+        if (own && !coin.isSwept) await this.resumeCheckpointInFlight(positionId, { applyOnly: true });
+        return save({ state: "gone" });
+      }
+      // "Spent", but by a transaction that never became final: the contract is still this coin, and
+      // is lost when it expires here. An honest LP finishes the step within minutes.
+      const seen = autoExitOf(pos);
+      const lockedAt = own ? Number(fl.startedAt || 0) * 1000 : seen?.lockedBy === coin.arkTxId ? seen.lockedAt : Date.now();
+      if (!autoExitBegun(pos) && Date.now() - lockedAt < STALE_FINISH_AFTER_MS) return save({ state: "locked", lockedAt, lockedBy: coin.arkTxId });
+    }
     if (!coin && !autoExitBegun(pos) && (pos.checkpointInFlight || pos.pendingRenew)) return save({ state: "unsure" });
 
     const plan = await this.planUnroll({ outpoint, kind: "position", positionId });
@@ -7760,6 +7787,14 @@ export class BrowserP2pFiatWallet {
       savePositions(map);
     }
     return save({ state: "retry" });
+  }
+
+  /**
+   * Whether Arkade calls `coin` spent only because of a transaction that was submitted and never
+   * finished.
+   */
+  async _heldByUnfinishedTx(coin) {
+    return Boolean(coin?.isSpent && coin.arkTxId && !coin.settledBy) && !(await this._txFinal(coin.arkTxId));
   }
 
   /** Whether Bitcoin's network has this transaction, confirmed or not. */

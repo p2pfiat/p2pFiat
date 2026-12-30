@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { autoExitBegun, autoExitOf, autoUnrollDue, autoUnrollStart, chainExpiresAt, FUND_RETRY_MS, nextAutoUnroll, unrollFunding, watchtowerWillExit } from "../web/src/auto-unroll.js";
+import { autoExitBegun, autoExitOf, autoUnrollDue, autoUnrollStart, chainExpiresAt, FUND_RETRY_MS, halfDone, nextAutoUnroll, unrollFunding, watchtowerWillExit } from "../web/src/auto-unroll.js";
 import { autoRenewal } from "../web/src/renew.js";
+import { STALE_FINISH_AFTER_MS } from "../web/src/stale-finish.js";
+import { base64 } from "@scure/base";
+import { Transaction } from "@arkade-os/sdk";
 
 const m = new Map();
 globalThis.localStorage = { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) };
@@ -122,7 +125,7 @@ function harness({ hops = 2, vault = 0, spending = 0, coin = {}, feePerHop = 350
   const wallet = Object.assign(Object.create(W.BrowserP2pFiatWallet.prototype), {
     arkOnline: true,
     vaultPayment: { address: "tb1pvault" },
-    indexerProvider: { getVtxos: async () => ({ vtxos: s.coin ? [{ txid: pos.vtxoTxid, vout: 0, ...s.coin }] : [] }) },
+    indexerProvider: { getVtxos: async ({ outpoints: [o] }) => ({ vtxos: o.txid !== pos.vtxoTxid ? s.made || [] : s.coin ? [{ txid: pos.vtxoTxid, vout: 0, ...s.coin }] : [] }) },
     wallet: { getBalance: async () => ({ available: s.spending }) },
     getVaultBalance: async () => (s.explorerDown ? { utxos: [], error: true } : { utxos: s.vault }),
     moveArkadeToVault: async (sats) => {
@@ -292,6 +295,96 @@ test("a coin that was settled, swept, or perhaps spent is not exited", async () 
   assert.deepEqual([(await step()).state, s.sent], ["unsure", 0]);
   m.set("p2pfiat_user_positions", JSON.stringify({ "pos-1": { ...mine(), pendingRenew: undefined } }));
   assert.equal((await step()).state, "unrolling", "offline, the cached exit is enough");
+});
+
+/** A roll or close that Arkade has, `secs` ago, and that the LP did not finish. */
+const flight = (secs, kind = "roll") => ({ checkpointInFlight: { kind, arkTxid: TX("a7"), startedAt: Math.floor(Date.now() / 1000) - secs, failed: true } });
+const locked = { isSpent: true, spentBy: TX("cc"), arkTxId: TX("a7") }; // as Arkade shows it, live 2026-12-30
+const patchPos = (mine, patch) => m.set("p2pfiat_user_positions", JSON.stringify({ "pos-1": { ...mine(), ...patch } }));
+const LONG_AGO = STALE_FINISH_AFTER_MS / 1000 + 60;
+
+test("a coin that a half-done roll or close holds goes to Bitcoin, though Arkade calls it spent", async () => {
+  for (const kind of ["roll", "close"]) {
+    const { s, step, mine } = harness({ vault: 50_000, coin: locked });
+    patchPos(mine, { ...flight(30, kind), ...(kind === "close" ? { pendingClose: { closeTxid: TX("a7") } } : {}) });
+    assert.deepEqual([(await step()).state, s.sent], ["locked", 0], "the LP may still finish it");
+    patchPos(mine, flight(LONG_AGO, kind));
+    assert.deepEqual([(await step()).state, s.sent], ["unrolling", 1]);
+    s.confirmed = 1;
+    assert.deepEqual([(await step()).state, s.sent], ["unrolling", 2], "and it is finished");
+    s.confirmed = 2;
+    assert.equal((await step()).state, "onchain");
+    assert.deepEqual([mine().onchain, mine().status], [true, "open"]);
+  }
+});
+
+test("without a record of the half-done step the app waits as long from when it saw it", async () => {
+  const { s, step, mine } = harness({ vault: 50_000, coin: locked });
+  assert.deepEqual([(await step()).state, (await step()).state, s.sent], ["locked", "locked", 0]);
+  const at = mine().autoExit;
+  const waited = { ...at, lockedAt: at.lockedAt - STALE_FINISH_AFTER_MS };
+  patchPos(mine, { autoExit: waited });
+  s.coin = { ...locked, arkTxId: TX("a8") };
+  assert.deepEqual([(await step()).state, s.sent], ["locked", 0], "another transaction gets its own time");
+  s.coin = locked;
+  patchPos(mine, { autoExit: waited });
+  assert.deepEqual([(await step()).state, s.sent], ["unrolling", 1]);
+});
+
+test("a step that went through is not exited, also when the exit had begun", async () => {
+  for (const begun of [false, true]) {
+    const { s, step, mine, wallet } = harness({ vault: 50_000, coin: locked });
+    s.made = [{ txid: TX("a7"), vout: 0 }];
+    patchPos(mine, { ...flight(LONG_AGO), ...(begun ? { autoExit: { coin: TX("c1"), steps: 1 }, l1Exit: { stage: "unrolling" } } : {}) });
+    const rolled = { ...mine(), vtxoTxid: TX("a7") };
+    delete rolled.l1Exit;
+    delete rolled.autoExit;
+    patchPos(mine, { checkpointInFlight: { ...mine().checkpointInFlight, rolled } });
+    wallet.cachePositionUnroll = async () => {};
+    assert.deepEqual([(await step()).state, s.sent], ["gone", 0]);
+    assert.deepEqual([mine().vtxoTxid, mine().checkpointInFlight, mine().l1Exit], [TX("a7"), undefined, undefined], "the app goes on with the new contract");
+  }
+  // settled in a batch, or by a transaction whose first payout is too small to be a coin
+  for (const [coin, made] of [[{ ...locked, settledBy: TX("bb") }, []], [locked, [{ txid: TX("a7"), vout: 1 }]]]) {
+    const { s, step } = harness({ vault: 50_000, coin });
+    s.made = made;
+    assert.deepEqual([(await step()).state, s.sent], ["gone", 0]);
+  }
+});
+
+test("the exit signs nothing for a half-done step, and applies a close without a payout to the user", async () => {
+  const tx = new Transaction({ allowUnknownOutputs: true });
+  tx.addInput({ txid: TX("c1"), index: 0 });
+  tx.addOutput({ script: new Uint8Array([0x6a]), amount: 0n }); // too small to be a coin
+  tx.addOutput({ script: new Uint8Array([0x51]), amount: 33_400n });
+  const close = (secs) => {
+    const f = flight(secs, "close");
+    f.checkpointInFlight.signedArkTxB64 = base64.encode(tx.toPSBT());
+    return { ...f, pendingClose: { closeTxid: TX("a7"), userPayoutSats: 0, closeSpotUsd: 40_000 } };
+  };
+  for (const secs of [30, LONG_AGO]) {
+    for (const [coin, made, status] of [[locked, [{ txid: TX("a7"), vout: 1 }], "closed"], [{ ...locked, settledBy: TX("bb") }, [], "open"]]) {
+      const { s, step, mine, wallet } = harness({ vault: 50_000, coin });
+      let asked = 0;
+      wallet._twoStepFinalize = async () => void asked++;
+      s.made = made;
+      patchPos(mine, close(secs));
+      assert.deepEqual([(await step()).state, s.sent, asked], ["gone", 0, 0]);
+      assert.equal(mine().status, status);
+      if (status === "closed") assert.deepEqual([mine().userPayoutSats, mine().checkpointInFlight, mine().pendingClose, mine().autoExit?.state], [0, undefined, undefined, undefined]);
+    }
+  }
+});
+
+test("a half-done step is no reason to wait: the coin cannot be renewed any more", () => {
+  const old = (secs) => ({ checkpointInFlight: { arkTxid: TX("a7"), startedAt: NOW - secs } });
+  assert.deepEqual([halfDone(old(60), NOW * 1000), halfDone(old(LONG_AGO), NOW * 1000), halfDone({}, NOW * 1000)], [false, true, false]);
+  const closing = { pendingClose: { closeTxid: TX("a7") } };
+  assert.equal(due(21 * HOUR, {}, old(LONG_AGO)), true, "without a try to renew");
+  assert.equal(due(21 * HOUR, {}, { ...old(LONG_AGO), ...closing }), true);
+  assert.equal(due(2 * HOUR, {}, { ...old(60), ...closing }), false, "a close that is under way");
+  assert.equal(due(2 * HOUR, {}, closing), false);
+  assert.equal(due(23 * HOUR, {}, old(LONG_AGO)), false, "not before the coin is near its end");
 });
 
 test("a renewal clears the exit of the coin before it", () => {
