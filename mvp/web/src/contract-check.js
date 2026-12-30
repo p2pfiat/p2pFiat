@@ -524,7 +524,7 @@ export function checkOpenOutputs(tx, expected) {
  * of the entry price, as in `priceP2pQuote`, so the collateral must then be exactly that: the only
  * other part is the exit reserve of a locked contract, which its manifest gives back.
  */
-export function checkQuote(q, { notional, side, currency, termSecs, longLock = false, p2pFeeBps = null }) {
+export function checkQuote(q, { notional, side, currency, termSecs, longLock = false, p2pFeeBps = null, limits = null }) {
   const refuse = (what) => {
     throw new Error(`LP quote has the wrong ${what} — refusing`);
   };
@@ -549,6 +549,10 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   if (!Number.isInteger(openFeeBps) || openFeeBps < 0 || openFeeBps > MAX_OPENING_FEE_BPS) {
     refuse("opening fee");
   }
+  // what the app may accept by itself, without the user seeing this quote
+  if (limits && Number(q.spreadBps || 0) > limits.maxFeeBps) refuse("opening fee: more than the limit");
+  if (limits && openFeeBps > limits.maxFeeBps && low(q.feePayerRole || "user") === "user") refuse("opening fee: more than the limit");
+  if (limits && !(Number(q.fundingRateBpsPerDay ?? 3) >= limits.minRateBps)) refuse("yield: less than the limit");
   if (!Number.isInteger(resBps) || resBps < 0 || resBps > MAX_EXIT_RESERVE_BPS) {
     refuse("exit reserve");
   }

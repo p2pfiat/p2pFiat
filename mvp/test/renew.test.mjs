@@ -754,6 +754,13 @@ test("a saved two-step whose coin is still free never reached Arkade and is drop
   assert.deepEqual(sent, [], "the LP is not asked");
   assert.equal(mine(pos.positionId).checkpointInFlight, undefined);
   assert.equal(mine(pos.positionId).vtxoTxid, pos.vtxoTxid);
+  // of a close, the signed record goes with it: nothing is left that says it is being closed
+  const c = JSON.parse(mem.get("p2pfiat_user_positions"));
+  c[pos.positionId].checkpointInFlight = { kind: "close", arkTxid: "ee".repeat(32), startedAt: NOW - 600 };
+  c[pos.positionId].pendingClose = { closeTxid: "ee".repeat(32) };
+  mem.set("p2pfiat_user_positions", JSON.stringify(c));
+  assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId), "cleared");
+  assert.deepEqual([mine(pos.positionId).checkpointInFlight, mine(pos.positionId).pendingClose], [undefined, undefined]);
 });
 
 test("a roll into the old contract, or another, is refused", async () => {

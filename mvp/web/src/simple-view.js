@@ -66,17 +66,19 @@ export function simpleViewHint({
   attention = 0,
   refreshing = 0,
   onBitcoinFiat = "",
+  coverFiat = "",
   p2pOrder = false,
 }) {
   const amount = (name, sats, fiat) =>
     `${name} ${Number(sats).toLocaleString("en-US")} sats${fiat ? ` ≈ ${fiat}` : ""}`;
   const parts = [];
   if (attention > 0) parts.push(`⚠ ${attention} position${attention === 1 ? " needs" : "s need"} attention`);
+  if (coverFiat) parts.push(`⚠ BTC fell a lot: the protection of ${coverFiat} is halved. Tap here to renew it`);
   if (refreshing > 0) parts.push(`↻ ${refreshing} position${refreshing === 1 ? "" : "s"} will refresh`);
   if (onBitcoinFiat) parts.push(`⛓ ${onBitcoinFiat} is on Bitcoin: close it to spend it`);
   if (spendingSats > 0) parts.push(amount("Spending wallet", spendingSats, spendingFiat));
   if (vaultSats > 0) parts.push(amount("Vault", vaultSats, vaultFiat));
   if (longs > 0) parts.push(amount("2× Long BTC", longSats, longFiat));
   if (p2pOrder) parts.push("P2P order live");
-  return parts.length ? { text: parts.join("\n"), warn: attention > 0 } : null;
+  return parts.length ? { text: parts.join("\n"), warn: attention > 0 || Boolean(coverFiat) } : null;
 }

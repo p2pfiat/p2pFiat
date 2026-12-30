@@ -253,6 +253,13 @@ test("quotes and roll rates", () => {
     { spotPrice: NaN },
   ];
   for (const b of bad) assert.throws(() => checkQuote({ ...q, ...b }, ask), /refusing/, JSON.stringify(b));
+  // what the app accepts by itself has limits, that a user who sees the quote has not
+  const limits = { maxFeeBps: 50, minRateBps: 0 };
+  checkQuote({ ...q, fundingRateBpsPerDay: 0 }, { ...ask, limits });
+  for (const b of [{ spreadBps: 51 }, { fundingRateBpsPerDay: -0.1 }, { fundingRateBpsPerDay: "x" }]) {
+    checkQuote({ ...q, ...b }, ask);
+    assert.throws(() => checkQuote({ ...q, ...b }, { ...ask, limits }), /limit/, JSON.stringify(b));
+  }
   checkRollRate(3, 3);
   checkRollRate(-3, -12);
   checkRollRate(3, 8);

@@ -129,13 +129,14 @@ import { createRollCoordinator } from "./roll-flow.js";
 import { createAutoRecoverer } from "./auto-recover.js";
 import { coverWarning, estimatedPayoutSats, exitReserveOf, liquidationPriceOf, longPnl, marginSats, payoutText, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
-import { FREE_REFRESH_SECS } from "./vtxo-refresh.js";
+import { FREE_REFRESH_SECS, coinTermSecs, outlivesTerm } from "./vtxo-refresh.js";
 import { arkExitClosed, contractKeyState, keyCutoffAt } from "./server-key.js";
 import { autoRenewal, estimateRenewIntentFeeSats, isTransientRenewRelayError, mayRetryRenew, renewDue } from "./renew.js";
 import { AUTO_UNROLL_MAX_COST, autoExitOf, autoUnrollDue, exitUnderway, nextAutoUnroll, watchtowerWillExit } from "./auto-unroll.js";
 import { OPEN_MODE_TEXT, OPEN_MODES, anchorNow, getOpenMode, lpOpenModes, manualAnchorOffer, setOpenMode } from "./open-modes.js";
 import { cameraErrorText, startQrScan } from "./qr-scan.js";
 import {
+  MIN_NOTIONAL,
   canFundSend,
   loadFiatSend,
   pendingKind,
@@ -148,6 +149,18 @@ import {
   slackOf,
   withFiatSendLock,
 } from "./fiat-send.js";
+import {
+  RENEW_COVER_LIMITS,
+  coverAmount,
+  coverConfirmText,
+  coverMaxSats,
+  coverRecord,
+  coverRenewalDue,
+  coverRenewalText,
+  pickCoverOffer,
+  renewCover,
+  resumeCover,
+} from "./renew-cover.js";
 import { positionSummary, showToFiat, simpleViewHint } from "./simple-view.js";
 import { createOfferPick } from "./offer-pick.js";
 import { offerFitsSide, pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
@@ -2683,6 +2696,7 @@ function updateWalletView() {
     longs,
     longSats: lastLongSats,
     longFiat: spot > 0 ? fmtFiat(lastLongFiat) : "",
+    coverFiat: coverDueFiat() > 0 ? fmtFiat(coverDueFiat(), activeCurrency) : "",
     onBitcoinFiat: onBitcoinFiat() > 0 ? fmtFiat(onBitcoinFiat(), activeCurrency) : "",
     attention,
     refreshing,
@@ -2731,7 +2745,9 @@ function renderPositions() {
         : p.userPayoutSats || p.userCollateralSats;
       // from what is in the pool: a roll after a price drop adds no collateral
       const liqPrice = isLong ? liquidationPriceOf(p, pSpot) : 0;
-      const coverWarn = isOpen && !p.onchain ? coverWarning(p, pSpot, pSym) : null;
+      const liveP = spots[pCur];
+      const coverDue = isOpen && canRenewCover(p) && coverRenewalDue(p, liveP);
+      const coverWarn = coverDue ? coverRenewalText(p, liveP, pSym) : isOpen && !p.onchain ? coverWarning(p, pSpot, pSym) : null;
       const { fiat: longPnlFiat, pct: longPnlPct } =
         isLong && isOpen ? longPnl(p, pSpot, nowSecs) : { fiat: 0, pct: 0 };
       const longPnlSign = longPnlFiat >= 0 ? "+" : "-";
@@ -2947,6 +2963,7 @@ function renderPositions() {
         <details class="pos-item" data-pos-details="${escapeHtml(p.positionId)}"${expanded ? " open" : ""}>
           <summary class="pos-top">
             <strong>${isLong ? `🚀 2× Long BTC (${fmtFiat(pNotional, pCur)} margin)` : `${fmtFiat(pNotional, pCur)} ${pCur} Peg`} ${lpLinkHtml(p)}${isOpen ? lpStateBadgeHtml(p) : ""}</strong>
+            ${coverDue ? `<span class="pill err">protection halved</span>` : ""}
             <span class="pill ${isOpen ? (p.onchain ? "l1-pill" : "ok") : "muted-pill"}">${confirming === "close" ? "closing" : confirming === "open" ? "confirming" : isOpen && p.onchain ? "⛓ L1" : p.status}</span>
           </summary>
           <div class="pos-body">
@@ -2989,7 +3006,7 @@ function renderPositions() {
             }
             ${positionTxLinksHtml(p)}${isOpen ? positionOraclesHtml(p) + contractExpiryHtml(p) : ""}
           </div>
-          ${coverWarn ? `<div class="roll-hint">${escapeHtml(coverWarn)}</div>` : ""}
+          ${coverWarn ? `<div class="roll-hint">${escapeHtml(coverWarn)}${coverDue ? `<br/><button class="btn primary small" style="margin-top:6px" data-renew-cover="${escapeHtml(p.positionId)}" ${arkOnlineState && !coverRenewing ? "" : "disabled"}>${coverRenewing === p.positionId ? coverStep : "Renew protection"}</button>` : ""}</div>` : ""}
           ${
             isOpen && !p.onchain && rollHint
               ? `<div class="roll-hint ${rollHint.good ? "good" : ""}">${rollHint.text}</div>`
@@ -3523,6 +3540,10 @@ function renderPositions() {
         btn.textContent = "Recover lock";
       }
     };
+  });
+
+  container.querySelectorAll("[data-renew-cover]").forEach((btn) => {
+    btn.onclick = () => renewCoverNow(btn.getAttribute("data-renew-cover"), btn);
   });
 
   container.querySelectorAll("[data-close]").forEach((btn) => {
@@ -5507,6 +5528,54 @@ function fiatSendPreview(debit, { margin = 0 } = {}) {
   }
 }
 
+// Offers that just failed to open a renewed position: the next try takes another one, if there is
+const coverFailedOffers = new Set();
+/** Where a position is opened again to renew its protection: the best LP, or null (see renew-cover.js). */
+function coverTarget(pos, notional, offerKey = null) {
+  const offer = pickCoverOffer(
+    orderBook.getOffers({ pair: `BTC-${(pos.currency || "USD").toUpperCase()}`, side: "short", notionalFiat: notional }),
+    { pos, approved: getEffectiveNostraclePool(), offerKey, failed: coverFailedOffers, keyOf: offerKeyOf }
+  );
+  return (
+    offer && {
+      url: offer.endpointUrl || "",
+      pubkey: offer.pubkey,
+      lpName: offer.lpName || "LP",
+      preferNip17: !offer.endpointUrl,
+      relays: Array.isArray(offer.nip17Relays) ? offer.nip17Relays : [],
+      termSecs: Number(offer.termSecs || 86_400),
+      longLock: offer.longLock === true,
+      limits: RENEW_COVER_LIMITS,
+      offer,
+      acceptOracles: false,
+    }
+  );
+}
+
+/** The same, but just after the app starts the offers and their proof of funds are not in yet: up to 12 s. */
+async function awaitCoverTarget(pos, notional, offerKey = null) {
+  for (let i = 0; ; i++) {
+    const target = coverTarget(pos, notional, offerKey);
+    if (target || i >= 24) return target;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+}
+
+/**
+ * The most sats the new position may take, once what the close of `positionId` paid is in Spending.
+ * Without that wait it would be opened with whatever little else is there.
+ */
+async function releasedForCover(positionId) {
+  const released = Number(loadPositions()[positionId]?.userPayoutSats);
+  if (!(released > 0)) throw new Error("It is not known yet what closing released; trying again later");
+  for (let i = 0; i < 12; i++) {
+    const sum = (await appWallet.freeCoins()).reduce((s, v) => s + Number(v.value), 0);
+    if (sum >= released * 0.99) return coverMaxSats(released);
+    await new Promise((r) => setTimeout(r, 1_000));
+  }
+  throw new Error("The released bitcoin is not in Spending");
+}
+
 /** Where the rest is locked again: the same LP, with its current offer when there is one. */
 function fiatReopenTarget(from, notional) {
   const offers = orderBook.getOffers({ pair: `BTC-${from.currency}`, notionalFiat: notional });
@@ -5550,6 +5619,7 @@ function fiatSendWallet(btn, needSats = 0) {
   const owner = fiatOwner();
   return {
     positions: loadPositions,
+    confirmClosed: (id) => appWallet.confirmClosedPosition(id),
     save: (record) => {
       saveFiatSend(owner, record);
       renderFiatSendPending();
@@ -5568,20 +5638,28 @@ function fiatSendWallet(btn, needSats = 0) {
       const progress = startCloseStatus(id);
       try {
         await runOwnPayoutOp(() => appWallet.closePosition(id, { onStatus: progress.set }), (r) => r?.userPayoutSats);
+        renderFiatSendPending();
       } finally {
         progress.stop();
       }
     },
     open: async ({ notional, minNotional, currency, from, tag }) => {
       if (btn) btn.textContent = `Locking the other ${fmtFiat(notional, currency)}…`;
-      const target = fiatReopenTarget(from, notional);
+      const target = from.cover ? await awaitCoverTarget(from, notional, from.offerKey) : fiatReopenTarget(from, notional);
+      if (!target) throw new Error(`No live LP offer available to open ${fmtFiat(notional, currency)} again`);
+      const maxSats = from.cover ? await releasedForCover(from.positionId) : Infinity;
       const progress = startTxStatus();
       const pos = await appWallet
         .openPosition(notional, target, target.lpName, currency, "short", {
           autoRoll: from.autoRoll,
           fiatSendTag: tag,
           minNotional,
+          maxSats,
           onStatus: progress.set,
+        })
+        .catch((err) => {
+          if (from.cover) coverFailedOffers.add(offerKeyOf(target.offer));
+          throw err;
         })
         .finally(() => progress.stop());
       scheduleBatchAtOpen(pos);
@@ -5597,15 +5675,17 @@ function renderFiatSendPending(error) {
   if (error !== undefined) fiatSendError = error || "";
   const record = loadFiatSend(fiatOwner());
   const kind = pendingKind(record);
-  // while the send itself runs there is nothing to tell
-  const show = Boolean(kind) && kind !== "running" && !walletTx.busy();
+  // while the send itself runs there is nothing to tell; a renewal says why the balance is gone for a moment
+  const busy = walletTx.busy();
+  const between = Boolean(record?.cover) && loadPositions()[record.from.positionId]?.status !== "open";
+  const show = Boolean(kind) && kind !== "running" && (!busy || between);
   el.classList.toggle("hidden", !show);
   if (!show) return;
   const amount = fmtFiat(record.debit, record.currency);
   el.innerHTML = kind === "settle" || kind === "putback"
-    ? `⏳ ${kind === "settle" && record.debit > 0 ? `${amount} was sent; your ${record.currency} balance is not up to date yet.` : "A position closed for a send that did not happen is not locked again yet."}` +
+    ? `⏳ ${record.cover ? `The protection of ${fmtFiat(record.parts[0], record.currency)} is being renewed${between ? ": its position is closed, the new one is not open yet. Until then this amount is in bitcoin" : ""}. ${busy ? "Keep the app open." : "The app keeps trying."}` : kind === "settle" && record.debit > 0 ? `${amount} was sent; your ${record.currency} balance is not up to date yet.` : "A position closed for a send that did not happen is not locked again yet."}` +
       (fiatSendError ? ` <span class="muted">${escapeHtml(fiatSendError)}</span>` : "") +
-      `<br/><button class="link-btn warn" data-fiat-send="retry">Finish now</button> <button class="link-btn" data-fiat-send="drop">Stop trying</button>`
+      (busy ? "" : `<br/><button class="link-btn warn" data-fiat-send="retry">Finish now</button> <button class="link-btn" data-fiat-send="drop">Stop trying</button>`)
     : `⚠ A send of ${amount} was interrupted. Check Recent Activity: did the money leave? The app looks too; when it did not, this goes away by itself.` +
       `<br/><button class="link-btn warn" data-fiat-send="paid">Yes, lower my balance</button> <button class="link-btn" data-fiat-send="unpaid">No, keep my balance</button>`;
   el.querySelectorAll("[data-fiat-send]").forEach((b) => {
@@ -5642,11 +5722,12 @@ async function finishFiatSend() {
     return renderFiatSendPending();
   }
   fiatSendInFlight = true;
+  fiatSendError = ""; // of the try before this one
   let failure = "";
   let done = false;
   try {
     await withFiatSendLock(() =>
-      walletTx.run("Finishing a send", async () => {
+      walletTx.run(loadFiatSend(owner)?.cover ? "Renewing your protection" : "Finishing a send", async () => {
         // read again: another tab may have finished it meanwhile
         let record = loadFiatSend(owner);
         const kind = pendingKind(record);
@@ -5654,7 +5735,7 @@ async function finishFiatSend() {
           record = resolveInterrupted(record, false, loadPositions());
           saveFiatSend(owner, record);
         }
-        if (record && pendingKind(record) === "settle") await settleFiatSend(record, fiatSendWallet());
+        if (record && pendingKind(record) === "settle") await (record.cover ? resumeCover : settleFiatSend)(record, fiatSendWallet());
         done = !loadFiatSend(owner);
       })
     );
@@ -5666,6 +5747,97 @@ async function finishFiatSend() {
   }
   renderFiatSendPending(failure);
   if (done) await refresh();
+}
+
+/** Whether the app can close `p` together with the other side, and so renew its protection. */
+function canRenewCover(p) {
+  return !hasLegacyDisputeLeaf(p) && !p.pendingBlindExit && !p.pendingRenew && !p.pendingClose && !p.checkpointInFlight && !p.l1Exit?.stage;
+}
+
+/** What the stable positions are worth whose protection should be renewed now, in the chosen currency; 0: none. */
+function coverDueFiat() {
+  const spot = spots[activeCurrency] || 0;
+  return Object.values(loadPositions())
+    .filter((p) => p?.status === "open" && canRenewCover(p) && coverRenewalDue(p, spots[(p.currency || "USD").toUpperCase()]))
+    .reduce((sum, p) => sum + Number(p.notional ?? p.notionalUsd) * (spot / spots[(p.currency || "USD").toUpperCase()]), 0);
+}
+
+let coverRenewing = null; // the position a tap is renewing; the cards are drawn again meanwhile
+let coverStep = ""; // what its button says
+/** The user's tap on "Renew protection": a new long at the price of now (see renew-cover.js). */
+async function renewCoverNow(id, btn) {
+  if (coverRenewing || walletBusyGuard()) return;
+  const owner = fiatOwner();
+  if (loadFiatSend(owner)) return showToast("Something else of this wallet is not finished yet (see above the balance)", 5000);
+  coverRenewing = id;
+  btn.textContent = coverStep = "Checking…";
+  btn.disabled = true;
+  try {
+    const p = loadPositions()[id];
+    const cur = (p.currency || "USD").toUpperCase();
+    const notional = Number(p.notional ?? p.notionalUsd);
+    const kept = "Your position stays as it is";
+    const { spot } = await fetchGuardSpot(cur, p);
+    if (!(spot > 0)) throw new Error(`No live BTC price of your own yet. ${kept}`);
+    // before anything moves: the new LP answers with a quote for what will be opened
+    coverFailedOffers.clear();
+    const quoted = async (value) => {
+      const target = await awaitCoverTarget(p, value);
+      if (!target) throw new Error(`No LP offers to take the other side now. ${kept}`);
+      return { target, quote: await appWallet.checkedQuote(value, target, cur, "short") };
+    };
+    let { target, quote } = await quoted(notional);
+    const amount = coverAmount({
+      notional,
+      quote,
+      releasedSats: userEquitySats(p, spot, Math.floor(Date.now() / 1000)),
+      spendingSats: (await appWallet.freeCoins()).reduce((sum, v) => sum + Number(v.value), 0),
+    });
+    if (amount < MIN_NOTIONAL) throw new Error(`What closing releases is too little to open again. ${kept}`);
+    if (amount < notional) ({ target, quote } = await quoted(amount));
+    const text = coverConfirmText({ pos: p, amount, offer: target.offer, quote, spot, sym: curSym(cur), fmt: (v) => fmtFiat(v, cur), rate: fmtYield });
+    if (!confirm(text)) return;
+    coverStep = "Renewing…";
+    renderPositions();
+    const record = coverRecord(p, {
+      amount,
+      offerKey: offerKeyOf(target.offer),
+      autoRoll: isP2pPosition(p) ? autoRollNewPositions() : p.autoRoll === true,
+    });
+    const smaller = await withFiatSendLock(() =>
+      runWithStatus(`Renewing the protection of ${id}`, async (onStatus) => {
+        // another tab, or a transaction that went first, may have changed it meanwhile
+        const now = loadPositions()[id];
+        if (now?.status !== "open" || !canRenewCover(now) || loadFiatSend(owner)) throw new Error("This position changed meanwhile");
+        // The coin that is released lives as long as the contract's. Renewing it is done while the
+        // position still protects, not after the close.
+        const coin = contractCoins[now.vtxoTxid];
+        if (coin && !outlivesTerm(coin, coinTermSecs(target))) {
+          onStatus("Renewing the contract's coin first: it expires too soon for the new term…");
+          await appWallet.renewPosition(id, { relays: positionLpTarget(now).relays, onStatus });
+        }
+        return renewCover(record, fiatSendWallet());
+      })
+    );
+    showToast(`Protection renewed: ${fmtFiat(amount - smaller, cur)} is covered about 50% down from here again.`, 8000);
+    await refresh();
+  } catch (err) {
+    reportCaught(err, "renewCoverNow");
+    const half = loadFiatSend(owner)?.cover;
+    const closed = half && loadPositions()[id]?.status === "closed";
+    showToast(
+      closed
+        ? `Closed, but not opened again yet: ${err.message}. The app keeps trying.`
+        : half
+          ? `The renewal is not finished yet: ${err.message}`
+          : `Not renewed: ${err.message}`,
+      9000
+    );
+    renderFiatSendPending(half ? err.message : "");
+  } finally {
+    coverRenewing = null;
+    renderPositions();
+  }
 }
 
 /** The Nostracles this position committed to when it was opened, with their relay status. */
@@ -5729,6 +5901,7 @@ async function resumeHalfDoneSteps(nowMs) {
       });
       checkpointResumeLastAttempt.delete(p.positionId);
       if (r === "cleared") {
+        finishFiatSend(); // a renewal that was waiting for this close is over, and says so no more
         const what = p.checkpointInFlight.kind === "roll" ? "roll" : "close";
         showToast(`⚠ Your ${what} of ${p.positionId} did not happen: it never reached Arkade. The position is still open.`, 9000);
         await refresh();
@@ -5737,6 +5910,7 @@ async function resumeHalfDoneSteps(nowMs) {
         const what = p.checkpointInFlight.kind === "roll" ? "roll" : "close";
         showToast(`✓ Finished the ${what} of ${p.positionId} that was left half done`, 6000);
         await refresh();
+        finishFiatSend(); // it may be the close of a send or a renewal: open again now, not a minute later
       }
     } catch (err) {
       // a price limit doing its job is no bug
@@ -6925,7 +7099,10 @@ async function boot() {
     setAdvanced(true);
     if (warn) {
       setSectionOpen("positions-body", true);
-      $("positions-card").scrollIntoView({ behavior: "smooth", block: "start" });
+      const renew = document.querySelector("[data-renew-cover]");
+      reveal(renew);
+      if (renew) renew.scrollIntoView({ behavior: "smooth", block: "center" });
+      else $("positions-card").scrollIntoView({ behavior: "smooth", block: "start" });
     }
   };
   setAdvanced(advancedOpen);

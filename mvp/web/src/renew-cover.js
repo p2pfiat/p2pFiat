@@ -1,0 +1,174 @@
+// Renewing the protection of a stable position after a fall of BTC. At 25% down half of the long's
+// money is gone. A roll adds no collateral, so the position is closed and opened again at the price
+// of now, against a new long: both sides then have the same reserve again.
+//
+// The steps, and finishing them after an interruption, are those of a send that sends nothing (see
+// fiat-send.js). Pure and DOM-free (the wallet is passed in), so it can be unit-tested in Node.
+import { canFundSend, MIN_NOTIONAL, settleFiatSend } from "./fiat-send.js";
+import { longLockOf } from "./long-lock.js";
+import { reviewQuorum } from "./oracle-choice.js";
+import { coverPrice, equalReservePrice } from "./settle-check.js";
+
+/** The fall since both sides had the same reserve from which the protection is renewed. */
+export const RENEW_COVER_FALL_PCT = 25;
+/** What opening again may cost (0.5%), and the lowest rate; also for the LP's quote, see checkQuote. */
+export const RENEW_COVER_LIMITS = { maxFeeBps: 50, minRateBps: 0 };
+/** What Spending may add, for the spread between closing and opening: 1% of what closing released. */
+const SPENDING_SHARE = 0.01;
+
+/**
+ * How far BTC fell since both sides of the contract had the same reserve, in %; null without the
+ * numbers. From what is in the pool: a roll sets a new opening price, but adds no collateral.
+ */
+export function coverFallPct(pos, spot) {
+  const start = coverPrice(pos, spot) ? equalReservePrice(pos) : null;
+  return start ? (1 - Number(spot) / start) * 100 : null;
+}
+
+/** Whether this wallet's stable position `pos` should get a new long now. */
+export function coverRenewalDue(pos, spot) {
+  const fall = canFundSend(pos) ? coverFallPct(pos, spot) : null;
+  return fall !== null && fall >= RENEW_COVER_FALL_PCT;
+}
+
+/** What the card says then. */
+export function coverRenewalText(pos, spot, sym = "$") {
+  const { price, dropPct } = coverPrice(pos, spot);
+  const at = `${sym}${Math.round(price).toLocaleString("en-US")}`;
+  const fell = `⚠ BTC fell ${Math.floor(coverFallPct(pos, spot))}% since this position had its full reserve.`;
+  return dropPct > 0
+    ? `${fell} You are covered in full down to ${at} (${dropPct < 1 ? "less than 1" : Math.floor(dropPct)}% below now). Renewing brings that back to about 50%.`
+    : `${fell} It no longer covers your full amount. Renewing keeps what is left from falling further.`;
+}
+
+/**
+ * The offer to open again with, from `offers` (best first for the stable side), or null. Only an LP:
+ * an order of another user has an amount of its own. Its oracles must be on the user's list and its
+ * funds proven. A position whose long is locked gets a locked one again when there is one. Offers in
+ * `failed` (keys) come last.
+ */
+export function pickCoverOffer(
+  offers,
+  { pos, approved, limits = RENEW_COVER_LIMITS, offerKey = null, failed = new Set(), keyOf = (o) => o.offerKey }
+) {
+  const all = (offers || []).filter(
+    (o) =>
+      o.makerType !== "p2p" &&
+      o.canFill &&
+      o.pofVerified &&
+      Number(o.spreadBps || 0) <= limits.maxFeeBps &&
+      Number(o.fundingRateBpsPerDay) >= limits.minRateBps &&
+      reviewQuorum(o.oracleQuorum, approved).allApproved
+  );
+  const untried = all.filter((o) => !failed.has(keyOf(o)));
+  const fits = untried.length ? untried : all;
+  const seen = offerKey && fits.find((o) => keyOf(o) === offerKey);
+  if (seen) return seen;
+  return (longLockOf(pos?.disputeManifest) && fits.find((o) => o.longLock)) || fits.find((o) => !o.longLock) || null;
+}
+
+/**
+ * How much to open again, given a `quote` for the whole `notional`: all of it, or what the sats that
+ * closing releases still buy when the price fell through the cover. Spending adds at most 1%: the
+ * user's other bitcoin is not used to make up a loss.
+ */
+export function coverAmount({ notional, quote, releasedSats, spendingSats }) {
+  const needed = Number(quote.userCollateralSats);
+  const have = Number(releasedSats) + Math.min(Number(spendingSats), Number(releasedSats) * SPENDING_SHARE);
+  // a small difference is left to the open itself, which knows the price then
+  if (have >= needed * 0.997) return notional;
+  return Math.floor(notional * (have / needed) * 0.998 * 100) / 100;
+}
+
+/** The most sats the new position may take: what the close paid, and a little from Spending. */
+export const coverMaxSats = (releasedSats) => Math.floor(Number(releasedSats) * (1 + SPENDING_SHARE));
+
+/** The record of a renewal, as fiat-send.js stores one: close `pos`, open `amount` again (all of it by default). */
+export function coverRecord(pos, { amount = null, offerKey = null, autoRoll = pos.autoRoll === true, id = `cover-${Date.now().toString(36)}`, now = Date.now } = {}) {
+  const value = Math.round(Number(pos.notional ?? pos.notionalUsd) * 100) / 100;
+  const notional = amount ?? value;
+  if (!(notional >= MIN_NOTIONAL)) throw new Error("This position is too small to open again");
+  const currency = String(pos.currency || "USD").toUpperCase();
+  return {
+    id,
+    cover: true,
+    state: "sent",
+    at: now(),
+    currency,
+    debit: 0,
+    rate: 1,
+    close: [{ positionId: pos.positionId, value }],
+    parts: [notional],
+    opened: 0,
+    from: {
+      cover: true,
+      positionId: pos.positionId,
+      currency,
+      lpPubkey: pos.lpPubkey || pos.lpPubHex || null,
+      termSecs: Number(pos.termSecs || 86_400),
+      autoRoll,
+      offerKey,
+      disputeManifest: longLockOf(pos.disputeManifest)
+        ? { manifest_version: pos.disputeManifest.manifest_version, side: pos.disputeManifest.side }
+        : null,
+    },
+  };
+}
+
+/** Whether the old position is untouched: open, and no close of it is signed. */
+const untouched = (p) => p?.status === "open" && !p.pendingClose && !p.checkpointInFlight;
+
+/**
+ * Close the old position and open the new one. When nothing was closed the record goes and the error
+ * comes out: the old position still protects. After that the record stays until the new one is open.
+ * Returns how much smaller the new position is.
+ */
+export async function renewCover(record, wallet) {
+  wallet.save(record);
+  try {
+    return await settleFiatSend(record, wallet);
+  } catch (err) {
+    if (untouched(wallet.positions()[record.from.positionId])) wallet.save(null);
+    throw err;
+  }
+}
+
+/**
+ * Finish a renewal that was interrupted: open again when the old position is closed. It never starts
+ * a close: the price and the offer the user agreed to are old by then. A close that was signed is
+ * finished by the app's own check of half-done steps, or found by `wallet.confirmClosed(id)`; until
+ * then this throws and the record stays. When nothing was closed the record goes, and this is null.
+ */
+export async function resumeCover(record, wallet) {
+  const id = record.from.positionId;
+  const old = () => wallet.positions()[id];
+  const drop = () => (wallet.save(null), null);
+  // leaving through Bitcoin: its sats do not come to Spending
+  if (old()?.onchain || old()?.settledOnchain || old()?.pendingDispute || old()?.disputeBroadcastTxid) return drop();
+  if (old()?.status === "open") {
+    if (old().checkpointInFlight) throw new Error("The close of the old position is not finished yet");
+    if (old().pendingClose) await wallet.confirmClosed(id);
+    if (old()?.status === "open") return drop();
+  }
+  return settleFiatSend(record, wallet);
+}
+
+/** What the user agrees to before anything happens; the rate and the fee are those of the LP's `quote`. */
+export function coverConfirmText({ pos, amount = Number(pos.notional ?? pos.notionalUsd), offer, quote, spot, fmt, rate, sym = "$" }) {
+  const notional = Number(pos.notional ?? pos.notionalUsd);
+  const feeBps = Math.max(Number(offer.spreadBps || 0), String(quote.feePayerRole || "user") === "user" ? Number(quote.openingFeeBps || 0) : 0);
+  const fee = (amount * feeBps) / 10_000;
+  const down = (price) => `${sym}${Math.round(price).toLocaleString("en-US")}`;
+  return [
+    `Renew the protection of ${fmt(notional)}?`,
+    "",
+    `• Your position is closed and opened again at about ${down(spot)}, with ${offer.lpName || "LP"} on the other side.`,
+    ...(amount < notional ? [`• What it releases is worth less than before: about ${fmt(amount)} is opened again, not ${fmt(notional)}.`] : []),
+    `• Covered down to about ${down(spot / 2)}, now ${down(coverPrice(pos, spot).price)}.`,
+    `• Your yield: ${rate(Number(quote.fundingRateBpsPerDay ?? 3))}, now ${rate(Number(pos.fundingRateBpsPerDay ?? 3))}.`,
+    `• Cost of opening: ${fee === 0 ? "nothing" : fee < 0.01 ? "less than " + fmt(0.01) : "about " + fmt(fee)}${longLockOf(pos.disputeManifest) ? ". An opening fee you paid before is not returned" : ""}.`,
+    ...(longLockOf(pos.disputeManifest) && !offer.longLock ? ["• The new other side can close at any time: no offer locks it now."] : []),
+    "• If BTC falls between closing and opening, the new position is smaller. Spending adds at most 1%.",
+    "• Between the two steps, about a minute, this amount is in bitcoin. Keep the app open.",
+  ].join("\n");
+}

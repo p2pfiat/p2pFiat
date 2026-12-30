@@ -469,6 +469,23 @@ test("a prepared close only signs, and is told before Arkade is done", async () 
   assert.equal(await wallet.prepareClose(pos.positionId), null, "a closed position is not prepared");
 });
 
+test("a close that never reached Arkade leaves nothing behind", async () => {
+  const pos = Object.values(W.loadPositions()).find((p) => p.status === "open");
+  assert.ok(pos, "an open position to close");
+  const call = wallet.callLp;
+  wallet.callLp = async (t, method, params) => {
+    if (method === "close/finalize") throw new Error("refused");
+    return call(t, method, params);
+  };
+  try {
+    await assert.rejects(wallet.closePosition(pos.positionId), /refused/);
+  } finally {
+    wallet.callLp = call;
+  }
+  const left = W.loadPositions()[pos.positionId];
+  assert.deepEqual([left.status, left.pendingClose, left.checkpointInFlight], ["open", undefined, undefined]);
+});
+
 test("a close with an old price, or whose proposal is gone, asks the LP again", async () => {
   const [one, two] = Object.values(W.loadPositions()).filter((p) => p.status === "open");
   let prepared = await wallet.prepareClose(one.positionId);
@@ -499,6 +516,25 @@ test("a close with an old price, or whose proposal is gone, asks the LP again", 
   } finally {
     wallet.callLp = call;
   }
+});
+
+test("opening again takes what the close released, not more, and gets smaller when BTC fell", async () => {
+  const quoteFor = (price, coins) => ({
+    checkedQuote: async (n) => ({ userCollateralSats: Math.round((n / price) * 1e8) }),
+    freeCoins: async () => coins.map((value) => ({ value })),
+    wallet: { getAddress: async () => "a", send: async () => assert.fail("no coins are merged") },
+  });
+  const run = (price, coins, max) => wallet._quoteForCoins.call(quoteFor(price, coins), 100, 1, {}, "USD", "short", max);
+  // 100 at 50,000 released 200,000 sats
+  assert.equal((await run(50_000, [200_000], 202_000)).notional, 100);
+  // 5% lower, nothing else in Spending: smaller, not stuck
+  const fell = await run(47_500, [200_000], 202_000);
+  assert.ok(fell.notional > 94.9 && fell.notional <= 95, String(fell.notional));
+  // the same with a lot in Spending: 1% of it at most
+  const rich = await run(47_500, [200_000, 5_000_000], 202_000);
+  assert.ok(rich.notional > 95.8 && rich.notional <= 95.95, String(rich.notional));
+  assert.ok(Number(rich.q.userCollateralSats) <= 202_000);
+  await assert.rejects(run(50_000, [1_000], 202_000), /too little to open again/);
 });
 
 // ------------------------------------------------------------------ coins combined before the click

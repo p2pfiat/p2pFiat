@@ -217,7 +217,8 @@ export async function settleFiatSend(record, wallet) {
     if (!made) {
       made = await wallet.open({
         notional: parts[i],
-        minNotional: Math.max(MIN_NOTIONAL, (cents(parts[i]) - cents(slackOf(parts[i]))) / 100),
+        // a renewal opens what is left, however much the price moved (see renew-cover.js)
+        minNotional: record.cover ? MIN_NOTIONAL : Math.max(MIN_NOTIONAL, (cents(parts[i]) - cents(slackOf(parts[i]))) / 100),
         currency: record.from.currency,
         from: record.from,
         tag,
