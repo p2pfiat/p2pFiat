@@ -1904,6 +1904,7 @@ export class BrowserP2pFiatWallet {
     onOrderFilled = null,
     longLock = false, // the long side cannot leave before the end of the term (contract v9)
     lockedOrders = LOCKED_P2P_ORDERS,
+    onStatus = null,
   }) {
     const cur = String(currency || "USD").toUpperCase();
     const pair = `BTC-${cur}`;
@@ -1917,12 +1918,18 @@ export class BrowserP2pFiatWallet {
     if (longLock) {
       const why = lockedOrderRefusal({ termSecs, totalCollateralSats: priced.totalCollateralSats, watchtowerPubHex: getWatchtowerPubkey() });
       if (why) throw new Error(why);
-      await this._renewForLockedTerm(requiredSats, { termSecs, longLock });
     }
+    // An order is filled with one coin
+    if (!(await this.ownVtxos()).some((v) => Number(v.value) >= requiredSats)) {
+      tellApp(onStatus, "Combining your coins into one for this order…");
+      await this.combineAhead({ need: requiredSats, termSecs: coinTermSecs({ termSecs, longLock }) }, { forOrder: true });
+    }
+    if (longLock) await this._renewForLockedTerm(requiredSats, { termSecs, longLock });
     const vtxos = await this.ownVtxos();
     const spendable = vtxos.filter((v) => Number(v.value) >= requiredSats);
     const totalAvail = vtxos.reduce((s, v) => s + Number(v.value || 0), 0);
     if (spendable.length === 0) {
+      if (totalAvail >= requiredSats) throw new Error("Your Spending is split over small coins that cannot be combined right now; try again in a few minutes");
       throw new Error(`Need a spendable Arkade VTXO >= ${requiredSats.toLocaleString()} sats to post this order`);
     }
 
@@ -4182,9 +4189,11 @@ export class BrowserP2pFiatWallet {
   /**
    * Which of `coins` to combine before the click, or null when that does not help or is not free:
    * another transaction is running, or a coin would expire before the term ends (the combined coin
-   * expires with the first of them).
+   * expires with the first of them). Nor while this user's own order is out, but for the order itself:
+   * whoever takes it would be refused until the new coin is there.
    */
-  _coinsToCombine(coins, { need, termSecs }) {
+  _coinsToCombine(coins, { need, termSecs }, { forOrder = false } = {}) {
+    if (!forOrder && Date.now() / 1000 <= Number(this.activeP2pOrder?.expiresAt || 0)) return null;
     if (this.arkOnline === false || this._coins.size() > 0 || Number(this.info?.fees?.txFeeRate || 0) > 0) return null;
     const live = coins.filter((c) => isLiveCoin(c));
     if (live.some((c) => Number(c.value) >= need)) return null;
@@ -4196,9 +4205,9 @@ export class BrowserP2pFiatWallet {
    * without change there is nothing an operator can keep. `onSend()` is called right before that.
    * Resolves to true once the new coin is there, to false when there was nothing to do.
    */
-  async combineAhead({ need, termSecs }, { onSend = null } = {}) {
+  async combineAhead({ need, termSecs }, { onSend = null, forOrder = false } = {}) {
     const since = Date.now() - 1;
-    const coins = this._coinsToCombine(await this.ownVtxos(), { need, termSecs });
+    const coins = this._coinsToCombine(await this.ownVtxos(), { need, termSecs }, { forOrder });
     const address = coins && (await this.wallet.getAddress());
     // A P2P request from someone else does not go through the app's queue: it may have taken a coin
     // while we were looking. From this check to the reservation nothing else can run.

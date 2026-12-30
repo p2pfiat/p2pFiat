@@ -618,6 +618,23 @@ test("the app is not told when combining would not help", async () => {
   }
 });
 
+test("while this user's own order is out, its coins are not combined for something else", async () => {
+  // live 2026-12-30: whoever took the order was refused, "Maker lacks sufficient spendable Arkade VTXO"
+  await withCoins([[9_000], [9_000]], async ({ sends }) => {
+    const split = { need: 17_000, termSecs: DAY };
+    try {
+      wallet.activeP2pOrder = { expiresAt: Math.floor(Date.now() / 1000) + 60 };
+      assert.deepEqual((await prepareSplit()).asked, []);
+      assert.equal(await wallet.combineAhead(split), false);
+      assert.equal(sends.length, 0);
+      wallet.activeP2pOrder.expiresAt -= 120; // the order has run out
+      assert.equal(await wallet.combineAhead(split), true);
+    } finally {
+      wallet.activeP2pOrder = null;
+    }
+  });
+});
+
 test("a coin that a P2P request takes meanwhile is neither spent nor given back", async () => {
   for (const keep of [true, false]) {
     await withCoins([[9_000], [9_000]], async ({ sends }) => {
