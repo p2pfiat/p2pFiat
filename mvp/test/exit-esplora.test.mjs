@@ -6,7 +6,7 @@ import { ExitEsploraProvider, PACKAGE_QUERY } from "../web/src/exit-esplora.js";
 
 const answer = (status, body) => {
   const asked = [];
-  globalThis.fetch = async (url, opts) => (asked.push([String(url), opts?.method, opts?.body]), new Response(typeof body === "string" ? body : JSON.stringify(body), { status }));
+  globalThis.fetch = async (url, opts) => (asked.push([String(url), opts?.method, opts?.body, opts?.signal instanceof AbortSignal]), new Response(typeof body === "string" ? body : JSON.stringify(body), { status }));
   return asked;
 };
 
@@ -14,7 +14,7 @@ test("a package goes out without a limit on unspendable outputs, also through th
   const ok = { package_msg: "success", "tx-results": {} };
   const asked = answer(200, ok);
   assert.deepEqual(await new ExitEsploraProvider("http://x.test/api").broadcastTransaction("aa", "bb"), ok);
-  assert.deepEqual(asked, [["http://x.test/api/txs/package?maxburnamount=21000000", "POST", '["aa","bb"]']]);
+  assert.deepEqual(asked, [["http://x.test/api/txs/package?maxburnamount=21000000", "POST", '["aa","bb"]', true]]);
 });
 
 test("a refused package says why", async () => {

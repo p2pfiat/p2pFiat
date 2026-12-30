@@ -10,6 +10,9 @@ import { EsploraProvider } from "@arkade-os/sdk";
 /** All bitcoin there is: no limit. The watchtower asks the same (watchtower/src/client.rs). */
 export const PACKAGE_QUERY = "?maxburnamount=21000000";
 
+/** As long as the watchtower waits. After it the step is looked at again, so nothing is sent twice. */
+const PACKAGE_TIMEOUT_MS = 15_000;
+
 export class ExitEsploraProvider extends EsploraProvider {
   /** As in the SDK, but for the query. Throws with the reasons when the network refuses the package. */
   async broadcastPackage(parent, child) {
@@ -17,6 +20,7 @@ export class ExitEsploraProvider extends EsploraProvider {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify([parent, child]),
+      signal: AbortSignal.timeout(PACKAGE_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`Failed to broadcast package: ${await res.text().catch(() => "")} (${res.status})`);
     const result = await res.json();
