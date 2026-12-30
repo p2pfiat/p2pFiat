@@ -66,6 +66,7 @@ test("rate for a term: a contract close by, interpolated between two, or the nea
   assert.equal(rateNote(rateAt(curve, 365), 365), "longest quote: 6 months");
   assert.equal(rateNote({ apr: 4, from: [12, 26] }, 14), "interpolated from 12 and 26 days");
   assert.equal(rateNote({ apr: 4, from: [26, 61] }, 45), "interpolated from 26 days and 2 months");
+  assert.equal(rateNote({ apr: 4, from: [43, 73] }, 61), "interpolated from 43 days and 2 months");
   assert.equal(rateNote(null, 30), "");
 });
 

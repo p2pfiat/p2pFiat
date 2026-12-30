@@ -77,11 +77,10 @@ export function rateAt(curve, days) {
   return { apr, from: Math.abs(near[0] - days) <= days / 10 ? [near[0]] : [a[0], b[0]] };
 }
 
-/** The term of a contract in words: below six weeks in days, or two of them would both be "1 month". */
+/** The term of a contract in words: in days until it rounds to 2 months, so that no two read "1 month". */
 const quoteTerm = (days) => {
-  const inDays = days < 42;
-  const n = Math.round(inDays ? days : days / MONTH_DAYS);
-  return `${n} ${inDays ? "day" : "month"}${n === 1 ? "" : "s"}`;
+  const n = Math.round(days / MONTH_DAYS);
+  return n >= 2 ? `${n} months` : `${Math.round(days)} days`;
 };
 
 /** What to tell the user about where a rate comes from; "" when a contract of that term exists. */
