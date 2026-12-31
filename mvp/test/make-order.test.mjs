@@ -5,15 +5,16 @@ import {
   bpsPerDayToApr,
   chartRange,
   fairFeeBps,
-  feeShare,
-  isFirstInLine,
+  feeAtTerm,
   isFunded,
   lockedFeeBps,
+  nearestRivals,
   offerApr,
   orderResult,
   paybackDays,
   roundRate,
   splitOffers,
+  standing,
   suggestFee,
   suggestLocked,
   suggestRate,
@@ -77,71 +78,65 @@ test("the open fee is a cost for the taker, spread over the term", () => {
   near(takerApr({ apr: 3, days: 73, feeBps: 100 }, "long"), 8);
 });
 
-test("a short starts at the lowest yield, a long at the highest, and both are first in line", () => {
+/** What `side` starts with and how it then stands, against these offers. */
+const start = (side, offers, x = {}) => {
+  const terms = { side, days: 7, market: MARKET, ...x };
+  const list = nearestRivals(splitOffers(offers, { ...terms, longLock: x.longLock }).competing, terms);
+  const s = suggestRate(list, terms);
+  return { list, apr: s?.apr, standing: s && standing(list, { ...terms, ...s }) };
+};
+
+test("a short starts at the lowest yield of its rivals, a long at the highest, not at the market rate", () => {
   const cases = [
-    { side: "short", offers: [lp(10.95), user("short", 4.2)], apr: 3.5 }, // others ask more: the market is lower
-    { side: "short", offers: [lp(10.95), user("short", 3.2)], apr: 3.1 }, // equal is not first
-    { side: "short", offers: [user("short", 3.5)], apr: 3.4 },
-    { side: "long", offers: [user("long", 3)], apr: 3.5 }, // others pay less: the market is higher
-    { side: "long", offers: [lp(10.95), user("long", 4)], apr: 11 },
-    { side: "long", offers: [user("long", 3.5)], apr: 3.6 },
-    { side: "long", offers: [lp(3.6, { spread: 10 })], apr: 3.5 }, // the LP's fee already makes the difference
+    ["short", [user("short", 4.6), user("short", 4.2), user("short", 5)], 4.2],
+    ["short", [user("short", 3.2)], 3.2],
+    ["long", [user("long", 3), user("long", 2.8)], 3],
+    ["long", [lp(10.95), user("long", 4)], 11],
   ];
-  for (const { side, offers, apr } of cases) {
-    const { competing } = splitOffers(offers, { side, days: 7 });
-    const terms = { side, days: 7, market: MARKET };
-    assert.deepEqual(suggestRate(competing, terms), { apr });
-    assert.ok(isFirstInLine(competing, { ...terms, apr }));
+  for (const [side, offers, apr] of cases) {
+    const s = start(side, offers);
+    assert.deepEqual([s.apr, s.standing], [apr, "equal"]);
   }
-});
-
-test("an own open fee makes the suggested rate better for the other side", () => {
   for (const side of ["short", "long"]) {
-    const { competing } = splitOffers([user(side, 4, { days: 365 })], { side, days: 365 });
-    const terms = { side, days: 365, market: MARKET, feeBps: 50 };
-    const s = suggestRate(competing, terms);
-    assert.deepEqual(s, { apr: side === "short" ? 3.4 : 4.6 });
-    assert.ok(isFirstInLine(competing, { ...terms, apr: s.apr }));
+    const s = start(side, []);
+    assert.deepEqual([s.apr, s.standing], [3.5, "alone"], "the market rate without rivals");
   }
 });
 
-test("orders of other terms are compared by their distance to the market", () => {
-  // 0.4 above the market of 6 months is 0.4 above that of 1 month
-  const { competing } = splitOffers([user("long", 4.3, { days: 180 })], { side: "long", days: 30 });
-  assert.deepEqual(suggestRate(competing, { side: "long", days: 30, market: MARKET }), { apr: 4 });
+test("three rivals: of the same term first, then of the nearest shorter or longer one", () => {
+  const at = (apr, days) => user("short", apr, { days });
+  const days = (offers, own) => start("short", offers, { days: own }).list.map((o) => o.days);
+  const book = [at(4, 7), at(3, 14), at(4, 61), at(4, 91), at(4, 274)];
+  assert.deepEqual(days(book, 30), [61, 14, 91]);
+  assert.deepEqual(days(book, 7), [7, 14, 61]);
+  assert.deepEqual(days(book, 213), [274, 91, 61]);
+  // enough of the same term: the best three of them, also when another term asks less
+  const same = [at(5, 30), at(4.4, 30), at(4.2, 30), at(4.8, 30), at(1, 14)];
+  const s = start("short", same, { days: 30 });
+  s.list.forEach((o, i) => near(o.apr, [4.2, 4.4, 4.8][i]));
+  assert.equal(s.apr, 4.2);
+  // too few: the rate of the nearest term counts as it is
+  assert.equal(start("short", [at(5, 30), at(3, 14)], { days: 30 }).apr, 3);
+});
+
+test("first, equal or behind: with the open fee, spread over the term of each order", () => {
+  const list = start("short", [user("short", 4, { days: 30, spread: 50 })], { days: 30 }).list; // 10.1% a year for the long
+  const at = (apr, feeBps, days = 30) => standing(list, { side: "short", days, apr, feeBps });
+  assert.deepEqual([at(4, 50), at(4, 45), at(4, 55), at(9, 0), at(11, 0)], ["equal", "first", "behind", "first", "behind"]);
+  assert.equal(at(4, 100, 61), "equal", "twice the fee over twice the term");
+  assert.equal(standing([], { side: "long", days: 7, apr: 1 }), "alone");
 });
 
 test("one absurd order does not steer the suggestion; without a market rate there is none", () => {
-  const suggest = (side, offers, market = MARKET) => suggestRate(splitOffers(offers, { side, days: 7 }).competing, { side, days: 7, market });
-  assert.deepEqual(suggest("long", [user("long", 60)]), { apr: 3.5 });
-  assert.deepEqual(suggest("long", [user("long", 60), user("long", 4)]), { apr: 4.1 }, "the serious order still counts");
-  assert.deepEqual(suggest("short", [user("short", -20)]), { apr: 3.5 });
-  assert.deepEqual(suggest("short", [user("short", 0.05)]), { apr: 0 });
-  assert.deepEqual(suggest("short", [user("short", -2)]), { apr: 0 }, "a short does not start by paying");
-  assert.deepEqual(suggest("short", [user("short", 2)]), { apr: 1.9 });
-  assert.deepEqual(suggest("short", []), { apr: 3.5 });
-  assert.equal(suggest("short", [user("short", 4)], null), null);
-  assert.equal(suggest("short", [], null), null);
-});
-
-test("a high open fee: such an order is no competition and does not steer the suggestion", () => {
-  const suggest = (side, offers) => suggestRate(splitOffers(offers, { side, days: 7 }).competing, { side, days: 7, market: MARKET });
-  assert.deepEqual(suggest("short", [user("short", 2, { spread: 500 }), user("short", 3)]), { apr: 2.9 });
-  assert.deepEqual(suggest("long", [user("long", 5.2, { spread: 500 }), user("long", 4)]), { apr: 4.1 });
-  // also when it is the only one
-  assert.deepEqual(suggest("short", [user("short", 2, { spread: 500 })]), { apr: 3.5 });
-  assert.deepEqual(suggest("long", [user("long", 5.2, { spread: 500 })]), { apr: 3.5 });
-});
-
-test("the open fee of an order is spread over its own term, not over the user's", () => {
-  const first = (offer, days, apr, market = MARKET) => isFirstInLine(splitOffers([offer], { side: "short", days }).competing, { side: "short", days, market, apr });
-  for (const market of [MARKET, null]) {
-    // 0.1% for 1 day is 36.5% a year
-    assert.equal(first(lp(3.5, { days: 1, spread: 10 }), 30, 30, market), true);
-    // 0.5% for 30 days is 6.1% a year
-    assert.equal(first(lp(3.5, { days: 30, spread: 50 }), 1, 9, market), true);
-    assert.equal(first(lp(3.5, { days: 30, spread: 50 }), 1, 10, market), false);
-  }
+  const apr = (side, offers, x) => start(side, offers, x).apr;
+  assert.equal(apr("long", [user("long", 60)]), 3.5);
+  assert.equal(apr("long", [user("long", 60), user("long", 4)]), 4, "the serious order still counts");
+  assert.equal(apr("long", [user("long", 5.2, { spread: 500 })]), 3.5, "nor one with a high open fee");
+  assert.equal(apr("short", [user("short", -20)]), 3.5);
+  assert.equal(apr("short", [user("short", -2)]), 0, "a short does not start by paying");
+  assert.equal(apr("short", [user("short", -0.5)], { market: [[7, -0.3]] }), -0.5, "unless the market does");
+  assert.equal(apr("short", [user("short", 4)], { market: null }), undefined);
+  assert.equal(start("short", [user("short", 4)], { market: null }).list.length, 1, "but the orders are shown");
 });
 
 test("funded: an LP for the user's amount, an order for its own amount at its own price", () => {
@@ -158,16 +153,11 @@ test("funded: an LP for the user's amount, an order for its own amount at its ow
   assert.equal(isFunded(user("short", 3, looked(20_000)), at), false, "no amount");
 });
 
-test("a negative market rate works too", () => {
-  const { competing } = splitOffers([user("short", -0.5)], { side: "short", days: 30 });
-  assert.deepEqual(suggestRate(competing, { side: "short", days: 30, market: [[30, -0.3]] }), { apr: -0.6 });
-});
-
 // an order with a locked term: the short gives `fee` bps, whoever placed it
 const locked = (makerSide, apr, fee, x = {}) => user(makerSide, apr, { days: 90, longLock: true, spread: lockedFeeBps(makerSide, fee), ...x });
 const lockedTerms = (side, x = {}) => ({ side, days: 90, market: MARKET, ...x });
-const rivals = (side, offers) => splitOffers(offers, { side, days: 90, longLock: true }).competing;
-const firstWith = (side, offers, { apr, feeBps }) => isFirstInLine(rivals(side, offers), { ...lockedTerms(side), apr, feeBps: lockedFeeBps(side, feeBps) });
+const rivals = (side, offers) => nearestRivals(splitOffers(offers, { side, days: 90, longLock: true }).competing, lockedTerms(side));
+const stands = (side, offers, { apr, feeBps }) => standing(rivals(side, offers), { ...lockedTerms(side), apr, feeBps: lockedFeeBps(side, feeBps) });
 
 test("the opening fee is a part of the yield, from the short to the long, whoever placed the order", () => {
   assert.equal(wholeFeeBps(3.65, 100), 100);
@@ -181,13 +171,13 @@ test("the opening fee is a part of the yield, from the short to the long, whoeve
   assert.ok(Object.is(lockedFeeBps("short", 0), 0));
   for (const maker of ["short", "long"]) {
     const [o] = splitOffers([locked(maker, 3.65, 45)], { side: maker, days: 90, longLock: true }).competing;
-    near(feeShare(o, maker), 0.5);
+    assert.equal(feeAtTerm(o, { makerSide: maker, days: 90 }), 45);
+    assert.equal(feeAtTerm(o, { makerSide: maker, days: 30 }), 15, "as much per day");
     // 3.65% a year less 0.45% per 90 days, for both sides
     for (const taker of ["short", "long"]) if (taker !== maker) near(takerApr(o, taker), 1.825);
     near(orderResult({ side: maker, apr: 3.65, days: 90, feeBps: o.feeBps, notional: 1000 }).total, maker === "short" ? 4.5 : -4.5);
   }
-  assert.equal(feeShare({ apr: 0, days: 90, feeBps: 0 }, "long"), 0);
-  assert.equal(feeShare({ apr: 3, days: 1, feeBps: 500 }, "long"), 1);
+  assert.equal(feeAtTerm({ days: 90, feeBps: 40 }, { makerSide: "short", days: 90 }), 0, "a fee to the short is no opening fee");
 });
 
 test("only orders that lock the long compete with one that does", () => {
@@ -196,63 +186,35 @@ test("only orders that lock the long compete with one that does", () => {
   assert.deepEqual(competing.map((o) => o.offer.makerType), ["lp"]);
 });
 
-test("a locked order starts at the market with a fair fee, or just ahead of the best other order", () => {
+test("a locked order starts at the best rate and the best fee of its rivals", () => {
   for (const side of ["short", "long"]) assert.deepEqual(suggestLocked([], lockedTerms(side)), { apr: 3.7, feeBps: fairFeeBps(3.7, 90) });
   assert.equal(suggestLocked([], lockedTerms("short", { market: null })), null);
+  const three = (side) => [locked(side, 4.2, 30), locked(side, 3.9, 10), locked(side, 4.5, 50)];
   const cases = [
-    ["short", [locked("short", 3.7, 39)], { apr: 3.7, feeBps: 40 }],
-    ["short", [locked("short", 3.7, 0), locked("short", 3.7, 39)], { apr: 3.7, feeBps: 40 }],
-    // another rate with another fee is the same to the other side: keep the market rate
-    ["short", [locked("short", 3.9, 39)], { apr: 3.7, feeBps: 35 }],
-    ["short", [locked("short", 3.5, 39)], { apr: 3.7, feeBps: 44 }],
-    ["short", [locked("short", 15, 300)], { apr: 3.7, feeBps: 22 }],
-    ["short", [locked("short", 20, 400)], { apr: 3.7, feeBps: 0 }],
-    // the others ask more than the market
-    ["short", [locked("short", 4.5, 0)], { apr: 3.7, feeBps: 0 }],
-    // the start value of an earlier order can be beaten
-    ["short", [locked("short", 3.7, 46)], { apr: 3.7, feeBps: 47 }],
-    ["short", [locked("short", 3, 39)], { apr: 3.7, feeBps: 57 }],
-    ["long", [locked("long", 3.7, 39)], { apr: 3.7, feeBps: 38 }],
-    // the others give more than the market and ask nothing
-    ["long", [locked("long", 3.7, 0)], { apr: 3.8, feeBps: 2 }],
-    ["long", [locked("long", 3, 0)], { apr: 3.7, feeBps: 17 }],
+    ["short", three("short"), { apr: 3.9, feeBps: 50 }, "first"], // the lowest yield, the highest fee
+    ["long", three("long"), { apr: 4.5, feeBps: 10 }, "first"], // the highest interest, the lowest fee
+    ["short", [locked("short", 3.7, 39)], { apr: 3.7, feeBps: 39 }, "equal"],
+    ["long", [locked("long", 3.7, 0)], { apr: 3.7, feeBps: 0 }, "equal"],
+    // never more than the whole yield
+    ["short", [locked("short", 2, 10), locked("short", 5, 100)], { apr: 2, feeBps: wholeFeeBps(2, 90) }, "first"],
+    // the fee of another term: as much per day
+    ["short", [locked("short", 3.7, 80, { days: 180 })], { apr: 3.7, feeBps: 40 }, "equal"],
+    // absurd ones count for nothing
+    ["short", [locked("short", -20, 0)], { apr: 3.7, feeBps: 46 }, "alone"],
+    ["long", [locked("long", 15, 300)], { apr: 3.7, feeBps: 46 }, "alone"],
   ];
-  for (const [side, offers, want] of cases) {
+  for (const [side, offers, want, place] of cases) {
     const s = suggestLocked(rivals(side, offers), lockedTerms(side));
-    assert.deepEqual(s, { ...want });
-    assert.ok(firstWith(side, offers, s), JSON.stringify(want));
-    // one basis point less is not enough
-    if (s.feeBps > 0) assert.equal(firstWith(side, offers, { ...s, feeBps: s.feeBps + (side === "short" ? -1 : 1) }), false);
+    assert.deepEqual(s, want);
+    assert.equal(stands(side, offers, s), place);
   }
-  // no yield to give a fee from: a lower rate then
-  const negative = { side: "short", days: 90, market: [[90, -0.3]] };
-  assert.deepEqual(suggestLocked(rivals("short", [locked("short", -0.3, 0)]), negative), { apr: -0.4, feeBps: 0 });
 });
 
-test("locked: a short gives at most the whole yield, a long goes as high as serious others", () => {
-  const start = (side, ...offers) => suggestLocked(rivals(side, offers), lockedTerms(side));
-  const market = { apr: 3.7, feeBps: fairFeeBps(3.7, 90) };
-  assert.deepEqual(start("short", locked("short", 3.7, 70)), { apr: 3.7, feeBps: 71 });
-  assert.deepEqual(start("short", locked("short", 3.7, 91)), { apr: 3.7, feeBps: wholeFeeBps(3.7, 90) });
-  assert.deepEqual(start("short", locked("short", -20, 0)), market, "absurd");
-  assert.equal(start("long", locked("long", 5.4, 0)).apr, 5.5);
-  assert.deepEqual(start("long", locked("long", 30, 0)), market, "absurd");
-  // a long who asks everything: a fair fee is still first in line
-  assert.deepEqual(start("long", locked("long", 3.7, 91)), market);
-  assert.deepEqual(start("long", locked("long", 9, 500)), market);
-});
-
-test("the most competitive fee follows the rate that the user chose", () => {
-  const fee = (side, offers, apr) => suggestFee(rivals(side, offers), { ...lockedTerms(side), apr });
-  const offers = [locked("short", 3.7, 40)]; // 2.1% a year after the fee
-  for (const apr of [3, 3.7, 5]) {
-    const f = fee("short", offers, apr);
-    assert.ok(firstWith("short", offers, { apr, ...f }));
-    assert.equal(firstWith("short", offers, { apr, feeBps: f.feeBps - 1 }), false);
-  }
-  assert.deepEqual(fee("short", offers, 1.5), { feeBps: 0 }, "the rate alone is good enough");
-  assert.deepEqual(fee("long", [locked("long", 3.7, 0)], 3), { feeBps: 0 }, "no fee makes this rate first in line");
-  assert.deepEqual(fee("short", [], 5), { feeBps: fairFeeBps(5, 90) });
+test("the most competitive fee stays the same with another rate, up to the whole yield", () => {
+  const fee = (side, offers, apr) => suggestFee(rivals(side, offers), { ...lockedTerms(side), apr }).feeBps;
+  const offers = [locked("short", 3.7, 40)];
+  assert.deepEqual([5, 3, 1].map((apr) => fee("short", offers, apr)), [40, 40, wholeFeeBps(1, 90)]);
+  assert.equal(fee("short", [], 5), fairFeeBps(5, 90));
 });
 
 test("result: the short gets the interest, the long pays it, the maker gets the open fee", () => {

@@ -561,7 +561,8 @@ body {
 }
 .order-legend {
   display: flex;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 2px 16px;
   margin-top: 4px;
 }
 .order-legend .mark {
@@ -580,7 +581,7 @@ body {
 .order-fee-scale { display: grid; grid-template-columns: 1fr auto 1fr; }
 .order-fee-scale > :last-child { text-align: right; }
 .mark.take { background: #34d399; transform: rotate(45deg); }
-.mark.compete { background: #facc15; border-radius: 50%; }
+.mark.compete { background: var(--accent); border-radius: 50%; }
 .order-result {
   margin-bottom: 8px;
   padding: 8px 10px;
@@ -607,7 +608,7 @@ body {
 .rate-chart .market { fill: none; stroke: #5b9dff; stroke-width: 2; stroke-linejoin: round; }
 .rate-chart .market-now { fill: #5b9dff; }
 .rate-chart .take { fill: #34d399; }
-.rate-chart .compete { fill: #facc15; }
+.rate-chart .compete { fill: var(--accent); stroke: var(--card); stroke-width: 1.5; }
 .rate-line { cursor: ns-resize; touch-action: none; outline: none; }
 .rate-line line { stroke: var(--accent); stroke-width: 2; }
 .rate-line [data-knob] { fill: var(--accent); }
