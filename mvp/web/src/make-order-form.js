@@ -1,7 +1,8 @@
 // The Make Order form: side, amount, term, rate (dragged in the chart) and open fee. With terms that
 // lock the long side (`lockedTerms`) the term is a slider of 1 week to 9 months, and the fee goes from the
 // short to the long: a slider from nothing to the whole yield. Rate and fee start at those of the best of
-// the (at most three) competing orders that the form shows.
+// the (at most three) competing orders that the form shows. While no locked order competes, the LPs'
+// short offers without a lock are the guide for the rate.
 // main.js gives it the data and does the publishing and taking.
 
 import {
@@ -11,9 +12,9 @@ import {
   feeAtTerm,
   isFunded,
   lockedFeeBps,
-  nearestRivals,
   orderResult,
   paybackDays,
+  rivalsOrGuides,
   roundRate,
   splitOffers,
   standing,
@@ -42,8 +43,9 @@ const COSTLY = 2; // so many points worse than the market rate is worth a warnin
 const FAR = 5; // an order this many points from the market rate does not stretch the chart: it is shown at the edge
 
 const $ = (id) => document.getElementById(id);
-const pct = (v, digits = 1) => `${(v + 0).toFixed(digits)}%`;
-const daysText = (days) => `${Math.round(days)} day${Math.round(days) === 1 ? "" : "s"}`;
+const pct = (v, digits = 1) => `${(digits === 1 ? roundRate(v) : v + 0).toFixed(digits)}%`;
+const count = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+const daysText = (days) => (days < 1 ? count(Math.max(1, Math.round(days * 24)), "hour") : count(Math.round(days), "day"));
 const termText = (days, locked) => (locked && lockedTermText(days * DAY)) || daysText(days);
 const aboutText = (days) => (days < 60 ? daysText(days) : monthsText(Math.round((days * 12) / 365)));
 
@@ -103,10 +105,11 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
       (o) => isFunded(o, { amount: amt, spot: m.spot }) && (o.makerType === "p2p" || !(amt > 0) || !(amt < o.minNotionalUsd || amt > o.maxNotionalUsd)),
     );
     const terms = { side, days: days(), market: rates.today };
-    const { takeable, competing } = splitOffers(offers, { ...terms, longLock: lockedTerms, ownPubkey: m.ownPubkey });
+    const split = splitOffers(offers, { ...terms, longLock: lockedTerms, ownPubkey: m.ownPubkey });
+    const { takeable } = split;
     takeable.sort((a, b) => fits(b, amt) - fits(a, amt)); // first those for this amount
-    const rivals = nearestRivals(competing, terms);
-    return { ...m, takeable, rivals, terms, amt, suggestion: (lockedTerms ? suggestLocked : suggestRate)(rivals, terms) };
+    const { rivals, guided } = rivalsOrGuides(split, terms);
+    return { ...m, takeable, rivals, guided, terms, amt, suggestion: (lockedTerms ? suggestLocked : suggestRate)(rivals, terms) };
   }
 
   const setFee = (bps) => {
@@ -166,6 +169,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
       return fits(o, v.amt) && (side === "short" ? theirs >= net : theirs <= net);
     });
     if (asGood) return ["good", "An offer below is at least as good for you: take it, no need to wait."];
+    if (v.guided) return ["", "No order with a locked term competes with you right now. LP offers without a lock are your guide."];
     return {
       alone: ["", `No competing orders right now${rateAt(rates.today, v.terms.days) ? ": the market rate is your guide" : ""}.`],
       first: ["good", "First in line: better for the other side than the competing orders."],
@@ -206,7 +210,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
       el.title = title(o);
       return el;
     };
-    $("p2p-fee-marks").replaceChildren(...v.takeable.map((o) => mark(o, "take", other)), ...v.rivals.map((o) => mark(o, "compete", side)));
+    $("p2p-fee-marks").replaceChildren(...v.takeable.map((o) => mark(o, "take", other)), ...(v.guided ? [] : v.rivals).map((o) => mark(o, "compete", side)));
   }
 
   /** What locked terms mean for each side: who can close when, and how it ends. */
@@ -272,7 +276,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
     // the most competitive first; the term where it is another one than the user's
     const other = (o) => (Math.abs(o.days - v.terms.days) < 0.01 ? "" : ` (${termText(o.days, o.offer.longLock)})`);
     const rivals = [...v.rivals].sort((a, b) => (short ? a.apr - b.apr : b.apr - a.apr)).map((o) => pct(o.apr) + other(o));
-    $("p2p-rivals").textContent = rivals.length ? `Competes with you: ${rivals.join(", ")}` : "No competing orders right now";
+    $("p2p-rivals").textContent = rivals.length ? `${v.guided ? "Your guide, LP offers without a lock" : "Competes with you"}: ${rivals.join(", ")}` : "No competing orders right now";
     const note = rateNote(mkt, v.terms.days);
     $("p2p-rate-note").textContent = note ? ` · ${note}` : "";
 

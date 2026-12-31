@@ -12,6 +12,7 @@ import {
   offerApr,
   orderResult,
   paybackDays,
+  rivalsOrGuides,
   roundRate,
   splitOffers,
   standing,
@@ -64,7 +65,7 @@ test("only offers of the same term can be taken; a lock is a minimum for the sho
   assert.deepEqual(terms([lp(4, { days: 90 })], "short", 90, true), [], "a short who wants the lock gets it");
   assert.deepEqual(terms([lp(4, { days: 90 })], "long", 90, true), [90], "no lock is fine for a long");
   const empty = splitOffers([lp(4, { canFill: false }), user("short", 1, { canFill: false })], { side: "short", days: 7 });
-  assert.deepEqual(empty, { takeable: [], competing: [] }, "an order without coins behind it counts for nothing");
+  assert.deepEqual(empty, { takeable: [], competing: [], guides: [] }, "an order without coins behind it counts for nothing");
 });
 
 test("absurd rates and broken offers are ignored", () => {
@@ -186,6 +187,25 @@ test("only orders that lock the long compete with one that does", () => {
   assert.equal(rivals("short", [lp(3), user("short", 3, { days: 90 }), locked("short", 3, 40)]).length, 1);
   const { competing } = splitOffers([lp(3), locked("short", 3, 40)], { side: "short", days: 30 });
   assert.deepEqual(competing.map((o) => o.offer.makerType), ["lp"]);
+});
+
+test("without a locked rival the LPs' short offers are the guide for the rate, not for the fee", () => {
+  const short = [lp(1, { days: 1 / 24, spread: 1 }), lp(11, { days: 1, spread: 1 })]; // what LP-Home offers
+  const by = (side, offers, opts = {}) => rivalsOrGuides(splitOffers(offers, { side, days: 90, longLock: true }), lockedTerms(side, opts));
+  for (const [side, apr] of [["short", 1], ["long", 11]]) {
+    const v = by(side, short);
+    assert.equal(v.guided, true);
+    assert.deepEqual(v.rivals.map((o) => Math.round(o.days * 24)), [24, 1], "the nearest term first");
+    assert.deepEqual(suggestLocked(v.rivals, lockedTerms(side)), { apr, feeBps: fairFeeBps(apr, 90) }, "half of the yield, whatever the spread");
+    // one locked rival, and the short offers do not count any more
+    const real = by(side, [...short, locked(side, 3.9, 30)]);
+    assert.deepEqual([real.guided, real.rivals.length, real.rivals[0].offer.longLock], [false, 1, true]);
+    // an absurd one is no rival, so the guides stay
+    assert.equal(by(side, [...short, locked(side, 60, 30)]).guided, true);
+  }
+  assert.deepEqual(by("short", [user("short", 3, { days: 1 })]), { rivals: [], guided: false }, "only an LP");
+  assert.deepEqual(by("short", [lp(40, { days: 1 })]), { rivals: [], guided: false }, "nor a rate far from the market");
+  assert.deepEqual(splitOffers(short, { side: "short", days: 1 }).guides, [], "an order without a lock has real rivals");
 });
 
 test("a locked order starts at the best rate and the best fee of its rivals", () => {
