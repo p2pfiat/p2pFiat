@@ -14,6 +14,10 @@ export const OPEN_RETRY_MS = 5_000;
 export const OPEN_COIN_WAIT_MS = 60_000;
 export const OPEN_COIN_POLL_MS = 5_000;
 
+/** An order of a user is filled one part at a time (15 to 25 s each): then the taker's app waits for its turn. */
+const TURN_TRIES = 8;
+export const openTries = (err) => (/being filled right now/i.test(String(err?.message || err || "")) ? TURN_TRIES : OPEN_TRIES);
+
 /** Combining coins sends a little more than needed, so a new quote a moment later still fits. */
 export const COMBINE_MARGIN = 1.003;
 
@@ -23,7 +27,7 @@ export const COMBINE_MARGIN = 1.003;
  */
 export function isRetryableOpenError(err) {
   if (err?.spotMismatch || err?.noIndependentSpot) return false;
-  return /timeout|timed out|no reliable BTC\/[A-Z]{3} price|renewing its coins|quote expired|unknown quoteId/i.test(
+  return /timeout|timed out|no reliable BTC\/[A-Z]{3} price|renewing its coins|being filled right now|quote expired|unknown quoteId/i.test(
     String(err?.message || err || "")
   );
 }

@@ -21,18 +21,35 @@ test("the amount of a picked order is exact, only while the field, side and orde
 
 test("an order is let go for good when the user changes the amount or side, an LP's offer is not", () => {
   const p = createOfferPick();
-  p.choose("k", order);
-  assert.deepEqual([p.key, p.quorum, p.isOrder], ["k", quorum, true]);
-  p.amountOrSideChanged();
-  assert.deepEqual([p.key, p.quorum, p.isOrder], [null, null, false]);
+  for (const change of ["amountChanged", "sideChanged"]) {
+    p.choose("k", order);
+    assert.deepEqual([p.key, p.quorum, p.isOrder], ["k", quorum, true]);
+    p[change]();
+    assert.deepEqual([p.key, p.quorum, p.isOrder], [null, null, false]);
+  }
   assert.equal(p.notional("20000", "long", live(), NOW), null, "not back with the same amount");
 
   assert.equal(p.choose("lp", { oracleQuorum: quorum }), null);
-  p.amountOrSideChanged();
+  p.amountChanged();
+  p.sideChanged();
   assert.equal(p.dropIfGone(new Map(), NOW), false);
   assert.deepEqual([p.key, p.quorum], ["lp", quorum]);
   p.clear();
   assert.deepEqual([p.key, p.quorum], [null, null]);
+});
+
+test("an order that is taken in parts stays picked with any amount, as an LP's offer", () => {
+  const p = createOfferPick();
+  const parts = { ...order, exactNotional: undefined, minNotionalUsd: 10, maxNotionalUsd: 50 };
+  assert.equal(p.choose("k", parts, 20), "40000", "the amount that was set");
+  assert.equal(p.notional("40000", "long", live(parts), NOW), 20);
+  assert.equal(p.choose("k", parts, 3), "20000", "or the nearest");
+  assert.equal(p.choose("k", parts, 99), "100000");
+  p.amountChanged();
+  assert.equal(p.key, "k");
+  assert.equal(p.notional("30000", "long", live(parts), NOW), null, "then the field counts");
+  p.sideChanged();
+  assert.equal(p.key, null);
 });
 
 test("picking an LP after an order forgets the amount of the order", () => {

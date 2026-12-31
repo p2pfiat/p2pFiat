@@ -86,7 +86,7 @@ import {
   OPEN_COIN_POLL_MS,
   OPEN_COIN_WAIT_MS,
   OPEN_RETRY_MS,
-  OPEN_TRIES,
+  openTries,
   isProposalGone,
   planOpenCoin,
 } from "./open-recovery.js";
@@ -95,7 +95,6 @@ import { forgetSignedCoin, loadSignedCoins, rememberSignedCoin, signedCoinDue } 
 import {
   isP2pFeeBps,
   sanitizeP2pSpreadBps,
-  priceP2pQuote,
   counterpartyPubHex,
   isP2pMaker,
   isP2pPosition,
@@ -103,7 +102,8 @@ import {
   computeP2pCloseSplit,
   verifyP2pCloseFinalize,
 } from "./p2p-close.js";
-import { BEING_FILLED, ORDER_REFRESH_SECS, ORDER_SHOWN_SECS, clearAllMyOrders, clearMyOrder, fillAlone, fillState, loadMyOrder, saveMyOrder } from "./my-order.js";
+import { BEING_FILLED, ORDER_REFRESH_SECS, ORDER_SHOWN_SECS, clearAllMyOrders, clearMyOrder, fillAlone, loadFills, loadMyOrder, saveFills, saveMyOrder } from "./my-order.js";
+import { orderLeft, partsNow, pricePart, smallestPart } from "./order-parts.js";
 import {
   LOCKED_P2P_ORDERS,
   checkTakerCoin,
@@ -112,7 +112,6 @@ import {
   lockedOrderRefusal,
   lockedQuoteFields,
   p2pBackupWatchtowers,
-  priceLockedP2pQuote,
 } from "./p2p-open.js";
 import { contractFields, withUserRefundSig, withUserSig } from "./contract-papers.js";
 import { ExitEsploraProvider } from "./exit-esplora.js";
@@ -1884,6 +1883,7 @@ export class BrowserP2pFiatWallet {
     side = "short",
     currency = "USD",
     notional = 5,
+    minNotional = notional, // the smallest part that someone can take
     spotPrice = 60000,
     spreadBps = 0,
     fundingRateBpsPerDay = 3,
@@ -1902,17 +1902,18 @@ export class BrowserP2pFiatWallet {
     const cleanSpread = sanitizeP2pSpreadBps(spreadBps);
     if (longLock && !lockedOrders) throw new Error("Orders that lock the long side are not available yet");
     if (!isP2pFeeBps(cleanSpread, { takerSide, longLock })) throw new Error("Only a long who is locked for the term can be paid an opening fee");
-    const priced = (longLock ? priceLockedP2pQuote : priceP2pQuote)({ side: takerSide, notional, spotPrice, spreadBps: cleanSpread });
+    if (!(Number(minNotional) > 0 && Number(minNotional) <= Number(notional))) throw new Error("The smallest part must be above 0 and at most the whole amount");
+    const terms = { takerSide, notional: Number(notional), minNotional: Number(minNotional), spreadBps: cleanSpread, termSecs: Number(termSecs || 86_400), longLock: Boolean(longLock) };
+    const priced = pricePart(terms, terms.notional, spotPrice);
     const requiredSats = priced.lpCollateralSats;
-    if (longLock) {
-      const why = lockedOrderRefusal({ termSecs, totalCollateralSats: priced.totalCollateralSats, watchtowerPubHex: getWatchtowerPubkey() });
-      if (why) throw new Error(why);
-    }
+    const why = this._lockRefusal(terms, priced);
+    if (why) throw new Error(why);
     await this._readyOrderCoin(requiredSats, { termSecs, longLock }, onStatus);
     const vtxos = (await this.ownVtxos()).filter((v) => isLiveCoin(v)); // no other can fill it
-    const spendable = vtxos.filter((v) => Number(v.value) >= requiredSats);
     const totalAvail = vtxos.reduce((s, v) => s + Number(v.value || 0), 0);
-    if (spendable.length === 0) {
+    // one coin fills a part: without one for all of it, it is shown for as much as the largest one covers
+    const parts = partsNow(terms, { left: terms.notional, coinSats: this._largestOrderCoin(vtxos, terms), spotPrice, watchtowerPubHex: getWatchtowerPubkey() });
+    if (parts.problem || totalAvail < requiredSats) {
       if (totalAvail >= requiredSats) throw new Error("Your Spending is split over small coins that cannot be combined right now; try again in a few minutes");
       throw new Error(`Need a spendable Arkade VTXO >= ${requiredSats.toLocaleString()} sats to post this order`);
     }
@@ -1921,17 +1922,14 @@ export class BrowserP2pFiatWallet {
     const lpName = displayName ? `${displayName} (P2P)` : "P2P Peer";
     const nowSecs = Math.floor(Date.now() / 1000);
     const ord = {
+      ...terms,
       pair,
       currency: cur,
       makerSide,
-      takerSide,
-      notional: Number(notional),
       spotPrice: Number(spotPrice),
-      spreadBps: cleanSpread,
+      parts, // what it can be taken for now
       makerFundingBps: Number(fundingRateBpsPerDay),
       takerFundingBps: -Number(fundingRateBpsPerDay),
-      termSecs: Number(termSecs || 86_400),
-      longLock: Boolean(longLock),
       lpName,
       oracleQuorum: quorum,
       expiresAt: nowSecs + Number(expirySecs),
@@ -1961,7 +1959,9 @@ export class BrowserP2pFiatWallet {
       { need, termSecs: coinTermSecs(terms) },
       { forOrder: true, onSend: () => tellApp(onStatus, "Combining your coins into one for this order…") }
     );
-    if (terms.longLock) await this._renewForLockedTerm(need, terms);
+    if (!terms.longLock) return;
+    const largest = Math.max(0, ...(await this.ownVtxos()).filter(isLiveCoin).map((v) => Number(v.value)));
+    await this._renewForLockedTerm(Math.min(need, largest), terms); // a smaller coin can still fill a part
   }
 
   /** What the relays get: the order for a short while, or (`cancel`) the word that it is gone. */
@@ -1970,7 +1970,8 @@ export class BrowserP2pFiatWallet {
       pair: ord.pair,
       currency: ord.currency,
       makerSide: ord.makerSide,
-      notional: ord.notional,
+      notional: ord.parts?.max ?? ord.notional,
+      minNotional: ord.parts?.min ?? smallestPart(ord),
       spotPrice: ord.spotPrice,
       spreadBps: ord.spreadBps,
       fundingRateBpsPerDay: ord.makerFundingBps,
@@ -2001,12 +2002,35 @@ export class BrowserP2pFiatWallet {
     return state === "free" || this._p2pOpening ? ord : null;
   }
 
-  /** "gone" (expired, or another copy of the app cancelled or replaced it), or what fillState says. */
+  /**
+   * "gone" (expired, or another copy of the app cancelled or replaced it), "free" (someone can take a part),
+   * "filled" (nothing left to take), or "busy" (it depends on a part whose outcome is not known yet).
+   */
   _orderState(ord) {
-    const nowSecs = Math.floor(Date.now() / 1000);
     const kept = ord.kept ? loadMyOrder(this.nostrKey.pubHex, getArkUrl()) : ord;
-    if (nowSecs > ord.expiresAt || kept?.id !== ord.id) return "gone";
-    return fillState(kept.filling, loadPositions(), nowSecs);
+    if (Date.now() / 1000 > ord.expiresAt || kept?.id !== ord.id) return "gone";
+    const { left, busy } = this.leftOfOrder(ord);
+    return left >= smallestPart(ord) ? "free" : busy ? "busy" : "filled";
+  }
+
+  /** What is left of this user's order: { left, busy }, see orderLeft. */
+  leftOfOrder(ord) {
+    return orderLeft(ord, this._fillsOf(ord), loadPositions(), Math.floor(Date.now() / 1000));
+  }
+
+  _fillsOf(ord) {
+    // `filling`: how an app of before 2027 noted a try to fill the whole of it
+    const older = ord.filling ? [{ ...ord.filling, notional: ord.notional }] : [];
+    return [...older, ...(ord.kept ? loadFills(ord.id, getArkUrl()) : ord.fills || [])];
+  }
+
+  /** Notes a try to fill a part, or (`done`) that it worked. False when the browser does not keep it. */
+  _noteFill(ord, fill) {
+    const fills = [...(ord.kept ? loadFills(ord.id, getArkUrl()) : ord.fills || []).filter((f) => f.positionId !== fill.positionId), fill];
+    ord.fills = fills;
+    // cancelled meanwhile, and perhaps replaced: the list that is kept now is of another order
+    if (!ord.kept || loadMyOrder(this.nostrKey.pubHex, getArkUrl())?.id !== ord.id) return true;
+    return saveFills(ord.id, fills, getArkUrl());
   }
 
   /** The order of this user while someone takes it and Arkade has not confirmed that yet, or null. */
@@ -2031,27 +2055,26 @@ export class BrowserP2pFiatWallet {
     return spot;
   }
 
-  /** What the order costs both sides at `spotPrice`. */
-  _priceOrder(ord, spotPrice) {
-    const terms = { side: ord.takerSide, notional: ord.notional, spotPrice, spreadBps: ord.spreadBps || 0 };
-    return (ord.longLock ? priceLockedP2pQuote : priceP2pQuote)(terms);
-  }
-
   /** Why the long side cannot be locked at this price and with the watchtower of now, or null. */
   _lockRefusal(ord, { totalCollateralSats }) {
     return ord.longLock ? lockedOrderRefusal({ ...ord, totalCollateralSats, watchtowerPubHex: getWatchtowerPubkey() }) : null;
   }
 
-  /** Why the order cannot be taken at this price, { text, coins } (`coins`: readyP2pOrder may help), or null. */
-  async _orderProblem(ord, spot) {
-    if (!(spot > 0)) return { text: "this app has no recent BTC price" };
-    const priced = this._priceOrder(ord, spot);
-    const why = this._lockRefusal(ord, priced);
-    if (why) return { text: why };
-    const need = priced.lpCollateralSats;
-    const fits = (v) => isLiveCoin(v) && Number(v.value) >= need && (!ord.longLock || (firstExpiry([v]) && outlivesTerm(v, coinTermSecs(ord))));
-    if ((await this.ownVtxos()).some(fits)) return null;
-    return { text: `your Spending has no coin of ${need.toLocaleString("en-US")} sats${ord.longLock ? " that lasts long enough" : ""} for it now`, coins: true };
+  /** The sats of the largest of `coins` that a part of the order can be filled with. */
+  _largestOrderCoin(coins, ord) {
+    const usable = (v) => isLiveCoin(v) && (!ord.longLock || (firstExpiry([v]) && outlivesTerm(v, coinTermSecs(ord))));
+    return Math.max(0, ...coins.filter(usable).map((v) => Number(v.value)));
+  }
+
+  /**
+   * What the order can be taken for at this price: { min, max }, or why it cannot be taken:
+   * { problem: { text, coins } } (`coins`: readyP2pOrder may help).
+   */
+  async _orderParts(ord, spot) {
+    if (!(spot > 0)) return { problem: { text: "this app has no recent BTC price" } };
+    const coinSats = this._largestOrderCoin(await this.ownVtxos(), ord);
+    const { left } = this.leftOfOrder(ord);
+    return partsNow(ord, { left, coinSats, spotPrice: spot, watchtowerPubHex: getWatchtowerPubkey() });
   }
 
   /**
@@ -2073,7 +2096,7 @@ export class BrowserP2pFiatWallet {
 
   async _sendOrderAgain(ord) {
     const spot = Math.round(await this._orderSpot(ord));
-    const problem = await this._orderProblem(ord, spot);
+    const { problem = null, ...parts } = await this._orderParts(ord, spot);
     const coins = problem ? [] : await this.ownVtxos();
     // meanwhile it may be cancelled or taken
     if (this.liveP2pOrder() !== ord || this._p2pOpening) return;
@@ -2081,6 +2104,7 @@ export class BrowserP2pFiatWallet {
     ord.paused = problem;
     if (!problem) {
       ord.spotPrice = spot;
+      ord.parts = parts;
       const availableSats = coins.reduce((sum, v) => sum + Number(v.value || 0), 0);
       const pub = await publishOfferEvent(this._orderEvent(ord, { availableSats }), getNostrRelays());
       if (pub.accepted > 0) ord.checkedAt = Math.floor(Date.now() / 1000); // else again in a minute
@@ -2090,10 +2114,10 @@ export class BrowserP2pFiatWallet {
     this._saveOrder(ord);
   }
 
-  /** Keeps the order as it is now, but never one that is gone, and never forgets that it is being filled. */
-  _saveOrder(ord, change = {}) {
+  /** Keeps the order as it is now, but never one that is gone. */
+  _saveOrder(ord) {
     const kept = ord.kept && loadMyOrder(this.nostrKey.pubHex, getArkUrl());
-    if (kept?.id === ord.id) saveMyOrder({ ...ord, filling: kept.filling, ...change }, this.nostrKey.pubHex, getArkUrl());
+    if (kept?.id === ord.id) saveMyOrder(ord, this.nostrKey.pubHex, getArkUrl());
   }
 
   /** Makes a coin ready for an order that is paused for the lack of one. Goes through the app's queue. */
@@ -2101,7 +2125,7 @@ export class BrowserP2pFiatWallet {
     const ord = this.liveP2pOrder();
     const spot = ord ? await this._orderSpot(ord) : 0;
     if (!(spot > 0)) return;
-    await this._readyOrderCoin(this._priceOrder(ord, spot).lpCollateralSats, ord, onStatus);
+    await this._readyOrderCoin(pricePart(ord, this.leftOfOrder(ord).left, spot).lpCollateralSats, ord, onStatus);
     await this.keepP2pOrder();
   }
 
@@ -2128,11 +2152,25 @@ export class BrowserP2pFiatWallet {
     if (!(await lasts())) throw new Error("Your coins expire on Arkade too soon for this term and could not be renewed yet; try again in a few minutes");
   }
 
-  async cancelP2pOrder() {
-    const ord = this.activeP2pOrder;
-    this.activeP2pOrder = null;
-    this._p2pQuotes?.clear();
-    this._p2pPendingOpens?.clear();
+  /** After a part was taken: the rest goes to the order book again, as soon as the change of the coin is there. */
+  async _showWhatIsLeft(ord) {
+    for (let i = 0; i < 6; i++) {
+      const { problem } = await this._orderParts(ord, Math.round(await this._orderSpot(ord)));
+      if (!problem?.coins) break;
+      await new Promise((r) => setTimeout(r, 1_500));
+    }
+    await this._keeping?.catch(() => {});
+    ord.checkedAt = 0;
+    await this.keepP2pOrder();
+  }
+
+  /** Takes the order out of the order book: the user cancels it, or nothing is left of it. */
+  async cancelP2pOrder(ord = this.activeP2pOrder) {
+    if (this.activeP2pOrder === ord) {
+      this.activeP2pOrder = null;
+      this._p2pQuotes?.clear();
+      this._p2pPendingOpens?.clear();
+    }
     if (!ord) return null;
     clearMyOrder(ord.id, getArkUrl());
     await this._keeping?.catch(() => {}); // or the order that is being sent now would come after this
@@ -2197,9 +2235,10 @@ export class BrowserP2pFiatWallet {
       };
     }
 
-    // An order is filled once: nobody else gets a price, or holds a coin, while someone takes it
+    // One at a time: nobody else gets a price, or holds a coin, while someone takes a part. Their app asks again.
     const notWhileFilling = () => {
-      if (this._p2pOpening) throw new Error(BEING_FILLED);
+      if (!this._p2pOpening) return;
+      throw new Error(this._orderState(ord) === "free" ? BEING_FILLED : "Someone else is taking this order");
     };
 
     if (method === "quote") {
@@ -2213,13 +2252,21 @@ export class BrowserP2pFiatWallet {
         throw new Error("This order locks the long side for its term, which your app does not know yet: refresh the app");
       }
       if (!ord.longLock && params.longLock === true) throw new Error("This order does not lock the long side");
-      const notional = ord.notional;
+      // as an LP: any amount from the smallest part to what is left
+      const notional = Number(params.notional ?? params.notionalUsd ?? ord.notional);
+      const checkAmount = () => {
+        const { left } = this.leftOfOrder(ord);
+        if (notional > left) throw new Error(`Only ${left} ${ord.currency} of this order is left`);
+        if (!(notional >= smallestPart(ord))) throw new Error(`This order can be taken from ${smallestPart(ord)} to ${left} ${ord.currency}`);
+      };
+      checkAmount();
       // the price of now, not that of when the order was posted: BTC may have moved since
       const spotPrice = Math.round(await this._orderSpot(ord));
       if (!(spotPrice > 0)) throw new Error("The other side's app has no recent BTC price; try again in a minute");
       if (this.liveP2pOrder() !== ord) throw new Error("No active P2P order");
       notWhileFilling();
-      const priced = this._priceOrder(ord, spotPrice);
+      checkAmount();
+      const priced = pricePart(ord, notional, spotPrice);
       // BTC or the settings may have changed since the order was posted
       const refusal = this._lockRefusal(ord, priced);
       if (refusal) throw new Error(`The other side cannot fill this order now: ${refusal}`);
@@ -2604,24 +2651,26 @@ export class BrowserP2pFiatWallet {
       attachTapscriptSig(signedArkTx, 1, this.userKey.pubXOnly, pend.makerLeafHash, pend.makerArkSig);
 
       this._p2pOpening = true;
+      let stillLeft = 0;
       try {
         await fillAlone(pend.ord.id, async () => {
           // another copy of the app may have begun, or cancelled the order
           const state = this._orderState(pend.ord);
           if (state !== "free") throw new Error(state === "busy" ? BEING_FILLED : "This order is not open any more");
+          const { left } = this.leftOfOrder(pend.ord);
+          if (pend.quote.notional > left) throw new Error(`Only ${left} ${pend.ord.currency} of this order is left`);
+          const fill = { positionId: makerPos.positionId, at: Math.floor(Date.now() / 1000), notional: pend.quote.notional };
+          if (!this._noteFill(pend.ord, fill)) throw new Error("The other side's browser cannot keep this order any more");
           // Kept before the open is sent: when this app or the reply is lost now, `reconcilePendingPositions`
           // finds out on Arkade whether the contract is there.
           const map = loadPositions();
-          const nowSecs = Math.floor(Date.now() / 1000);
           map[makerPos.positionId] = {
             ...makerPos,
             status: "pending",
-            pendingSince: nowSecs,
+            pendingSince: fill.at,
             inputOutpoint: { txid: pend.reservedCoin.txid, vout: Number(pend.reservedCoin.vout) },
           };
           savePositions(map);
-          pend.ord.filling = { positionId: makerPos.positionId, at: nowSecs }; // also when the browser keeps nothing
-          this._saveOrder(pend.ord, { filling: pend.ord.filling });
           tellApp(this.onMyOrderChanged);
           await this._sendP2pOpen(pend, signedArkTx, takerCkSigned).catch((err) => {
             const map = loadPositions();
@@ -2629,6 +2678,8 @@ export class BrowserP2pFiatWallet {
             savePositions(map);
             throw err;
           });
+          this._noteFill(pend.ord, { ...fill, done: true });
+          stillLeft = this.leftOfOrder(pend.ord).left; // now: an order that is filled is forgotten at once
         });
       } finally {
         this._p2pOpening = false;
@@ -2647,9 +2698,9 @@ export class BrowserP2pFiatWallet {
         this.registerWithWatchtower(makerPos.positionId, makerWt).catch(() => {});
       }
 
-      const cb = pend.ord.onOrderFilled;
-      await this.cancelP2pOrder().catch(() => {});
-      cb?.(makerPos);
+      if (this._orderState(pend.ord) === "free") this._showWhatIsLeft(pend.ord).catch(() => {}); // else in a minute
+      else await this.cancelP2pOrder(pend.ord).catch(() => {});
+      tellApp(pend.ord.onOrderFilled, makerPos, stillLeft);
       return takerPos;
     }
 
@@ -4519,13 +4570,13 @@ export class BrowserP2pFiatWallet {
     // A quote, asked again when the LP does not answer in time or cannot answer right now
     const getQuote = async (label) => {
       for (let i = 1; ; i++) {
-        status(i === 1 ? label : `Asking the LP for a quote again (try ${i} of ${OPEN_TRIES})…`);
+        status(i === 1 ? label : `Asking the LP for a quote again (try ${i})…`);
         try {
           if (opts.minNotional) ({ q, notional } = await this._quoteForCoins(notional, opts.minNotional, t, cur, posSide, opts.maxSats));
           else q = await this.checkedQuote(notional, t, cur, posSide, { maxDriftPct: opts.maxDriftPct ?? null });
           return;
         } catch (err) {
-          if (!isRetryableOpenError(err) || i >= OPEN_TRIES) throw err;
+          if (!isRetryableOpenError(err) || i >= openTries(err)) throw err;
           status(`The LP did not give a quote (${err.message}); asking again in ${OPEN_RETRY_MS / 1000} s…`);
           await new Promise((r) => setTimeout(r, OPEN_RETRY_MS));
         }
@@ -4591,17 +4642,17 @@ export class BrowserP2pFiatWallet {
       status(
         attempt === 1
           ? "Asking the LP for the contract…"
-          : `Asking the LP for the contract again (try ${attempt} of ${OPEN_TRIES})…`
+          : `Asking the LP for the contract again (try ${attempt})…`
       );
       try {
         prop = await this._askOpenContract(t, q, userVtxo);
       } catch (err) {
-        if (!isRetryableOpenError(err) || attempt >= OPEN_TRIES) throw err;
+        if (!isRetryableOpenError(err) || attempt >= openTries(err)) throw err;
         status(
-          `${/timeout|timed out/i.test(String(err?.message || "")) ? "The LP did not answer in time" : `The LP could not answer right now (${err.message})`}; asking again in ${OPEN_RETRY_MS / 1000} s with a new quote (try ${attempt + 1} of ${OPEN_TRIES})…`
+          `${/timeout|timed out/i.test(String(err?.message || "")) ? "The LP did not answer in time" : `The LP could not answer right now (${err.message})`}; asking again in ${OPEN_RETRY_MS / 1000} s with a new quote (try ${attempt + 1})…`
         );
         await new Promise((r) => setTimeout(r, OPEN_RETRY_MS));
-        await getQuote(`Getting a new quote from the LP (try ${attempt + 1} of ${OPEN_TRIES})…`);
+        await getQuote(`Getting a new quote from the LP (try ${attempt + 1})…`);
         if (Number(userVtxo.value) < Number(q.userCollateralSats)) {
           // the price moved: the coin no longer covers the new quote
           this._coins.release(userVtxo);

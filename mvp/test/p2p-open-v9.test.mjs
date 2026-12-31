@@ -48,6 +48,7 @@ import { LocalOrderBook, computeEventId, verifyOfferEvent } from "../web/src/off
 import { pickAutoOffer } from "../web/src/oracle-choice.js";
 import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, checkTakerCoin, lockedTermText, openFeeText, orderAmountInput, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
 import { buildQuorumForPreset } from "../web/src/offerbook.js";
+import { openTries } from "../web/src/open-recovery.js";
 import { setServerKeys } from "../web/src/server-key.js";
 import { clearAllWalletAuth } from "../web/src/nostr-account.js";
 import { createCoinReservations } from "../web/src/tx-queue.js";
@@ -594,6 +595,131 @@ test("two copies that get a signed open at the same moment send one", async () =
   }
 });
 
+/** A coin for `name`: the simulated Arkade gives no change. */
+function coin(name, sats = 200_000) {
+  const id = (++txid).toString(16).padStart(64, "0");
+  ark.coins.set(`${id}:0`, { txid: id, vout: 0, value: sats, owner: name, isSpent: false, script: hex.encode(wallets[name].userArkScript.pkScript), expiresAt: new Date(Date.now() + 5 * DAY * 1000) });
+}
+const until = async (ok) => {
+  for (let i = 0; i < 300 && !ok(); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(ok());
+};
+
+test("an order is taken in parts, until less than the smallest part is left", async () => {
+  for (const side of ["long", "short"]) {
+    fresh();
+    const filled = [];
+    const both = { side, notional: 50, minNotional: 10, expirySecs: DAY, fundingRateBpsPerDay: side === "long" ? -2 : 2, onOrderFilled: (p, left) => filled.push([p.notional, left]) };
+    await post(both);
+    const range = () => ((o) => [o.minNotionalUsd, o.maxNotionalUsd, o.exactNotional])(shownOrders().at(-1));
+    assert.deepEqual(range(), [10, 50, undefined]);
+    await assert.rejects(take({}, 60), /Only 50 USD of this order is left/);
+    await assert.rejects(take({}, 9), /can be taken from 10 to 50 USD/);
+    nothingHappened();
+    for (const name of ["taker", "maker"]) coin(name);
+    const first = await take({}, 20);
+    assert.deepEqual([first.notional, records("maker")[first.positionId].notional], [20, 20]);
+    await until(() => published.length === 2);
+    assert.deepEqual(range(), [10, 30, undefined], "the rest is offered at once");
+
+    // the rest also after a reload, and only that
+    assert.equal(await as("maker", (w) => w.leftOfOrder(w.activeP2pOrder).left), 30);
+    assert.ok(await reload({ onOrderFilled: both.onOrderFilled }));
+    await assert.rejects(take({}, 31), /Only 30 USD/);
+    const second = await take({}, 25);
+    assert.notEqual(second.positionId, first.positionId);
+    assert.deepEqual(filled, [[20, 30], [25, 5]]);
+    assert.equal(shownOrders().at(-1).availableLiquiditySats, 0, "5 is less than the smallest part");
+    assert.equal(wallets.maker.activeP2pOrder, null);
+    assert.equal(await reload(), null);
+    assert.deepEqual([...stores.maker.keys()].filter((k) => k.startsWith("p2pfiat_my_p2p_order")), []);
+  }
+});
+
+test("a part whose outcome is not known is not offered again, the rest is", async () => {
+  fresh();
+  await post({ notional: 50, minNotional: 10, expirySecs: DAY });
+  const send = W.BrowserP2pFiatWallet.prototype._sendP2pOpen;
+  wallets.maker._sendP2pOpen = async () => {
+    throw new Error("connection lost");
+  };
+  try {
+    await assert.rejects(take({}, 30), /connection lost/);
+  } finally {
+    wallets.maker._sendP2pOpen = send;
+    delete wallets.maker._sendP2pOpen;
+  }
+  const left = () => as("maker", (w) => w.leftOfOrder(w.activeP2pOrder));
+  assert.deepEqual(await left(), { left: 20, busy: true });
+  await assert.rejects(take({}, 21), /Only 20 USD/);
+  assert.equal((await take({}, 10)).status, "open");
+  assert.deepEqual(await left(), { left: 10, busy: true });
+  // Arkade never got it
+  const [lost] = Object.values(records("maker")).filter((p) => p.status === "pending");
+  stores.maker.set(LS_POSITIONS, JSON.stringify({ ...records("maker"), [lost.positionId]: { ...lost, openRefused: true } }));
+  assert.deepEqual(await left(), { left: 40, busy: false });
+});
+
+test("an order that is filled leaves the order book, also when the screen looks at it first", async () => {
+  fresh();
+  await post({ expirySecs: DAY });
+  wallets.maker.onMyOrderChanged = () => wallets.maker.liveP2pOrder(); // as the banner does
+  try {
+    await take();
+  } finally {
+    delete wallets.maker.onMyOrderChanged;
+  }
+  assert.equal(shownOrders().at(-1).availableLiquiditySats, 0);
+});
+
+test("a fill that ends after the user posted another order leaves the list of that order alone", async () => {
+  fresh();
+  await post({ notional: 50, minNotional: 10, expirySecs: DAY });
+  await as("maker", (w) => {
+    const old = w.activeP2pOrder;
+    const next = { ...old, id: "next" };
+    localStorage.setItem([...stores.maker.keys()].find((k) => k.startsWith("p2pfiat_my_p2p_order")), JSON.stringify({ ...next, owner: w.nostrKey.pubHex }));
+    w._noteFill(next, { positionId: "n", at: 1, notional: 30, done: true });
+    w._noteFill(old, { positionId: "o", at: 1, notional: 10, done: true });
+    assert.equal(w.leftOfOrder({ ...next, fills: [] }).left, 20);
+  });
+});
+
+test("two users with a proposal for the same part: only the first one gets it", async () => {
+  fresh();
+  for (const name of ["taker", "maker"]) coin(name);
+  await post({ notional: 50, minNotional: 10, expirySecs: DAY });
+  const quote = (notional) => as("taker", (w) => w.callLp({ pubkey: nostr.maker.pubHex }, "quote", { notional, longLock: true, maxManifestVersion: 9 }));
+  await assert.rejects(quote(50.01), /Only 50 USD/);
+  assert.equal((await quote(50)).notional, 50);
+  let first;
+  tamper = async (m, r) => {
+    if (m === "open/propose" && !first) {
+      first = true;
+      first = await take({}, 30); // the other one is quicker
+    }
+    return r;
+  };
+  await assert.rejects(take({}, 30), /Only 20 USD of this order is left/);
+  assert.deepEqual(Object.values(records("maker")).map((p) => [p.positionId, p.notional]), [[first.positionId, 30]]);
+  await assert.rejects(quote(20.01), /Only 20 USD/);
+  assert.equal((await quote(20)).notional, 20);
+});
+
+test("who comes second waits for his turn", async () => {
+  fresh();
+  await post({ notional: 50, minNotional: 10, expirySecs: DAY });
+  wallets.maker._p2pOpening = true;
+  setTimeout(() => (wallets.maker._p2pOpening = false), 500);
+  const status = [];
+  const o = offer();
+  const target = { pubkey: o.pubkey, preferNip17: true, offer: o, termSecs: o.termSecs, longLock: true };
+  const pos = await as("taker", (w) => w.openPosition(10, target, o.lpName, "USD", o.takerSide, { openMode: "fast", onStatus: (t) => status.push(t) }));
+  assert.equal(pos.status, "open");
+  assert.ok(status.some((t) => /being filled right now/.test(t)));
+  assert.deepEqual([openTries(new Error("This order is being filled right now")), openTries(new Error("timeout"))], [8, 3]);
+});
+
 test("while someone takes the order nobody else gets a price or holds a coin", async () => {
   fresh();
   await post();
@@ -875,7 +1001,7 @@ test("while Arkade works on an open, the maker's coin stays held and the order c
     wallets.maker.arkProvider = real;
   }
   assert.equal(sent, 1);
-  assert.match(second?.message, /being filled right now/);
+  assert.match(second?.message, /Someone else is taking this order/);
   assert.equal(wallets.maker._coins.isReserved(coin), false);
 
   // only the user who asked for a proposal can finish it
@@ -1080,16 +1206,16 @@ test("the amount of an order fits the amount field: sats for a long, else fiat",
     fresh();
     await post({ side, notional, longLock: false, termSecs: DAY });
     const o = offer();
-    const input = orderAmountInput(o);
+    const input = orderAmountInput(o, notional);
     assert.equal(input, side === "long" ? String(notional) : String(Math.round((notional / SPOT) * 1e8)));
     if (side === "short") assert.equal(Number(((Number(input) / 1e8) * SPOT).toFixed(2)), notional);
-    assert.equal(orderAmountInput({ ...o, makerType: "lp" }), null);
-    assert.equal(orderAmountInput({ ...o, exactNotional: undefined }), null);
+    assert.equal(orderAmountInput({ ...o, makerType: "lp" }, notional), null);
+    assert.equal(orderAmountInput(o, 0), null);
     for (const spotPrice of [undefined, 0, -1, NaN, Infinity]) {
-      assert.equal(orderAmountInput({ ...o, spotPrice }), side === "short" ? null : input, String(spotPrice));
+      assert.equal(orderAmountInput({ ...o, spotPrice }, notional), side === "short" ? null : input, String(spotPrice));
     }
   }
-  assert.equal(orderAmountInput(null), null);
+  assert.equal(orderAmountInput(null, 5), null);
 });
 
 test("the user is asked before an open fee above 0.5%, and the app never picks such an order itself", async () => {

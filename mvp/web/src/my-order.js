@@ -6,6 +6,7 @@ import { scopedStorageKey } from "./ark-config.js";
 const KEY = "p2pfiat_my_p2p_order";
 /** Per Arkade server, as the positions are: the record of a try to fill it is with those. */
 const keyOf = (arkUrl) => scopedStorageKey(KEY, arkUrl);
+const fillsKeyOf = (arkUrl) => scopedStorageKey(`${KEY}_fills`, arkUrl);
 /** As an LP does: the relays show it for 5 minutes, so an app that was closed leaves no dead order. */
 export const ORDER_SHOWN_SECS = 5 * 60;
 /** And the app sends it again, with the price of that moment, every 2 minutes. */
@@ -22,9 +23,31 @@ const read = (arkUrl) => {
 };
 
 /** Keeps the order; false when the browser does not let us. `owner`: the Nostr key that posted it. */
-export function saveMyOrder({ onOrderFilled, ...order }, owner, arkUrl) {
+export function saveMyOrder({ onOrderFilled, fills, ...order }, owner, arkUrl) {
   try {
     localStorage.setItem(keyOf(arkUrl), JSON.stringify({ ...order, owner }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Every try to fill the order with this `id`: [{ positionId, at, notional, done }]. Apart from the order:
+ * only the copy of the app that fills it writes this (see fillAlone), while all copies write the order.
+ */
+export function loadFills(id, arkUrl) {
+  try {
+    const kept = JSON.parse(localStorage.getItem(fillsKeyOf(arkUrl)) || "null");
+    return kept?.id === id ? kept.fills : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveFills(id, fills, arkUrl) {
+  try {
+    localStorage.setItem(fillsKeyOf(arkUrl), JSON.stringify({ id, fills }));
     return true;
   } catch {
     return false;
@@ -38,7 +61,9 @@ export function loadMyOrder(owner, arkUrl) {
 }
 
 export function clearMyOrder(id, arkUrl) {
-  if (read(arkUrl)?.id === id) localStorage.removeItem(keyOf(arkUrl));
+  if (read(arkUrl)?.id !== id) return;
+  localStorage.removeItem(keyOf(arkUrl));
+  localStorage.removeItem(fillsKeyOf(arkUrl));
 }
 
 /**
@@ -47,7 +72,7 @@ export function clearMyOrder(id, arkUrl) {
  */
 export function clearAllMyOrders() {
   const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
-  for (const k of keys) if (k === KEY || k?.startsWith(`${KEY}__`)) localStorage.removeItem(k);
+  for (const k of keys) if (k?.startsWith(KEY)) localStorage.removeItem(k);
 }
 
 /** What a second taker, or a second copy of the app, hears. */
@@ -67,7 +92,7 @@ export function fillAlone(id, fill) {
 }
 
 /**
- * What became of a try to fill the order: "free" (it can be taken), "busy" (not known yet), or "filled".
+ * What became of a try to fill the order: "free" (it failed), "busy" (not known yet), or "filled".
  * `filling`: { positionId, at }, noted right before the open was sent. `positions`: this wallet's records.
  * Once Arkade has the open (`awaitingFinalize`) the order is used up, also when it still has to be finished.
  */
