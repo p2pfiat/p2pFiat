@@ -37,6 +37,8 @@ import {
 } from "../web/src/dispute-exit.js";
 import { fetchSlotAttestationProofs } from "./nostracle-client.mjs";
 import { boundTransactions, parseDisputeRecords } from "./dispute-record.mjs";
+import { createLinkedRenewals } from "./linked-renewals.mjs";
+import { STALE_FINISH_AFTER_MS } from "../web/src/stale-finish.js";
 
 const HOUR = 3_600;
 /** How long (chain time) the oracles must fail without a break before the LP falls back to the refund. */
@@ -72,17 +74,23 @@ export const EXIT_STALL_SECS = HOUR;
 export const LOCK_RETRY_SECS = 30 * 60;
 /** How often the LP looks at the contract coins: swept ones, and ones about to expire. */
 export const EXPIRY_SCAN_SECS = 30 * 60;
+/** A roll or close that locks a coin has this long to finish before the LP exits with the coin. */
+export const LOCKED_EXIT_AFTER_SECS = STALE_FINISH_AFTER_MS / 1000;
+/** While a renewal is being finished on Bitcoin, which has about an hour, the LP looks this often. */
+const LATE_TICK_MS = 20_000;
 
 /**
  * The state of a contract coin as the indexer reports it: "live", "swept" (the operator took the
  * batch it hangs from; Arkade still holds the value, and the user's app recovers it with the LP),
- * "spent", "onchain", or "unknown" when the indexer does not know it.
+ * "spent", "onchain", or "unknown" when the indexer does not know it. "locked": Arkade calls it
+ * spent, but by a transaction that was never finished (`lockedBy`, see lockOf).
  */
 export function coinStateOf(coin) {
   if (!coin) return "unknown";
   if (coin.isUnrolled) return "onchain";
-  if (coin.isSpent) return "spent";
+  if (coin.isSpent && !coin.lockedBy) return "spent";
   if (coin.isSwept) return "swept";
+  if (coin.lockedBy) return "locked";
   return "live";
 }
 
@@ -263,7 +271,8 @@ export function exitDecision(pos, { coin, spot, cost, asked = false, maxCost = 0
   const no = (why) => ({ exit: false, why });
   const m = pos.disputeManifest;
   if (pos.status !== "open") return no("not open");
-  if (!coin || coin.isSpent) return no("the contract coin is not there");
+  if (!coin || (coin.isSpent && !coin.lockedBy)) return no("the contract coin is not there");
+  if (coin.lockedBy && !coin.isUnrolled && nowSecs - coin.lockedSince < LOCKED_EXIT_AFTER_SECS) return no("a roll or close of it is being finished");
   const left = secsLeft(coin, nowSecs);
   if (!coin.isUnrolled && (coin.isSwept || (left !== null && left <= 0))) return no("the coin has expired");
   const isV6 = Number(m?.manifest_version) >= 6;
@@ -310,6 +319,8 @@ export function settledAmounts(tx, manifest) {
  * fees of the unroll steps, `requestSig(oraclePubHex, params)` asks an oracle,
  * `getSpot(currency)` is the live price, `records(outpoint, oraclePubs)` reads the signatures the
  * oracles published for a coin, `signAsLp(sighash)` is the LP's own signature on a payout (v4).
+ * `finishRenewal(cpKey, cp, patch)` gives a position the contract of a renewal that got to Bitcoin,
+ * `checkpointDelaySecs` is how long the operator waits there (see linked-renewals.mjs).
  */
 export function createForcedExits({
   store,
@@ -326,6 +337,8 @@ export function createForcedExits({
   liveOracles = (oraclePubsHex) => oraclesAnswering({ oraclePubsHex, relays }),
   lpPubHex = "",
   signAsLp = null,
+  finishRenewal = () => {},
+  checkpointDelaySecs,
   log = console,
   nowSecs = () => Math.floor(Date.now() / 1000),
   openUnroll = (outpoint, pos) => {
@@ -360,12 +373,29 @@ export function createForcedExits({
       return p;
     });
   const setExit = (id, fields) => patch(id, (p) => ({ forcedExit: { ...p.forcedExit, ...fields } }));
+  const locks = new Map(); // the transaction that locks a coin -> when the LP first saw that
+  /**
+   * What holds a coin that Arkade calls spent: { lockedBy, lockedSince } when that transaction was
+   * submitted and never finished, so the contract is still this coin; {} when it is really spent.
+   */
+  async function lockOf(coin) {
+    const by = String(coin.arkTxId || coin.arkTxid || "").toLowerCase();
+    if (!coin.isSpent || coin.isUnrolled || coin.settledBy || !/^[0-9a-f]{64}$/.test(by)) return {};
+    const data = store.read();
+    if (data.pendingFinalizes?.[by]) return {}; // the LP has every signature and finishes it itself
+    const made = await indexerProvider.getVtxos({ outpoints: [0, 1].map((vout) => ({ txid: by, vout })) });
+    if ((made?.vtxos || []).some((v) => v.txid === by)) return {};
+    const step = Object.values(data.pendingCheckpoints || {}).find((c) => c.arkTxid === by);
+    if (locks.size > 2_000) locks.clear();
+    if (!locks.has(by)) locks.set(by, step ? Math.floor(step.createdAt / 1000) : nowSecs());
+    return { lockedBy: by, lockedSince: locks.get(by) };
+  }
   const coinOf = async (pos) => {
     const vout = Number(pos.vtxoVout || 0);
-    try {
-      const coin = (await indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout }] }))?.vtxos?.[0];
-      if (coin) return coin;
-    } catch {}
+    const coin = await Promise.resolve()
+      .then(() => indexerProvider.getVtxos({ outpoints: [{ txid: pos.vtxoTxid, vout }] }))
+      .then((r) => r?.vtxos?.[0], () => null);
+    if (coin) return { ...coin, ...(await lockOf(coin)) };
     if (pos.unrollCache?.txid === pos.vtxoTxid && pos.unrollCache?.chain?.length) {
       const st = await esplora(`/tx/${pos.vtxoTxid}/status`).catch(() => null);
       const spend = await esplora(`/tx/${pos.vtxoTxid}/outspend/${vout}`).catch(() => null);
@@ -424,6 +454,17 @@ export function createForcedExits({
     return { losesExit: out, lossUnknown: unknown };
   }
 
+  const renewals = createLinkedRenewals({
+    store, indexerProvider, onchainProvider, bumper, esplora, openUnroll, harmedBy, say, nowSecs, checkpointDelaySecs,
+    fetchCache: (txid, vout) => fetchUnrollCacheEntry(indexerProvider, txid, vout),
+    shareOf: async (pos) => lpShareSats(pos, await getSpot(String(pos.currency || "USD").toUpperCase()), nowSecs()),
+    finish: finishRenewal,
+    stepVbytes: EXIT_STEP_VBYTES,
+    stepType: Unroll.StepType,
+    exitBeforeExpirySecs: EXIT_BEFORE_EXPIRY_SECS,
+    maxCost: EXIT_MAX_COST,
+  });
+
   /** What an exit of `pos` would come down to now. */
   async function plan(pos, { asked = true, spot, withHarm = false, maxCost = pos.forcedExit?.maxCost } = {}) {
     const coin = await coinOf(pos);
@@ -466,6 +507,7 @@ export function createForcedExits({
     const spend = await esplora(`/tx/${pos.vtxoTxid}/outspend/${Number(pos.vtxoVout || 0)}`);
     if (!spend?.spent) return false;
     if (!spend.status?.confirmed) return true; // wait for it
+    if (renewals.isStepOf(pos, spend.txid)) return true; // not settled: renewed, or on its way there
     const tx = await esplora(`/tx/${spend.txid}`);
     const amounts = settledAmounts(tx, pos.disputeManifest);
     patch(pos.positionId, (p) => ({
@@ -491,7 +533,7 @@ export function createForcedExits({
   async function unroll(pos) {
     const id = pos.positionId;
     const coin = await coinOf(pos);
-    if (coin?.isSpent && !coin.isUnrolled) {
+    if (coin?.isSpent && !coin.isUnrolled && !coin.lockedBy) {
       // closed offchain after all: the cheap way out
       patch(id, (p) => ({ forcedExit: { ...p.forcedExit, stage: "dropped" } }));
       return say(id, "was settled offchain meanwhile; exit dropped");
@@ -932,7 +974,7 @@ export function createForcedExits({
     const data = store.read();
     const inFlight = JSON.stringify([data.pendingFinalizes || {}, data.pendingCheckpoints || {}]);
     const spentBy = new Map();
-    const todo = open.filter((pos) => {
+    const spent = open.filter((pos) => {
       const coin = coins.get(`${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`);
       const by = String(coin?.arkTxId || coin?.arkTxid || "").toLowerCase();
       if (coinStateOf(coin) !== "spent" || !/^[0-9a-f]{64}$/.test(by) || active(pos)) return false;
@@ -940,8 +982,13 @@ export function createForcedExits({
       spentBy.set(pos.positionId, by);
       return true;
     });
+    const todo = [];
+    for (const pos of spent) {
+      const { lockedBy } = await lockOf(coins.get(`${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`));
+      if (!lockedBy) todo.push(pos); // else: submitted, but never finished
+    }
     if (!todo.length || typeof indexerProvider.getVirtualTxs !== "function") return;
-    const ids = [...new Set(spentBy.values())];
+    const ids = [...new Set(todo.map((pos) => spentBy.get(pos.positionId)))];
     const res = await indexerProvider.getVirtualTxs(ids);
     const byId = new Map();
     for (const b64 of res?.txs || []) {
@@ -988,15 +1035,18 @@ export function createForcedExits({
     await closeSpentWithoutLp(open, coins).catch((err) => log.log(`  LP exit        : offchain close check failed: ${err?.message || err}`));
     for (const pos of open) {
       const coin = coins.get(`${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`);
-      if (coinStateOf(coin) !== "swept" || pos.sweptCoin === pos.vtxoTxid) continue;
+      if (!coin?.isSwept || pos.sweptCoin === pos.vtxoTxid) continue;
+      const lock = coin.isSpent ? await lockOf(coin).catch(() => ({})) : {}; // locked, then swept
+      if (coinStateOf({ ...coin, ...lock }) !== "swept") continue;
       patch(pos.positionId, (p) => (p.vtxoTxid === pos.vtxoTxid ? { sweptCoin: pos.vtxoTxid, sweptSeenAt: nowSecs() } : {}));
       say(pos.positionId, "its coin was swept by the operator; it stays open until the user's app recovers it");
     }
     for (const pos of todo) {
       const coin = coins.get(`${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`);
       const left = coin ? secsLeft(coin, nowSecs()) : null;
-      if (left === null || left <= 0 || left >= EXIT_BEFORE_EXPIRY_SECS || coin.isSwept || coin.isSpent || coin.isUnrolled) continue;
+      if (left === null || left <= 0 || left >= EXIT_BEFORE_EXPIRY_SECS || coin.isSwept || coin.isUnrolled) continue;
       try {
+        if (coin.isSpent && !(await lockOf(coin)).lockedBy) continue;
         const p = await plan(pos, { asked: false });
         if (!p.possible) {
           say(pos.positionId, `expires in ${Math.round(left / HOUR)} h, but no exit: ${p.why}`);
@@ -1017,15 +1067,76 @@ export function createForcedExits({
     }
   }
 
+  let feeQueue = Promise.resolve();
+  /** `work` alone with the coins of the fee address: two at once would spend the same ones. */
+  const withFees = (work) => {
+    const run = feeQueue.then(work);
+    feeQueue = run.catch(() => {});
+    return run;
+  };
+
+  let lateBusy = false;
+  let lateTimer = null;
+  let ended = false;
+  /** Renewals on Bitcoin, again and again until none is left: a round of tick() can wait minutes for oracles. */
+  async function lateRound() {
+    if (lateBusy || ended) return;
+    lateBusy = true;
+    try {
+      const late = await withFees(renewals.followAll);
+      clearTimeout(lateTimer);
+      if (late && !ended) (lateTimer = setTimeout(() => lateRound().catch(() => {}), LATE_TICK_MS)).unref?.();
+    } finally {
+      lateBusy = false;
+    }
+  }
+
+  /** Start one of the exits that were asked for. */
+  async function startRequested() {
+    const requested = Object.values(store.read().positions || {}).filter((p) => p.status === "open" && p.forcedExit?.stage === "requested");
+    for (const pos of requested) {
+      try {
+        const byLp = pos.forcedExit.reason === "expiry";
+        if (byLp && pos.forcedExit.coin !== pos.vtxoTxid) {
+          stop(pos.positionId, "the position has another coin now");
+          continue;
+        }
+        const p = await plan(pos, { asked: !byLp });
+        if (byLp && !p.possible && /expired|not there|not open/.test(p.why)) {
+          stop(pos.positionId, p.why);
+          continue;
+        }
+        if (!p.possible) {
+          say(pos.positionId, `waits: ${p.why}`);
+          continue;
+        }
+        const funds = p.costSats > 0 ? await bumper.getBalance() : 0;
+        if (funds < p.costSats) {
+          say(pos.positionId, `waits for fees: needs about ${p.costSats} sats onchain, has ${funds}; fund ${bumper.address}`);
+          continue;
+        }
+        setExit(pos.positionId, { stage: "unrolling", estimatedCostSats: p.costSats, startedAt: nowSecs() });
+        say(pos.positionId, `exit started, about ${p.costSats} sats in fees`);
+        return;
+      } catch (err) {
+        say(pos.positionId, `check failed: ${err?.message || err}`);
+      }
+    }
+  }
+
   /** One round; never throws. */
   async function tick() {
-    if (busy) return;
+    if (busy || ended) return;
     busy = true;
     try {
-      const open = Object.values(store.read().positions || {}).filter((p) => p.status === "open");
+      // first what has the least time: a renewal that is on Bitcoin with one of its two coins
+      await lateRound();
+      const data = store.read();
+      const lateIds = renewals.lateIds(data);
+      const open = Object.values(data.positions || {}).filter((p) => p.status === "open" && !lateIds.has(p.positionId));
       // the coin scan does not wait for the exits below, which may wait minutes for oracles
       const scan = requestExpiring(open).catch((err) => log.log(`  LP exit        : expiry check failed: ${err?.message || err}`));
-      let running = false;
+      let running = renewals.isPaying(data);
       for (const pos of open.filter(active)) {
         // An automatic one has its coin onchain: no fees to share. So does one that waits for the end
         // of the term of a long LP (v9), which can take weeks.
@@ -1033,7 +1144,8 @@ export function createForcedExits({
           pos.forcedExit.stage === "waiting" && partyExitDelaySecs(pos.disputeManifest, lpPubHex, pos.exitDelaySecs) > Number(pos.exitDelaySecs);
         if (!pos.forcedExit.auto && !waitsLong) running = true;
         try {
-          if (pos.forcedExit.stage === "unrolling") await unroll(pos);
+          // not while a renewal needs the coins that pay the fees
+          if (pos.forcedExit.stage === "unrolling") await withFees(() => (renewals.isPaying(store.read()) ? null : unroll(pos)));
           else if (pos.forcedExit.stage === "waiting") await sign(pos);
           else await broadcast(pos);
         } catch (err) {
@@ -1044,43 +1156,19 @@ export function createForcedExits({
         await settleBeforeRefund(pos).catch((err) => say(pos.positionId, `onchain check failed: ${err?.message || err}`));
       }
       await scan;
-      if (running) return; // one at a time: they share the coins that pay the fees
-      const requested = Object.values(store.read().positions || {}).filter((p) => p.status === "open" && p.forcedExit?.stage === "requested");
-      for (const pos of requested) {
-        try {
-          const byLp = pos.forcedExit.reason === "expiry";
-          if (byLp && pos.forcedExit.coin !== pos.vtxoTxid) {
-            stop(pos.positionId, "the position has another coin now");
-            continue;
-          }
-          const p = await plan(pos, { asked: !byLp });
-          if (byLp && !p.possible && /expired|not there|not open/.test(p.why)) {
-            stop(pos.positionId, p.why);
-            continue;
-          }
-          if (!p.possible) {
-            say(pos.positionId, `waits: ${p.why}`);
-            continue;
-          }
-          const funds = p.costSats > 0 ? await bumper.getBalance() : 0;
-          if (funds < p.costSats) {
-            say(pos.positionId, `waits for fees: needs about ${p.costSats} sats onchain, has ${funds}; fund ${bumper.address}`);
-            continue;
-          }
-          setExit(pos.positionId, { stage: "unrolling", estimatedCostSats: p.costSats, startedAt: nowSecs() });
-          say(pos.positionId, `exit started, about ${p.costSats} sats in fees`);
-          return;
-        } catch (err) {
-          say(pos.positionId, `check failed: ${err?.message || err}`);
-        }
-      }
+      if (!running) await startRequested(); // one at a time: they share the coins that pay the fees
+      await withFees(() => {
+        const now = store.read();
+        const unrolling = Object.values(now.positions || {}).some((p) => active(p) && p.forcedExit.stage === "unrolling");
+        return renewals.saveCoins({ mayPay: !unrolling && !renewals.isPaying(now) });
+      });
     } finally {
       busy = false;
     }
   }
 
   async function whenIdle() {
-    while (busy) await new Promise((r) => setTimeout(r, 200));
+    while (busy || lateBusy) await new Promise((r) => setTimeout(r, 200));
   }
   const find = (id) => findPosition(store.read().positions, id);
 
@@ -1166,5 +1254,21 @@ export function createForcedExits({
   };
   const fees = async () => ({ feeAddress: bumper.address, feeSats: await bumper.getBalance().catch(() => null) });
 
-  return { tick, commands, whenIdle, isExiting: (pos) => active(pos) };
+  return {
+    tick,
+    commands,
+    whenIdle,
+    withFees,
+    /** Whether an exit or a renewal on Bitcoin needs the coins of the fee address. */
+    feesInUse: () => {
+      const data = store.read();
+      return renewals.needsFees(data) || Object.values(data.positions || {}).some((p) => active(p) || (p.status === "open" && p.forcedExit?.stage === "requested"));
+    },
+    isExiting: (pos) => active(pos),
+    /** No more rounds; `whenIdle` tells when the last one is over. */
+    stop: () => {
+      ended = true;
+      clearTimeout(lateTimer);
+    },
+  };
 }

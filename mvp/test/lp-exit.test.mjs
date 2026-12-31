@@ -284,6 +284,44 @@ test("a coin about to expire: the LP exits it by itself", async () => {
   assert.equal(w.pos().settledOnchain, true);
 });
 
+test("a locked coin that Arkade swept is marked as swept, not taken for spent", async () => {
+  const w = world({ ask: false, hours: 100 });
+  w.coin = coin(-2, { isSwept: true, isSpent: true, arkTxId: "9c".repeat(32) });
+  await w.run(35);
+  assert.deepEqual([w.pos().status, w.pos().sweptCoin], ["open", txid]);
+});
+
+test("a coin that a half-done roll or close locks: the LP exits with it, but not in the first ten minutes", async () => {
+  const by = "9c".repeat(32);
+  const w = world({ ask: false, hours: 30 });
+  w.coin = coin(30, { isSpent: true, arkTxId: by });
+  w.data.pendingCheckpoints = { "roll:pos-1": { arkTxid: by, createdAt: (NOW - 300) * 1000, finalizeSpec: { positionId: "pos-1" } } };
+  assert.equal((await w.exits.commands.list()).positions[0].coinState, "locked");
+  await w.exits.tick();
+  assert.equal(w.pos().forcedExit, undefined);
+  assert.match(w.log.join("\n"), /is being finished/);
+  await w.run(130);
+  assert.equal(w.pos().status, "closed");
+  assert.equal(w.pos().settledOnchain, true);
+
+  // finished after all, while the exit is under way
+  const done = world({ ask: false, hours: 30 });
+  done.coin = coin(30, { isSpent: true, arkTxId: by });
+  done.data.pendingCheckpoints = { "roll:pos-1": { arkTxid: by, createdAt: (NOW - 3_600) * 1000, finalizeSpec: { positionId: "pos-1" } } };
+  await done.run(10);
+  assert.equal(done.pos().forcedExit.stage, "unrolling");
+  done.indexer.getVtxos = async ({ outpoints: [o] }) => ({ vtxos: [o.txid === by ? { txid: by, vout: 0 } : done.coin] });
+  await done.exits.tick();
+  assert.equal(done.pos().forcedExit.stage, "dropped");
+
+  // the LP has every signature of it and finishes it itself
+  const own = world({ ask: false, hours: 30 });
+  own.coin = coin(30, { isSpent: true, arkTxId: by });
+  own.data.pendingFinalizes = { [by]: { kind: "close", positionId: "pos-1", at: NOW - 3_600 } };
+  await own.run(60);
+  assert.equal(own.pos().forcedExit, undefined);
+});
+
 test("the LP looks every half hour, and only below 38 h", async () => {
   const w = world({ ask: false, hours: 39 });
   await w.exits.tick();
@@ -744,6 +782,11 @@ test("a coin the user's app settled with the oracles: the LP closes the position
   const tx = payoutTx([[ARK.user, 21_000], [ARK.lp, 18_900], ["51024e73", 0]]);
   w.coin = coin(100, { isSpent: true, arkTxId: tx.id });
   w.indexer.getVirtualTxs = async (ids) => ({ txs: ids.includes(tx.id) ? [base64.encode(tx.toPSBT())] : [] });
+  w.indexer.getVtxos = async () => ({ vtxos: [w.coin] });
+  await w.exits.tick();
+  assert.equal(w.pos().status, "open", "Arkade has no payout yet: that transaction was never finished");
+  w.indexer.getVtxos = async ({ outpoints: [o] }) => ({ vtxos: [o.txid === tx.id ? { txid: tx.id, vout: 0 } : w.coin] });
+  w.now += HOUR;
   await w.exits.tick();
   const p = w.pos();
   assert.equal(p.status, "closed");
@@ -757,6 +800,7 @@ test("a spent coin is left open when it is not a payout, or the LP has work in f
   const roll = world({ ask: false, hours: 100, pos: withArkScripts(position()) });
   const tx = payoutTx([[`5120${"73".repeat(32)}`, 40_000]]);
   roll.coin = coin(100, { isSpent: true, arkTxId: tx.id });
+  roll.indexer.getVtxos = async ({ outpoints: [o] }) => ({ vtxos: [o.txid === tx.id ? { txid: tx.id, vout: 0 } : roll.coin] });
   roll.indexer.getVirtualTxs = async () => ({ txs: [base64.encode(tx.toPSBT())] });
   await roll.exits.tick();
   assert.equal(roll.pos().status, "open");

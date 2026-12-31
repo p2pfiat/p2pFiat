@@ -2,11 +2,12 @@
 // can still bring its contracts onchain and settle them, so it does only that until Arkade is back.
 import fs from "node:fs";
 import path from "node:path";
-import { OnchainWallet, SingleKey } from "@arkade-os/sdk";
+import { CSVMultisigTapscript, OnchainWallet, SingleKey } from "@arkade-os/sdk";
 import { hex } from "@scure/base";
 import { JsonStore } from "./store.mjs";
 import { keyFromHex, schnorrSign } from "./crypto.mjs";
 import { createForcedExits } from "./lp-exit.mjs";
+import { takeOverRenewal } from "./linked-renewals.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
 import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { Nip17Peer } from "./nip17.mjs";
@@ -14,10 +15,17 @@ import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 
 const fileIn = (dataDir) => path.join(dataDir, "ark-info.json");
 
+/** How long the Arkade operator must wait before it can take a checkpoint on Bitcoin, in seconds. */
+export function checkpointDelayOf(info) {
+  if (!info.checkpointTapscript) return undefined;
+  const { type, value } = CSVMultisigTapscript.decode(hex.decode(info.checkpointTapscript)).params.timelock;
+  return Number(value) * (type === "blocks" ? 600 : 1);
+}
+
 /** Keep what an exit needs to know of the Arkade server. */
 export function saveArkInfo(dataDir, arkUrl, info) {
   try {
-    new JsonStore(fileIn(dataDir)).write({ arkUrl, signerPubkey: info.signerPubkey, network: info.network || "mutinynet", savedAt: Date.now() });
+    new JsonStore(fileIn(dataDir)).write({ arkUrl, signerPubkey: info.signerPubkey, network: info.network || "mutinynet", checkpointDelaySecs: checkpointDelayOf(info), savedAt: Date.now() });
   } catch (err) {
     console.warn(`  Arkade info    : not saved (${err?.message || err})`);
   }
@@ -73,7 +81,8 @@ export async function exitOnlyUntilArkade({
   const saved = loadArkInfo(dataDir, arkUrl);
   const store = new JsonStore(path.join(dataDir, "lp.json"), { positions: {} });
   const data = store.read();
-  if (!saved || !data.lpKeyHex || !Object.values(data.positions || {}).some((p) => p.status === "open")) throw away;
+  const toDo = Object.values(data.positions || {}).some((p) => p.status === "open") || Object.values(data.pendingCheckpoints || {}).some((cp) => cp.link);
+  if (!saved || !data.lpKeyHex || !toDo) throw away;
 
   log.log(`[LP exit only] Arkade does not answer (${away?.message || away}). No trading; open contracts can be settled onchain (lp-admin exit).`);
   const key = keyFromHex(data.lpKeyHex);
@@ -96,6 +105,8 @@ export async function exitOnlyUntilArkade({
     records: (outpoint, oraclePubs) => fetchDisputeRecords(outpoint, [...relays], oraclePubs),
     lpPubHex: key.pubHex,
     signAsLp: (sighash) => schnorrSign(key, sighash),
+    finishRenewal: (cpKey, cp, onBitcoin) => store.update((d) => takeOverRenewal(d, cpKey, cp, onBitcoin)),
+    checkpointDelaySecs: saved.checkpointDelaySecs,
     log,
   });
   const admin = serveAdmin(path.join(dataDir, "admin"), exits.commands);
@@ -112,6 +123,7 @@ export async function exitOnlyUntilArkade({
     }
   } finally {
     clearInterval(timer);
+    exits.stop();
     admin.close();
     await exits.whenIdle(); // the next one must not run next to this one
     peer?.close();

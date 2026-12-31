@@ -79,7 +79,8 @@ import { startIrohServer } from "./iroh-lp.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { checkOpenProposal, checkUserOpenSigs, createProposals, OPEN_TTL_MS, QUOTE_TTL_SECS } from "./proposals.mjs";
 import { createForcedExits, fetchUnrollCacheEntry, hasSweptCoin } from "./lp-exit.mjs";
-import { exitOnlyUntilArkade, saveArkInfo } from "./lp-exit-only.mjs";
+import { partsOf, takeOverRenewal } from "./linked-renewals.mjs";
+import { checkpointDelayOf, exitOnlyUntilArkade, saveArkInfo } from "./lp-exit-only.mjs";
 import { createBlindExitWatcher } from "./lp-blind-watch.mjs";
 import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
@@ -828,7 +829,8 @@ export async function createLpServer({
   const readPendingCheckpoints = () => store.read().pendingCheckpoints || {};
   function dropExpiredCheckpoints(now = Date.now()) {
     const expired = Object.entries(readPendingCheckpoints())
-      .filter(([, v]) => now - Number(v?.createdAt || 0) > CHECKPOINT_KEEP_MS)
+      // one with a coin of the LP stays until that coin is back: linked-renewals.mjs needs it
+      .filter(([, v]) => !v?.link && now - Number(v?.createdAt || 0) > CHECKPOINT_KEEP_MS)
       .map(([k]) => k);
     if (!expired.length) return;
     store.update((d) => {
@@ -847,9 +849,11 @@ export async function createLpServer({
     if (positionId) {
       const pos = store.read().positions?.[positionId];
       if (!pos || pos.status !== "open") {
-        store.update((d) => {
-          delete d.pendingCheckpoints?.[cpKey];
-        });
+        if (!cp.link) {
+          store.update((d) => {
+            delete d.pendingCheckpoints?.[cpKey];
+          });
+        }
         throw new RpcError(409, `the position is ${pos?.status || "unknown"}; this ${what} can no longer be finished`);
       }
     }
@@ -910,21 +914,24 @@ export async function createLpServer({
   async function settleUserSigned(cpKey, cp) {
     const r = await indexerProvider.getVtxos({ outpoints: [{ txid: cp.arkTxid, vout: 0 }] });
     if (!(r?.vtxos || []).length) return null;
-    const spec = cp.finalizeSpec;
-    const taken = store.update((d) => {
-      // the app's message and the LP's own look can come together: the first one takes it over
-      if (d.pendingCheckpoints?.[cpKey]?.arkTxid !== cp.arkTxid) return false;
-      const pos = d.positions?.[spec.positionId];
-      if (pos?.status !== "open" || pos.vtxoTxid !== spec.patch.prevVtxoTxid) return false;
-      const exit = pos.forcedExit;
-      if (["waiting", "signed"].includes(exit?.stage)) return false; // the old coin is on Bitcoin: that goes on
-      const patch = { ...spec.patch, ...(exit ? { forcedExit: { ...exit, stage: "dropped" } } : {}) };
-      queuePendingFinalize(d, cp.arkTxid, { ...spec, patch, checkpoints: [] });
-      delete d.pendingCheckpoints[cpKey];
-      return true;
-    });
-    return taken ? applyFinalized(cp.arkTxid) : null;
+    // With one of its coins on Bitcoin the renewal must get there too: see linked-renewals.mjs
+    const { contract, coin } = partsOf(cp);
+    if ((await Promise.all([contract.txid, coin.txid].map(isOnBitcoin))).some(Boolean)) return null;
+    return applyUserSigned(cpKey, cp);
   }
+  /** `onBitcoin`: what the position gets as well when the renewal went through there. */
+  function applyUserSigned(cpKey, cp, onBitcoin = null) {
+    if (!store.update((d) => takeOverRenewal(d, cpKey, cp, onBitcoin))) return null;
+    const { positionId } = cp.finalizeSpec;
+    if (!onBitcoin) cachePositionUnroll(positionId).catch(() => {});
+    return store.read().positions[positionId];
+  }
+  /** Whether Bitcoin has this transaction; throws when that cannot be seen. */
+  const isOnBitcoin = (txid) =>
+    esploraFetch(`/tx/${txid}`).then(Boolean, (err) => {
+      if (/not found|404/i.test(err.message)) return false;
+      throw err;
+    });
   function checkpointReply(finalized, refund, arkTxid, finalArkTxB64) {
     if (!refund) return finalized;
     console.log(
@@ -4044,6 +4051,8 @@ export async function createLpServer({
     records: (outpoint, oraclePubs) => fetchDisputeRecords(outpoint, [...relays], oraclePubs),
     lpPubHex: lpKey.pubHex,
     signAsLp: (sighash) => schnorrSign(lpKey, sighash),
+    finishRenewal: applyUserSigned,
+    checkpointDelaySecs: checkpointDelayOf(info),
   });
   const exitTimer = setInterval(() => {
     forcedExits.tick().catch((err) => console.warn(`  LP exit        : ${err?.message || err}`));
@@ -4067,11 +4076,7 @@ export async function createLpServer({
     serverXOnly,
     deprecatedServerPubkeys,
     checkpointTapscript,
-    isOnchain: (pos) =>
-      esploraFetch(`/tx/${pos.vtxoTxid}`).then(Boolean, (err) => {
-        if (/not found|404/i.test(err.message)) return false;
-        throw err; // unknown: ask again later rather than have the wrong payout signed
-      }),
+    isOnchain: (pos) => isOnBitcoin(pos.vtxoTxid), // unknown: ask again later rather than have the wrong payout signed
     requestExit: (pub, params) => {
       if (!nip17Peer) throw new Error("no Nostr relays");
       return nip17Peer.request(pub, "request_exit", params, DISPUTE_RPC_TIMEOUT_MS);
@@ -4122,7 +4127,7 @@ export async function createLpServer({
     esplora: esploraFetch,
     indexerProvider,
     getFeeRate: () => onchainProvider.getFeeRate(),
-    feesInUse: () => Object.values(store.read().positions || {}).some((p) => forcedExits.isExiting(p) || (p.status === "open" && p.forcedExit?.stage === "requested")),
+    feesInUse: forcedExits.feesInUse,
   });
   const startedAt = Math.floor(Date.now() / 1000);
   const adminChannel = serveAdmin(path.join(dataDir, "admin"), {
@@ -4190,7 +4195,7 @@ export async function createLpServer({
     /** Move `amountSats` (or "max") from Bitcoin to Arkade, for at most `maxFee` sats. */
     toArkade: async ({ amountSats, maxFee, allowFees }) => {
       await forcedExits.whenIdle(); // both spend from the fee address
-      const r = await lpBitcoin.move({ amountSats, maxFee, allowFees });
+      const r = await forcedExits.withFees(() => lpBitcoin.move({ amountSats, maxFee, allowFees }));
       console.log(`  LP admin       : ${r.amountSats.toLocaleString()} sats on their way from Bitcoin to Arkade (fee ${r.feeSats}, tx ${r.txid})`);
       return r;
     },
@@ -4245,6 +4250,7 @@ export async function createLpServer({
       clearTimeout(bugFirstPoll);
       clearInterval(finalizeRetryTimer);
       clearInterval(exitTimer);
+      forcedExits.stop();
       clearInterval(blindWatchTimer);
       adminChannel.close();
       clearTimeout(bootFinalizeTimer);

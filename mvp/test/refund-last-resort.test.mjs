@@ -4,12 +4,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { CSVMultisigTapscript } from "@arkade-os/sdk";
 import { base64, hex } from "@scure/base";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { randomEvenKey } from "../src/crypto.mjs";
 import { computeEventId } from "../src/offerbook.mjs";
 import { oraclesAnswering } from "../web/src/nostracle-client.js";
-import { exitOnlyUntilArkade, loadArkInfo, saveArkInfo } from "../src/lp-exit-only.mjs";
+import { checkpointDelayOf, exitOnlyUntilArkade, loadArkInfo, saveArkInfo } from "../src/lp-exit-only.mjs";
 import { askLp } from "../src/lp-admin-channel.mjs";
 
 const NOW = 1_796_000_000;
@@ -81,4 +82,21 @@ test("without open contracts, or without ever having reached Arkade, the LP fail
   saveArkInfo(idle, "https://ark", INFO);
   await assert.rejects(start(idle, down), /fetch failed/);
   assert.equal(loadArkInfo(idle, "https://other"), null, "another server's data is not used");
+});
+
+test("without Arkade the LP keeps what a renewal on Bitcoin needs: the operator's delay, and records without an open position", async () => {
+  const dir = lpDir({ open: false });
+  const tapscript = (type, value) => hex.encode(CSVMultisigTapscript.encode({ timelock: { type, value }, pubkeys: [randomEvenKey().pubXOnly] }).script);
+  assert.equal(checkpointDelayOf({ checkpointTapscript: tapscript("seconds", 4_096n) }), 4_096);
+  assert.equal(checkpointDelayOf({ checkpointTapscript: tapscript("blocks", 7n) }), 4_200);
+  saveArkInfo(dir, "https://ark", { ...INFO, checkpointTapscript: tapscript("seconds", 1_024n) });
+  assert.equal(loadArkInfo(dir, "https://ark").checkpointDelaySecs, 1_024);
+  const file = path.join(dir, "lp.json");
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), pendingCheckpoints: { "roll:pos-1": { link: {}, finalizeSpec: { positionId: "pos-1" } } } }));
+  let calls = 0;
+  const info = await start(dir, async () => {
+    if (++calls < 3) throw new Error("fetch failed");
+    return INFO;
+  });
+  assert.equal(info, INFO);
 });
