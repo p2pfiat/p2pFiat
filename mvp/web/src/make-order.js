@@ -46,6 +46,8 @@ export function isFunded(offer, { amount, spot }) {
  * with his own order for the same counterparties. An LP takes both sides, so it is in both lists.
  * `longLock`: he chose a term in which the long cannot close. Such an order only competes with others
  * that lock the long: without the lock it is something else, worth less to a short and more to a long.
+ * `guides`: the LPs' offers without a lock, the least bad thing to go by while no locked order competes.
+ * Their spread is no opening fee, so it is left out.
  */
 export function splitOffers(offers, { side, days, longLock = false, ownPubkey = "" }) {
   // canFill false: no coins behind it, so it cannot be taken and competes with nobody
@@ -61,6 +63,7 @@ export function splitOffers(offers, { side, days, longLock = false, ownPubkey = 
       .filter((o) => (o.offer.makerType !== "p2p" || o.offer.takerSide === side) && fits(o))
       .sort((a, b) => (side === "short" ? takerApr(b, "short") - takerApr(a, "short") : takerApr(a, "long") - takerApr(b, "long"))),
     competing: usable(others, takerOf(side)).filter((o) => Boolean(o.offer.longLock) === longLock && (o.offer.makerType !== "p2p" || o.offer.makerSide === side)),
+    guides: !longLock ? [] : usable(others, takerOf(side)).filter((o) => o.offer.makerType !== "p2p" && !o.offer.longLock).map((o) => ({ ...o, feeBps: 0 })),
   };
 }
 
@@ -91,6 +94,14 @@ export function nearestRivals(competing, { side, days, market = null }) {
     .filter(serious)
     .sort((a, b) => gap(a) - gap(b) || s * (takerApr(a, taker) - takerApr(b, taker)))
     .slice(0, SHOWN_RIVALS);
+}
+
+/** What to go by: the nearest rivals, or the nearest guides (see splitOffers) without any: { rivals, guided }. */
+export function rivalsOrGuides({ competing, guides }, terms) {
+  const rivals = nearestRivals(competing, terms);
+  if (rivals.length) return { rivals, guided: false };
+  const nearest = nearestRivals(guides, terms);
+  return { rivals: nearest, guided: nearest.length > 0 };
 }
 
 /**
@@ -140,9 +151,10 @@ export const feeAtTerm = (o, { makerSide, days }) => Math.max(0, (lockedFeeBps(m
 /**
  * The most competitive opening fee: { feeBps }, from short to long. It is that of the best rival: the
  * highest for a short, the lowest for a long, and never more than the whole yield with the user's rate.
- * Half of the yield without rivals.
+ * Half of the yield without rivals; an offer without a lock says nothing about the fee.
  */
 export function suggestFee(rivals, { side, days, apr }) {
+  rivals = rivals.filter((o) => o.offer.longLock);
   if (!rivals.length) return { feeBps: fairFeeBps(apr, days) };
   const fees = rivals.map((o) => feeAtTerm(o, { makerSide: side, days }));
   return { feeBps: Math.min(wholeFeeBps(apr, days), Math.round(side === "short" ? Math.max(...fees) : Math.min(...fees))) };
