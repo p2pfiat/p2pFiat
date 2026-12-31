@@ -2195,7 +2195,12 @@ function renderMyP2pOrderBanner() {
 /** Called for the user's own order when someone took it, or a part of it. `left`: what can still be taken. */
 async function onOrderFilled(pos, left) {
   const leftTxt = fmtFiat(left, pos.currency);
-  const rest = !(left > 0) ? "" : appWallet.liveP2pOrder() ? `; ${leftTxt} is still open` : `. The order is closed; ${leftTxt} was not taken`;
+  const restOf = () => {
+    if (appWallet.liveP2pOrder()) return `; ${leftTxt} is still open`;
+    if (appWallet.fillingP2pOrder()) return ". Another part is not certain yet"; // that one may come free again
+    return `. The order is closed; ${leftTxt} was not taken`;
+  };
+  const rest = left > 0 ? restOf() : "";
   renderMyP2pOrderBanner();
   showToast(
     `🎉 Your P2P order matched! Opened ${fmtFiat(pos.notional, pos.currency)} (${pos.side === "long" ? "2× Long BTC" : `${pos.currency} backed by BTC`})${rest}`,

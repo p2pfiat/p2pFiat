@@ -21,6 +21,7 @@ import {
   InMemoryWalletRepository,
   InMemoryContractRepository,
   verifyTapscriptSignatures,
+  isArkError,
 } from "@arkade-os/sdk";
 import {
   ArkadeSwaps,
@@ -2154,14 +2155,38 @@ export class BrowserP2pFiatWallet {
 
   /** After a part was taken: the rest goes to the order book again, as soon as the change of the coin is there. */
   async _showWhatIsLeft(ord) {
-    for (let i = 0; i < 6; i++) {
-      const { problem } = await this._orderParts(ord, Math.round(await this._orderSpot(ord)));
-      if (!problem?.coins) break;
-      await new Promise((r) => setTimeout(r, 1_500));
+    this._awaitingChange = true;
+    try {
+      for (let i = 0; i < 6; i++) {
+        const { problem } = await this._orderParts(ord, Math.round(await this._orderSpot(ord)));
+        if (!problem?.coins) break;
+        await new Promise((r) => setTimeout(r, 1_500));
+      }
+    } finally {
+      this._awaitingChange = false;
     }
     await this._keeping?.catch(() => {});
     ord.checkedAt = 0;
     await this.keepP2pOrder();
+  }
+
+  /** Brings the order book up to date after a try to fill a part. `state`: see _orderState. */
+  async _orderAfterFill(ord, state) {
+    if (state === "free") return this._showWhatIsLeft(ord);
+    if (state !== "busy") return this.cancelP2pOrder(ord); // also "gone": another copy may have forgotten a filled order
+    // Too little is left unless a part turns out to have failed: out of the order book, but not forgotten
+    await this._keeping?.catch(() => {});
+    if (this._orderState(ord) !== "busy") return null;
+    ord.checkedAt = 0; // shown again as soon as it is free
+    const res = await publishOfferEvent(this._orderEvent(ord, { cancel: true }), getNostrRelays());
+    this._saveOrder(ord);
+    return res;
+  }
+
+  /** Whether the user has another order for the same pair now. The relays keep one per pair. */
+  _replacedOrder(ord) {
+    const now = [this.activeP2pOrder, loadMyOrder(this.nostrKey.pubHex, getArkUrl())];
+    return now.some((o) => o && o.id !== ord.id && o.pair === ord.pair);
   }
 
   /** Takes the order out of the order book: the user cancels it, or nothing is left of it. */
@@ -2174,6 +2199,7 @@ export class BrowserP2pFiatWallet {
     if (!ord) return null;
     clearMyOrder(ord.id, getArkUrl());
     await this._keeping?.catch(() => {}); // or the order that is being sent now would come after this
+    if (this._replacedOrder(ord)) return null; // or this would take the new one out of the order book
     const cancelEv = this._orderEvent(ord, { cancel: true });
     const res = await publishOfferEvent(cancelEv, getNostrRelays());
     return { event: cancelEv, ...res };
@@ -2241,6 +2267,13 @@ export class BrowserP2pFiatWallet {
       throw new Error(this._orderState(ord) === "free" ? BEING_FILLED : "Someone else is taking this order");
     };
 
+    // as an LP: any amount from the smallest part to what is left
+    const checkAmount = (notional) => {
+      const { left } = this.leftOfOrder(ord);
+      if (notional > left) throw new Error(`Only ${left} ${ord.currency} of this order is left`);
+      if (!(notional >= smallestPart(ord))) throw new Error(`This order can be taken from ${smallestPart(ord)} to ${left} ${ord.currency}`);
+    };
+
     if (method === "quote") {
       notWhileFilling();
       const reqSide = String(params.side || ord.takerSide).toLowerCase() === "long" ? "long" : "short";
@@ -2252,20 +2285,14 @@ export class BrowserP2pFiatWallet {
         throw new Error("This order locks the long side for its term, which your app does not know yet: refresh the app");
       }
       if (!ord.longLock && params.longLock === true) throw new Error("This order does not lock the long side");
-      // as an LP: any amount from the smallest part to what is left
       const notional = Number(params.notional ?? params.notionalUsd ?? ord.notional);
-      const checkAmount = () => {
-        const { left } = this.leftOfOrder(ord);
-        if (notional > left) throw new Error(`Only ${left} ${ord.currency} of this order is left`);
-        if (!(notional >= smallestPart(ord))) throw new Error(`This order can be taken from ${smallestPart(ord)} to ${left} ${ord.currency}`);
-      };
-      checkAmount();
+      checkAmount(notional);
       // the price of now, not that of when the order was posted: BTC may have moved since
       const spotPrice = Math.round(await this._orderSpot(ord));
       if (!(spotPrice > 0)) throw new Error("The other side's app has no recent BTC price; try again in a minute");
       if (this.liveP2pOrder() !== ord) throw new Error("No active P2P order");
       notWhileFilling();
-      checkAmount();
+      checkAmount(notional);
       const priced = pricePart(ord, notional, spotPrice);
       // BTC or the settings may have changed since the order was posted
       const refusal = this._lockRefusal(ord, priced);
@@ -2338,8 +2365,10 @@ export class BrowserP2pFiatWallet {
       if (locked) checkTakerCoin(takerCoin, params.userInput, quote);
       const myVtxos = await this.ownVtxos();
       notWhileFilling();
+      checkAmount(quote.notional); // someone else may have taken a part since the quote
       const myVtxo = pickCoin(myVtxos.filter((v) => !this._coins.isReserved(v)), quote.lpCollateralSats);
-      if (!myVtxo) throw new Error("Maker lacks sufficient spendable Arkade VTXO");
+      // right after a part was taken the change is on its way: the taker's app asks again
+      if (!myVtxo) throw new Error(this._awaitingChange ? BEING_FILLED : "Maker lacks sufficient spendable Arkade VTXO");
       if (locked && (!firstExpiry([myVtxo]) || !outlivesTerm(myVtxo, coinTermSecs(quote)))) {
         throw new Error("The other side's coin expires on Arkade too soon for this term; try again in a few minutes");
       }
@@ -2652,6 +2681,7 @@ export class BrowserP2pFiatWallet {
 
       this._p2pOpening = true;
       let stillLeft = 0;
+      let fill = null;
       try {
         await fillAlone(pend.ord.id, async () => {
           // another copy of the app may have begun, or cancelled the order
@@ -2659,7 +2689,7 @@ export class BrowserP2pFiatWallet {
           if (state !== "free") throw new Error(state === "busy" ? BEING_FILLED : "This order is not open any more");
           const { left } = this.leftOfOrder(pend.ord);
           if (pend.quote.notional > left) throw new Error(`Only ${left} ${pend.ord.currency} of this order is left`);
-          const fill = { positionId: makerPos.positionId, at: Math.floor(Date.now() / 1000), notional: pend.quote.notional };
+          fill = { positionId: makerPos.positionId, at: Math.floor(Date.now() / 1000), notional: pend.quote.notional };
           if (!this._noteFill(pend.ord, fill)) throw new Error("The other side's browser cannot keep this order any more");
           // Kept before the open is sent: when this app or the reply is lost now, `reconcilePendingPositions`
           // finds out on Arkade whether the contract is there.
@@ -2684,7 +2714,10 @@ export class BrowserP2pFiatWallet {
       } finally {
         this._p2pOpening = false;
         this._coins.release(pend.reservedCoin); // held until here: Arkade takes 15 to 25 seconds
+        const state = fill && this._orderState(pend.ord); // before the app hears it, which forgets a filled order
         tellApp(this.onMyOrderChanged);
+        const shown = state && this._orderAfterFill(pend.ord, state).catch(() => {}); // else in a minute
+        if (state !== "free") await shown; // the rest may wait for the change of the coin
       }
 
       const map = loadPositions();
@@ -2698,8 +2731,6 @@ export class BrowserP2pFiatWallet {
         this.registerWithWatchtower(makerPos.positionId, makerWt).catch(() => {});
       }
 
-      if (this._orderState(pend.ord) === "free") this._showWhatIsLeft(pend.ord).catch(() => {}); // else in a minute
-      else await this.cancelP2pOrder(pend.ord).catch(() => {});
       tellApp(pend.ord.onOrderFilled, makerPos, stillLeft);
       return takerPos;
     }
@@ -2712,7 +2743,10 @@ export class BrowserP2pFiatWallet {
     const sub = await this.arkProvider
       .submitTx(base64.encode(signedArkTx.toPSBT()), [pend.takerCkUnsignedB64, pend.makerCkUnsignedB64])
       .catch((err) => {
-        throw Object.assign(err, { openRefused: true });
+        // Only when Arkade itself says no. After a lost connection or an error inside Arkade it may have the open
+        // after all: that part stays taken until `reconcilePendingPositions` knows.
+        if (isArkError(err) && !isArkError(err, "INTERNAL_ERROR")) err.openRefused = true;
+        throw err;
       });
     const localArkTx = Transaction.fromPSBT(base64.decode(pend.arkTxB64));
     const localTakerCk = Transaction.fromPSBT(base64.decode(pend.takerCkUnsignedB64));

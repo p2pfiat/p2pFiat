@@ -367,7 +367,7 @@ test("an order for more than the largest coin combines the coins first, and can 
   }
 });
 
-const shownOrders = () => published.map((e) => ({ ...JSON.parse(e.content), at: e.created_at, until: Number(e.tags.find((t) => t[0] === "expiration")[1]) }));
+const shownOrders = () => published.filter((e) => e.kind === 38384).map((e) => ({ ...JSON.parse(e.content), at: e.created_at, until: Number(e.tags.find((t) => t[0] === "expiration")[1]) }));
 const nowSecs = () => Math.floor(Date.now() / 1000);
 /** The app after a reload: only what it kept in the browser is left. */
 const reload = (over = {}) => {
@@ -660,6 +660,94 @@ test("a part whose outcome is not known is not offered again, the rest is", asyn
   assert.deepEqual(await left(), { left: 40, busy: false });
 });
 
+test("Arkade has the open but its answer is lost: that part is never offered again", async () => {
+  fresh();
+  for (const name of ["taker", "maker"]) coin(name);
+  await post({ notional: 50, minNotional: 10, expirySecs: DAY });
+  ark.fault = { submitReply: true };
+  assert.equal((await take({}, 30)).status, "open", "the taker's app finds it on Arkade");
+  ark.fault = {};
+  const [lost] = Object.values(records("maker"));
+  assert.deepEqual([lost.status, lost.openRefused], ["pending", undefined]);
+  assert.deepEqual(await as("maker", (w) => w.leftOfOrder(w.activeP2pOrder)), { left: 20, busy: true });
+  await assert.rejects(take({}, 30), /Only 20 USD/);
+});
+
+test("an order with a part that is not certain is hidden, not closed", async () => {
+  fresh();
+  for (const name of ["taker", "maker"]) coin(name);
+  const told = [];
+  await post({ notional: 50, minNotional: 10, expirySecs: DAY, onOrderFilled: (p, left) => told.push([left, Boolean(wallets.maker.fillingP2pOrder())]) });
+  ark.fault = { submit: "INTERNAL_ERROR" };
+  await assert.rejects(take({}, 30));
+  ark.fault = {};
+  assert.equal((await take({}, 15)).status, "open");
+  assert.deepEqual(told, [[5, true]]);
+  assert.equal(shownOrders().at(-1).availableLiquiditySats, 0, "5 is too little");
+  assert.equal(await as("maker", (w) => w.liveP2pOrder()), null);
+  // Arkade never had it: the order goes on with what is left
+  const map = records("maker");
+  const [lost] = Object.values(map).filter((p) => p.status === "pending");
+  delete map[lost.positionId];
+  stores.maker.set(LS_POSITIONS, JSON.stringify(map));
+  const fillsKey = [...stores.maker.keys()].find((k) => k.startsWith("p2pfiat_my_p2p_order_fills"));
+  const kept = JSON.parse(stores.maker.get(fillsKey));
+  stores.maker.set(fillsKey, JSON.stringify({ ...kept, fills: kept.fills.map((f) => ({ ...f, at: f.at - 700 })) }));
+  coin("maker");
+  await as("maker", (w) => w.keepP2pOrder());
+  assert.deepEqual([shownOrders().at(-1).minNotionalUsd, shownOrders().at(-1).maxNotionalUsd], [10, 35]);
+});
+
+test("the end of an old fill leaves a new order in the order book", async () => {
+  for (const pair of ["BTC-USD", "BTC-EUR"]) {
+    fresh();
+    await post({ expirySecs: DAY });
+    await as("maker", async (w) => {
+      const old = w.activeP2pOrder;
+      const key = [...stores.maker.keys()].find((k) => k.startsWith("p2pfiat_my_p2p_order"));
+      stores.maker.set(key, JSON.stringify({ ...old, id: "next", pair, owner: w.nostrKey.pubHex })); // from another tab
+      const before = shownOrders().length;
+      assert.equal(w._orderState(old), "gone");
+      await w._orderAfterFill(old, "gone");
+      // the relays keep one order per pair
+      assert.equal(shownOrders().length - before, pair === old.pair ? 0 : 1);
+      assert.ok(stores.maker.get(key), "the new one is still kept");
+    });
+  }
+});
+
+test("a quote of before someone else took a part is refused before anyone signs", async () => {
+  fresh();
+  for (const name of ["taker", "maker"]) coin(name);
+  await post({ notional: 50, minNotional: 10, expirySecs: DAY });
+  const call = (m, p) => as("taker", (w) => w.callLp({ pubkey: nostr.maker.pubHex }, m, { maxManifestVersion: 9, longLock: true, ...p }));
+  const early = await call("quote", { notional: 30 });
+  let first;
+  let seen;
+  tamper = (m, r) => (m === "open/propose" && !first ? ((first = r), r) : r);
+  await take({}, 30);
+  const reserved = wallets.maker._coins.size();
+  forge = (m, p) => ((seen = m === "open/propose" ? { ...p, quoteId: early.quoteId } : p), seen);
+  await assert.rejects(take({}, 15), /Only 20 USD/);
+  assert.equal(wallets.maker._coins.size(), reserved);
+});
+
+test("the change of the last part is still on its way: the taker's app hears to ask again", async () => {
+  fresh();
+  await post({ notional: 50, minNotional: 10, expirySecs: DAY });
+  wallets.maker.ownVtxos = async () => [];
+  await assert.rejects(take({}, 10), /lacks sufficient/);
+  wallets.maker._awaitingChange = true;
+  let asked = 0;
+  tamper = (m, r) => ((asked += m === "quote" ? 1 : 0), r);
+  setTimeout(() => {
+    delete wallets.maker.ownVtxos; // there it is
+    wallets.maker._awaitingChange = false;
+  }, 1_000);
+  assert.equal((await take({}, 10)).status, "open");
+  assert.equal(asked, 2);
+});
+
 test("an order that is filled leaves the order book, also when the screen looks at it first", async () => {
   fresh();
   await post({ expirySecs: DAY });
@@ -919,6 +1007,7 @@ test("an open that got lost on the way is found again by the maker's app, or dro
   await assert.rejects(take());
   const [refused] = Object.values(records("maker"));
   assert.equal(refused.openRefused, true);
+  assert.equal((await as("maker", (w) => w.leftOfOrder(w.activeP2pOrder))).busy, false, "free at once");
   stores.maker.set(LS_POSITIONS, JSON.stringify({ [refused.positionId]: { ...refused, pendingSince: refused.pendingSince - 700 } }));
   await as("maker", (w) => w.reconcilePendingPositions());
   assert.deepEqual(records("maker"), {});
