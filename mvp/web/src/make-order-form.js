@@ -25,6 +25,7 @@ import {
   yieldBps,
 } from "./make-order.js";
 import { MARKET_SOURCE_URL, rateAt, rateNote } from "./market-curve.js";
+import { lowestPart, orderRange, orderTakes, rangeText } from "./order-parts.js";
 import { sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { LOCKED_TERM_DAYS, lockedTermText, monthsText } from "./p2p-open.js";
 import { createRateChart } from "./rate-chart.js";
@@ -34,6 +35,8 @@ const SNAP = 0.11; // the line sticks to the market rate
 const TAKE_ROWS = 3;
 /** How long an order can stay open: the slider's steps, [seconds, text]. */
 const OPEN_FOR = [[900, "15 minutes"], [3_600, "1 hour"], [4 * 3_600, "4 hours"], [8 * 3_600, "8 hours"], [DAY, "1 day"], [2 * DAY, "2 days"], [7 * DAY, "7 days"]];
+/** The smallest part that someone can take, as a part of the whole: the slider's steps. 0: as small as possible. */
+const PARTS = [0, 0.1, 0.25, 0.5, 1];
 const RUN_LP_URL = "https://github.com/p2pfiat/p2pFiat/tree/main/mvp#quick-start";
 const COSTLY = 2; // so many points worse than the market rate is worth a warning
 const FAR = 5; // an order this many points from the market rate does not stretch the chart: it is shown at the edge
@@ -66,6 +69,13 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
   const openFor = () => OPEN_FOR[Number($("p2p-expiry-input").value)];
   const lockedFee = () => Math.round(share * wholeFeeBps(rate ?? 0, days())); // from short to long
   const feeBps = () => (lockedTerms ? lockedFeeBps(side, lockedFee()) : Math.max(0, sanitizeP2pSpreadBps($("p2p-spread-input").value || 0)));
+  /** The smallest part that someone can take of the order. */
+  const smallest = (spot) => {
+    const share = PARTS[Number($("p2p-part-input").value)];
+    const [all, terms] = [amount(), { takerSide: side === "short" ? "long" : "short", longLock: lockedTerms, spreadBps: feeBps() }];
+    if (share === 1 || !(all > 0) || !(spot > 0)) return all;
+    return Math.max(lowestPart(terms, spot, all), Math.round(all * share * 100) / 100);
+  };
   const chart = createRateChart($("p2p-rate-chart"), {
     onChange(value, { snap }) {
       const mkt = rateAt(rates.today, days())?.apr;
@@ -81,14 +91,14 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
     return symbol + abs.toLocaleString("en-US", abs > 0 && abs < 1 ? { minimumFractionDigits: 4, maximumFractionDigits: 4 } : { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
 
-  /** Whether it can be taken for this amount: an order of a user has one exact amount. */
-  const fits = ({ offer }, amt) => offer.makerType !== "p2p" || Number(offer.exactNotional) === amt;
+  /** Whether it can be taken for this amount. */
+  const fits = ({ offer }, amt) => offer.makerType !== "p2p" || orderTakes(offer, amt);
   const lockText = (offer) => (offer.longLock ? "🔒 " : "");
 
   function look() {
     const m = market();
     const amt = amount();
-    // an LP's offer only counts when it takes this amount; an order of a user has its own amount
+    // an LP's offer only counts when it takes this amount; an order of a user is shown with the amounts it takes
     const offers = m.offers.filter(
       (o) => isFunded(o, { amount: amt, spot: m.spot }) && (o.makerType === "p2p" || !(amt > 0) || !(amt < o.minNotionalUsd || amt > o.maxNotionalUsd)),
     );
@@ -132,8 +142,8 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
     const row = document.createElement("div");
     row.className = "take-row";
     const text = document.createElement("span");
-    const exact = offer.makerType === "p2p" ? `exactly ${money(Number(offer.exactNotional || 0), v.symbol)}` : "any amount";
-    text.textContent = `${offer.lpName || "LP"} · ${lockText(offer)}${termText(d, offer.longLock)} · ${exact}`;
+    const takes = offer.makerType === "p2p" ? rangeText(orderRange(offer), (x) => money(x, v.symbol)) : "any amount";
+    text.textContent = `${offer.lpName || "LP"} · ${lockText(offer)}${termText(d, offer.longLock)} · ${takes}`;
     const sub = document.createElement("small");
     sub.textContent = `${pct(apr)} APR, ${fee ? `${feeText(fee)} → ${pct(takerApr({ apr, days: d, feeBps: fee }, side))} APR after the fee` : "no open fee"}`;
     text.append(sub);
@@ -266,6 +276,13 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
     const note = rateNote(mkt, v.terms.days);
     $("p2p-rate-note").textContent = note ? ` · ${note}` : "";
 
+    const part = smallest(v.spot);
+    const whole = !(part < v.amt);
+    const partText = whole ? "all at once" : money(part, v.symbol);
+    $("p2p-part-value").textContent = partText;
+    $("p2p-part-input").setAttribute("aria-valuetext", partText);
+    $("p2p-part-note").textContent = whole ? "One other user takes the whole amount." : `Several users can each take a part of ${money(part, v.symbol)} or more, until all is taken. Each part is a position of its own.`;
+
     $("p2p-expiry-value").textContent = openFor()[1];
     $("p2p-expiry-input").setAttribute("aria-valuetext", openFor()[1]);
 
@@ -294,6 +311,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
   $("p2p-amt-input").oninput = change(false);
   $("p2p-spread-input").oninput = change(false);
   $("p2p-expiry-input").oninput = change(false);
+  $("p2p-part-input").oninput = change(false);
   $("p2p-lp-link").href = RUN_LP_URL;
   $("p2p-term-select").onchange = $("p2p-lock-input").oninput = change(true);
   $("p2p-best-btn").onclick = () => {
@@ -367,6 +385,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
         side,
         currency,
         notional: amount(),
+        minNotional: smallest(spot),
         spotPrice: spot,
         spreadBps: feeBps(),
         fundingRateBpsPerDay: aprToBpsPerDay(side === "short" ? rate : -rate) + 0,

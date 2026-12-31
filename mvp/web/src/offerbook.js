@@ -150,7 +150,8 @@ export function buildP2pOrderEvent(
     pair = "BTC-USD",
     currency = "USD",
     makerSide = "short",
-    notional = 5,
+    notional = 5, // what is left of the order
+    minNotional = notional, // the smallest part of it that can be taken
     spotPrice = 60000,
     spreadBps = 0,
     fundingRateBpsPerDay = 3,
@@ -190,9 +191,9 @@ export function buildP2pOrderEvent(
     askUsd: askPrice,
     spreadBps: cleanSpread,
     fundingRateBpsPerDay: Number(fundingRateBpsPerDay),
-    minNotionalUsd: Number(notional),
+    minNotionalUsd: Number(minNotional),
     maxNotionalUsd: Number(notional),
-    exactNotional: Number(notional),
+    ...(Number(minNotional) === Number(notional) ? { exactNotional: Number(notional) } : {}),
     termSecs: Math.max(3600, Number(termSecs || 86_400)),
     ...(longLock ? { longLock: true } : {}),
     availableLiquiditySats: cancel ? 0 : Math.floor(Number(availableLiquiditySats || 0)),

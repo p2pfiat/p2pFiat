@@ -151,6 +151,8 @@ test("funded: an LP for the user's amount, an order for its own amount at its ow
   assert.equal(isFunded(order({ ...looked(19_050), spreadBps: 500 }), at), true, "the taker's open fee is not in the coin");
   assert.equal(isFunded(order(looked(19_000)), at), false);
   assert.equal(isFunded(user("short", 3, looked(20_000)), at), false, "no amount");
+  const parts = order({ ...looked(20_000), exactNotional: undefined, minNotionalUsd: 5, maxNotionalUsd: 50 });
+  assert.deepEqual([1, 10, 11, 100].map((amount) => isFunded(parts, { amount, spot: 50_000 })), [true, true, false, false], "in parts: for the amount wanted, else the nearest");
 });
 
 // an order with a locked term: the short gives `fee` bps, whoever placed it
