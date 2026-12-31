@@ -7,6 +7,8 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import * as btc from "@scure/btc-signer";
 import { fetchSpotReadings } from "../web/src/spot-methodology.js";
 
+export { adaptorComplete, adaptorSign, adaptorVerify } from "../web/src/adaptor.js";
+
 export const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 export const G = schnorr.Point.BASE;
 
@@ -72,54 +74,6 @@ export function schnorrSign(signer, msg32) {
     sig.set(bigIntToBytes32(s), 32);
     return sig;
   }
-}
-
-/**
- * Create a 64-byte BIP-340 Schnorr adaptor signature `(R_x || s')` locked to adaptor point `T`.
- * Compatible with `ark-watchtower` (`AdaptorSig::complete`: `s = (s' + t) mod n`).
- */
-export function adaptorSign(signer, msg32, adaptorPointT) {
-  while (true) {
-    const k = bytesToBigInt(crypto.randomBytes(32));
-    if (k <= 0n || k >= N) continue;
-    const Rprime = G.multiply(k);
-    const R = Rprime.add(adaptorPointT);
-    if (R.equals(schnorr.Point.ZERO) || !hasEvenY(R)) continue;
-    const rx = pointToXOnly(R);
-    const e = bytesToBigInt(taggedHash("BIP0340/challenge", rx, signer.pubXOnly, msg32)) % N;
-    const sPrime = (k + e * signer.d) % N;
-    if (sPrime === 0n) continue;
-    const sig = new Uint8Array(64);
-    sig.set(rx, 0);
-    sig.set(bigIntToBytes32(sPrime), 32);
-    return sig;
-  }
-}
-
-/** Verify a 64-byte adaptor signature `(R_x || s')` against `pubXOnly`, `msg32`, and adaptor point `T`. */
-export function adaptorVerify(adaptorSig64, pubXOnly, msg32, adaptorPointT) {
-  try {
-    const rx = adaptorSig64.subarray(0, 32);
-    const sPrime = bytesToBigInt(adaptorSig64.subarray(32, 64));
-    if (sPrime <= 0n || sPrime >= N) return false;
-    const P = schnorr.Point.fromBytes(Uint8Array.from([0x02, ...pubXOnly]));
-    const e = bytesToBigInt(taggedHash("BIP0340/challenge", rx, pubXOnly, msg32)) % N;
-    const R = G.multiply(sPrime).add(adaptorPointT).add(P.multiply((N - e) % N));
-    if (!hasEvenY(R)) return false;
-    return hex.encode(pointToXOnly(R)) === hex.encode(rx);
-  } catch {
-    return false;
-  }
-}
-
-/** Complete an adaptor signature `(R_x || s')` with oracle attestation scalar `t` -> standard BIP-340 sig. */
-export function adaptorComplete(adaptorSig64, tScalarBigInt) {
-  const sPrime = bytesToBigInt(adaptorSig64.subarray(32, 64));
-  const s = (sPrime + tScalarBigInt) % N;
-  const sig = new Uint8Array(64);
-  sig.set(adaptorSig64.subarray(0, 32), 0);
-  sig.set(bigIntToBytes32(s), 32);
-  return sig;
 }
 
 /**

@@ -52,6 +52,7 @@ import {
   computeFiatPayoutSats,
   computeUsdPayoutSats,
 } from "./crypto.mjs";
+import { adaptorSign, adaptorVerify } from "../web/src/adaptor.js";
 import {
   buildDlcContractScript,
   buildDefaultArkScript,
@@ -892,13 +893,37 @@ export async function createLpServer({
       throw new RpcError(400, `the user's ${what} signature is missing or invalid`);
     }
     await assertCheckpointFinishable(cpKey, cp, what);
-    return {
-      step: "checkpoint",
-      arkTxid: cp.arkTxid,
-      finalArkTxB64: cp.finalArkTxB64,
-      serverCkB64: cp.serverCkB64,
-      replayed: true,
-    };
+    return { ...stepOneReply(cp), replayed: true };
+  }
+  /**
+   * Step 1 of a two-step close/roll/refund. With a coin of the LP in it (`link`) this also has the
+   * LP's signatures: the user signs last and finishes it with Arkade, see userSignsLast.
+   */
+  const stepOneReply = (cp) => ({
+    step: "checkpoint",
+    arkTxid: cp.arkTxid,
+    finalArkTxB64: cp.finalArkTxB64,
+    serverCkB64: cp.serverCkB64,
+    ...(cp.link ? { lpCkSigHex: cp.lpCkSigHex, lpCoinCkB64: cp.lpCoinServerCkB64, lpCoinSigHex: cp.lpCoinSigHex } : {}),
+  });
+  /** A step that the user signed last: when Arkade has it, take over the position; else null. */
+  async function settleUserSigned(cpKey, cp) {
+    const r = await indexerProvider.getVtxos({ outpoints: [{ txid: cp.arkTxid, vout: 0 }] });
+    if (!(r?.vtxos || []).length) return null;
+    const spec = cp.finalizeSpec;
+    const taken = store.update((d) => {
+      // the app's message and the LP's own look can come together: the first one takes it over
+      if (d.pendingCheckpoints?.[cpKey]?.arkTxid !== cp.arkTxid) return false;
+      const pos = d.positions?.[spec.positionId];
+      if (pos?.status !== "open" || pos.vtxoTxid !== spec.patch.prevVtxoTxid) return false;
+      const exit = pos.forcedExit;
+      if (["waiting", "signed"].includes(exit?.stage)) return false; // the old coin is on Bitcoin: that goes on
+      const patch = { ...spec.patch, ...(exit ? { forcedExit: { ...exit, stage: "dropped" } } : {}) };
+      queuePendingFinalize(d, cp.arkTxid, { ...spec, patch, checkpoints: [] });
+      delete d.pendingCheckpoints[cpKey];
+      return true;
+    });
+    return taken ? applyFinalized(cp.arkTxid) : null;
   }
   function checkpointReply(finalized, refund, arkTxid, finalArkTxB64) {
     if (!refund) return finalized;
@@ -952,7 +977,8 @@ export async function createLpServer({
     finalizeSpec,
     refund = null,
     priceGuard = null,
-    lpCoin = null, // the coin the LP adds (a top-up): { ckUnsignedB64, ckSignedB64 }
+    lpCoin = null, // the coin the LP adds (a top-up): { ckUnsignedB64, ckSignedB64, ckHash }
+    link = null, // with lpCoin: { pointHex, sigHex } of the user
   }) {
     const localArkTx = Transaction.fromPSBT(base64.decode(localArkTxB64));
     const localCk = Transaction.fromPSBT(base64.decode(ckUnsignedB64));
@@ -972,6 +998,7 @@ export async function createLpServer({
     const serverCkB64 = serverCheckpointFor(sub.signedCheckpointTxs, localCk, 0);
     let serverCk;
     let lpCoinCkB64 = null;
+    let lpCoinServerCkB64 = null;
     try {
       verifyFinalArkTx({
         finalArkTxB64: sub.finalArkTx,
@@ -989,8 +1016,9 @@ export async function createLpServer({
         deprecatedServerPubkeys,
       }));
       if (lpCoinCk) {
+        lpCoinServerCkB64 = serverCheckpointFor(sub.signedCheckpointTxs, lpCoinCk, 1);
         const { serverCk: signed } = verifyServerSignedCheckpoint({
-          serverCkB64: serverCheckpointFor(sub.signedCheckpointTxs, lpCoinCk, 1),
+          serverCkB64: lpCoinServerCkB64,
           localCk: lpCoinCk,
           serverXOnly,
           deprecatedServerPubkeys,
@@ -1007,29 +1035,27 @@ export async function createLpServer({
     };
     if (twoStep) {
       dropExpiredCheckpoints();
-      store.update((d) => {
-        d.pendingCheckpoints = d.pendingCheckpoints || {};
-        d.pendingCheckpoints[cpKey] = {
-          arkTxid: String(sub.arkTxid).toLowerCase(),
-          finalArkTxB64: sub.finalArkTx,
-          serverCkB64,
-          ckUnsignedB64,
-          ...(lpCoinCkB64 ? { lpCoinCkB64 } : {}),
-          lpCkSigHex: hex.encode(lpCkSig),
-          settleLeafHashHex: hex.encode(settleLeafHash),
-          userPubHex,
-          finalizeSpec: specWithFinal,
-          refund,
-          priceGuard,
-          createdAt: Date.now(),
-        };
-      });
-      return {
-        step: "checkpoint",
-        arkTxid: sub.arkTxid,
+      const cp = {
+        arkTxid: String(sub.arkTxid).toLowerCase(),
         finalArkTxB64: sub.finalArkTx,
         serverCkB64,
+        ckUnsignedB64,
+        ...(lpCoinCkB64
+          ? { lpCoinCkB64, lpCoinServerCkB64, link, lpCoinSigHex: hex.encode(adaptorSign(lpKey, lpCoin.ckHash, link.pointHex)) }
+          : {}),
+        lpCkSigHex: hex.encode(lpCkSig),
+        settleLeafHashHex: hex.encode(settleLeafHash),
+        userPubHex,
+        finalizeSpec: specWithFinal,
+        refund,
+        priceGuard,
+        createdAt: Date.now(),
       };
+      store.update((d) => {
+        d.pendingCheckpoints = d.pendingCheckpoints || {};
+        d.pendingCheckpoints[cpKey] = cp;
+      });
+      return stepOneReply(cp);
     }
     attachTapscriptSig(userCkSigned, 0, lpKey.pubXOnly, settleLeafHash, lpCkSig);
     const finalCk = combineTapscriptSigs(userCkSigned, serverCk);
@@ -1465,6 +1491,12 @@ export async function createLpServer({
       // The file is megabytes and this runs every 30 s: read it again only after a change
       let data = store.read();
       for (const [positionId, rec] of Object.entries(data.pendingOpens || {})) await settleOpen(positionId, rec);
+      data = store.read();
+      // finished by the user's app, which did not get to say so
+      for (const [cpKey, cp] of Object.entries(data.pendingCheckpoints || {}).filter(([, c]) => c.link)) {
+        const pos = await settleUserSigned(cpKey, cp).catch(() => null);
+        if (pos) console.log(`  LP roll: ${cp.arkTxid.slice(0, 14)}... was finished by the user (${pos.positionId})`);
+      }
       data = store.read();
       const pending = Object.entries(data.pendingFinalizes || {});
       for (const [arkTxid, rec] of pending) {
@@ -3024,6 +3056,7 @@ export async function createLpServer({
           arkSig: schnorrSign(lpKey, tapscriptSighash(arkTx, 1, prevScripts, prevAmounts, lpDefaultLeafScript)),
           ckUnsignedB64: base64.encode(addedCk.toPSBT()),
           ckSignedB64: base64.encode(signed.toPSBT()),
+          ckHash: hash,
         };
       }
 
@@ -3161,6 +3194,7 @@ export async function createLpServer({
         ckUnsignedB64,
         lpArkSig,
         lpCkSig,
+        ckHash,
         settleLeafHash,
         exitSuite,
       });
@@ -3174,7 +3208,7 @@ export async function createLpServer({
         userSurplusSats: Number(userSurplus),
         lpSurplusSats: Number(lpSurplus),
         // the user's app needs to see which coin the LP adds; both signatures stay here
-        ...(lpCoin ? { topUpSats: Number(addedSats), lpCkB64: lpCoin.ckUnsignedB64 } : {}),
+        ...(lpCoin ? { topUpSats: Number(addedSats), lpCkB64: lpCoin.ckUnsignedB64, userSignsLast: true } : {}),
         termSecs,
         fundingRateBpsPerDay: rollTier.fundingRateBpsPerDay,
         arkTxB64,
@@ -3186,9 +3220,16 @@ export async function createLpServer({
     }
 
     if (method === "roll/finalize") {
+      const cpKey = `roll:${body.positionId}`;
+      if (body.finished) {
+        const cp = readPendingCheckpoints()[cpKey];
+        if (!cp?.link || cp.arkTxid !== String(body.arkTxid || "").toLowerCase()) throw new RpcError(404, "unknown renewal");
+        const pos = await settleUserSigned(cpKey, cp);
+        if (!pos) throw new RpcError(409, "this renewal cannot be taken over now");
+        return { positionId: body.positionId, vtxoTxid: pos.vtxoTxid };
+      }
       refuseWhileRenewing(body.positionId);
       refuseWhileExiting(body.positionId);
-      const cpKey = `roll:${body.positionId}`;
       if (body.signedCkB64 && body.arkTxid && !body.signedArkTxB64) {
         return finishTwoStepCheckpoint(cpKey, body, "roll");
       }
@@ -3205,6 +3246,15 @@ export async function createLpServer({
         throw new RpcError(400, "the user's roll signature is missing or invalid");
       }
       if (pend.lpCoin) {
+        // The LP hands over its signatures before it has the user's last one. The user could put the
+        // checkpoint of the LP's coin on Bitcoin and leave it there, for the operator to take. Its
+        // signature is linked to the user's: that would give the LP the user's as well.
+        const { pointHex, sigHex } = body.link || {};
+        const linked =
+          /^0[23][0-9a-f]{64}$/i.test(String(pointHex)) &&
+          /^[0-9a-f]{128}$/i.test(String(sigHex)) &&
+          adaptorVerify(hex.decode(sigHex), hex.decode(pend.pos.userPubHex), pend.ckHash, pointHex);
+        if (!linked) throw new RpcError(400, "a renewal in one transaction needs the user's linked signature; close and open again instead");
         refuseWhilePaused();
         refuseManyTopUps();
       }
@@ -3224,6 +3274,7 @@ export async function createLpServer({
         cpKey,
         what: "roll",
         lpCoin: pend.lpCoin,
+        link: pend.lpCoin ? { pointHex: body.link.pointHex, sigHex: body.link.sigHex } : null,
         priceGuard: {
           currency: (pend.pos.currency || "USD").toUpperCase(),
           userSide: pend.pos.side === "long" ? "long" : "short",

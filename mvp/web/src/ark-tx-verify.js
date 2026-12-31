@@ -5,10 +5,11 @@
 // caller's locally built `localArkTx`, `localCheckpoints`, and `localCk`.
 // Pure and DOM-free (used by the web wallet, the LP daemon, the blind watcher, and Node tests).
 
-import { Transaction, toXOnly } from "@arkade-os/sdk";
+import { MultisigTapscript, Transaction, toXOnly, verifyTapscriptSignatures } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
 import { base64, hex } from "@scure/base";
 import { schnorr } from "@noble/curves/secp256k1.js";
+import { adaptorComplete, adaptorVerify, secretOf } from "./adaptor.js";
 import { tapLeafHashOf } from "./pending-recovery.js";
 
 const PSBT_OPTS = { allowUnknown: true, allowUnknownInputs: true, allowUnknownOutputs: true };
@@ -44,9 +45,9 @@ function hasValidDefaultTapscriptSig(tapScriptSig, pubHex, leafHashHex, sighash,
     if (!(sig instanceof Uint8Array) || sig.length !== 64) {
       throw new Error(`${label}: signature for ${pubHex.slice(0, 8)} must be 64-byte SigHash.DEFAULT`);
     }
-    if (schnorr.verify(sig, sighash, pubBytes)) return true;
+    if (schnorr.verify(sig, sighash, pubBytes)) return sig;
   }
-  return false;
+  return null;
 }
 
 /** Extract 32-byte x-only public keys for any `info.deprecatedSigners` advertised by `arkd`. */
@@ -217,9 +218,84 @@ export function verifyServerSignedCheckpoint({
   const allowedServers = buildAllowedServerHexSet(serverXOnly, deprecatedServerPubkeys);
 
   for (const srvHex of allowedServers) {
-    if (hasValidDefaultTapscriptSig(sigs, srvHex, leafHashHex, sighash, "server checkpoint")) {
-      return { serverCk, serverCkB64: serverCkB64.trim() };
-    }
+    const serverSig = hasValidDefaultTapscriptSig(sigs, srvHex, leafHashHex, sighash, "server checkpoint");
+    if (serverSig) return { serverCk, serverCkB64: serverCkB64.trim(), serverPubHex: srvHex, serverSig };
   }
   throw new Error("Server checkpoint lacks valid Arkade server signature");
+}
+
+/** What the signers of a checkpoint sign: { hash, leafHash }, from its own coin and leaf. */
+export function checkpointSighash(ck) {
+  const { witnessUtxo, tapLeafScript } = ck.getInput(0);
+  const leaf = tapLeafScript[0][1].subarray(0, -1);
+  return {
+    hash: ck.preimageWitnessV1(0, [witnessUtxo.script], btc.SigHash.DEFAULT, [BigInt(witnessUtxo.amount)], -1, leaf, 0xc0),
+    leafHash: tapLeafHashOf(leaf),
+  };
+}
+
+const leafOf = (tx, index) => tx.getInput(index)?.tapLeafScript?.[0]?.[1]?.subarray(0, -1);
+
+/**
+ * The coin that the LP adds must need the LP and Arkade and nobody else, in its checkpoint and in the
+ * renewal (input 1): with a third key in it, the LP could keep that signature back at the end.
+ */
+export function checkLpCoinSigners({ lpCk, arkTx, lpPubHex, serverXOnly, deprecatedServerPubkeys = [] }) {
+  const lpHex = toXOnlyHex(lpPubHex, "LP key");
+  const servers = buildAllowedServerHexSet(serverXOnly, deprecatedServerPubkeys);
+  for (const leaf of [leafOf(lpCk, 0), leafOf(arkTx, 1)]) {
+    let keys = [];
+    try {
+      keys = MultisigTapscript.decode(leaf).params.pubkeys.map((k) => hex.encode(k));
+    } catch {}
+    if (keys.length !== 2 || !keys.includes(lpHex) || !keys.some((k) => k !== lpHex && servers.has(k))) {
+      throw new Error("The coin that the LP adds needs other signatures than those of the LP and Arkade — refusing it");
+    }
+  }
+}
+
+/** `localCk` with these signatures and no others, each checked: [[key hex, signature], …]. */
+function signedCheckpoint(localCk, leafHash, sigs) {
+  const ck = Transaction.fromPSBT(localCk.toPSBT(), PSBT_OPTS);
+  ck.updateInput(0, { tapScriptSig: undefined, tapKeySig: undefined, partialSig: undefined, finalScriptSig: undefined, finalScriptWitness: undefined });
+  ck.updateInput(0, { tapScriptSig: sigs.map(([pubHex, sig]) => [{ pubKey: hex.decode(pubHex), leafHash }, sig]) });
+  verifyTapscriptSignatures(ck, 0, sigs.map(([pubHex]) => pubHex));
+  return base64.encode(ck.toPSBT());
+}
+
+/**
+ * Renewal in one transaction, where the LP signs first and the user last: check the signatures of the
+ * LP and Arkade on both checkpoints, then add the user's own. Returns both checkpoints, made from this
+ * wallet's own copies, with exactly the signatures that were checked.
+ * The user's own is the one that `link` promised the LP: whoever puts the LP's coin on Bitcoin shows
+ * the secret of the link, and with it the LP can finish the transaction too.
+ */
+export function verifyLpSignedLast({
+  step1, arkTx, localCk, ckHash, settleLeafHash, lpCk, userPubHex, lpPubHex, link, linkSecretHex, serverXOnly, deprecatedServerPubkeys = [],
+}) {
+  const lpHex = toXOnlyHex(lpPubHex, "LP key");
+  const userHex = toXOnlyHex(userPubHex, "user key");
+  const servers = { serverXOnly, deprecatedServerPubkeys };
+  const bytes = (h) => (/^[0-9a-f]{128}$/i.test(String(h)) ? hex.decode(String(h)) : new Uint8Array(64));
+  if (!link?.sigHex || !linkSecretHex) throw new Error("The link of this renewal is missing — not signing it");
+  checkLpCoinSigners({ lpCk, arkTx, lpPubHex, ...servers });
+  const onContract = verifyServerSignedCheckpoint({ serverCkB64: step1.serverCkB64, localCk, ...servers });
+  const onCoin = verifyServerSignedCheckpoint({ serverCkB64: step1.lpCoinCkB64, localCk: lpCk, ...servers });
+  const lpSig = bytes(step1.lpCkSigHex);
+  if (!schnorr.verify(lpSig, ckHash, hex.decode(lpHex))) throw new Error("The LP did not sign the checkpoint of the contract first — not signing it");
+  const coin = checkpointSighash(lpCk);
+  const lpCoinSig = bytes(step1.lpCoinSigHex);
+  if (!adaptorVerify(lpCoinSig, hex.decode(lpHex), coin.hash, link.pointHex)) throw new Error("The LP did not sign the checkpoint of its own coin first — not signing it");
+  const secret = secretOf(linkSecretHex);
+  return [
+    signedCheckpoint(localCk, settleLeafHash, [
+      [userHex, adaptorComplete(bytes(link.sigHex), secret)],
+      [lpHex, lpSig],
+      [onContract.serverPubHex, onContract.serverSig],
+    ]),
+    signedCheckpoint(lpCk, coin.leafHash, [
+      [lpHex, adaptorComplete(lpCoinSig, secret)],
+      [onCoin.serverPubHex, onCoin.serverSig],
+    ]),
+  ];
 }
