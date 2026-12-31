@@ -73,6 +73,11 @@ test("a refusal is only what the other side did", () => {
   assert.equal(coverProblem(err("x".repeat(500)), 7).text.length, 161);
   assert.equal(coverProblem(err("no price of our own", { otherSide: true, noIndependentSpot: true }), 7).kind, "wait");
   assert.equal(coverProblem(err("no offer"), 7).kind, "wait");
+  // only dearer offers: looked at again like any other wait, but the user hears that a tap can do
+  const dearer = coverProblem(err("The best offer costs 0.8%", { coverDearer: true }), 7);
+  assert.equal(dearer.kind, "dearer");
+  assert.match(autoCoverText({ problem: dearer }, { auto: true }), /costs 0.8%\. The app takes it only when you tap/);
+  assert.equal(coverDueKind([{ pos: { side: "short", autoCover: true }, state: { problem: dearer } }]), "tap");
   assert.equal(coverProblem(err("The Arkade server cannot be reached right now", { otherSide: true }), 7).kind, "wait");
   // no answer once can pass; twice in a row the user hears it, whatever the other side says it is
   for (const m of ["NIP-17 RPC timeout for close/propose", "This position is being renewed; try again in a few minutes", "no reliable BTC/USD price"]) {

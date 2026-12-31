@@ -75,7 +75,7 @@ const ARKADE_DOWN = /Arkade server cannot be reached/i;
 
 /**
  * Why a renewal did not happen, for the card. `kind`: "refused" (the long there is did not sign
- * along: the user decides), "smaller" (only on the user's own tap), or "wait" (no offer, no price:
+ * along: the user decides), "smaller" or "dearer" (only on the user's own tap), or "wait" (no offer, no price:
  * tried again). An error of a step that needs the other side carries `otherSide`. When it only did
  * not answer (`unclear`), that is a refusal from the second time in a row; `prev` is the last problem.
  */
@@ -83,6 +83,7 @@ export function coverProblem(err, nowMs, prev = null) {
   const text = String(err?.message || err || "unknown error");
   const problem = { kind: "wait", text: short(text), at: nowMs };
   if (err?.coverSmaller) return { ...problem, kind: "smaller" };
+  if (err?.coverDearer) return { ...problem, kind: "dearer" };
   if (!err?.otherSide || err.noIndependentSpot || ARKADE_DOWN.test(text)) return problem;
   if (UNCLEAR.test(text) && !prev?.unclear && prev?.kind !== "refused") return { ...problem, unclear: true };
   return { ...problem, kind: "refused" };
@@ -100,6 +101,7 @@ export function autoCoverText(state, { auto }) {
   }
   if (!auto) return "";
   if (problem?.kind === "smaller") return `${problem.text}. The app does that only when you tap the button.`;
+  if (problem?.kind === "dearer") return `${problem.text}. The app takes it only when you tap the button; it keeps looking for a better one.`;
   if (problem) return `Not renewed yet: ${problem.text}. The app tries again every ${AUTO_COVER.retryMs / 60_000} minutes; keep it open.`;
   return "The app renews it by itself in a few minutes, when the other side signs along. Keep it open.";
 }
@@ -107,5 +109,5 @@ export function autoCoverText(state, { auto }) {
 /** For the main screen, from the states of the positions that are due: "refused", "auto" or "tap". */
 export function coverDueKind(due) {
   if (due.some(({ state }) => state?.problem?.kind === "refused")) return "refused";
-  return due.length && due.every(({ pos, state }) => autoCoverOn(pos) && state?.problem?.kind !== "smaller") ? "auto" : "tap";
+  return due.length && due.every(({ pos, state }) => autoCoverOn(pos) && !["smaller", "dearer"].includes(state?.problem?.kind)) ? "auto" : "tap";
 }

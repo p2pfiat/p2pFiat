@@ -551,9 +551,8 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   if (!Number.isInteger(openFeeBps) || openFeeBps < 0 || openFeeBps > MAX_OPENING_FEE_BPS) {
     refuse("opening fee");
   }
-  // what the app may accept by itself, without the user seeing this quote
-  if (limits && Number(q.spreadBps || 0) > limits.maxFeeBps) refuse("opening fee: more than the limit");
-  if (limits && openFeeBps > limits.maxFeeBps && low(q.feePayerRole || "user") === "user") refuse("opening fee: more than the limit");
+  // what the app may accept by itself, or what the user agreed to in the offer
+  if (limits && !(Number(q.spreadBps || 0) + (role === "user" ? openFeeBps : 0) <= limits.maxFeeBps)) refuse("opening fee: more than the limit");
   if (limits && !(Number(q.fundingRateBpsPerDay ?? 3) >= limits.minRateBps)) refuse("yield: less than the limit");
   if (!Number.isInteger(resBps) || resBps < 0 || resBps > MAX_EXIT_RESERVE_BPS) {
     refuse("exit reserve");
