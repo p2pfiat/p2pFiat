@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  canTopUp, coverConfirmText, coverFallPct, coverRecord, coverRenewalDue, coverRenewalText, coverAmount, coverMaxSats, firstQuote, pickCoverOffer, renewCover, resumeCover, topUpFirst,
+  DEARER_COVER_LIMITS, RENEW_COVER_LIMITS, agreedCoverLimits, canTopUp, confirmedCoverLimits, coverConfirmText, coverCostBps, coverFallPct, coverRecord, coverRenewalDue, coverRenewalText, coverAmount, coverMaxSats, dearerCoverText, firstQuote, pickCoverOffer, pickDearerOffer, renewCover, resumeCover, topUpFirst,
 } from "../web/src/renew-cover.js";
 import { loadFiatSend, pendingKind, saveFiatSend } from "../web/src/fiat-send.js";
 import { userEquitySats } from "../web/src/settle-check.js";
@@ -121,12 +121,73 @@ test("the user reads the price, the cover, the yield and the cost first", () => 
   assert.match(text, /about \$45,000, with LP X/);
   assert.match(text, /down to about \$22,500, now \$30,0/);
   assert.match(text, /0.4 bps, now 1 bps/);
-  assert.match(text, /about \$0.10\./);
+  assert.match(text, /about \$0.11 \(0.11%\)\./, "what is in the price and the opening fee: the user pays both");
   assert.doesNotMatch(text, /not returned|locks it/);
   assert.match(coverConfirmText({ pos: pos(), offer: offer("x", { spreadBps: 0 }), ...show, quote: {} }), /Cost of opening: nothing\./);
   assert.match(coverConfirmText({ pos: pos(), amount: 79.84, offer: offer("x"), ...show }), /about \$79.84 is opened again, not \$100.00/);
   const locked = pos({ disputeManifest: { manifest_version: 9, side: "short" } });
-  assert.match(coverConfirmText({ pos: locked, offer: offer("x"), ...show }), /about \$0.01. An opening fee you paid before is not returned.*no offer locks it now/s);
+  assert.match(coverConfirmText({ pos: locked, offer: offer("x"), ...show }), /about \$0.02 \(0.02%\). An opening fee you paid before is not returned.*no offer locks it now/s);
+});
+
+test("only dearer offers: the best of them, for the user to accept", () => {
+  const opts = { pos: pos(), approved };
+  const pick = (offers, extra = {}) => pickDearerOffer(offers, { ...opts, ...extra })?.offerKey ?? null;
+  // the price and the opening fee count together; a fee that the LP pays does not
+  const both = offer("both", { spreadBps: 30, openingFeeBps: 30 });
+  assert.equal(coverCostBps(both), 60);
+  assert.equal(coverCostBps({ ...both, feePayerRole: "lp" }), 30);
+  assert.equal(coverCostBps({ ...both, openingFeeBps: -30 }), 30, "a fee below zero hides nothing");
+  assert.equal(pick([{ ...both, openingFeeBps: "x" }]), null);
+  assert.equal(pickCoverOffer([both], opts), null);
+  assert.equal(pick([both]), "both");
+  // best first; an offer within the limits is not one of them, and beyond the last limit there is none
+  assert.equal(pick([offer("cheap"), offer("negative", { fundingRateBpsPerDay: -2 }), both]), "negative");
+  assert.equal(pick([offer("cheap")]), null);
+  assert.equal(pick([offer("fee", { spreadBps: 501 }), offer("rate", { fundingRateBpsPerDay: -31 }), offer("none", { fundingRateBpsPerDay: NaN })]), null);
+  // the other checks stay
+  for (const extra of [{ makerType: "p2p" }, { canFill: false }, { pofVerified: false }, { oracleQuorum: quorum("a", "c") }]) {
+    assert.equal(pick([offer("x", { spreadBps: 80, ...extra })]), null, JSON.stringify(extra));
+  }
+  // beyond what the user agreed to before
+  assert.equal(pick([offer("a", { spreadBps: 80 }), offer("b", { spreadBps: 120 })], { limits: { maxFeeBps: 80, minRateBps: 0 } }), "b");
+});
+
+test("what the user agrees to is that offer, and no more", () => {
+  assert.deepEqual(agreedCoverLimits(offer("x", { spreadBps: 80, openingFeeBps: 10 })), { maxFeeBps: 90, minRateBps: 0 });
+  assert.deepEqual(agreedCoverLimits(offer("x", { fundingRateBpsPerDay: -2 })), { maxFeeBps: RENEW_COVER_LIMITS.maxFeeBps, minRateBps: -2 });
+  // the quote the user saw counts, also when the offer is worse; the lock's fee is in the quote's spread
+  const worse = offer("x", { spreadBps: 100, fundingRateBpsPerDay: -15 });
+  assert.deepEqual(confirmedCoverLimits({ spreadBps: 60, openingFeeBps: 5, fundingRateBpsPerDay: -2 }, worse), { maxFeeBps: 65, minRateBps: -2 });
+  assert.deepEqual(confirmedCoverLimits({ spreadBps: 20, fundingRateBpsPerDay: 1 }, worse), RENEW_COVER_LIMITS);
+  assert.equal(confirmedCoverLimits({ spreadBps: 120, fundingRateBpsPerDay: 1 }, offer("x", { spreadBps: 0, lockFeeBps: 120 })).maxFeeBps, 120);
+  // the record of the renewal keeps it for the opening, which can come later
+  const limits = agreedCoverLimits(offer("x", { spreadBps: 80 }));
+  const from = coverRecord(pos(), { limits }).from;
+  assert.deepEqual(from.limits, limits);
+  const pick = (o) => pickCoverOffer([o], { pos: from, approved, limits: from.limits })?.offerKey ?? null;
+  assert.equal(pick(offer("same", { spreadBps: 80 })), "same");
+  assert.equal(pick(offer("dearer", { spreadBps: 81 })), null);
+  assert.equal(pick(offer("negative", { fundingRateBpsPerDay: -0.1 })), null);
+  assert.equal("limits" in coverRecord(pos()).from, false);
+  assert.ok(DEARER_COVER_LIMITS.maxFeeBps > RENEW_COVER_LIMITS.maxFeeBps && DEARER_COVER_LIMITS.minRateBps < 0);
+});
+
+test("the user sees what a dearer offer costs, in money and in percent", () => {
+  const show = { fmt: (v) => `$${v.toFixed(2)}`, rate: (b) => `${((b * 365) / 100).toFixed(1)}% APR` };
+  const dear = offer("x", { spreadBps: 70, openingFeeBps: 10, fundingRateBpsPerDay: -1 });
+  assert.equal(
+    dearerCoverText({ offer: dear, amount: 100, ...show }),
+    "The best offer now costs more than the app accepts by itself: opening about $0.80 (0.8%), yield -3.6% APR (you pay about $0.30 a month)"
+  );
+  const quote = { spreadBps: 70, openingFeeBps: 10, fundingRateBpsPerDay: -1 };
+  const text = coverConfirmText({ pos: pos(), offer: dear, quote, spot: 45_000, dearer: true, ...show });
+  assert.match(text, /costs more than usual: there is no offer now with an opening fee of at most 0.5% and a yield of 0% or more.*nothing changes/);
+  assert.match(text, /yield: -3.6% APR \(you pay about \$0.30 a month\), now 3.6% APR/);
+  assert.match(text, /about \$0.80 \(0.8%\)/);
+  assert.doesNotMatch(coverConfirmText({ pos: pos(), offer: dear, quote, spot: 45_000, ...show }), /more than usual/);
+  const locked = pos({ disputeManifest: { manifest_version: 9, side: "short" } });
+  assert.match(coverConfirmText({ pos: locked, offer: dear, quote, spot: 45_000, dearer: true, ...show }), /no offer locks it now\./);
+  assert.match(coverConfirmText({ pos: locked, offer: dear, quote, spot: 45_000, ...show }), /no offer locks it now at the usual cost\./);
 });
 
 /** A wallet in memory that notes what happened. */

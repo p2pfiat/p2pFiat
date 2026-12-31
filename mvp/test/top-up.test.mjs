@@ -292,6 +292,27 @@ test("the new term is that of the offer, and only one that the LP offers", async
   await attach();
 });
 
+test("after a crash the user can agree to a rate far below the old one, and to a dear price", async () => {
+  const pos = await fallen();
+  assert.equal(pos.fundingRateBpsPerDay, 3);
+  await lp.close();
+  await attach({ offerTiers: [{ termSecs: DAY, fundingRateBpsPerDay: -15, spreadBps: 120 }] });
+  // nobody agreed to that: not in a top-up, not in a roll
+  await assert.rejects(wallet.topUpPosition(pos.positionId), /was agreed/);
+  await assert.rejects(wallet.prepareRoll(pos.positionId), /changes the rate from 3 to -15/);
+  const done = await wallet.topUpPosition(pos.positionId, { minRateBps: -15 });
+  assert.equal(done.fundingRateBpsPerDay, -15);
+  // in two steps: this LP's own quote, with more in its price than the app takes by itself
+  const quote = (limits) => wallet.checkedQuote(20, { ...target, ...(limits ? { limits } : {}) }, "USD", "short");
+  const q = await quote({ maxFeeBps: 130, minRateBps: -15 });
+  assert.deepEqual([q.spreadBps, q.openingFeeBps, q.fundingRateBpsPerDay], [120, 10, -15]);
+  await assert.rejects(quote({ maxFeeBps: 129, minRateBps: -15 }), /opening fee: more than the limit/);
+  await assert.rejects(quote({ maxFeeBps: 130, minRateBps: -14 }), /yield: less than the limit/);
+  await assert.rejects(quote(null), /wrong spread/);
+  await lp.close();
+  await attach();
+});
+
 test("the user's watchtower keeps its bounty, or nothing is signed", async () => {
   const pos = await fallen();
   assert.ok(pos.disputeManifest.watchtower_bounty_sats > 0);

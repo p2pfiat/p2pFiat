@@ -10,7 +10,7 @@ import {
   buildDisputeSpec,
   buildLpExitSuite,
 } from "../src/contract.mjs";
-import { computeDisputeManifestHash } from "../web/src/dispute-manifest.js";
+import { computeDisputeManifestHash, computeOpenCollateralSplit } from "../web/src/dispute-manifest.js";
 import {
   checkManifest,
   checkOpenOutputs,
@@ -255,11 +255,37 @@ test("quotes and roll rates", () => {
   for (const b of bad) assert.throws(() => checkQuote({ ...q, ...b }, ask), /refusing/, JSON.stringify(b));
   // what the app accepts by itself has limits, that a user who sees the quote has not
   const limits = { maxFeeBps: 50, minRateBps: 0 };
-  checkQuote({ ...q, fundingRateBpsPerDay: 0 }, { ...ask, limits });
-  for (const b of [{ spreadBps: 51 }, { fundingRateBpsPerDay: -0.1 }, { fundingRateBpsPerDay: "x" }]) {
-    checkQuote({ ...q, ...b }, ask);
-    assert.throws(() => checkQuote({ ...q, ...b }, { ...ask, limits }), /limit/, JSON.stringify(b));
+  // as src/lp.mjs prices it
+  const priced = (spreadBps, { openingFeeBps = 0, feePayerRole = "user", exitReserveBps = 200, side = "short", ...x } = {}) => ({
+    ...q, side, spreadBps, openingFeeBps, feePayerRole, exitReserveBps,
+    ...computeOpenCollateralSplit({ notional: 100, effectiveSpot: Math.round(60_000 * (1 + ((side === "long" ? 1 : -1) * spreadBps) / 10_000)), openingFeeBps, feePayerRole, exitReserveBps }),
+    ...x,
+  });
+  checkQuote(priced(0, { fundingRateBpsPerDay: 0 }), { ...ask, limits });
+  checkQuote(priced(40, { openingFeeBps: 20, feePayerRole: "lp" }), { ...ask, limits });
+  checkQuote(priced(30, { openingFeeBps: 20 }), { ...ask, limits });
+  for (const b of [priced(40, { openingFeeBps: 20 }), priced(0, { fundingRateBpsPerDay: -0.1 }), priced(0, { fundingRateBpsPerDay: "x" })]) {
+    checkQuote(b, ask);
+    assert.throws(() => checkQuote(b, { ...ask, limits }), /limit/);
   }
+  // what the user agreed to can be more, for both sides, and is then priced exactly
+  for (const side of ["short", "long"]) {
+    for (const [spread, fee] of [[51, 0], [70, 10], [300, 200], [500, 0]]) {
+      const dear = priced(spread, { openingFeeBps: fee, side });
+      const agreed = { maxFeeBps: spread + fee, minRateBps: -30 };
+      checkQuote(dear, { ...ask, side, limits: agreed });
+      assert.throws(() => checkQuote(dear, { ...ask, side, limits: { ...agreed, maxFeeBps: spread + fee - 1 } }), /limit/);
+      assert.throws(() => checkQuote(dear, { ...ask, side }), /wrong spread: more than 0.5%/, "nobody agreed to it");
+      const more = { userCollateralSats: dear.userCollateralSats + 5, totalCollateralSats: dear.totalCollateralSats + 5 };
+      assert.throws(() => checkQuote({ ...dear, ...more }, { ...ask, side, limits: agreed }), /wrong collateral/);
+    }
+  }
+  // a spread below zero cannot hide the opening fee, and a price that is not declared cannot pass a limit
+  assert.throws(() => checkQuote({ ...priced(0, { openingFeeBps: 200 }), spreadBps: -150 }, { ...ask, limits }), /wrong spread/);
+  for (const spreadBps of [-1, NaN, "x", 10_000]) assert.throws(() => checkQuote({ ...priced(0), spreadBps }, ask), /wrong spread/);
+  assert.throws(() => checkQuote(priced(40, { spreadBps: 1 }), ask), /wrong (collateral|exit reserve sats)/, "it says less than what is in the price");
+  checkQuote(priced(40, { spreadBps: undefined }), ask);
+  assert.throws(() => checkQuote(priced(40, { spreadBps: undefined }), { ...ask, limits }), /wrong (collateral|exit reserve sats)/);
   checkRollRate(3, 3);
   checkRollRate(-3, -12);
   checkRollRate(3, 8);

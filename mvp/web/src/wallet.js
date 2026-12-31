@@ -5689,7 +5689,8 @@ export class BrowserP2pFiatWallet {
     const isLong = pos.side === "long";
     const newRate = isLong ? -Math.abs(Number(prop.fundingRateBpsPerDay)) : Number(prop.fundingRateBpsPerDay);
     const baseRate = rollRateBase(pos, auto);
-    checkRollRate(baseRate, newRate);
+    // a top-up has the rate that was agreed for it, which can be far below the old one after a crash
+    if (!topUp || minRateBps === null) checkRollRate(baseRate, newRate);
     if (minRateBps !== null && !(newRate >= Number(minRateBps))) {
       throw new Error(`LP pays ${newRate} bps/day in the new term, ${minRateBps} was agreed — refusing to sign`);
     }

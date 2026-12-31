@@ -165,7 +165,9 @@ import {
 } from "./fiat-send.js";
 import {
   RENEW_COVER_LIMITS,
+  agreedCoverLimits,
   canTopUp,
+  confirmedCoverLimits,
   coverAmount,
   coverConfirmText,
   coverFallPct,
@@ -173,8 +175,10 @@ import {
   coverRecord,
   coverRenewalDue,
   coverRenewalText,
+  dearerCoverText,
   firstQuote,
   pickCoverOffer,
+  pickDearerOffer,
   renewCover,
   resumeCover,
   topUpFirst,
@@ -5667,11 +5671,14 @@ function fiatSendPreview(debit, { margin = 0 } = {}) {
 
 // Offers that just failed to open a renewed position: the next try takes another one, if there is
 const coverFailedOffers = new Set();
-/** Where a position is opened again to renew its protection: the best LP, or null (see renew-cover.js). */
-function coverTarget(pos, notional, offerKey = null) {
-  const offer = pickCoverOffer(
+/**
+ * Where a position is opened again to renew its protection: the best LP within `limits`, or null (see
+ * renew-cover.js). `dearer`: the best one beyond them, which only the user can accept.
+ */
+function coverTarget(pos, notional, { offerKey = null, limits = RENEW_COVER_LIMITS, dearer = false } = {}) {
+  const offer = (dearer ? pickDearerOffer : pickCoverOffer)(
     orderBook.getOffers({ pair: `BTC-${(pos.currency || "USD").toUpperCase()}`, side: "short", notionalFiat: notional }),
-    { pos, approved: getEffectiveNostraclePool(), offerKey, failed: coverFailedOffers, keyOf: offerKeyOf }
+    { pos, approved: getEffectiveNostraclePool(), offerKey, limits, failed: coverFailedOffers, keyOf: offerKeyOf }
   );
   return (
     offer && {
@@ -5682,20 +5689,41 @@ function coverTarget(pos, notional, offerKey = null) {
       relays: Array.isArray(offer.nip17Relays) ? offer.nip17Relays : [],
       termSecs: Number(offer.termSecs || 86_400),
       longLock: offer.longLock === true,
-      limits: RENEW_COVER_LIMITS,
+      limits: dearer ? agreedCoverLimits(offer) : limits,
+      dearer,
       offer,
       acceptOracles: false,
     }
   );
 }
 
-/** The same, but just after the app starts the offers and their proof of funds are not in yet: up to 12 s. */
-async function awaitCoverTarget(pos, notional, offerKey = null) {
+/**
+ * The same, but just after the app starts the offers and their proof of funds are not in yet: up to
+ * 12 s, or 3 s when there is a dearer one, as offers come in together.
+ */
+async function awaitCoverTarget(pos, notional, opts = {}) {
   for (let i = 0; ; i++) {
-    const target = coverTarget(pos, notional, offerKey);
-    if (target || i >= 24) return target;
+    const target = coverTarget(pos, notional, opts);
+    if (target || i >= 24 || (i >= 6 && coverTarget(pos, notional, { ...opts, dearer: true }))) return target;
     await new Promise((r) => setTimeout(r, 500));
   }
+}
+
+const dearerText = (offer, amount, cur) => dearerCoverText({ offer, amount, fmt: (v) => fmtFiat(v, cur), rate: fmtYield });
+
+/**
+ * Before the user's own try to open again what was closed for a renewal: when all offers cost more than
+ * was agreed, the user sees the best one first. False when they do not want it.
+ */
+function agreeToDearerCover(record) {
+  const { from, parts } = record;
+  const limits = from.limits || RENEW_COVER_LIMITS;
+  if (loadPositions()[from.positionId]?.status === "open" || coverTarget(from, parts[0], { limits })) return true;
+  const target = coverTarget(from, parts[0], { limits, dearer: true });
+  if (!target) return true;
+  if (!confirm(`Open ${fmtFiat(parts[0], from.currency)} again with ${target.lpName}?\n\n${dearerText(target.offer, parts[0], from.currency)}.\n\nIf you do not take it, this amount stays in bitcoin and the app keeps looking for a better offer.`)) return false;
+  saveFiatSend(fiatOwner(), { ...record, from: { ...from, limits: target.limits, offerKey: offerKeyOf(target.offer) } });
+  return true;
 }
 
 /**
@@ -5789,8 +5817,12 @@ function fiatSendWallet(btn, needSats = 0) {
     },
     open: async ({ notional, minNotional, currency, from, tag }) => {
       if (btn) btn.textContent = `Locking the other ${fmtFiat(notional, currency)}…`;
-      const target = from.cover ? await awaitCoverTarget(from, notional, from.offerKey) : fiatReopenTarget(from, notional);
-      if (!target) throw new Error(`No live LP offer available to open ${fmtFiat(notional, currency)} again`);
+      const limits = from.limits || RENEW_COVER_LIMITS;
+      const target = from.cover ? await awaitCoverTarget(from, notional, { offerKey: from.offerKey, limits }) : fiatReopenTarget(from, notional);
+      if (!target) {
+        const dear = coverTarget(from, notional, { limits, dearer: true });
+        throw new Error(dear ? `${dearerText(dear.offer, notional, currency)}. Tap Finish now to decide` : `No live LP offer available to open ${fmtFiat(notional, currency)} again`);
+      }
       const maxSats = from.cover ? await releasedForCover(from.positionId) : Infinity;
       const progress = startTxStatus();
       const pos = await appWallet
@@ -5847,6 +5879,7 @@ async function answerFiatSend(answer) {
       const record = loadFiatSend(owner);
       if (!record) return;
       if (answer === "drop") saveFiatSend(owner, null);
+      if (answer === "retry" && record.cover && !agreeToDearerCover(record)) answer = "";
       if (answer === "paid" || answer === "unpaid") {
         saveFiatSend(owner, resolveInterrupted(record, answer === "paid", loadPositions()));
       }
@@ -5855,8 +5888,8 @@ async function answerFiatSend(answer) {
     reportCaught(err, "answerFiatSend");
     return showToast(err.message, 4000);
   }
-  renderFiatSendPending("");
-  if (answer !== "drop") finishFiatSend();
+  renderFiatSendPending(answer ? "" : undefined); // not taken: the reason stays
+  if (answer && answer !== "drop") finishFiatSend();
 }
 
 let fiatSendInFlight = false;
@@ -5913,13 +5946,20 @@ let coverRenewing = null; // the position a tap is renewing; the cards are drawn
 let coverStep = ""; // what its button says
 const coverFalls = new Map(); // positionId -> what the app saw and tried since BTC fell (see auto-cover.js)
 
+/** For the card, before the user taps: that every offer now costs more than usual, or "". */
+function onlyDearerText(p) {
+  const notional = Number(p.notional ?? p.notionalUsd);
+  const target = coverTarget(p, notional) ? null : coverTarget(p, notional, { dearer: true });
+  return target ? `${dearerText(target.offer, notional, p.currency || "USD")}. You see all of it before you decide.` : "";
+}
+
 /** Under the fall on the card: what the app does about it, and what the user can do. */
 function coverActionsHtml(p) {
   const id = escapeHtml(p.positionId);
   const state = coverFalls.get(p.positionId);
   const refused = state?.problem?.kind === "refused";
   const off = arkOnlineState && !coverRenewing ? "" : "disabled";
-  const text = coverRenewing === p.positionId ? "" : autoCoverText(state, { auto: autoCoverOn(p) });
+  const text = coverRenewing === p.positionId ? "" : autoCoverText(state, { auto: autoCoverOn(p) }) || onlyDearerText(p);
   return (
     (text ? `<div style="margin-top:6px">${escapeHtml(text)}</div>` : "") +
     `<div class="action-row" style="margin-top:6px;flex-wrap:wrap"><button class="btn primary small" data-renew-cover="${id}" ${off}>${coverRenewing === p.positionId ? coverStep : refused ? "Try again" : "Renew protection"}</button>` +
@@ -5970,13 +6010,23 @@ async function renewCoverOf(id, { autoSpot = 0 } = {}) {
     // before anything moves: the new LP answers with a quote for what will be opened
     coverFailedOffers.clear();
     const quoted = async (value) => {
-      const found = await firstQuote({
-        find: () => awaitCoverTarget(p, value),
-        quote: (target) => appWallet.checkedQuote(value, target, cur, "short"),
-        keyOf: (target) => offerKeyOf(target.offer),
-        failed: coverFailedOffers,
+      const first = (find) =>
+        firstQuote({
+          find,
+          quote: (target) => appWallet.checkedQuote(value, target, cur, "short"),
+          keyOf: (target) => offerKeyOf(target.offer),
+          failed: coverFailedOffers,
+        });
+      let failure = new Error(`No LP offers to take the other side now. ${kept}`);
+      const usual = await first(() => awaitCoverTarget(p, value)).catch((err) => {
+        if (autoSpot || err?.noIndependentSpot) throw err;
+        failure = err;
       });
-      if (!found) throw new Error(`No LP offers to take the other side now. ${kept}`);
+      if (usual) return usual;
+      const dear = coverTarget(p, value, { dearer: true });
+      if (dear && autoSpot) throw Object.assign(new Error(dearerText(dear.offer, value, cur)), { coverDearer: true });
+      const found = dear && (await first(async () => coverTarget(p, value, { dearer: true })));
+      if (!found) throw failure;
       return found;
     };
     let { target, quote } = await quoted(notional);
@@ -6001,7 +6051,7 @@ async function renewCoverOf(id, { autoSpot = 0 } = {}) {
         return;
       }
     } else {
-      const text = coverConfirmText({ pos: p, amount, oneStep, offer: target.offer, quote, spot, sym: curSym(cur), fmt: (v) => fmtFiat(v, cur), rate: fmtYield });
+      const text = coverConfirmText({ pos: p, amount, oneStep, dearer: target.dearer, offer: target.offer, quote, spot, sym: curSym(cur), fmt: (v) => fmtFiat(v, cur), rate: fmtYield });
       if (!confirm(text)) return;
     }
     coverStep = "Renewing…";
@@ -6009,6 +6059,7 @@ async function renewCoverOf(id, { autoSpot = 0 } = {}) {
     const record = coverRecord(p, {
       amount,
       offerKey: offerKeyOf(target.offer),
+      limits: target.dearer ? confirmedCoverLimits(quote, target.offer) : null,
       autoRoll: isP2pPosition(p) ? autoRollNewPositions() : p.autoRoll === true,
       autoCover: autoCoverOn(p),
     });
