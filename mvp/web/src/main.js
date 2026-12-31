@@ -63,8 +63,9 @@ import {
   spotFromHealth,
 } from "./autoroll.js";
 import { l1CloseLabel, l1CloseTimes, l1PositionText } from "./l1-position.js";
+import { lockLongText } from "./locked-rules.js";
 import { longLockOf, ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
-import { LOCKED_P2P_ORDERS, isLpLockedOffer, lockLongText, lockedTermText, openFeeText } from "./p2p-open.js";
+import { LOCKED_P2P_ORDERS, isLpLockedOffer, lockedTermText, openFeeText } from "./p2p-open.js";
 import {
   BrowserP2pFiatWallet,
   ARK_SERVER_PRESETS,
@@ -9572,6 +9573,7 @@ async function boot() {
       spot: spots[activeCurrency] || spots.USD || 60000,
       offers: orderBook.getOffers({ pair: activePair() }),
       ownPubkey: appWallet?.nostrKey?.pubHex || "",
+      renews: autoCoverNewPositions(),
     }),
     loadRates: (opts) => loadMarketRates({ storage: localStorage, ...opts }),
     onTake(offer, side, amount) {
@@ -9620,7 +9622,7 @@ async function boot() {
       return;
     }
     if (walletBusyGuard({ mayQueue: true })) return;
-    if (order.longLock && order.side === "long" && !window.confirm(lockLongText(order.termSecs))) return;
+    if (order.longLock && order.side === "long" && !window.confirm(lockLongText(order.termSecs, order.currency))) return;
     const btn = $("p2p-publish-btn");
     btn.disabled = true;
     btn.textContent = "Publishing to Order Book…";
@@ -9681,7 +9683,7 @@ async function boot() {
       applyCurrencyUi();
     };
     const selected = getSelectedLp();
-    if (selected.longLock && activeSide === "long" && !window.confirm(lockLongText(selected.termSecs))) return resetOpenBtn();
+    if (selected.longLock && activeSide === "long" && !window.confirm(lockLongText(selected.termSecs, activeCurrency))) return resetOpenBtn();
     const feeText = openFeeText(selected.offer, amt, curSym(), activeSide);
     if (feeText && !window.confirm(feeText)) return resetOpenBtn();
     const prepared = openPreparer.take(openPrepareKey(selected));
