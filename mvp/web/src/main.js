@@ -167,6 +167,7 @@ import {
   RENEW_COVER_LIMITS,
   agreedCoverLimits,
   canTopUp,
+  confirmedCoverLimits,
   coverAmount,
   coverConfirmText,
   coverFallPct,
@@ -6058,7 +6059,7 @@ async function renewCoverOf(id, { autoSpot = 0 } = {}) {
     const record = coverRecord(p, {
       amount,
       offerKey: offerKeyOf(target.offer),
-      limits: target.dearer ? target.limits : null,
+      limits: target.dearer ? confirmedCoverLimits(quote, target.offer) : null,
       autoRoll: isP2pPosition(p) ? autoRollNewPositions() : p.autoRoll === true,
       autoCover: autoCoverOn(p),
     });

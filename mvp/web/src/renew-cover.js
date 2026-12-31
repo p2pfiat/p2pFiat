@@ -48,16 +48,22 @@ export function coverRenewalText(pos, spot, sym = "$") {
     : `${fell} It no longer covers your full amount. Renewing keeps what is left from falling further.`;
 }
 
-const openingFeeBps = (o) => (String(o?.feePayerRole || "user") === "user" ? Number(o?.openingFeeBps || 0) : 0);
+// never below zero: an offer cannot make its price look better with it
+const openingFeeBps = (o) => (String(o?.feePayerRole || "user") === "user" ? Math.max(0, Number(o?.openingFeeBps || 0)) : 0);
 /** All that opening with `offer` costs the stable side: what is in the price, and the opening fee. */
 export const coverCostBps = (offer) => offerFeeBps(offer, "short") + openingFeeBps(offer);
 const within = (o, limits) => coverCostBps(o) <= limits.maxFeeBps && Number(o.fundingRateBpsPerDay) >= limits.minRateBps;
 
+/** The same for what the LP answers: in a quote all that is in the price is in `spreadBps`, also for a locked term. */
+const quoteCostBps = (quote, offer) => Number(quote.spreadBps ?? offerFeeBps(offer, "short")) + openingFeeBps(quote);
+
 /** What a user who accepts `offer` agrees to: its cost and its rate, or the app's own limits where those are wider. */
-export const agreedCoverLimits = (offer) => ({
-  maxFeeBps: Math.max(RENEW_COVER_LIMITS.maxFeeBps, coverCostBps(offer)),
-  minRateBps: Math.min(RENEW_COVER_LIMITS.minRateBps, Number(offer.fundingRateBpsPerDay)),
+export const agreedCoverLimits = (offer, feeBps = coverCostBps(offer)) => ({
+  maxFeeBps: Math.max(RENEW_COVER_LIMITS.maxFeeBps, feeBps),
+  minRateBps: Math.min(RENEW_COVER_LIMITS.minRateBps, Number(offer.fundingRateBpsPerDay ?? 3)),
 });
+/** What the user agreed to in coverConfirmText: the `quote` they saw, not the offer, which can be worse. */
+export const confirmedCoverLimits = (quote, offer) => agreedCoverLimits(quote, quoteCostBps(quote, offer));
 
 /** Like pickCoverOffer, but the best offer that costs more than `limits`: only the user can accept it. */
 export function pickDearerOffer(offers, { limits = RENEW_COVER_LIMITS, ...opts }) {
@@ -270,7 +276,7 @@ export async function resumeCover(record, wallet) {
  */
 export function coverConfirmText({ pos, amount = Number(pos.notional ?? pos.notionalUsd), offer, quote, spot, fmt, rate, sym = "$", oneStep = false, dearer = false }) {
   const notional = Number(pos.notional ?? pos.notionalUsd);
-  const feeBps = Number(quote.spreadBps ?? offerFeeBps(offer, "short")) + openingFeeBps(quote);
+  const feeBps = quoteCostBps(quote, offer);
   const down = (price) => `${sym}${Math.round(price).toLocaleString("en-US")}`;
   return [
     `Renew the protection of ${fmt(notional)}?`,
@@ -283,7 +289,7 @@ export function coverConfirmText({ pos, amount = Number(pos.notional ?? pos.noti
     `• Covered down to about ${down(spot / 2)}, now ${down(coverPrice(pos, spot).price)}.`,
     `• Your yield: ${yieldText({ rateBps: Number(quote.fundingRateBpsPerDay ?? 3), amount, fmt, rate })}, now ${rate(Number(pos.fundingRateBpsPerDay ?? 3))}.`,
     `• Cost of opening: ${costText({ feeBps, amount, fmt })}${longLockOf(pos.disputeManifest) ? ". An opening fee you paid before is not returned" : ""}.`,
-    ...(longLockOf(pos.disputeManifest) && !offer.longLock ? ["• The new other side can close at any time: no offer locks it now at the usual cost."] : []),
+    ...(longLockOf(pos.disputeManifest) && !offer.longLock ? [`• The new other side can close at any time: no offer locks it now${dearer ? "" : " at the usual cost"}.`] : []),
     ...(oneStep ? ["• First tried in one transaction, so that your amount is never in bitcoin. If the other side does not sign along, in two steps:"] : []),
     "• Between closing and opening, about a minute, this amount is in bitcoin. If BTC falls meanwhile, the new position is smaller. Spending adds at most 1%.",
     "• Keep the app open.",

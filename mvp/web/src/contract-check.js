@@ -518,12 +518,17 @@ export function checkOpenOutputs(tx, expected) {
   throw new Error(`LP proposal does not return your ${change} sats of change — refusing to sign`);
 }
 
+/** The most an LP may put in its price when nobody agreed to more: 0.5%. */
+const MAX_UNASKED_SPREAD_BPS = 50;
+
 /**
  * Throws unless a quote's collateral matches its notional, price, and any v7 fee/reserve bounds.
  * `p2pFeeBps`: for an order of another user or an LP's locked term, the open fee that order shows (0 for none, below 0 when the user gets it). It is part
  * of the entry price, as in `priceP2pQuote`, so the collateral must then be exactly that: the only
  * other part is the exit reserve of a locked contract, which its manifest gives back.
  * `rateBps`: what the user gets per day in the offer they saw; the quote may not be worse.
+ * `limits`: the most that opening may cost (spread and opening fee together) and the lowest rate, as the
+ * app accepts by itself or as the user agreed to. Without them a spread over 0.5% is refused.
  */
 export function checkQuote(q, { notional, side, currency, termSecs, longLock = false, p2pFeeBps = null, rateBps = null, limits = null }) {
   const refuse = (what) => {
@@ -543,7 +548,14 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   if (p2p && !isP2pFeeBps(p2pFeeBps, { takerSide: side, longLock })) refuse("open fee");
   const openFeeBps = Number(q.openingFeeBps || 0);
   if (p2p && (Number(q.spreadBps || 0) !== p2pFeeBps || openFeeBps !== 0)) refuse(`open fee: the order shows ${p2pFeeBps / 100}%`);
-  const entry = p2p ? Math.round(spot * (1 + ((side === "long" ? 1 : -1) * p2pFeeBps) / 10_000)) : spot;
+  // An LP says what is in its price, and then the collateral has to be exactly that. Without it there
+  // is some room, but not where a limit counts.
+  const declared = q.spreadBps !== undefined && q.spreadBps !== null;
+  const spreadBps = p2p ? p2pFeeBps : declared ? Number(q.spreadBps) : 0;
+  if (!p2p && !(spreadBps >= 0 && spreadBps < 10_000)) refuse("spread");
+  if (!p2p && !limits && spreadBps > MAX_UNASKED_SPREAD_BPS) refuse(`spread: more than ${MAX_UNASKED_SPREAD_BPS / 100}%`);
+  const exact = p2p || declared || Boolean(limits);
+  const entry = spreadBps ? Math.round(spot * (1 + ((side === "long" ? 1 : -1) * spreadBps) / 10_000)) : spot;
   const fair = Math.max(1_000, (Number(notional) / entry) * 1e8);
   const resBps = Number(q.exitReserveBps || 0);
   const resSats = Number(q.exitReserveSats || 0);
@@ -552,7 +564,7 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
     refuse("opening fee");
   }
   // what the app may accept by itself, or what the user agreed to in the offer
-  if (limits && !(Number(q.spreadBps || 0) + (role === "user" ? openFeeBps : 0) <= limits.maxFeeBps)) refuse("opening fee: more than the limit");
+  if (limits && !(spreadBps + (role === "user" ? openFeeBps : 0) <= limits.maxFeeBps)) refuse("opening fee: more than the limit");
   if (limits && !(Number(q.fundingRateBpsPerDay ?? 3) >= limits.minRateBps)) refuse("yield: less than the limit");
   if (!Number.isInteger(resBps) || resBps < 0 || resBps > MAX_EXIT_RESERVE_BPS) {
     refuse("exit reserve");
@@ -570,11 +582,11 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   if (!Number.isInteger(wipeoutBps) || wipeoutBps < 0 || wipeoutBps > MAX_WIPEOUT_THRESHOLD_BPS) {
     refuse("wipeout threshold");
   }
-  const feeSats = openFeeBps > 0 ? ((Number(notional) * (openFeeBps / 10_000)) / spot) * 1e8 : 0;
+  const feeSats = openFeeBps > 0 ? ((Number(notional) * (openFeeBps / 10_000)) / entry) * 1e8 : 0;
   const maxHardResSats = Math.round((fair * MAX_EXIT_RESERVE_BPS) / 10_000) + 5;
   if (resBps > 0) {
     const expectedResSats = Math.round((fair * resBps) / 10_000);
-    const resTol = p2p ? 2 : Math.max(5, Math.ceil(fair * 0.005));
+    const resTol = exact ? 2 : Math.max(5, Math.ceil(fair * 0.005));
     if (resSats < 0 || Math.abs(resSats - expectedResSats) > resTol || resSats > maxHardResSats) {
       refuse("exit reserve sats");
     }
@@ -583,7 +595,7 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   }
   const expectedUser = fair + (role === "user" ? feeSats : -feeSats) + resSats;
   const expectedLp = fair + (role === "lp" ? feeSats : -feeSats) + resSats;
-  const off = p2p ? 0 : 0.005; // an LP's spread is not declared, so it has some room
+  const off = exact ? 0 : 0.005;
   if (!(user > 0 && user <= expectedUser * (1 + off) + 2 && user >= expectedUser * (1 - off) - 2)) refuse("collateral");
   if (!(lp >= expectedLp * (1 - off) - 2) || Number(q.totalCollateralSats) !== user + lp) refuse("LP collateral");
 }
