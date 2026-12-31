@@ -559,13 +559,17 @@
               <label for="p2p-spread-input">Open fee you receive (bps)</label>
               <input id="p2p-spread-input" type="number" min="0" max="500" step="1" value="0" title="Paid by the one who takes your order; 100 bps = 1%" />
             </div>
-            <div class="field" style="margin-bottom:0">
-              <label for="p2p-expiry-select">Order open for</label>
-              <select id="p2p-expiry-select" class="select-input">
-                <option value="900" selected>15 minutes</option>
-                <option value="3600">1 hour</option>
-                <option value="14400">4 hours</option>
-              </select>
+          </div>
+          <div class="order-slider">
+            <div class="order-line">
+              <label for="p2p-expiry-input">Order open for</label>
+              <strong id="p2p-expiry-value" class="order-value"></strong>
+            </div>
+            <input id="p2p-expiry-input" type="range" min="0" max="6" step="1" value="0" />
+            <div class="order-line order-note"><span>15 minutes</span><span>7 days</span></div>
+            <div class="order-note">
+              Keep the app open: only then others can take your order, at the BTC price of that moment.
+              Do you want orders day and night? <a id="p2p-lp-link" class="tx-link" target="_blank" rel="noopener noreferrer">Run your own LP ↗</a>
             </div>
           </div>
           <div class="order-result">

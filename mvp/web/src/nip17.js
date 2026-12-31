@@ -945,7 +945,9 @@ export class Nip17Peer {
       const giveUp = () => {
         if (!this.pendingReqs.delete(reqId)) return;
         cleanup();
-        reject(refusal || new Error(`NIP-17 RPC timeout for ${method}`));
+        // At a finalize the copy that has it may still be waiting for Arkade: that is no refusal
+        const unknown = !refusal || method.endsWith("/finalize");
+        reject(unknown ? new Error(`NIP-17 RPC timeout for ${method}${refusal ? ` (another copy of the other app: ${refusal.message})` : ""}`) : refusal);
       };
       const timer = setTimeout(giveUp, timeoutMs);
       this.pendingReqs.set(reqId, {

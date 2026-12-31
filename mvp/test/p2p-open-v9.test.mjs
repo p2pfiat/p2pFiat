@@ -21,7 +21,7 @@ globalThis.WebSocket = class {
   }
   send(text) {
     const [, event] = JSON.parse(text);
-    published.push(event);
+    if (!published.some((e) => e.id === event.id)) published.push(event); // once, not per relay
     setTimeout(() => this.onmessage?.({ data: JSON.stringify(["OK", event.id, true]) }), 0);
   }
   close() {}
@@ -55,6 +55,7 @@ const TERM = 91 * DAY; // 3 months
 const SPOT = 90_000;
 const EXIT_DELAY = Number(INFO.unilateralExitDelay);
 const LS_POSITIONS = "p2pfiat_user_positions";
+const near = (a, b) => assert.ok(Math.abs(a - b) <= 2, `${a} is not about ${b}`);
 const other = (name) => (name === "taker" ? "maker" : "taker");
 
 const ark = new FakeArk();
@@ -68,6 +69,7 @@ let forge = (_method, params) => params; // what the answering app receives
 const wrapped = []; // sent to a watchtower
 const registered = [];
 let txid = 0;
+let spot = SPOT; // the BTC price that both apps see
 const wallets = {};
 for (const name of ["taker", "maker"]) {
   const key = keys[name];
@@ -83,7 +85,7 @@ for (const name of ["taker", "maker"]) {
     indexerProvider: ark,
     wallet: { getVtxos: async () => [...ark.coins.values()].filter((c) => c.owner === name && !c.isSpent) },
     _coins: createCoinReservations(),
-    _spotGuard: async () => SPOT,
+    _spotGuard: async () => spot,
     _approvedOracles: () => buildQuorumForPreset(W.getQuorumPreset()).oracles.map((o) => ({ pubkey: o.pubkey })),
     refreshCoins: async () => null,
     getNip17Peer: () => ({ connect: async () => 1, sockets: new Map([[1, 1]]), sendWrapped: async (to, text) => void wrapped.push([name, to, JSON.parse(text)]) }),
@@ -113,13 +115,14 @@ function fresh({ sats = 200_000, life = { taker: 6 * DAY, maker: 5 * DAY } } = {
   registered.length = wrapped.length = published.length = 0;
   tamper = (_m, r) => r;
   forge = (_m, p) => p;
+  spot = SPOT;
   setServerKeys(INFO);
   for (const name of ["taker", "maker"]) {
     stores[name].clear();
     stores[name].set("p2pfiat_watchtower_pubkey", watchtowers[name]);
     const w = wallets[name];
     w._coins = createCoinReservations();
-    w.activeP2pOrder = null;
+    w.activeP2pOrder = w._lastOrderSpot = null;
     w._p2pOpening = false;
     w._answerer = undefined;
     const id = (++txid).toString(16).padStart(64, "0");
@@ -355,6 +358,164 @@ test("an order for more than the largest coin combines the coins first, and can 
       delete w.send;
       delete w.getAddress;
     }
+  }
+});
+
+const shownOrders = () => published.map((e) => ({ ...JSON.parse(e.content), at: e.created_at, until: Number(e.tags.find((t) => t[0] === "expiration")[1]) }));
+const nowSecs = () => Math.floor(Date.now() / 1000);
+/** The app after a reload: only what it kept in the browser is left. */
+const reload = (over = {}) => {
+  Object.assign(wallets.maker, { activeP2pOrder: null, _p2pQuotes: undefined, _p2pPendingOpens: undefined, _lastOrderSpot: null });
+  return as("maker", (w) => w.resumeP2pOrder({ lockedOrders: true, ...over }));
+};
+
+test("whoever takes an order gets the BTC price of that moment, not that of when it was posted", async () => {
+  for (const [side, now] of [["short", 99_000], ["long", 80_000]]) {
+    fresh();
+    await post({ side, fundingRateBpsPerDay: side === "long" ? -2 : 2 });
+    spot = now; // an app that skips the price check would like the old price
+    const pos = await take();
+    const m = records("maker")[pos.positionId];
+    assert.deepEqual([pos.openSpotPrice, m.openSpotPrice], [now, now]);
+    near(m.lpCollateralSats - m.exitReserveSats, (50 / now) * 1e8);
+  }
+  fresh();
+  await post();
+  spot = 0;
+  await assert.rejects(as("taker", (w) => w.callLp({ pubkey: nostr.maker.pubHex }, "quote", { side: "short", longLock: true, maxManifestVersion: 9 })), /no recent BTC price/);
+  // the app's own price, which it follows all the time, comes first
+  wallets.maker.setOwnSpot((cur) => (cur === "USD" ? 91_000 : 0));
+  const q = await as("taker", (w) => w.callLp({ pubkey: nostr.maker.pubHex }, "quote", { side: "short", longLock: true, maxManifestVersion: 9 }));
+  assert.equal(q.spotPrice, 91_000);
+  wallets.maker.setOwnSpot(null);
+});
+
+test("an order of days is shown and sent again as an LP does: for 5 minutes, every 2 minutes, with the price of now", async () => {
+  fresh();
+  const { order } = await post({ expirySecs: 7 * DAY });
+  assert.ok(order.expiresAt - nowSecs() > 7 * DAY - 5);
+  const keep = () => as("maker", (w) => w.keepP2pOrder());
+  assert.ok(shownOrders()[0].until - nowSecs() <= 5 * 60);
+  await keep();
+  assert.equal(published.length, 1, "not yet");
+  spot = 95_000;
+  order.checkedAt -= 2 * 60;
+  await keep();
+  const [first, second] = shownOrders();
+  assert.equal(second.spotPrice, 95_000);
+  assert.ok(second.at > first.at, "relays keep the newest");
+  assert.deepEqual([second.exactNotional, second.termSecs, second.longLock, second.spreadBps], [first.exactNotional, first.termSecs, first.longLock, first.spreadBps]);
+  // the last one is not shown longer than the order is open
+  order.expiresAt = nowSecs() + 120;
+  order.checkedAt = 0;
+  await keep();
+  assert.ok(shownOrders()[2].until <= order.expiresAt + 2);
+  order.expiresAt = nowSecs() - 1;
+  order.checkedAt = 0;
+  await keep();
+  assert.equal(published.length, 3);
+  assert.equal(await as("maker", (w) => w.liveP2pOrder()), null);
+  assert.equal(await reload(), null);
+});
+
+test("an order that cannot be taken leaves the order book until it can", async () => {
+  fresh();
+  const { order } = await post({ expirySecs: DAY });
+  const coin = [...ark.coins.values()].find((c) => c.owner === "maker");
+  const keep = async () => {
+    order.checkedAt = 0;
+    wallets.maker._lastOrderSpot = null;
+    await as("maker", (w) => w.keepP2pOrder());
+    return [order.paused?.text.replace(/[\d,]+/, "N") || null, published.length, shownOrders().at(-1).availableLiquiditySats];
+  };
+  coin.isSpent = true; // used for something else
+  assert.deepEqual(await keep(), ["your Spending has no coin of N sats that lasts long enough for it now", 2, 0]);
+  assert.equal(order.paused.coins, true);
+  await keep();
+  assert.equal(published.length, 2, "said once");
+  coin.isSpent = false;
+  assert.deepEqual(await keep(), [null, 3, 200_000]);
+  spot = 0;
+  assert.deepEqual(await keep(), ["this app has no recent BTC price", 4, 0]);
+  spot = SPOT;
+  assert.equal((await keep())[0], null);
+  // a coin that is too short-lived is renewed first
+  coin.expiresAt = new Date(Date.now() + 2 * DAY * 1000);
+  assert.equal((await keep())[0], "your Spending has no coin of N sats that lasts long enough for it now");
+  wallets.maker.refreshCoins = async () => void (coin.expiresAt = new Date(Date.now() + 6 * DAY * 1000));
+  try {
+    await as("maker", (w) => w.readyP2pOrder());
+  } finally {
+    wallets.maker.refreshCoins = async () => null;
+  }
+  assert.equal(order.paused, null);
+  assert.equal((await take()).status, "open");
+});
+
+test("after a reload the app goes on with its order, once", async () => {
+  fresh();
+  await post({ expirySecs: 7 * DAY });
+  const filled = [];
+  const order = await reload({ onOrderFilled: (p) => filled.push(p.positionId) });
+  assert.ok(order.expiresAt - nowSecs() > 7 * DAY - 5);
+  assert.equal(published.length, 2, "shown again at once");
+  const pos = await take();
+  assert.deepEqual(filled, [pos.positionId]);
+  assert.equal(await reload(), null, "it was filled");
+  // cancelled: gone, with a newer event than the order
+  fresh();
+  await post({ expirySecs: 7 * DAY });
+  await as("maker", (w) => w.cancelP2pOrder());
+  const [shown, gone] = shownOrders();
+  assert.ok(gone.at > shown.at && gone.availableLiquiditySats === 0);
+  assert.ok(verifyOfferEvent(published[1]), "apps accept it");
+  assert.equal(await reload(), null);
+  // not of another account, nor in an app without such orders
+  fresh();
+  await post({ expirySecs: 7 * DAY });
+  assert.equal(await reload({ lockedOrders: false }), null);
+  const own = wallets.maker.nostrKey;
+  wallets.maker.nostrKey = W.keyFromHex(randomEvenKey().privHex);
+  assert.equal(await reload(), null);
+  wallets.maker.nostrKey = own;
+  assert.ok(await reload());
+});
+
+test("two open copies of the app fill an order once, also when one of them stops halfway", async () => {
+  fresh();
+  await post({ expirySecs: DAY });
+  const copy = Object.assign(Object.create(Object.getPrototypeOf(wallets.maker)), wallets.maker, { activeP2pOrder: null });
+  const live = () => who.run("maker", () => Boolean(copy.liveP2pOrder()));
+  const resume = () => who.run("maker", () => copy.resumeP2pOrder({ lockedOrders: true }));
+  assert.ok(await resume());
+  const send = W.BrowserP2pFiatWallet.prototype._sendP2pOpen;
+  let during = null;
+  wallets.maker._sendP2pOpen = async function (...args) {
+    during = live();
+    return send.apply(this, args);
+  };
+  try {
+    await take();
+    assert.equal(during, false, "the other one is filling it");
+    assert.equal(live(), false);
+    assert.equal(copy.activeP2pOrder, null);
+
+    // the app is closed while Arkade works on it: nobody knows yet whether it was filled
+    fresh();
+    await post({ expirySecs: DAY });
+    wallets.maker._sendP2pOpen = async () => {
+      throw new Error("connection lost");
+    };
+    await assert.rejects(take(), /connection lost/);
+    assert.equal(await reload(), null);
+    const [id] = Object.keys(records("maker"));
+    const set = (change) => stores.maker.set(LS_POSITIONS, JSON.stringify({ [id]: { ...records("maker")[id], ...change } }));
+    set({ openRefused: true });
+    assert.ok(await reload(), "Arkade refused it: the order is still open");
+    set({ openRefused: undefined, status: "open" });
+    assert.equal(await reload(), null, "it was filled after all");
+  } finally {
+    delete wallets.maker._sendP2pOpen;
   }
 });
 
