@@ -73,6 +73,16 @@ test("a refusal is only what the other side did", () => {
   assert.equal(coverProblem(err("x".repeat(500)), 7).text.length, 161);
   assert.equal(coverProblem(err("no price of our own", { otherSide: true, noIndependentSpot: true }), 7).kind, "wait");
   assert.equal(coverProblem(err("no offer"), 7).kind, "wait");
+  assert.equal(coverProblem(err("The Arkade server cannot be reached right now", { otherSide: true }), 7).kind, "wait");
+  // no answer once can pass; twice in a row the user hears it, whatever the other side says it is
+  for (const m of ["NIP-17 RPC timeout for close/propose", "This position is being renewed; try again in a few minutes", "no reliable BTC/USD price"]) {
+    const first = coverProblem(err(m, { otherSide: true }), 7);
+    assert.deepEqual([first.kind, first.unclear], ["wait", true], m);
+    const second = coverProblem(err(m, { otherSide: true }), 8, first);
+    assert.equal(second.kind, "refused", m);
+    assert.equal(coverProblem(err(m, { otherSide: true }), 9, second).kind, "refused", m);
+    assert.equal(coverProblem(err(m, { otherSide: true }), 9, coverProblem(err("no offer"), 8, first)).kind, "wait", m);
+  }
   assert.equal(coverProblem(err("less", { coverSmaller: true }), 7).kind, "smaller");
 });
 

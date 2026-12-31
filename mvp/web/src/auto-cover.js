@@ -69,14 +69,23 @@ export const needsAsking = (amount, notional) => amount < MIN_NOTIONAL || amount
 
 const short = (text) => (text.length > 160 ? `${text.slice(0, 160).trim()}…` : text.replace(/[.\s]+$/, ""));
 
+/** No answer, or "not now": that can pass by itself. */
+const UNCLEAR = /timeout|timed out|did not answer|relay|failed to fetch|http 5\d\d|try again in|no reliable BTC|being renewed/i;
+const ARKADE_DOWN = /Arkade server cannot be reached/i;
+
 /**
  * Why a renewal did not happen, for the card. `kind`: "refused" (the long there is did not sign
  * along: the user decides), "smaller" (only on the user's own tap), or "wait" (no offer, no price:
- * tried again). An error of a step that needs the other side carries `otherSide`.
+ * tried again). An error of a step that needs the other side carries `otherSide`. When it only did
+ * not answer (`unclear`), that is a refusal from the second time in a row; `prev` is the last problem.
  */
-export function coverProblem(err, nowMs) {
-  const kind = err?.coverSmaller ? "smaller" : err?.otherSide && !err.noIndependentSpot ? "refused" : "wait";
-  return { kind, text: short(String(err?.message || err || "unknown error")), at: nowMs };
+export function coverProblem(err, nowMs, prev = null) {
+  const text = String(err?.message || err || "unknown error");
+  const problem = { kind: "wait", text: short(text), at: nowMs };
+  if (err?.coverSmaller) return { ...problem, kind: "smaller" };
+  if (!err?.otherSide || err.noIndependentSpot || ARKADE_DOWN.test(text)) return problem;
+  if (UNCLEAR.test(text) && !prev?.unclear && prev?.kind !== "refused") return { ...problem, unclear: true };
+  return { ...problem, kind: "refused" };
 }
 
 /** What the card says under the fall itself, or "". `auto`: the switch is on. */

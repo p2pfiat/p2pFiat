@@ -77,6 +77,30 @@ export function pickCoverOffer(
   return (best && fits.find((o) => sameLong(pos, o) && asGood(o))) || best;
 }
 
+/**
+ * The first offer whose LP answers with a good quote: { target, quote }, or null without an offer.
+ * `find()` gives the best target that is not in `failed` (or one that is, when there is no other),
+ * `quote(target)` asks its LP. An LP that does not answer goes in `failed` and the next one is asked;
+ * when none is left the last error comes out. Without a price of our own no LP can be checked.
+ */
+export async function firstQuote({ find, quote, keyOf, failed }) {
+  let last = null;
+  for (;;) {
+    const target = await find();
+    if (!target || failed.has(keyOf(target))) {
+      if (last) throw last;
+      return null;
+    }
+    try {
+      return { target, quote: await quote(target) };
+    } catch (err) {
+      if (err?.noIndependentSpot) throw err;
+      failed.add(keyOf(target));
+      last = err;
+    }
+  }
+}
+
 const low = (x) => String(x || "").toLowerCase();
 /** Whether `offer` is of the LP that is on the other side of `pos` now. */
 const sameLong = (pos, offer) => Boolean(offer?.pubkey) && low(offer.pubkey) === low(pos?.lpPubkey || pos?.lpPubHex);

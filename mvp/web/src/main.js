@@ -173,6 +173,7 @@ import {
   coverRecord,
   coverRenewalDue,
   coverRenewalText,
+  firstQuote,
   pickCoverOffer,
   renewCover,
   resumeCover,
@@ -5726,7 +5727,7 @@ const fiatOwner = () => appWallet?.userKey?.pubHex || null;
 
 /** Marks the error of a step that needs the signature of the other side (see coverProblem). */
 function byOtherSide(err) {
-  if (arkOnlineState) err.otherSide = true;
+  if (arkOnlineState && err && typeof err === "object") err.otherSide = true;
   throw err;
 }
 
@@ -5868,7 +5869,7 @@ async function finishFiatSend() {
 
 /** Whether the app can close `p` together with the other side, and so renew its protection. */
 function canRenewCover(p) {
-  return !hasLegacyDisputeLeaf(p) && !p.pendingBlindExit && !p.pendingRenew && !p.pendingClose && !p.checkpointInFlight && !p.l1Exit?.stage;
+  return !hasLegacyDisputeLeaf(p) && !p.pendingBlindExit && !p.pendingRenew && !p.pendingClose && !p.pendingPayout && !p.checkpointInFlight && !p.l1Exit?.stage;
 }
 
 const coverDuePositions = () =>
@@ -5942,9 +5943,14 @@ async function renewCoverOf(id, { autoSpot = 0 } = {}) {
     // before anything moves: the new LP answers with a quote for what will be opened
     coverFailedOffers.clear();
     const quoted = async (value) => {
-      const target = await awaitCoverTarget(p, value);
-      if (!target) throw new Error(`No LP offers to take the other side now. ${kept}`);
-      return { target, quote: await appWallet.checkedQuote(value, target, cur, "short") };
+      const found = await firstQuote({
+        find: () => awaitCoverTarget(p, value),
+        quote: (target) => appWallet.checkedQuote(value, target, cur, "short"),
+        keyOf: (target) => offerKeyOf(target.offer),
+        failed: coverFailedOffers,
+      });
+      if (!found) throw new Error(`No LP offers to take the other side now. ${kept}`);
+      return found;
     };
     let { target, quote } = await quoted(notional);
     const amount = coverAmount({
@@ -5961,7 +5967,12 @@ async function renewCoverOf(id, { autoSpot = 0 } = {}) {
     if (amount < notional) ({ target, quote } = await quoted(amount));
     const oneStep = canTopUp(p, target.offer, amount);
     if (autoSpot) {
-      if (walletTx.busy()) return coverFalls.set(id, { ...coverFalls.get(id), triedAt: 0 }); // the user goes first
+      if (!autoCoverOn(loadPositions()[id])) return; // switched off meanwhile
+      if (walletTx.busy()) {
+        const state = coverFalls.get(id); // the user goes first; again at the next look
+        if (state) coverFalls.set(id, { ...state, triedAt: 0 });
+        return;
+      }
     } else {
       const text = coverConfirmText({ pos: p, amount, oneStep, offer: target.offer, quote, spot, sym: curSym(cur), fmt: (v) => fmtFiat(v, cur), rate: fmtYield });
       if (!confirm(text)) return;
@@ -5972,13 +5983,16 @@ async function renewCoverOf(id, { autoSpot = 0 } = {}) {
       amount,
       offerKey: offerKeyOf(target.offer),
       autoRoll: isP2pPosition(p) ? autoRollNewPositions() : p.autoRoll === true,
-      autoCover: p.autoCover ?? autoCoverNewPositions(),
+      autoCover: autoCoverOn(p),
     });
     const smaller = await withFiatSendLock(() =>
       runWithStatus(`Renewing the protection of ${id}`, async (onStatus) => {
         // another tab, or a transaction that went first, may have changed it meanwhile
         const now = loadPositions()[id];
-        if (now?.status !== "open" || !canRenewCover(now) || loadFiatSend(owner)) throw new Error("This position changed meanwhile");
+        // (a renewal in one transaction keeps the position, and gives it another coin)
+        if (now?.status !== "open" || now.vtxoTxid !== p.vtxoTxid || !canRenewCover(now) || loadFiatSend(owner) || (autoSpot && !autoCoverOn(now))) {
+          throw new Error("This position changed meanwhile");
+        }
         // The coin that is released lives as long as the contract's. Renewing it is done while the
         // position still protects, not after the close.
         const coin = contractCoins[now.vtxoTxid];
@@ -6006,8 +6020,9 @@ async function renewCoverOf(id, { autoSpot = 0 } = {}) {
     const half = loadFiatSend(owner)?.cover;
     const now = loadPositions()[id];
     const closed = half && now?.status === "closed";
-    const problem = coverProblem(err, Date.now());
-    if (!half && now?.status === "open" && !now.checkpointInFlight && (autoSpot || problem.kind === "refused")) {
+    if (autoSpot && !half && !autoCoverOn(now)) return; // switched off meanwhile: nothing to tell
+    const problem = coverProblem(err, Date.now(), coverFalls.get(id)?.problem);
+    if (!half && now?.status === "open" && !now.checkpointInFlight && (autoSpot || problem.unclear || problem.kind === "refused")) {
       const state = coverFalls.get(id) || { firstAt: problem.at, lastAt: problem.at };
       coverFalls.set(id, { ...state, triedAt: problem.at, problem });
       if (autoSpot) {
