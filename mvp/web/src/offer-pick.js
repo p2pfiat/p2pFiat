@@ -1,15 +1,17 @@
 /**
  * The offer that the user picked under Compare Offers; none means the automatic choice.
  *
- * An order of another user has a fixed amount and side, so it stays picked only as long as the user
- * leaves those as they are. An LP's offer stays picked with any amount and side.
+ * An order of another user has one side, so it stays picked only as long as the user keeps that. With an
+ * order that has one amount the same goes for the amount; one that can be taken in parts stays picked with
+ * any amount, as an LP's offer does.
  */
+import { amountForOrder, orderRange } from "./order-parts.js";
 import { orderAmountInput } from "./p2p-open.js";
 
 export function createOfferPick() {
   let key = null;
   let quorum = null;
-  let order = null; // { side, input, notional } of an order of another user
+  let order = null; // { side, input, notional, parts } of an order of another user
 
   const pick = {
     get key() {
@@ -25,19 +27,23 @@ export function createOfferPick() {
     clear() {
       key = quorum = order = null;
     },
-    /** Pick `offer`. For an order with a fixed amount: what the amount field must say, else null. */
-    choose(offerKey, offer) {
+    /** Pick `offer`. `wanted`: the amount set now. For an order: what the amount field must say, else null. */
+    choose(offerKey, offer, wanted = 0) {
       key = offerKey;
       quorum = offer?.oracleQuorum || null;
-      const input = orderAmountInput(offer);
-      order =
-        offer?.makerType === "p2p"
-          ? { side: offer.takerSide === "long" ? "long" : "short", input, notional: Number(offer.exactNotional || 0) }
-          : null;
-      return input;
+      order = null;
+      if (offer?.makerType !== "p2p") return null;
+      const notional = amountForOrder(offer, wanted);
+      const range = orderRange(offer);
+      order = { side: offer.takerSide === "long" ? "long" : "short", input: orderAmountInput(offer, notional), notional, parts: Boolean(range && range.max > range.min) };
+      return order.input;
     },
-    /** The user chose another amount or side: an order of another user no longer fits. */
-    amountOrSideChanged() {
+    /** The user chose another amount: an order with one amount no longer fits. */
+    amountChanged() {
+      if (order && !order.parts) pick.clear();
+    },
+    /** The user chose the other side: an order of another user no longer fits. */
+    sideChanged() {
       if (order) pick.clear();
     },
     /** Lets go of an order that is taken, cancelled or expired. `offers`: the live ones, by key. */
@@ -46,7 +52,7 @@ export function createOfferPick() {
       pick.clear();
       return true;
     },
-    /** The exact amount of the picked order while `input` and `side` are still its own, else null. */
+    /** The amount that was set with the picked order while `input` and `side` are still its own, else null. */
     notional(input, side, offers, nowSecs = Math.floor(Date.now() / 1000)) {
       if (!order?.input || order.input !== input || order.side !== side) return null;
       return offers.get(key)?.expiresAt > nowSecs ? order.notional : null;
