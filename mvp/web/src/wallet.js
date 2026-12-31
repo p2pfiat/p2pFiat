@@ -134,6 +134,7 @@ import { KEY_CLOSED_TEXT, arkExitClosed, contractKeyState, contractServerKey, mo
 import { chainHops, coinTermSecs, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
+import { autoCoverNewPositions } from "./auto-cover.js";
 import { autoExitBegun, autoExitOf, chainExpiresAt, exitUnderway, FUND_RETRY_MS, unrollFunding } from "./auto-unroll.js";
 import {
   checkStrictOpenProposal,
@@ -2597,6 +2598,7 @@ export class BrowserP2pFiatWallet {
         fundingRateBpsPerDay: pend.ord.makerFundingBps,
         lpName: "P2P Match",
         p2p: true,
+        autoCover: pend.ord.makerSide !== "long" && autoCoverNewPositions(),
         lpPubkey: pend.senderPubkey,
         lpUrl: "",
         lpTransport: "nostr-nip17",
@@ -4308,7 +4310,7 @@ export class BrowserP2pFiatWallet {
   }
 
   /**
-   * `opts.autoRoll` overrides the saved choice. For the rest of a fiat send: `opts.fiatSendTag`
+   * `opts.autoRoll` and `opts.autoCover` override the saved choices. For the rest of a fiat send: `opts.fiatSendTag`
    * marks the position, and `opts.minNotional` lets it be smaller, `opts.maxSats` when it would cost
    * more than that (see _quoteForCoins).
    * `opts.prepared` is what prepareOpen() returned (or a promise of it) and `opts.nowSpot` the price
@@ -4773,6 +4775,7 @@ export class BrowserP2pFiatWallet {
     // a P2P maker answers no roll requests
     pendingPos.p2p = String(q.quoteId).startsWith("p2pq-");
     pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !pendingPos.p2p;
+    pendingPos.autoCover = (opts.autoCover ?? autoCoverNewPositions()) && pendingPos.side !== "long";
     pendingPos.openMode = openMode;
     if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
     // kept with the record: the app may be closed before the LP replies (a lean contract has no
@@ -5079,6 +5082,7 @@ export class BrowserP2pFiatWallet {
         pendingPos.disputeManifest = papers.disputeManifest;
         pendingPos.exitSuite = papers.exitSuite;
         pendingPos.autoRoll = opts.autoRoll ?? autoRollNewPositions();
+        pendingPos.autoCover = (opts.autoCover ?? autoCoverNewPositions()) && pendingPos.side !== "long";
         if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
       },
       onForfeit: async (forfeits) => {

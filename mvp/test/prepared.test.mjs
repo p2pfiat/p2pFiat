@@ -368,6 +368,7 @@ test("a prepared open only sends the signed contract, and is told before Arkade 
   assert.equal(pos.status, "open");
   assert.equal(pos.positionId, prepared.prop.positionId);
   assert.equal(W.loadPositions()[pos.positionId].status, "open");
+  assert.equal(W.loadPositions()[pos.positionId].autoCover, true, "renews its protection by itself, unless switched off");
   assert.equal(wallet._coins.size(), 0);
 });
 

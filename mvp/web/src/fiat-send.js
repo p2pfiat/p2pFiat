@@ -130,6 +130,7 @@ export function planFiatSend({ positions, debit, currency, rate = () => 1, first
       lpTransport: p.lpTransport || "",
       termSecs: Number(p.termSecs || 86_400),
       autoRoll: p.autoRoll === true,
+      autoCover: p.autoCover === true,
       oracleQuorum: p.oracleQuorum || null,
     },
   };

@@ -479,6 +479,10 @@
           <input id="lock-autoroll" type="checkbox" checked />
           <span>Auto-Roll (50%)</span>
         </label>
+        <label id="lock-autocover-row" class="autoroll-toggle lock-autoroll" title="When BTC fell 25%, half of the other side's money is gone. The app then closes the position and opens it again at the price of that moment, so that you are covered about 50% down again. The yield and the term are those of the new offer. Only while this app is open, for at most 0.5%, and only when the other side signs along. When it does not, the position stays open and you decide.">
+          <input id="lock-autocover" type="checkbox" checked />
+          <span>Renew protection at −25%</span>
+        </label>
 
         <div id="lp-status-feed" class="lp-status-feed hidden" role="status"></div>
 

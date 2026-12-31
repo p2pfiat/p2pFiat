@@ -67,13 +67,20 @@ export function simpleViewHint({
   refreshing = 0,
   onBitcoinFiat = "",
   coverFiat = "",
+  coverKind = "tap", // see coverDueKind in auto-cover.js
   p2pOrder = false,
 }) {
   const amount = (name, sats, fiat) =>
     `${name} ${Number(sats).toLocaleString("en-US")} sats${fiat ? ` ≈ ${fiat}` : ""}`;
   const parts = [];
   if (attention > 0) parts.push(`⚠ ${attention} position${attention === 1 ? " needs" : "s need"} attention`);
-  if (coverFiat) parts.push(`⚠ BTC fell a lot: the protection of ${coverFiat} is halved. Tap here to renew it`);
+  if (coverFiat) {
+    parts.push(
+      coverKind === "refused"
+        ? `⚠ The other side does not renew the protection of ${coverFiat}. Tap here to decide what to do`
+        : `⚠ BTC fell a lot: the protection of ${coverFiat} is halved. ${coverKind === "auto" ? "The app renews it; keep it open" : "Tap here to renew it"}`
+    );
+  }
   if (refreshing > 0) parts.push(`↻ ${refreshing} position${refreshing === 1 ? "" : "s"} will refresh`);
   if (onBitcoinFiat) parts.push(`⛓ ${onBitcoinFiat} is on Bitcoin: close it to spend it`);
   if (spendingSats > 0) parts.push(amount("Spending wallet", spendingSats, spendingFiat));

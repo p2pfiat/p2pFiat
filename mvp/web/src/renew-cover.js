@@ -127,7 +127,7 @@ export function coverAmount({ notional, quote, releasedSats, spendingSats }) {
 export const coverMaxSats = (releasedSats) => Math.floor(Number(releasedSats) * (1 + SPENDING_SHARE));
 
 /** The record of a renewal, as fiat-send.js stores one: close `pos`, open `amount` again (all of it by default). */
-export function coverRecord(pos, { amount = null, offerKey = null, autoRoll = pos.autoRoll === true, id = `cover-${Date.now().toString(36)}`, now = Date.now } = {}) {
+export function coverRecord(pos, { amount = null, offerKey = null, autoRoll = pos.autoRoll === true, autoCover = pos.autoCover === true, id = `cover-${Date.now().toString(36)}`, now = Date.now } = {}) {
   const value = Math.round(Number(pos.notional ?? pos.notionalUsd) * 100) / 100;
   const notional = amount ?? value;
   if (!(notional >= MIN_NOTIONAL)) throw new Error("This position is too small to open again");
@@ -150,6 +150,7 @@ export function coverRecord(pos, { amount = null, offerKey = null, autoRoll = po
       lpPubkey: pos.lpPubkey || pos.lpPubHex || null,
       termSecs: Number(pos.termSecs || 86_400),
       autoRoll,
+      autoCover,
       offerKey,
       disputeManifest: longLockOf(pos.disputeManifest)
         ? { manifest_version: pos.disputeManifest.manifest_version, side: pos.disputeManifest.side }

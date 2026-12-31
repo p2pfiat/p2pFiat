@@ -84,6 +84,9 @@ test("opens the whole amount again, or what is left when the price fell through 
   const record = coverRecord(pos(), { amount: 79.84 });
   assert.deepEqual([record.parts, record.close[0].value], [[79.84], 100]);
   assert.throws(() => coverRecord(pos(), { amount: 0.5 }), /too small/);
+  // the new position keeps the switches of the old one
+  assert.deepEqual([record.from.autoRoll, record.from.autoCover], [false, false]);
+  assert.equal(coverRecord(pos({ autoCover: true })).from.autoCover, true);
 });
 
 test("the user reads the price, the cover, the yield and the cost first", () => {
