@@ -63,7 +63,7 @@ import {
   spotFromHealth,
 } from "./autoroll.js";
 import { l1CloseLabel, l1CloseTimes, l1PositionText } from "./l1-position.js";
-import { lockAgainText, longLockOf, ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
+import { longLockOf, ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
 import { LOCKED_P2P_ORDERS, isLpLockedOffer, lockLongText, lockedTermText, openFeeText } from "./p2p-open.js";
 import {
   BrowserP2pFiatWallet,
@@ -182,7 +182,7 @@ import {
 import { positionSummary, showToFiat, simpleViewHint } from "./simple-view.js";
 import { createOfferPick } from "./offer-pick.js";
 import { orderRange, rangeText } from "./order-parts.js";
-import { offerFitsSide, pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
+import { appMayTake, offerFitsSide, pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
 import { collectScanInputs } from "./position-scan.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
 import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
@@ -1703,13 +1703,14 @@ const isOwnOrder = (o) => o.makerType === "p2p" && o.pubkey === appWallet?.nostr
 
 /**
  * The offer to use now. `unattended`: for the app itself, which opens the stable side with an amount
- * of its own, so never an order of another user: that has amounts of its own and perhaps a high fee.
+ * of its own, so never an order of another user (that has amounts of its own) and never a locked term,
+ * also not when the user picked one for a trade of their own: both can ask a high opening fee.
  */
 function getSelectedLp({ unattended = false } = {}) {
   const amt = getActiveTradeNotionalFiat();
   const offers = orderBook
     .getOffers({ pair: activePair(), side: unattended ? "short" : activeSide, notionalFiat: amt })
-    .filter((o) => (unattended ? o.makerType !== "p2p" : offerFitsSide(o, activeSide) && !isOwnOrder(o)));
+    .filter((o) => (unattended ? appMayTake(o) : offerFitsSide(o, activeSide) && !isOwnOrder(o)));
   const picked = offerPick.key ? offers.find((o) => offerKeyOf(o) === offerPick.key) : null;
   const chosen = picked || pickAutoOffer(offers, getEffectiveNostraclePool());
   if (!chosen) {
@@ -3221,8 +3222,7 @@ function renderPositions() {
           confirm: (prepared) =>
             (prepared.newRate >= prepared.baseRate ||
               window.confirm(worseRateText(prepared.baseRate, prepared.newRate))) &&
-            (!prepared.losesBounty || window.confirm(LOST_BOUNTY_TEXT)) &&
-            (!prepared.locksLongUntil || window.confirm(lockAgainText(prepared.locksLongUntil))),
+            (!prepared.losesBounty || window.confirm(LOST_BOUNTY_TEXT)),
           onCommitStart: () => {
             btn.textContent = "Rolling…";
             const rCur = (curPos?.currency || activeCurrency || "USD").toUpperCase();
@@ -5717,7 +5717,7 @@ async function releasedForCover(positionId) {
 function fiatReopenTarget(from, notional) {
   const offers = orderBook.getOffers({ pair: `BTC-${from.currency}`, notionalFiat: notional });
   // not one with a locked term: that would ask an opening fee again without the user seeing it
-  const lpOffers = offers.filter((o) => o.makerType !== "p2p" && !o.longLock);
+  const lpOffers = offers.filter(appMayTake);
   if (isP2pPosition(from)) {
     const offer =
       lpOffers.find((o) => Number(o.termSecs || 86_400) === Number(from.termSecs || 86_400)) || lpOffers[0];

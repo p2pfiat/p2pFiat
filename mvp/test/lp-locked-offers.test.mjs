@@ -7,7 +7,7 @@ import { createSignedOfferEvent, verifyOfferEvent as verifyOld } from "../src/of
 import { checkQuote } from "../web/src/contract-check.js";
 import { nearestRivals, splitOffers, suggestLocked } from "../web/src/make-order.js";
 import { LocalOrderBook, verifyOfferEvent } from "../web/src/offerbook.js";
-import { pickAutoOffer, takerCostBps } from "../web/src/oracle-choice.js";
+import { appMayTake, pickAutoOffer, takerCostBps } from "../web/src/oracle-choice.js";
 import { offerFeeBps } from "../web/src/p2p-close.js";
 import { LOCKED_TERM_DAYS, isLockedTerm, lockedQuoteFields, openFeeText, priceLockedP2pQuote } from "../web/src/p2p-open.js";
 import { canTopUp, pickCoverOffer } from "../web/src/renew-cover.js";
@@ -108,6 +108,15 @@ test("the short gives the fee and the long gets it, whoever takes the offer", ()
 test("the price in the order book is not moved by the opening fee", () => {
   const p = book(event()).getOrderbookPrice({ nowSecs: NOW });
   assert.equal(p.medianMidUsd, SPOT);
+  assert.equal(p.spreadMinBps, null, "a locked term has no spread");
+  // of an LP that also has a free term, that one counts, whichever the order book shows first
+  const free = event({ dTag: "free", lockedTerms: undefined, spreadBps: 10, fundingRateBpsPerDay: 1, termSecs: DAY, bidPrice: 59_940, askPrice: 60_060 });
+  for (const verified of [true, false]) {
+    const ob = book(event(), free);
+    if (!verified) ob.verifications.clear();
+    const both = ob.getOrderbookPrice({ nowSecs: NOW });
+    assert.deepEqual([both.spreadMinBps, both.lpCount, both.shortMedianUsd, both.longMedianUsd], [10, 1, 59_940, 60_060]);
+  }
 });
 
 test("Make Order: the LP competes with a locked order on both sides", () => {
@@ -128,6 +137,9 @@ test("Make Order: the LP competes with a locked order on both sides", () => {
 
 test("the app picks no locked term by itself", () => {
   assert.equal(pickAutoOffer(offers(), []), null);
+  assert.ok(!offers().some(appMayTake), "also not one the user picked for another trade");
+  assert.equal(appMayTake({ makerType: "p2p" }), false);
+  assert.equal(appMayTake({ termSecs: DAY }), true);
 });
 
 const quoteFor = (o, side, over = {}) => {

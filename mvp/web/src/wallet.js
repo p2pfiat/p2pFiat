@@ -189,7 +189,7 @@ import {
   MAX_CLOCK_SKEW_SECS,
 } from "./contract-check.js";
 import {
-  LOCKED_AUTO_ROLL_TEXT,
+  LOCKED_NO_ROLL_TEXT,
   checkRenewedDelay,
   csvSequenceOf,
   lastDisputeDelaySecs,
@@ -5400,12 +5400,12 @@ export class BrowserP2pFiatWallet {
     if (q.longLock) this._checkLockedBounty(manifest);
   }
 
-  /** A term of weeks needs the user's own watchtower, at the opening and at every roll. */
+  /** A term of weeks needs the user's own watchtower, paid enough to accept it. */
   _checkLockedBounty(manifest) {
-    if (!(Number(manifest.watchtower_bounty_sats) > 0)) {
+    if (!(Number(manifest.watchtower_bounty_sats) >= WATCHTOWER_MIN_BOUNTY_SATS)) {
       throw new Error(
         getWatchtowerPubkey()
-          ? "This contract pays no watchtower, which a locked term needs — refusing to sign"
+          ? "This contract does not pay a watchtower enough for a locked term — refusing to sign"
           : "A term that locks the long side needs a watchtower: set one in Settings first"
       );
     }
@@ -5603,8 +5603,7 @@ export class BrowserP2pFiatWallet {
     if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
     if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
     if (contractKeyState(pos) === "closed") throw new Error(KEY_CLOSED_TEXT);
-    // a new term locks a long again: only on the user's own tap
-    if (auto && longLockOf(pos.disputeManifest) && pos.side === "long") throw new Error(LOCKED_AUTO_ROLL_TEXT);
+    if (longLockOf(pos.disputeManifest)) throw new Error(LOCKED_NO_ROLL_TEXT);
     const target = {
       url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
       pubkey: pos.lpPubkey || pos.lpPubHex || null,
@@ -5661,7 +5660,6 @@ export class BrowserP2pFiatWallet {
       offchainDisputeV5: isV5,
       blindOracleV6: isV6,
       manifestV7: isV7,
-      longLock: this._longLock(prop.disputeManifest, pos.side === "long" ? "long" : "short", lpPubHex),
     });
     if (!next.disputeClosure) throw new Error("This contract has no oracles; close it and lock again");
     const newPkScriptHex = hex.encode(next.contractScript.pkScript);
@@ -5701,12 +5699,11 @@ export class BrowserP2pFiatWallet {
     const coinExpiresAt = needsExpiry ? await this._expiryOf([contractCoin, ...(lpCoin ? [lpCoin] : [])]) : null;
     if (needsExpiry && !coinExpiresAt) throw new Error("Arkade does not say when the coin expires; try again in a minute");
     if (
-      (rollManifestVer >= 9 || topUp) &&
-      !outlivesTerm({ expiresAt: coinExpiresAt * 1000 }, coinTermSecs({ termSecs, longLock: rollManifestVer >= 9 }))
+      topUp &&
+      !outlivesTerm({ expiresAt: coinExpiresAt * 1000 }, coinTermSecs({ termSecs }))
     ) {
-      throw new Error(`The ${topUp ? "new" : "contract"} coin expires on Arkade too soon for a new term; renew it first`);
+      throw new Error("The new coin expires on Arkade too soon for a new term; renew it first");
     }
-    if (rollManifestVer >= 9) this._checkLockedBounty(prop.disputeManifest);
     checkManifest(prop.disputeManifest, {
       contractId: positionId,
       outpoint: `${arkTx.id}:0`,
@@ -5775,7 +5772,6 @@ export class BrowserP2pFiatWallet {
       carried,
       auto,
       losesBounty,
-      locksLongUntil: isLong && longLockOf(prop.disputeManifest) ? rollEndsAt : 0,
       preparedAt: proposedAt,
     };
   }

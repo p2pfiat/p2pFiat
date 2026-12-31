@@ -56,8 +56,9 @@ The LP then offers the same locked terms as users can choose for their own order
 to its other offers: at the market rate of each term (Deribit's futures, looked up every 15 minutes), with
 half of the yield as an opening fee from the short to the long, whichever side the LP is on. The contract,
 price, fees and reserve are the same as between two users. Without a market rate for a day it stops
-offering them. A locked position is not rolled: a new lock is a new contract with a new opening fee. Set `MANIFEST_V9` only when all Nostracles of the quorum and the watchtower know
-manifest v9.
+offering them. The smallest amount is one whose contract can pay a watchtower. A locked position is not
+rolled: a new lock is a new contract with a new opening fee. Set `MANIFEST_V9` only when all Nostracles of
+the quorum and the watchtower know manifest v9.
 
 ## Tests
 

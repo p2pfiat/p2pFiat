@@ -1505,9 +1505,14 @@ test("v9: no term of weeks without the user's own watchtower", async () => {
   }
   await assert.rejects(
     openLocked("short", { change: (m, r) => (m === "open/propose" ? { ...r, disputeManifest: { ...r.disputeManifest, watchtower_bounty_sats: 0 } } : r) }),
-    /pays no watchtower/
+    /does not pay a watchtower enough/
   );
   assert.ok(!sent.includes("open/finalize"));
+  // a bounty that no watchtower accepts is no protection either
+  await assert.rejects(
+    openLocked("short", { change: (m, r) => (m === "open/propose" ? { ...r, disputeManifest: { ...r.disputeManifest, watchtower_bounty_sats: 600 } } : r) }),
+    /does not pay a watchtower enough/
+  );
 });
 
 test("v9: an LP that changes the lock gets no signature, at the opening and at a renewal", async () => {
@@ -1535,8 +1540,9 @@ test("v9: the LP quotes a lock only for a term it offers and can lock, and only 
     createLpServer({
       enableHttp: false, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), "lp-v9-quote-")), lpName: "v9-quote", lpKeyHex: lpKey.privHex,
       relays: [], manifestV7: true, manifestV8: true, manifestV9, offerTiers: [1, 28].map((d) => ({ termSecs: d * DAY, fundingRateBpsPerDay: 1, spreadBps: 5 })),
-      lockedOffers: { current: () => locks, refresh: async () => locks },
+      lockedOffers: { current: () => locks, refresh: () => refresh() },
     });
+  let refresh = async () => locks;
   const locks = [28, 300, 340].map((d) => ({ termSecs: d * DAY, fundingRateBpsPerDay: 2, lockFeeBps: 120 }));
   const ask = (server, days, extra = {}) =>
     server.handleRpc("quote", { notional: 10, currency: "USD", side: "short", termSecs: days * DAY, longLock: true, maxManifestVersion: 9, ...extra });
@@ -1570,6 +1576,21 @@ test("v9: the LP quotes a lock only for a term it offers and can lock, and only 
       await assert.rejects(w.checkedQuote(10, { ...target, offer: { ...offer, lockFeeBps: 110 } }, "USD", side), /open fee/);
       await assert.rejects(w.checkedQuote(10, { ...target, offer: { ...offer, fundingRateBpsPerDay: 2 + s * 0.5 } }, "USD", side), /wrong rate/);
     }
+    // a contract that pays no watchtower is not offered, nor quoted when asked for
+    assert.ok(offer.minNotionalUsd > 1 && offer.minNotionalUsd < 1.5, `${offer.minNotionalUsd}`);
+    for (const side of ["short", "long"]) {
+      const least = await ask(on, 28, { side, notional: offer.minNotionalUsd });
+      assert.ok(least.totalCollateralSats >= 4_000);
+      await assert.rejects(ask(on, 28, { side, notional: offer.minNotionalUsd - 0.01 }), /at least 1\.\d+ USD/);
+    }
+    await ask(on, 28, { longLock: undefined, notional: 1 });
+    // without relays nothing is published, so the quote is the first to ask for the market rate
+    const all = locks.splice(0);
+    let asked = 0;
+    refresh = async () => (asked++, all);
+    assert.equal((await ask(on, 28)).longLock, true);
+    assert.equal(asked, 1);
+    locks.push(...all);
     const free = await ask(on, 28, { longLock: undefined });
     assert.deepEqual([free.longLock, free.fundingRateBpsPerDay, free.spreadBps], [undefined, 1, 5], "never unasked");
     assert.ok(!(await off.handleRpc("offer", { pair: "BTC-USD:locked" })).content.includes("lockedTerms"));
@@ -1603,42 +1624,24 @@ test("v9: the LP lets a locked long not out, and a short at any time", async () 
   }
 });
 
-test("v9: a roll keeps the lock, only on the user's own tap when it is long", async () => {
-  const at90 = { spotPrice: PRICE, spotUsd: PRICE, userCollateralSats: 16_700, lpCollateralSats: 16_700, totalCollateralSats: 33_400, termSecs: DAY };
-  const { fetch } = globalThis;
+test("v9: a locked position is not rolled, by the app or by the LP", async () => {
   for (const side of ["long", "short"]) {
-    const pos = await openLocked(side, { quote: at90 });
-    globalThis.fetch = priceFeeds;
-    try {
-      if (side === "long") await assert.rejects(wallet.prepareRoll(pos.positionId, { auto: true, expectedSpot: PRICE }), /locks this long again/);
-      // an app that does not know v9 cannot roll it into a contract without the lock
-      const old = { positionId: pos.positionId, manifestVersion: 4, maxManifestVersion: 8, termSecs: DAY };
-      await assert.rejects(lp.handleRpc("roll/propose", old), /refresh the app/);
-      // nor can the LP
-      const drop = (m, r) => (m === "roll/propose" ? { ...r, disputeManifest: { ...r.disputeManifest, manifest_version: 8 } } : r);
-      await assert.rejects(roll(pos, drop), /refus|wrong/i);
-      const shorter = (m, r) => (m === "roll/propose" ? { ...r, disputeManifest: { ...r.disputeManifest, long_exit_delay_secs: 2_048 } } : r);
-      await assert.rejects(roll(pos, shorter), /refus|wrong/i);
-      // a new term of weeks needs the watchtower as the first one did
-      const unpaid = (m, r) => (m === "roll/propose" ? { ...r, disputeManifest: { ...r.disputeManifest, watchtower_bounty_sats: 0 } } : r);
-      await assert.rejects(roll(pos, unpaid), /pays no watchtower/);
-      const watchtower = W.getWatchtowerPubkey();
-      W.setWatchtowerPubkey("");
-      try {
-        await assert.rejects(roll(pos, unpaid), /needs a watchtower: set one/);
-        await assert.rejects(roll(pos), /watchtower/i);
-      } finally {
-        W.setWatchtowerPubkey(watchtower);
-      }
-      assert.ok(!sent.includes("roll/finalize"));
-    } finally {
-      globalThis.fetch = fetch;
+    const pos = await openLocked(side, { quote: { openingFeeBps: 0 } });
+    assert.equal(pos.disputeManifest.early_exit_fee_bps, 0, "the short paid for the lock at the start");
+    for (const secs of [3_600, LOCK_TERM + 60]) {
+      await at(secs, async () => {
+        for (const opts of [{}, { auto: true }, { topUp: true }]) {
+          await assert.rejects(wallet.prepareRoll(pos.positionId, { expectedSpot: PRICE, ...opts }), /is not rolled/);
+        }
+        // whatever another app asks, also at the rate of a term without a lock
+        for (const extra of [{}, { termSecs: DAY }, { topUp: true }]) {
+          const body = { positionId: pos.positionId, manifestVersion: 4, maxManifestVersion: 9, ...extra };
+          await assert.rejects(lp.handleRpc("roll/propose", body), /is not rolled/);
+        }
+      });
     }
-    const rolled = await at(3_600, () => roll(pos));
-    assert.equal(rolled.disputeManifest.manifest_version, 9);
-    assert.ok(rolled.disputeManifest.ends_at > pos.disputeManifest.ends_at);
-    assert.ok(rolled.disputeManifest.long_exit_delay_secs >= DAY);
-    sameScripts(pos.positionId);
+    assert.equal(atLp(pos.positionId).vtxoTxid, pos.vtxoTxid);
+    assert.ok(!sent.includes("roll/propose"), "the LP is not even asked");
   }
 });
 
@@ -1845,11 +1848,10 @@ test("new Arkade key: a contract without a lock moves too, at a renewal and at a
   onNewKey(rolled.positionId);
 });
 
-test("new Arkade key: a roll of a locked contract with oracle fees moves it", async () => {
-  const at90 = { spotPrice: PRICE, spotUsd: PRICE, userCollateralSats: 16_700, lpCollateralSats: 16_700, totalCollateralSats: 33_400, termSecs: DAY, oracleFeeSats: 400 };
+test("new Arkade key: a renewal of a locked contract with oracle fees moves it", async () => {
   for (const side of ["long", "short"]) {
-    const pos = madeUnderOldKey(await openLocked(side, { quote: at90 }));
-    await at(3_600, () => roll(pos));
+    const pos = madeUnderOldKey(await openLocked(side, { quote: { oracleFeeSats: 400 } }));
+    await renew(pos);
     onNewKey(pos.positionId);
     assert.equal(mine(pos.positionId).disputeManifest.oracle_fee_sats, 400);
   }

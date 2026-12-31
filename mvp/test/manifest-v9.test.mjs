@@ -383,8 +383,8 @@ test("the app offers a locked long no way out, and the short every way", () => {
     assert.equal(during[1].canCoopCloseOnL1, free);
     assert.ok(after[0].canForceExitDlcOnArk && after[1].canForceExitDlc && after[1].canCoopCloseOnL1);
     assert.equal(lockedUntil(c.manifest, c.user.pubHex, NOW), free ? 0 : c.endsAt);
-    // a new term locks a long again: never by itself
-    assert.equal(isAutoRollDue(pos, c.endsAt), free);
+    // a new lock is a new contract with a new opening fee
+    assert.equal(isAutoRollDue(pos, c.endsAt), false);
   }
   assert.equal(longLockOf({ manifest_version: 8 }), null);
 });

@@ -98,8 +98,9 @@ import { ExitEsploraProvider } from "../web/src/exit-esplora.js";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { KEY_CLOSED_TEXT, contractKeyState, movedSats, onScript, onServerKey, setServerKeys } from "../web/src/server-key.js";
 import { FREE_REFRESH_SECS, chainHops, coinTermSecs, outlivesTerm, refreshPlan, secsLeft } from "../web/src/vtxo-refresh.js";
+import { lowestPart } from "../web/src/order-parts.js";
 import { batchExpiresAt, firstExpiry, setBountyNetwork } from "../web/src/watchtower-bounty.js";
-import { lastDisputeDelaySecs, lockedUntil, longExitDelaySecs, longLockOf, longPubHex } from "../web/src/long-lock.js";
+import { LOCKED_NO_ROLL_TEXT, lastDisputeDelaySecs, lockedUntil, longExitDelaySecs, longLockOf, longPubHex } from "../web/src/long-lock.js";
 import {
   computeRefundLockTime,
   manifestNotional,
@@ -660,6 +661,12 @@ export async function createLpServer({
         : await onchainProvider.getFeeRate().catch(() => 2);
     return Math.max(floor, computeMinNotionalFiat({ feeRateSatVb: rate, spotPrice }));
   };
+  /** The same for a locked term with this opening fee: its contract must also pay a watchtower. */
+  const lockedMinNotional = async (spotPrice, lockFeeBps) =>
+    Math.max(
+      await effectiveMinNotional(spotPrice),
+      lowestPart({ longLock: true, takerSide: "short", spreadBps: lockFeeBps }, spotPrice, maxNotional)
+    );
   // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
   const relays = [...configuredRelays];
   const relayPool = createRelayPool({ configured: configuredRelays });
@@ -1240,7 +1247,12 @@ export async function createLpServer({
             bidUsd: bidPrice,
             askUsd: askPrice,
             ...(locked ? { lockedTerms: locked } : { spreadBps: s, fundingRateBpsPerDay: tier.fundingRateBpsPerDay, termSecs: tier.termSecs }),
-            minNotionalUsd: dynamicMinNotional ? await effectiveMinNotional(spotPrice) : minUsdOffer,
+            // one minimum for all locked terms: that of the lowest opening fee, which is the highest
+            minNotionalUsd: locked
+              ? await lockedMinNotional(spotPrice, Math.min(...locked.map((t) => t.lockFeeBps)))
+              : dynamicMinNotional
+                ? await effectiveMinNotional(spotPrice)
+                : minUsdOffer,
             maxNotionalUsd: maxNotional,
             manifestV7: useV7Server,
             ...(useV7Server
@@ -1641,7 +1653,7 @@ export async function createLpServer({
                 arkServerPubkeyHex: hex.encode(serverXOnly),
               }
             : {}),
-          ...(useV6 ? { earlyExitFeeBps: useV7 && Number(quote.openingFeeBps || 0) > 0 ? 0 : EARLY_EXIT_FEE_BPS } : {}),
+          ...(useV6 ? { earlyExitFeeBps: quote.longLock || (useV7 && Number(quote.openingFeeBps || 0) > 0) ? 0 : EARLY_EXIT_FEE_BPS } : {}),
           ...(useV7
             ? {
                 openingFeeBps: Number(quote.openingFeeBps ?? activeOpeningFeeBps),
@@ -1840,7 +1852,9 @@ export async function createLpServer({
       const longLock = body.longLock === true && offersLocks && Number(body.maxManifestVersion) >= 9;
       if (body.longLock === true && !longLock) throw new RpcError(400, "this LP offers no terms that lock the long side");
       // only for a term on offer: a lock at the rate of another term is not what the LP priced
-      const lockedOffer = longLock ? lockedOffers.current().find((t) => t.termSecs === termSecs) : null;
+      // (without relays nothing is published, so nothing else asked for the market rate yet)
+      const lockedNow = !longLock ? [] : lockedOffers.current().length ? lockedOffers.current() : await lockedOffers.refresh();
+      const lockedOffer = lockedNow.find((t) => t.termSecs === termSecs);
       if (longLock && !lockedOffer) throw new RpcError(400, "this LP does not offer this term");
       const tier = lockedOffer || findTierForTerm(termSecs);
       if (longLock) {
@@ -1852,7 +1866,7 @@ export async function createLpServer({
         }
       }
       const spot = await requireSpot(currency);
-      const minUsd = await effectiveMinNotional(spot.price);
+      const minUsd = lockedOffer ? await lockedMinNotional(spot.price, lockedOffer.lockFeeBps) : await effectiveMinNotional(spot.price);
       if (notional < minUsd) throw new RpcError(400, `at least ${minUsd} ${currency} per position`);
       // a locked term has the same price, fees and reserve as an order between users
       const locked = lockedOffer
@@ -2940,6 +2954,7 @@ export async function createLpServer({
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
       if (contractKeyState(pos) === "closed") throw new RpcError(400, KEY_CLOSED_TEXT);
+      if (longLockOf(pos.disputeManifest)) throw new RpcError(400, LOCKED_NO_ROLL_TEXT);
 
       const cur = (pos.currency || "USD").toUpperCase();
       const side = pos.side === "long" ? "long" : "short";
@@ -3021,17 +3036,6 @@ export async function createLpServer({
       const termSecs = Number(body.termSecs || pos.termSecs || tiers[0].termSecs);
       if (topUp && findTierForTerm(termSecs).termSecs !== termSecs) throw new RpcError(400, "this LP does not offer this term");
       const rolledAt = Math.floor(Date.now() / 1000);
-      // a v9 contract stays one: the new term locks the long side again
-      let longLock = null;
-      if (longLockOf(pos.disputeManifest)) {
-        if (!(Number(body.maxManifestVersion) >= 9)) throw new RpcError(400, "refresh the app: it does not know this contract");
-        // the LP is locked itself when it is long: only for a term it offers
-        if (findTierForTerm(termSecs).termSecs !== termSecs) throw new RpcError(400, "this LP does not offer this term");
-        if (side === "long" && rolledAt + termSecs < Number(pos.disputeManifest.ends_at)) {
-          throw new RpcError(400, "a new term cannot end before the one this long is locked for");
-        }
-        longLock = newLongLock({ side, userPubHex: pos.userPubHex, openedAt: rolledAt, endsAt: rolledAt + termSecs });
-      }
       // the new term's contract: a roll moves an older one to the rule of two out of three parties
       const { vtxoScript: newScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
@@ -3039,11 +3043,11 @@ export async function createLpServer({
         serverXOnly,
         exitDelaySecs,
         posQuorum,
-        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7, longLock }
+        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7 }
       );
       if (!disputeClosure) throw new RpcError(400, "this contract has no oracles; close it and lock again");
 
-      const rollCoinTerm = coinTermSecs({ termSecs, longLock: Boolean(longLock) });
+      const rollCoinTerm = coinTermSecs({ termSecs });
       const added = topUp ? await pickLpInput(Number(addedSats), rollCoinTerm, chooseTopUpCoin) : null;
       const outputs = [{ script: newScript.pkScript, amount: newTotal }];
       if (userSurplus >= DUST) outputs.push({ script: userArkScript.pkScript, amount: userSurplus });
@@ -3147,8 +3151,7 @@ export async function createLpServer({
                 expiresAt: added ? firstExpiry([rollCoin, added.coin]) : batchExpiresAt(rollCoin),
                 endsAt: rolledAt + termSecs,
                 openedAt: rolledAt,
-              }, longLock),
-              longExitDelaySecs: longLock?.delaySecs,
+              }),
             }
           : {}),
       });

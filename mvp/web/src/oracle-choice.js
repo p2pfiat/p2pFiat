@@ -57,6 +57,12 @@ export function takerCostBps(offer, side) {
   return paid + (offer.longLock ? fee / Math.max(1, (Number(offer.termSecs) || 0) / 86_400) : fee);
 }
 
+/**
+ * Whether the app may take this offer by itself, without the user seeing its terms: not an order of
+ * another user, and not a locked term. Both can ask an opening fee.
+ */
+export const appMayTake = (offer) => offer.makerType !== "p2p" && !offer.longLock;
+
 /** The offer to use when the user picked none: the best one whose oracles are all approved. */
 export function pickAutoOffer(offers, approved) {
   // a term that locks the long side, or a high open fee of another user, is for the user to pick

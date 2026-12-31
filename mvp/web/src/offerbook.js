@@ -614,7 +614,13 @@ export class LocalOrderBook {
     // its verified liquidity or oracle weight.
     const seenPubs = new Set();
     const offers = [];
-    for (const o of this.getOffers({ pair, nowSecs: ts })) {
+    // one offer of each LP, a locked term only when it has nothing else: the spread is in the others
+    const all = this.getOffers({ pair, nowSecs: ts });
+    const spreadMin = (list) => {
+      const spreads = list.filter((o) => o.lockFeeBps === undefined).map((o) => o.spreadBps);
+      return spreads.length ? Math.min(...spreads) : null;
+    };
+    for (const o of [...all.filter((x) => x.lockFeeBps === undefined), ...all.filter((x) => x.lockFeeBps !== undefined)]) {
       if (seenPubs.has(o.pubkey)) continue;
       seenPubs.add(o.pubkey);
       offers.push(o);
@@ -691,7 +697,7 @@ export class LocalOrderBook {
         lpCount: offers.length,
         verifiedLpCount: verifiedFunded.length,
         totalVerifiedSats,
-        spreadMinBps: Math.min(...verifiedFunded.map((o) => o.spreadBps)),
+        spreadMinBps: spreadMin(verifiedFunded),
         isSybilResistant: true,
       };
     }
@@ -717,7 +723,7 @@ export class LocalOrderBook {
       lpCount: offers.length,
       verifiedLpCount: 0,
       totalVerifiedSats: 0,
-      spreadMinBps: Math.min(...offers.map((o) => o.spreadBps)),
+      spreadMinBps: spreadMin(offers),
       isSybilResistant: false,
     };
   }
