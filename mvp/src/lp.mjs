@@ -79,8 +79,8 @@ import { startIrohServer } from "./iroh-lp.mjs";
 import { createRelayPool } from "../web/src/relay-pool.js";
 import { checkOpenProposal, checkUserOpenSigs, createProposals, OPEN_TTL_MS, QUOTE_TTL_SECS } from "./proposals.mjs";
 import { createForcedExits, fetchUnrollCacheEntry, hasSweptCoin } from "./lp-exit.mjs";
-import { partsOf } from "./linked-renewals.mjs";
-import { exitOnlyUntilArkade, saveArkInfo } from "./lp-exit-only.mjs";
+import { partsOf, takeOverRenewal } from "./linked-renewals.mjs";
+import { checkpointDelayOf, exitOnlyUntilArkade, saveArkInfo } from "./lp-exit-only.mjs";
 import { createBlindExitWatcher } from "./lp-blind-watch.mjs";
 import { fetchDisputeRecords } from "./dispute-record.mjs";
 import { serveAdmin } from "./lp-admin-channel.mjs";
@@ -921,20 +921,10 @@ export async function createLpServer({
   }
   /** `onBitcoin`: what the position gets as well when the renewal went through there. */
   function applyUserSigned(cpKey, cp, onBitcoin = null) {
-    const spec = cp.finalizeSpec;
-    const taken = store.update((d) => {
-      // the app's message and the LP's own look can come together: the first one takes it over
-      if (d.pendingCheckpoints?.[cpKey]?.arkTxid !== cp.arkTxid) return false;
-      const pos = d.positions?.[spec.positionId];
-      if (pos?.status !== "open" || pos.vtxoTxid !== spec.patch.prevVtxoTxid) return false;
-      const exit = pos.forcedExit;
-      if (!onBitcoin && ["waiting", "signed"].includes(exit?.stage)) return false; // the old coin is on Bitcoin: that goes on
-      const patch = { ...spec.patch, ...(exit ? { forcedExit: { ...exit, stage: "dropped" } } : {}), ...onBitcoin };
-      queuePendingFinalize(d, cp.arkTxid, { ...spec, patch, checkpoints: [] });
-      delete d.pendingCheckpoints[cpKey];
-      return true;
-    });
-    return taken ? applyFinalized(cp.arkTxid) : null;
+    if (!store.update((d) => takeOverRenewal(d, cpKey, cp, onBitcoin))) return null;
+    const { positionId } = cp.finalizeSpec;
+    if (!onBitcoin) cachePositionUnroll(positionId).catch(() => {});
+    return store.read().positions[positionId];
   }
   /** Whether Bitcoin has this transaction; throws when that cannot be seen. */
   const isOnBitcoin = (txid) =>
@@ -4062,7 +4052,7 @@ export async function createLpServer({
     lpPubHex: lpKey.pubHex,
     signAsLp: (sighash) => schnorrSign(lpKey, sighash),
     finishRenewal: applyUserSigned,
-    ...(checkpointTapscript.params.timelock.type === "seconds" ? { checkpointDelaySecs: Number(checkpointTapscript.params.timelock.value) } : {}),
+    checkpointDelaySecs: checkpointDelayOf(info),
   });
   const exitTimer = setInterval(() => {
     forcedExits.tick().catch((err) => console.warn(`  LP exit        : ${err?.message || err}`));
@@ -4137,7 +4127,7 @@ export async function createLpServer({
     esplora: esploraFetch,
     indexerProvider,
     getFeeRate: () => onchainProvider.getFeeRate(),
-    feesInUse: () => Object.values(store.read().positions || {}).some((p) => forcedExits.isExiting(p) || (p.status === "open" && p.forcedExit?.stage === "requested")),
+    feesInUse: forcedExits.feesInUse,
   });
   const startedAt = Math.floor(Date.now() / 1000);
   const adminChannel = serveAdmin(path.join(dataDir, "admin"), {
@@ -4205,7 +4195,7 @@ export async function createLpServer({
     /** Move `amountSats` (or "max") from Bitcoin to Arkade, for at most `maxFee` sats. */
     toArkade: async ({ amountSats, maxFee, allowFees }) => {
       await forcedExits.whenIdle(); // both spend from the fee address
-      const r = await lpBitcoin.move({ amountSats, maxFee, allowFees });
+      const r = await forcedExits.withFees(() => lpBitcoin.move({ amountSats, maxFee, allowFees }));
       console.log(`  LP admin       : ${r.amountSats.toLocaleString()} sats on their way from Bitcoin to Arkade (fee ${r.feeSats}, tx ${r.txid})`);
       return r;
     },
@@ -4260,6 +4250,7 @@ export async function createLpServer({
       clearTimeout(bugFirstPoll);
       clearInterval(finalizeRetryTimer);
       clearInterval(exitTimer);
+      forcedExits.stop();
       clearInterval(blindWatchTimer);
       adminChannel.close();
       clearTimeout(bootFinalizeTimer);

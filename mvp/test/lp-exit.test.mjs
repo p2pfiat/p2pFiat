@@ -284,6 +284,13 @@ test("a coin about to expire: the LP exits it by itself", async () => {
   assert.equal(w.pos().settledOnchain, true);
 });
 
+test("a locked coin that Arkade swept is marked as swept, not taken for spent", async () => {
+  const w = world({ ask: false, hours: 100 });
+  w.coin = coin(-2, { isSwept: true, isSpent: true, arkTxId: "9c".repeat(32) });
+  await w.run(35);
+  assert.deepEqual([w.pos().status, w.pos().sweptCoin], ["open", txid]);
+});
+
 test("a coin that a half-done roll or close locks: the LP exits with it, but not in the first ten minutes", async () => {
   const by = "9c".repeat(32);
   const w = world({ ask: false, hours: 30 });

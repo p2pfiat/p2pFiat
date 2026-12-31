@@ -457,6 +457,7 @@ export function createForcedExits({
   const renewals = createLinkedRenewals({
     store, indexerProvider, onchainProvider, bumper, esplora, openUnroll, harmedBy, say, nowSecs, checkpointDelaySecs,
     fetchCache: (txid, vout) => fetchUnrollCacheEntry(indexerProvider, txid, vout),
+    shareOf: async (pos) => lpShareSats(pos, await getSpot(String(pos.currency || "USD").toUpperCase()), nowSecs()),
     finish: finishRenewal,
     stepVbytes: EXIT_STEP_VBYTES,
     stepType: Unroll.StepType,
@@ -987,7 +988,7 @@ export function createForcedExits({
       if (!lockedBy) todo.push(pos); // else: submitted, but never finished
     }
     if (!todo.length || typeof indexerProvider.getVirtualTxs !== "function") return;
-    const ids = [...new Set(spentBy.values())];
+    const ids = [...new Set(todo.map((pos) => spentBy.get(pos.positionId)))];
     const res = await indexerProvider.getVirtualTxs(ids);
     const byId = new Map();
     for (const b64 of res?.txs || []) {
@@ -1034,7 +1035,9 @@ export function createForcedExits({
     await closeSpentWithoutLp(open, coins).catch((err) => log.log(`  LP exit        : offchain close check failed: ${err?.message || err}`));
     for (const pos of open) {
       const coin = coins.get(`${pos.vtxoTxid}:${Number(pos.vtxoVout || 0)}`);
-      if (coinStateOf(coin) !== "swept" || pos.sweptCoin === pos.vtxoTxid) continue;
+      if (!coin?.isSwept || pos.sweptCoin === pos.vtxoTxid) continue;
+      const lock = coin.isSpent ? await lockOf(coin).catch(() => ({})) : {}; // locked, then swept
+      if (coinStateOf({ ...coin, ...lock }) !== "swept") continue;
       patch(pos.positionId, (p) => (p.vtxoTxid === pos.vtxoTxid ? { sweptCoin: pos.vtxoTxid, sweptSeenAt: nowSecs() } : {}));
       say(pos.positionId, "its coin was swept by the operator; it stays open until the user's app recovers it");
     }
@@ -1064,44 +1067,85 @@ export function createForcedExits({
     }
   }
 
+  let feeQueue = Promise.resolve();
+  /** `work` alone with the coins of the fee address: two at once would spend the same ones. */
+  const withFees = (work) => {
+    const run = feeQueue.then(work);
+    feeQueue = run.catch(() => {});
+    return run;
+  };
+
   let lateBusy = false;
   let lateTimer = null;
+  let ended = false;
   /** Renewals on Bitcoin, again and again until none is left: a round of tick() can wait minutes for oracles. */
   async function lateRound() {
-    if (lateBusy) return true;
+    if (lateBusy || ended) return;
     lateBusy = true;
     try {
-      const late = await renewals.followAll();
+      const late = await withFees(renewals.followAll);
       clearTimeout(lateTimer);
-      if (late) (lateTimer = setTimeout(() => lateRound().catch(() => {}), LATE_TICK_MS)).unref?.();
-      return late;
+      if (late && !ended) (lateTimer = setTimeout(() => lateRound().catch(() => {}), LATE_TICK_MS)).unref?.();
     } finally {
       lateBusy = false;
     }
   }
 
+  /** Start one of the exits that were asked for. */
+  async function startRequested() {
+    const requested = Object.values(store.read().positions || {}).filter((p) => p.status === "open" && p.forcedExit?.stage === "requested");
+    for (const pos of requested) {
+      try {
+        const byLp = pos.forcedExit.reason === "expiry";
+        if (byLp && pos.forcedExit.coin !== pos.vtxoTxid) {
+          stop(pos.positionId, "the position has another coin now");
+          continue;
+        }
+        const p = await plan(pos, { asked: !byLp });
+        if (byLp && !p.possible && /expired|not there|not open/.test(p.why)) {
+          stop(pos.positionId, p.why);
+          continue;
+        }
+        if (!p.possible) {
+          say(pos.positionId, `waits: ${p.why}`);
+          continue;
+        }
+        const funds = p.costSats > 0 ? await bumper.getBalance() : 0;
+        if (funds < p.costSats) {
+          say(pos.positionId, `waits for fees: needs about ${p.costSats} sats onchain, has ${funds}; fund ${bumper.address}`);
+          continue;
+        }
+        setExit(pos.positionId, { stage: "unrolling", estimatedCostSats: p.costSats, startedAt: nowSecs() });
+        say(pos.positionId, `exit started, about ${p.costSats} sats in fees`);
+        return;
+      } catch (err) {
+        say(pos.positionId, `check failed: ${err?.message || err}`);
+      }
+    }
+  }
+
   /** One round; never throws. */
   async function tick() {
-    if (busy) return;
+    if (busy || ended) return;
     busy = true;
     try {
       // first what has the least time: a renewal that is on Bitcoin with one of its two coins
-      const late = await lateRound();
+      await lateRound();
       const data = store.read();
       const lateIds = renewals.lateIds(data);
       const open = Object.values(data.positions || {}).filter((p) => p.status === "open" && !lateIds.has(p.positionId));
       // the coin scan does not wait for the exits below, which may wait minutes for oracles
       const scan = requestExpiring(open).catch((err) => log.log(`  LP exit        : expiry check failed: ${err?.message || err}`));
-      let running = late;
+      let running = renewals.isPaying(data);
       for (const pos of open.filter(active)) {
-        if (late && pos.forcedExit.stage === "unrolling") continue; // it needs the coins that pay the fees
         // An automatic one has its coin onchain: no fees to share. So does one that waits for the end
         // of the term of a long LP (v9), which can take weeks.
         const waitsLong =
           pos.forcedExit.stage === "waiting" && partyExitDelaySecs(pos.disputeManifest, lpPubHex, pos.exitDelaySecs) > Number(pos.exitDelaySecs);
         if (!pos.forcedExit.auto && !waitsLong) running = true;
         try {
-          if (pos.forcedExit.stage === "unrolling") await unroll(pos);
+          // not while a renewal needs the coins that pay the fees
+          if (pos.forcedExit.stage === "unrolling") await withFees(() => (renewals.isPaying(store.read()) ? null : unroll(pos)));
           else if (pos.forcedExit.stage === "waiting") await sign(pos);
           else await broadcast(pos);
         } catch (err) {
@@ -1112,44 +1156,19 @@ export function createForcedExits({
         await settleBeforeRefund(pos).catch((err) => say(pos.positionId, `onchain check failed: ${err?.message || err}`));
       }
       await scan;
-      if (running) return; // one at a time: they share the coins that pay the fees
-      const requested = Object.values(store.read().positions || {}).filter((p) => p.status === "open" && p.forcedExit?.stage === "requested");
-      for (const pos of requested) {
-        try {
-          const byLp = pos.forcedExit.reason === "expiry";
-          if (byLp && pos.forcedExit.coin !== pos.vtxoTxid) {
-            stop(pos.positionId, "the position has another coin now");
-            continue;
-          }
-          const p = await plan(pos, { asked: !byLp });
-          if (byLp && !p.possible && /expired|not there|not open/.test(p.why)) {
-            stop(pos.positionId, p.why);
-            continue;
-          }
-          if (!p.possible) {
-            say(pos.positionId, `waits: ${p.why}`);
-            continue;
-          }
-          const funds = p.costSats > 0 ? await bumper.getBalance() : 0;
-          if (funds < p.costSats) {
-            say(pos.positionId, `waits for fees: needs about ${p.costSats} sats onchain, has ${funds}; fund ${bumper.address}`);
-            continue;
-          }
-          setExit(pos.positionId, { stage: "unrolling", estimatedCostSats: p.costSats, startedAt: nowSecs() });
-          say(pos.positionId, `exit started, about ${p.costSats} sats in fees`);
-          return;
-        } catch (err) {
-          say(pos.positionId, `check failed: ${err?.message || err}`);
-        }
-      }
-      await renewals.saveCoins();
+      if (!running) await startRequested(); // one at a time: they share the coins that pay the fees
+      await withFees(() => {
+        const now = store.read();
+        const unrolling = Object.values(now.positions || {}).some((p) => active(p) && p.forcedExit.stage === "unrolling");
+        return renewals.saveCoins({ mayPay: !unrolling && !renewals.isPaying(now) });
+      });
     } finally {
       busy = false;
     }
   }
 
   async function whenIdle() {
-    while (busy) await new Promise((r) => setTimeout(r, 200));
+    while (busy || lateBusy) await new Promise((r) => setTimeout(r, 200));
   }
   const find = (id) => findPosition(store.read().positions, id);
 
@@ -1235,5 +1254,21 @@ export function createForcedExits({
   };
   const fees = async () => ({ feeAddress: bumper.address, feeSats: await bumper.getBalance().catch(() => null) });
 
-  return { tick, commands, whenIdle, isExiting: (pos) => active(pos) };
+  return {
+    tick,
+    commands,
+    whenIdle,
+    withFees,
+    /** Whether an exit or a renewal on Bitcoin needs the coins of the fee address. */
+    feesInUse: () => {
+      const data = store.read();
+      return renewals.needsFees(data) || Object.values(data.positions || {}).some((p) => active(p) || (p.status === "open" && p.forcedExit?.stage === "requested"));
+    },
+    isExiting: (pos) => active(pos),
+    /** No more rounds; `whenIdle` tells when the last one is over. */
+    stop: () => {
+      ended = true;
+      clearTimeout(lateTimer);
+    },
+  };
 }
