@@ -181,6 +181,7 @@ import {
 } from "./renew-cover.js";
 import { positionSummary, showToFiat, simpleViewHint } from "./simple-view.js";
 import { createOfferPick } from "./offer-pick.js";
+import { orderRange, rangeText } from "./order-parts.js";
 import { offerFitsSide, pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
 import { collectScanInputs } from "./position-scan.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
@@ -1702,7 +1703,7 @@ const isOwnOrder = (o) => o.makerType === "p2p" && o.pubkey === appWallet?.nostr
 
 /**
  * The offer to use now. `unattended`: for the app itself, which opens the stable side with an amount
- * of its own, so never an order of another user: that has a fixed amount and perhaps a high fee.
+ * of its own, so never an order of another user: that has amounts of its own and perhaps a high fee.
  */
 function getSelectedLp({ unattended = false } = {}) {
   const amt = getActiveTradeNotionalFiat();
@@ -2031,9 +2032,12 @@ function renderNostracles() {
 
 let makeOrderForm = null;
 
-/** The user picks this offer of the order book. An order of another user sets the side and amount too. */
-function pickOffer(offerKey, offer) {
-  const input = offerPick.choose(offerKey, offer);
+/**
+ * The user picks this offer of the order book. An order of another user sets the side and amount too:
+ * `wanted` when it can be taken for that, else the nearest amount.
+ */
+function pickOffer(offerKey, offer, wanted = getActiveTradeNotionalFiat()) {
+  const input = offerPick.choose(offerKey, offer, wanted);
   if (offer?.makerType === "p2p") {
     activeSide = offer.takerSide === "long" ? "long" : "short";
     if (input) {
@@ -2047,6 +2051,8 @@ function pickOffer(offerKey, offer) {
   fetchQuoteUi();
 }
 
+let pickFits = true; // whether the picked offer is the one in use
+
 function renderOrderBook() {
   makeOrderForm?.refresh();
   if (offerPick.dropIfGone(orderBook.offers)) fetchQuoteUi(); // the quote shown is of that order
@@ -2056,6 +2062,15 @@ function renderOrderBook() {
   const offers = orderBook.getOffers({ pair, side: activeSide, notionalFiat: amt });
   const oracle = orderBook.getOrderbookPrice({ pair });
   const selected = getSelectedLp();
+  // Someone else took a part of the picked order, or the user wants more than it takes: another offer is used
+  // now, so the quote on screen may not stay
+  const fits = !offerPick.key || selected.offerKey === offerPick.key;
+  if (fits !== pickFits) {
+    pickFits = fits;
+    const range = !fits && offerPick.isOrder && orderRange(orderBook.offers.get(offerPick.key));
+    if (range) showToast(`The order you picked takes ${rangeText(range, (x) => fmtFiat(x))} now; for your amount the app uses ${selected.lpName}`, 6000);
+    fetchQuoteUi();
+  }
   renderNostracles(selected.offer?.oracleQuorum);
   renderSelectedOracles(selected);
   renderLockAutoRoll(selected);
@@ -2122,7 +2137,7 @@ function renderOrderBook() {
       const metaLine =
         `Entry <strong>${sym}${entryPrice.toLocaleString()}</strong> · Term <strong>${termTxt}</strong> · <span class="${shownRate >= 0 ? "accent-green" : "accent-red"}">${rateLabel} ${fmtYield(shownRate)}</span> · ` +
         (isP2p
-          ? `Exact ${fmtFiat(o.exactNotional ?? o.minNotionalUsd, o.currency)} → <strong>${takerSideLabel}</strong>${feeTxt}${o.longLock ? " · 🔒 the long side cannot close before the end of the term" : ""}`
+          ? `Takes ${rangeText(orderRange(o), (x) => fmtFiat(x, o.currency))} → <strong>${takerSideLabel}</strong>${feeTxt}${o.longLock ? " · 🔒 the long side cannot close before the end of the term" : ""}`
           : o.pofVerified
           ? `Max VTXO ${Number(o.maxVtxoSats).toLocaleString()} sats`
           : `Claimed ${Number(o.availableLiquiditySats).toLocaleString()} sats`);
@@ -2168,13 +2183,15 @@ function renderMyP2pOrderBanner() {
     return;
   }
   const sideTxt = ord.makerSide === "long" ? "🚀 2× Long BTC" : `🛡 ${ord.currency} backed by BTC`;
+  const taken = ord.notional - appWallet.leftOfOrder(ord).left;
+  const amountTxt = `${fmtFiat(ord.notional, ord.currency)}${taken > 0.005 ? ` (${fmtFiat(taken, ord.currency)} taken)` : ""}`;
   if (filling) {
-    el.innerHTML = `<span>⏳ <strong>Someone is taking your P2P order:</strong> ${fmtFiat(ord.notional, ord.currency)} ${sideTxt}. Waiting for Arkade; keep this tab open.</span>`;
+    el.innerHTML = `<span>⏳ <strong>Someone is taking your P2P order:</strong> ${amountTxt} ${sideTxt}. Waiting for Arkade; keep this tab open.</span>`;
     el.classList.remove("hidden");
     return;
   }
   el.innerHTML = `
-    <span>${ord.paused ? "⏸ <strong>Your P2P Order is paused:</strong>" : "🟢 <strong>Your P2P Order is Live:</strong>"} ${fmtFiat(ord.notional, ord.currency)} ${sideTxt} (${fmtYield(ord.makerFundingBps)} · ${fmtTimeLeft(ord.expiresAt - Math.floor(Date.now() / 1000))} left · keep tab open)${ord.paused ? `<br/>Nobody can take it: ${escapeHtml(ord.paused.text)}.` : ""}</span>
+    <span>${ord.paused ? "⏸ <strong>Your P2P Order is paused:</strong>" : "🟢 <strong>Your P2P Order is Live:</strong>"} ${amountTxt} ${sideTxt} (${fmtYield(ord.makerFundingBps)} · ${fmtTimeLeft(ord.expiresAt - Math.floor(Date.now() / 1000))} left · keep tab open)${ord.paused ? `<br/>Nobody can take it: ${escapeHtml(ord.paused.text)}.` : ""}</span>
     <button id="cancel-p2p-btn" class="btn small danger" style="flex:0 0 auto">Cancel</button>
   `;
   el.classList.remove("hidden");
@@ -2191,11 +2208,18 @@ function renderMyP2pOrderBanner() {
   };
 }
 
-/** Called for the user's own order when someone took it. */
-async function onOrderFilled(pos) {
+/** Called for the user's own order when someone took it, or a part of it. `left`: what can still be taken. */
+async function onOrderFilled(pos, left) {
+  const leftTxt = fmtFiat(left, pos.currency);
+  const restOf = () => {
+    if (appWallet.liveP2pOrder()) return `; ${leftTxt} is still open`;
+    if (appWallet.fillingP2pOrder()) return ". Another part is not certain yet"; // that one may come free again
+    return `. The order is closed; ${leftTxt} was not taken`;
+  };
+  const rest = left > 0 ? restOf() : "";
   renderMyP2pOrderBanner();
   showToast(
-    `🎉 Your P2P order matched! Opened ${fmtFiat(pos.notional, pos.currency)} (${pos.side === "long" ? "2× Long BTC" : `${pos.currency} backed by BTC`})`,
+    `🎉 Your P2P order matched! Opened ${fmtFiat(pos.notional, pos.currency)} (${pos.side === "long" ? "2× Long BTC" : `${pos.currency} backed by BTC`})${rest}`,
     6000
   );
   await refresh();
@@ -9441,7 +9465,7 @@ async function boot() {
     chip.onclick = () => {
       clearAmountChips();
       chip.classList.add("active");
-      offerPick.amountOrSideChanged();
+      offerPick.amountChanged();
       $("usd-input").value =
         activeSide === "long" ? chip.getAttribute("data-sats") || "5000" : chip.getAttribute("data-usd");
       renderOrderBook();
@@ -9452,7 +9476,7 @@ async function boot() {
   // while typing already: the click on the button may follow at once
   $("usd-input").oninput = () => {
     clearAmountChips();
-    offerPick.amountOrSideChanged();
+    offerPick.amountChanged();
     prepareOpenSoon();
   };
   $("usd-input").onchange = () => {
@@ -9505,7 +9529,7 @@ async function boot() {
         applyCurrencyUi();
         if (amount > 0) $("usd-input").value = side === "long" ? Math.round((amount / sp) * 1e8) : amount;
       }
-      pickOffer(offerKeyOf(offer), offer);
+      pickOffer(offerKeyOf(offer), offer, amount);
       $("quote-box").scrollIntoView({ block: "center", behavior: "smooth" });
     },
   });
@@ -9514,7 +9538,7 @@ async function boot() {
     btn.onclick = () => {
       const next = btn.getAttribute("data-side") === "long" ? "long" : "short";
       if (next !== activeSide) {
-        offerPick.amountOrSideChanged();
+        offerPick.sideChanged();
         const sp = spots[activeCurrency] || spots.USD || 60000;
         const curVal = Number($("usd-input").value || 0);
         if (next === "long") {

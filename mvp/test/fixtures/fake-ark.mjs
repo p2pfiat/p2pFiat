@@ -2,6 +2,7 @@
 // checks, and the faults a test asks for (`fault`). `parties` are the keys whose signatures it expects.
 import assert from "node:assert/strict";
 import * as sdk from "@arkade-os/sdk";
+import { ArkError } from "../../web/node_modules/@arkade-os/sdk/dist/index.js"; // the copy that the app has
 import * as btc from "@scure/btc-signer";
 import * as musig2 from "@scure/btc-signer/musig2.js";
 import { tapLeafHash } from "@scure/btc-signer/payment.js";
@@ -62,7 +63,7 @@ export class FakeArk {
     if (cutoff && Date.now() / 1000 > cutoff) throw new Error("INVALID_VTXO_SCRIPT: deprecated key");
   }
   submitTx = async (tx, cks) => {
-    if (this.fault.submit) throw new Error("refused");
+    if (this.fault.submit) throw new ArkError(5, "refused", this.fault.submit === true ? "INVALID_ARK_TX" : this.fault.submit);
     const ark = decode(tx);
     for (let i = 0; i < ark.inputsLength; i++) {
       sdk.verifyTapscriptSignatures(ark, i, this.expectedPubsForInput(ark, i));
@@ -83,6 +84,7 @@ export class FakeArk {
     // like Arkade: with holdUntilFinalize the new coin exists only once the tx is finalized
     if (this.fault.holdUntilFinalize) this.held.set(ark.id, made);
     else this.coins.set(`${ark.id}:0`, made);
+    if (this.fault.submitReply) throw new TypeError("Failed to fetch"); // Arkade has it, the answer is lost
     return {
       arkTxid: ark.id,
       finalArkTx: base64.encode(ark.toPSBT()),

@@ -74,11 +74,14 @@ export function p2pBackupWatchtowers(primary, backups = [], makerWatchtower = nu
   return backupWatchtowers(primary, own ? [own, ...(backups || [])] : backups || []);
 }
 
+/** Whether a contract of this size can pay a watchtower, which a locked term needs. */
+export const paysWatchtower = (totalCollateralSats) => Number(bountyForCollateral(totalCollateralSats)) >= WATCHTOWER_MIN_BOUNTY_SATS;
+
 /** Why this user cannot post an order with a locked term, or null. */
 export function lockedOrderRefusal({ termSecs, totalCollateralSats, watchtowerPubHex }) {
   if (!isLockedTerm(termSecs)) return "A term that locks the long side is 1 to 3 whole weeks or 1 to 9 whole months";
   if (!watchtowerKeyOf(watchtowerPubHex)) return "A term that locks the long side needs a watchtower: set one in Settings first";
-  if (Number(bountyForCollateral(totalCollateralSats)) < WATCHTOWER_MIN_BOUNTY_SATS) {
+  if (!paysWatchtower(totalCollateralSats)) {
     return "This amount is too small for a term that locks the long side: it cannot pay a watchtower";
   }
   return null;
@@ -206,11 +209,10 @@ export function lockedOpenPapers({
 }
 
 /**
- * What the amount field must say to take `offer`, whose amount is fixed: a long is entered in sats.
- * Null for an offer without a fixed amount, or without a price to turn it into sats.
+ * What the amount field must say to take `notional` of the order `offer`: a long is entered in sats.
+ * Null for an LP's offer, or without a price to turn it into sats.
  */
-export function orderAmountInput(offer) {
-  const notional = Number(offer?.exactNotional || 0);
+export function orderAmountInput(offer, notional) {
   if (offer?.makerType !== "p2p" || !(notional > 0)) return null;
   if (offer.takerSide !== "long") return String(notional);
   const sats = Math.round((notional / Number(offer.spotPrice)) * 1e8);

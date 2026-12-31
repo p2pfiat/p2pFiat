@@ -4,6 +4,7 @@
 // Pure and DOM-free so it can be unit-tested in Node.
 
 import { rateAt } from "./market-curve.js";
+import { amountForOrder } from "./order-parts.js";
 import { MAX_P2P_SPREAD_BPS, priceP2pQuote } from "./p2p-close.js";
 
 const DAY = 86_400;
@@ -28,13 +29,14 @@ const usable = (offers) =>
     .filter((o) => Number.isFinite(o.apr) && Math.abs(o.apr) <= MAX_APR && o.days > 0 && (o.feeBps >= 0 || o.offer.longLock === true));
 
 /**
- * True when the maker has the coin for this offer (`amount`: for an LP; an order has its own amount).
+ * True when the maker has the coin for this offer (`amount`: what the user wants; for an order the nearest
+ * amount that it can be taken for).
  * Until the coin is looked up on Arkade, the maker's own claim counts.
  */
 export function isFunded(offer, { amount, spot }) {
   const coin = offer.pofVerified ? offer.maxVtxoSats : offer.availableLiquiditySats;
   if (offer.makerType !== "p2p") return !(coin < (amount / spot) * 1e8);
-  const [notional, at] = [Number(offer.exactNotional), Number(offer.spotPrice) || spot];
+  const [notional, at] = [amountForOrder(offer, amount), Number(offer.spotPrice) || spot];
   // priced as the maker did when he posted it: the coin may be exactly enough
   return notional > 0 && !(coin < priceP2pQuote({ side: offer.takerSide, notional, spotPrice: at, spreadBps: offer.spreadBps }).lpCollateralSats);
 }
