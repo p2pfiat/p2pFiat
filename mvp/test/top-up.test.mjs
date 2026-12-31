@@ -101,6 +101,7 @@ const indexer = {
   getVtxoChain: async ({ txid }) => ({ chain: [{ txid, type: "INDEXER_CHAINED_TX_TYPE_COMMITMENT" }] }),
 };
 for (const m of Object.keys(indexer)) sdk.RestIndexerProvider.prototype[m] = (...a) => indexer[m](...a);
+const onBitcoin = new Set();
 let price = 60_000;
 let clockOffset = 0;
 const realNow = Date.now;
@@ -109,6 +110,7 @@ globalThis.fetch = async (u) => {
   const url = String(u?.url || u);
   if (/coinbase\.com/.test(url)) return Response.json({ data: { amount: String(price) } });
   if (/bitstamp/.test(url)) return Response.json({ last: String(price) });
+  if (/\/tx\/[0-9a-f]{64}/.test(url)) return new Response("Transaction not found", { status: onBitcoin.has(url.split("/tx/")[1].slice(0, 64)) ? 200 : 404 });
   return new Response("{}", { status: 503 });
 };
 
@@ -558,6 +560,10 @@ test("the LP takes over a finished renewal once, and only from the contract it r
   assert.equal(lpStore().positions[pos.positionId].vtxoTxid, pos.vtxoTxid);
   // an exit that is not there yet ends with the old contract
   lp.store.update((d) => void (d.positions[pos.positionId].forcedExit = { stage: "unrolling" }));
+  // with its coin on Bitcoin the renewal must get there too, which linked-renewals.mjs does
+  onBitcoin.add(pos.vtxoTxid);
+  await assert.rejects(tell(), /cannot be taken over now/);
+  onBitcoin.clear();
   const answers = await Promise.allSettled([tell(), tell(), lp.retryPendingFinalizes()]);
   assert.ok(answers.slice(0, 2).filter((a) => a.status === "fulfilled").length <= 1);
   const after = lpStore().positions[pos.positionId];
