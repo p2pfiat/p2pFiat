@@ -306,6 +306,58 @@ test("such orders are off: not posted, not shown, never picked by the app itself
   assert.equal(pickAutoOffer([o, plain], approved), plain);
 });
 
+test("an order for more than the largest coin combines the coins first, and can be taken at once", async () => {
+  for (const longLock of [true, false]) {
+    const over = { longLock, termSecs: longLock ? TERM : DAY };
+    fresh();
+    const whole = [...ark.coins.values()].find((c) => c.owner === "maker");
+    const need = Math.ceil((50 / SPOT) * 1e8);
+    const parts = [need - 4, 5_000, 4_000];
+    ark.coins.delete(`${whole.txid}:0`);
+    for (const value of parts) {
+      const id = (++txid).toString(16).padStart(64, "0");
+      ark.coins.set(`${id}:0`, { ...whole, txid: id, value });
+    }
+    const w = wallets.maker.wallet;
+    const sends = [];
+    w.getAddress = async () => "tark1maker";
+    w.send = async ({ recipients, selectedVtxos }) => {
+      sends.push(recipients[0]);
+      for (const c of selectedVtxos) c.isSpent = true;
+      const id = (++txid).toString(16).padStart(64, "0");
+      ark.coins.set(`${id}:0`, { ...whole, txid: id, value: recipients[0].amount });
+    };
+    try {
+      const steps = [];
+      await post({ ...over, onStatus: (text) => steps.push(text) });
+      assert.deepEqual(steps, ["Combining your coins into one for this order…"]);
+      assert.equal(sends.length, 1);
+      assert.ok(sends[0].amount >= need);
+      assert.equal((await take()).status, "open");
+
+      // coins that cannot be combined, here as one would expire within the term: say so, post nothing
+      fresh();
+      published.length = 0;
+      const only = [...ark.coins.values()].find((c) => c.owner === "maker");
+      only.value = need - 4;
+      ark.coins.set(`${"e".repeat(64)}:0`, { ...only, txid: "e".repeat(64), value: 5_000, expiresAt: new Date(Date.now() + DAY * 500) });
+      const none = [];
+      await assert.rejects(post({ ...over, onStatus: (text) => none.push(text) }), /split over small coins/);
+      assert.deepEqual([published.length, none.length], [0, 0]);
+
+      // a swept coin fills no order, however large
+      fresh();
+      published.length = 0;
+      [...ark.coins.values()].find((c) => c.owner === "maker").isSwept = true;
+      await assert.rejects(post({ ...over, longLock: false, termSecs: DAY }), /Need a spendable Arkade VTXO/);
+      assert.equal(published.length, 0);
+    } finally {
+      delete w.send;
+      delete w.getAddress;
+    }
+  }
+});
+
 test("an order needs a term of whole weeks or months, a watchtower, an amount that pays it, and a coin that lasts", async () => {
   fresh();
   for (const days of [1, 6, 30, 35, 90, 304, 365]) await assert.rejects(post({ termSecs: days * DAY }), /1 to 4 whole weeks or 2 to 9 whole months/);

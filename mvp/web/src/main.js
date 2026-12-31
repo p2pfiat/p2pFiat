@@ -9333,24 +9333,28 @@ async function boot() {
       showToast(error);
       return;
     }
+    if (walletBusyGuard({ mayQueue: true })) return;
     if (order.longLock && order.side === "long" && !window.confirm(lockLongText(order.termSecs))) return;
     const btn = $("p2p-publish-btn");
     btn.disabled = true;
     btn.textContent = "Publishing to Order Book…";
+    combiner.reset(); // nothing is combined for another amount while the order is out
     try {
-      const res = await appWallet.postP2pOrder({
-        ...order,
-        expirySecs,
-        displayName: nostrProfile?.name || "",
-        onOrderFilled: async (pos) => {
-          renderMyP2pOrderBanner();
-          showToast(
-            `🎉 Your P2P order matched! Opened ${fmtFiat(pos.notional, pos.currency)} (${pos.side === "long" ? "2× Long BTC" : `${pos.currency} backed by BTC`})`,
-            6000
-          );
-          await refresh();
-        },
-      });
+      const onOrderFilled = async (pos) => {
+        renderMyP2pOrderBanner();
+        showToast(
+          `🎉 Your P2P order matched! Opened ${fmtFiat(pos.notional, pos.currency)} (${pos.side === "long" ? "2× Long BTC" : `${pos.currency} backed by BTC`})`,
+          6000
+        );
+        await refresh();
+      };
+      // in the queue: a transaction that is still running may be using the coin for this order
+      const res = await runWithStatus("Posting your order", (onStatus) =>
+        runOwnPayoutOp(
+          () => appWallet.postP2pOrder({ ...order, expirySecs, displayName: nostrProfile?.name || "", onOrderFilled, onStatus }),
+          () => 0
+        )
+      );
       makeOrderForm.close();
       renderMyP2pOrderBanner();
       showToast(`P2P Order live on ${res.accepted}/${res.total} relays — keep tab open to match!`, 5000);
