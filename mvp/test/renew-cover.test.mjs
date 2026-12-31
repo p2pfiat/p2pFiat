@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  canTopUp, coverConfirmText, coverFallPct, coverRecord, coverRenewalDue, coverRenewalText, coverAmount, coverMaxSats, pickCoverOffer, renewCover, resumeCover, topUpFirst,
+  canTopUp, coverConfirmText, coverFallPct, coverRecord, coverRenewalDue, coverRenewalText, coverAmount, coverMaxSats, firstQuote, pickCoverOffer, renewCover, resumeCover, topUpFirst,
 } from "../web/src/renew-cover.js";
 import { loadFiatSend, pendingKind, saveFiatSend } from "../web/src/fiat-send.js";
 import { userEquitySats } from "../web/src/settle-check.js";
@@ -70,6 +70,31 @@ test("the offer: the best LP within the limits, with known oracles and proven fu
   assert.equal(pick([offer("x")], { pos: locked }), "x");
 });
 
+test("an LP that gives no quote: the next one is asked, and each only once", async () => {
+  const ask = async (offers, bad, extra = {}) => {
+    const failed = new Set();
+    const asked = [];
+    const run = firstQuote({
+      failed, keyOf: (o) => o.offerKey,
+      find: async () => pickCoverOffer(offers, { pos: pos(), approved, failed }),
+      quote: async (o) => {
+        asked.push(o.offerKey);
+        if (bad.includes(o.offerKey)) throw Object.assign(new Error(`${o.offerKey} is off`), extra);
+        return `quote ${o.offerKey}`;
+      },
+    });
+    const got = await run.then((r) => r && [r.target.offerKey, r.quote], (e) => e.message);
+    return [got, asked];
+  };
+  const own = offer("own", { pubkey: "lp" });
+  assert.deepEqual(await ask([offer("x"), own], []), [["own", "quote own"], ["own"]]);
+  assert.deepEqual(await ask([offer("x"), own], ["own"]), [["x", "quote x"], ["own", "x"]]);
+  assert.deepEqual(await ask([offer("x"), own], ["own", "x"]), ["x is off", ["own", "x"]]);
+  assert.deepEqual(await ask([], []), [null, []]);
+  // without a price of our own the next LP would fail as well
+  assert.deepEqual(await ask([offer("x"), own], ["own"], { noIndependentSpot: true }), ["own is off", ["own"]]);
+});
+
 test("opens the whole amount again, or what is left when the price fell through the cover", () => {
   const amount = (releasedSats, spendingSats = 0) =>
     coverAmount({ notional: 100, quote: { userCollateralSats: 100_000 }, releasedSats, spendingSats });
@@ -84,6 +109,9 @@ test("opens the whole amount again, or what is left when the price fell through 
   const record = coverRecord(pos(), { amount: 79.84 });
   assert.deepEqual([record.parts, record.close[0].value], [[79.84], 100]);
   assert.throws(() => coverRecord(pos(), { amount: 0.5 }), /too small/);
+  // the new position keeps the switches of the old one
+  assert.deepEqual([record.from.autoRoll, record.from.autoCover], [false, false]);
+  assert.equal(coverRecord(pos({ autoCover: true })).from.autoCover, true);
 });
 
 test("the user reads the price, the cover, the yield and the cost first", () => {

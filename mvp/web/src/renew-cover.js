@@ -49,8 +49,8 @@ export function coverRenewalText(pos, spot, sym = "$") {
 /**
  * The offer to open again with, from `offers` (best first for the stable side), or null. Only an LP:
  * an order of another user has an amount of its own. Its oracles must be on the user's list and its
- * funds proven. A position whose long is locked gets a locked one again when there is one. Offers in
- * `failed` (keys) come last.
+ * funds proven. A position whose long is locked gets a locked one again when there is one, for the
+ * nearest term. Offers in `failed` (keys) come last.
  */
 export function pickCoverOffer(
   offers,
@@ -69,9 +69,10 @@ export function pickCoverOffer(
   const fits = untried.length ? untried : all;
   const seen = offerKey && fits.find((o) => keyOf(o) === offerKey);
   if (seen) return seen;
-  const locked = longLockOf(pos?.disputeManifest) ? fits.filter((o) => o.longLock) : [];
-  const sameTerm = (o) => Number(o.termSecs) === Number(pos.termSecs);
-  const best = locked.find(sameTerm) || locked[0] || fits.find((o) => !o.longLock) || null;
+  const apart = (o) => Math.abs(Number(o.termSecs) - Number(pos.termSecs));
+  // the term nearest to the one there was; the sort keeps the best first among the same terms
+  const locked = longLockOf(pos?.disputeManifest) ? fits.filter((o) => o.longLock).sort((a, b) => apart(a) - apart(b)) : [];
+  const best = locked[0] || fits.find((o) => !o.longLock) || null;
   // at the same terms the long there is comes first: with it, one transaction can do
   const asGood = (o) =>
     Boolean(o.longLock) === Boolean(best.longLock) &&
@@ -79,6 +80,30 @@ export function pickCoverOffer(
     Number(o.fundingRateBpsPerDay) >= Number(best.fundingRateBpsPerDay) &&
     offerFeeBps(o, "short") <= offerFeeBps(best, "short");
   return (best && fits.find((o) => sameLong(pos, o) && asGood(o))) || best;
+}
+
+/**
+ * The first offer whose LP answers with a good quote: { target, quote }, or null without an offer.
+ * `find()` gives the best target that is not in `failed` (or one that is, when there is no other),
+ * `quote(target)` asks its LP. An LP that does not answer goes in `failed` and the next one is asked;
+ * when none is left the last error comes out. Without a price of our own no LP can be checked.
+ */
+export async function firstQuote({ find, quote, keyOf, failed }) {
+  let last = null;
+  for (;;) {
+    const target = await find();
+    if (!target || failed.has(keyOf(target))) {
+      if (last) throw last;
+      return null;
+    }
+    try {
+      return { target, quote: await quote(target) };
+    } catch (err) {
+      if (err?.noIndependentSpot) throw err;
+      failed.add(keyOf(target));
+      last = err;
+    }
+  }
 }
 
 const low = (x) => String(x || "").toLowerCase();
@@ -133,7 +158,7 @@ export function coverAmount({ notional, quote, releasedSats, spendingSats }) {
 export const coverMaxSats = (releasedSats) => Math.floor(Number(releasedSats) * (1 + SPENDING_SHARE));
 
 /** The record of a renewal, as fiat-send.js stores one: close `pos`, open `amount` again (all of it by default). */
-export function coverRecord(pos, { amount = null, offerKey = null, autoRoll = pos.autoRoll === true, id = `cover-${Date.now().toString(36)}`, now = Date.now } = {}) {
+export function coverRecord(pos, { amount = null, offerKey = null, autoRoll = pos.autoRoll === true, autoCover = pos.autoCover === true, id = `cover-${Date.now().toString(36)}`, now = Date.now } = {}) {
   const value = Math.round(Number(pos.notional ?? pos.notionalUsd) * 100) / 100;
   const notional = amount ?? value;
   if (!(notional >= MIN_NOTIONAL)) throw new Error("This position is too small to open again");
@@ -156,6 +181,7 @@ export function coverRecord(pos, { amount = null, offerKey = null, autoRoll = po
       lpPubkey: pos.lpPubkey || pos.lpPubHex || null,
       termSecs: Number(pos.termSecs || 86_400),
       autoRoll,
+      autoCover,
       offerKey,
       disputeManifest: longLockOf(pos.disputeManifest)
         ? { manifest_version: pos.disputeManifest.manifest_version, side: pos.disputeManifest.side }

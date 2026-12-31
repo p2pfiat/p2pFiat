@@ -136,6 +136,7 @@ import { KEY_CLOSED_TEXT, arkExitClosed, contractKeyState, contractServerKey, mo
 import { chainHops, coinTermSecs, isLiveCoin, outlivesTerm, pickCoin, refreshPlan, secsLeft } from "./vtxo-refresh.js";
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
+import { autoCoverNewPositions } from "./auto-cover.js";
 import { autoExitBegun, autoExitOf, chainExpiresAt, exitUnderway, FUND_RETRY_MS, unrollFunding } from "./auto-unroll.js";
 import {
   checkStrictOpenProposal,
@@ -162,6 +163,7 @@ import {
   accruedFiat,
   carriedAfterRoll,
   checkClosePayout,
+  checkRefundPayout,
   checkRollSplit,
   checkSpotDrift,
   checkTopUpSplit,
@@ -2668,6 +2670,7 @@ export class BrowserP2pFiatWallet {
         fundingRateBpsPerDay: pend.ord.makerFundingBps,
         lpName: "P2P Match",
         p2p: true,
+        autoCover: pend.ord.makerSide !== "long" && autoCoverNewPositions(),
         lpPubkey: pend.senderPubkey,
         lpUrl: "",
         lpTransport: "nostr-nip17",
@@ -3635,8 +3638,9 @@ export class BrowserP2pFiatWallet {
    * Arkade had taken the transaction, so the LP never stored it. The contract is finished on
    * Arkade first when it is still pending; then the LP pays both sides back exactly what they put
    * in (no profit or loss: for the LP the position never existed), through the cooperative settle
-   * leaf. The wallet checks it gets back at least its own share before signing. The position is
-   * then marked closed, as refunded.
+   * leaf. The wallet checks it gets back at least its own share, and about what the position is worth
+   * at its own price, before signing (see checkRefundPayout). The position is then marked closed, as
+   * refunded.
    */
   async refundUnknownPosition(positionId, { onStatus = null } = {}) {
     const status = (text) => {
@@ -3665,7 +3669,14 @@ export class BrowserP2pFiatWallet {
     for (let i = 0; i < createTx.inputsLength; i++) ckTxids.push(hex.encode(createTx.getInput(i).txid));
     const ckRes = await this.indexerProvider.getVirtualTxs(ckTxids);
     const checkpoints = (ckRes?.txs || []).map((b) => Transaction.fromPSBT(base64.decode(b), { allowUnknown: true }));
-    const refund = await this.refundOrphanContract({ contractTxid: txid, createTx, checkpoints, target });
+    const spot = await this._independentSpot(pos);
+    const refund = await this.refundOrphanContract({
+      contractTxid: txid,
+      createTx,
+      checkpoints,
+      target,
+      checkPayout: (payoutSats) => checkRefundPayout(pos, { spot, payoutSats, nowSecs: Math.floor(Date.now() / 1000) }),
+    });
     const closedAt = Math.floor(Date.now() / 1000);
     const m = loadPositions();
     if (m[positionId]) {
@@ -3689,9 +3700,11 @@ export class BrowserP2pFiatWallet {
    * Pay back a contract (output 0 of `contractTxid`) that neither side has a record of. Its tap
    * tree comes from a position of this wallet with the same contract address (same keys and
    * terms give the same address). The LP builds the refund through the cooperative settle leaf;
-   * the wallet checks it gets back at least what it put in before signing.
+   * the wallet checks it gets back at least what it put in before signing. `checkPayout(sats)`: throws
+   * when the wallet knows that it is owed more. Only for a contract this wallet put a coin in: one made
+   * by a roll or a batch says nothing about what each side is owed (an honest LP offers no refund then).
    */
-  async refundOrphanContract({ contractTxid, createTx, checkpoints, target }) {
+  async refundOrphanContract({ contractTxid, createTx, checkpoints, target, checkPayout = null }) {
     const contractPkHex = hex.encode(createTx.getOutput(0).script);
     const twin = Object.values(loadPositions()).find(
       (p) => String(p.contractPkScriptHex || "").toLowerCase() === contractPkHex && p.contractTapTreeHex
@@ -3702,6 +3715,9 @@ export class BrowserP2pFiatWallet {
       checkpoints,
       ownPkScriptHex: hex.encode(this.userArkScript.pkScript),
     });
+    if (!(myShare > 0n)) {
+      throw new Error("The LP says it does not know this contract, but it was not made by an open, so there is nothing to refund. You can close it through the Nostracles, without the LP");
+    }
     const prop = await this.callLp(target, "refund/propose", {
       contractTxid,
       contractVout: 0,
@@ -3718,7 +3734,13 @@ export class BrowserP2pFiatWallet {
     if (BigInt(out0.amount) < myShare) {
       throw new Error(`LP refund pays ${out0.amount} sats, less than the ${myShare} sats this wallet put in`);
     }
-    const settleScript = hex.decode(prop.settleScriptHex);
+    checkPayout?.(Number(out0.amount));
+    // another contract of this wallet can have the same script and amount
+    checkSpends(arkTx, [{ ck, txid: contractTxid, vout: 0 }]);
+    if (!twin.settleScriptHex || String(prop.settleScriptHex).toLowerCase() !== String(twin.settleScriptHex).toLowerCase()) {
+      throw new Error("LP refund is not signed through the settle leaf of this contract — refusing to sign");
+    }
+    const settleScript = hex.decode(twin.settleScriptHex);
     const settleLeafHash = tapLeafHash(settleScript);
     const total = BigInt(createTx.getOutput(0).amount);
     const ckHash = tapscriptSighash(ck, 0, [createTx.getOutput(0).script], [total], settleScript);
@@ -4391,7 +4413,7 @@ export class BrowserP2pFiatWallet {
   }
 
   /**
-   * `opts.autoRoll` overrides the saved choice. For the rest of a fiat send: `opts.fiatSendTag`
+   * `opts.autoRoll` and `opts.autoCover` override the saved choices. For the rest of a fiat send: `opts.fiatSendTag`
    * marks the position, and `opts.minNotional` lets it be smaller, `opts.maxSats` when it would cost
    * more than that (see _quoteForCoins).
    * `opts.prepared` is what prepareOpen() returned (or a promise of it) and `opts.nowSpot` the price
@@ -4856,6 +4878,7 @@ export class BrowserP2pFiatWallet {
     // a P2P maker answers no roll requests, and a new lock is a new contract with a new opening fee
     pendingPos.p2p = String(q.quoteId).startsWith("p2pq-");
     pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !pendingPos.p2p && !q.longLock;
+    pendingPos.autoCover = (opts.autoCover ?? autoCoverNewPositions()) && pendingPos.side !== "long";
     pendingPos.openMode = openMode;
     if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
     // kept with the record: the app may be closed before the LP replies (a lean contract has no
@@ -5162,6 +5185,7 @@ export class BrowserP2pFiatWallet {
         pendingPos.disputeManifest = papers.disputeManifest;
         pendingPos.exitSuite = papers.exitSuite;
         pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !q.longLock;
+        pendingPos.autoCover = (opts.autoCover ?? autoCoverNewPositions()) && pendingPos.side !== "long";
         if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
       },
       onForfeit: async (forfeits) => {
@@ -6693,6 +6717,8 @@ export class BrowserP2pFiatWallet {
     }
     const arkTx = Transaction.fromPSBT(base64.decode(prop.arkTxB64));
     const ck = Transaction.fromPSBT(base64.decode(prop.ckB64));
+    // another contract of this wallet can have the same script and amount
+    checkSpends(arkTx, [{ ck, txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }]);
     const settleScript = hex.decode(pos.settleScriptHex);
     const settleLeafHash = tapLeafHash(settleScript);
     const contractPkScript = hex.decode(pos.contractPkScriptHex);
@@ -6855,6 +6881,23 @@ export class BrowserP2pFiatWallet {
     return this._afterRenewal(positionId);
   }
 
+  /**
+   * Whether the contract coin `outpoint` is spent, and into `txid`: directly, or over rolls this
+   * browser did not see. A renewal in a batch cannot be followed; that the coin is spent then has to
+   * do, and nobody can do that without this wallet's signature or the oracles.
+   */
+  async _spentInto(outpoint, txid) {
+    let at = outpoint;
+    for (let hops = 0; hops < 100; hops++) {
+      const coin = (await this.indexerProvider.getVtxos({ outpoints: [at] }))?.vtxos?.[0];
+      if (!coin || !(coin.isSpent || coin.spentBy || coin.settledBy)) return false;
+      const next = String(coin.arkTxId || "").toLowerCase();
+      if (next === String(txid).toLowerCase() || coin.settledBy || !next) return true;
+      at = { txid: next, vout: 0 };
+    }
+    return false;
+  }
+
   async confirmClosedPosition(positionId) {
     const pos = loadPositions()[positionId];
     if (!pos || pos.status !== "open") return null;
@@ -6889,6 +6932,8 @@ export class BrowserP2pFiatWallet {
     }
     const paid = closePayoutFromCoin(await coinAt(lpRec.closeTxid), userScriptHex);
     if (paid == null) return null;
+    // the LP could name any payment to this wallet: that coin must come from this contract
+    if (!(await this._spentInto({ txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) }, lpRec.closeTxid))) return null;
     return save({
       closeTxid: lpRec.closeTxid,
       userPayoutSats: paid,

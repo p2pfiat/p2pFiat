@@ -368,6 +368,7 @@ test("a prepared open only sends the signed contract, and is told before Arkade 
   assert.equal(pos.status, "open");
   assert.equal(pos.positionId, prepared.prop.positionId);
   assert.equal(W.loadPositions()[pos.positionId].status, "open");
+  assert.equal(W.loadPositions()[pos.positionId].autoCover, true, "renews its protection by itself, unless switched off");
   assert.equal(wallet._coins.size(), 0);
 });
 
@@ -752,7 +753,11 @@ test("an open that Arkade refuses is not submitted again, and is dropped later",
     await lp.retryPendingFinalizes();
     assert.equal(submits, tries);
     lp.store.update((d) => void (d.pendingOpens[positionId].at -= 600));
-    await lp.retryPendingFinalizes();
+    // does nothing while the LP's own retry of every 30 s runs, which may have read the old time
+    for (let i = 0; i < 50 && lp.store.read().pendingOpens[positionId]; i++) {
+      await lp.retryPendingFinalizes();
+      await new Promise((r) => setTimeout(r, 20));
+    }
     assert.equal(submits, tries);
     assert.equal(lp.store.read().pendingOpens[positionId], undefined);
     assert.equal(lp.store.read().positions[positionId], undefined);

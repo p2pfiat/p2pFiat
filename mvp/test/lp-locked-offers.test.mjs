@@ -159,6 +159,8 @@ test("renewing protection: the same term first, never above the fee limit, and n
   assert.equal(pick({ maxFeeBps: 100, minRateBps: -5 }).termSecs, 91 * DAY);
   const cheap = pick({ maxFeeBps: 10, minRateBps: -5 });
   assert.ok(cheap.lockFeeBps <= 10 && cheap.longLock);
+  assert.equal(cheap.termSecs, Math.max(...list.filter((o) => o.lockFeeBps <= 10).map((o) => o.termSecs)), "the nearest term that is not too expensive");
+  assert.equal(pick(undefined).termSecs, 61 * DAY, "within the limit of an automatic renewal (0.5%)");
   assert.equal(pick({ maxFeeBps: 100, minRateBps: -5 }, { ...pos, disputeManifest: { manifest_version: 7 } }), null, "a free long stays a free long");
   assert.equal(canTopUp(pos, term(91), 50), false);
 });
