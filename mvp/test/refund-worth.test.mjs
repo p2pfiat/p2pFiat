@@ -26,7 +26,10 @@ const pos = (extra = {}) => ({
 test("a refund pays about what the position is worth", () => {
   const check = (payoutSats, spot, extra) => checkRefundPayout(pos(extra), { spot, payoutSats, nowSecs: now });
   check(166_667, 60_000); // the open just failed
-  check(166_667, 59_600); // the price moved a little meanwhile
+  check(166_667, 59_750); // the price moved a little meanwhile
+  assert.throws(() => check(166_667, 59_600), /refusing to sign/); // no more room than a close has
+  check(166_667, 60_250, { side: "long" });
+  assert.throws(() => check(166_667, 61_000, { side: "long" }), /refusing to sign/);
   check(166_667, 70_000); // more than it is worth
   assert.throws(() => check(166_667, 45_000), /worth 222222 .*Nostracles/);
   assert.throws(() => check(330, 60_000), /refusing to sign/);
@@ -42,21 +45,21 @@ const theirs = buildDefaultArkScript(lp.pubXOnly, server.pubXOnly, 2048n).pkScri
 const contract = buildDefaultArkScript(server.pubXOnly, server.pubXOnly, 2048n); // any script will do
 const tx = (inputs, outputs) => {
   const t = new sdk.Transaction({ version: 3, allowUnknown: true });
-  for (const [i, [script, amount]] of inputs.entries()) t.addInput({ txid: String(i + 1).repeat(64), index: 0, witnessUtxo: { script, amount } });
+  for (const [i, [script, amount, txid]] of inputs.entries()) t.addInput({ txid: txid || String(i + 1).repeat(64), index: 0, witnessUtxo: { script, amount } });
   for (const [script, amount] of outputs) t.addOutput({ script, amount });
   return t;
 };
 const b64 = (t) => base64.encode(t.toPSBT());
 
 /** A wallet whose LP does not know the position; its contract was made from `inputs`. */
-function setup({ inputs, extras = [], payout, spot, position = {} }) {
+function setup({ inputs, extras = [], payout, spot, spends = null, leaf = "51", known = false }) {
   const createTx = tx(inputs, [[contract.pkScript, 333_334n], ...extras]);
   const checkpoints = inputs.map((c) => tx([c], [c]));
   const asked = [];
   let signed = false;
   mem.clear();
   W.savePositions({
-    a: pos({ vtxoTxid: createTx.id, contractPkScriptHex: hex.encode(contract.pkScript), contractTapTreeHex: "00", lpPubkey: lp.pubHex, ...position }),
+    a: pos({ vtxoTxid: createTx.id, contractPkScriptHex: hex.encode(contract.pkScript), contractTapTreeHex: "00", settleScriptHex: "51", userPubHex: user.pubHex, lpPubkey: lp.pubHex }),
   });
   const w = Object.create(W.BrowserP2pFiatWallet.prototype);
   Object.assign(w, {
@@ -71,14 +74,16 @@ function setup({ inputs, extras = [], payout, spot, position = {} }) {
     indexerProvider: { getVirtualTxs: async ([id]) => ({ txs: id === createTx.id ? [b64(createTx)] : checkpoints.map(b64) }) },
     callLp: async (_, method) => {
       asked.push(method);
-      if (method === "close/propose") throw new Error("unknown positionId");
-      const out = [mine.pkScript, BigInt(payout)];
+      if (method === "close/propose" && !known) throw new Error("unknown positionId");
+      const ck = tx([[contract.pkScript, 333_334n, spends || createTx.id]], [[contract.pkScript, 333_334n]]);
+      const outs = [[mine.pkScript, BigInt(payout)], [theirs, 333_334n - BigInt(payout)]];
       return {
         checkpointTwoStep: true,
         lpPubHex: lp.pubHex,
-        settleScriptHex: "51",
-        ckB64: b64(tx([[contract.pkScript, 333_334n]], [[contract.pkScript, 333_334n]])),
-        arkTxB64: b64(tx([[contract.pkScript, 333_334n]], [out, [theirs, 333_334n - BigInt(payout)]])),
+        settleScriptHex: leaf,
+        closeSpotUsd: spot,
+        ckB64: b64(ck),
+        arkTxB64: b64(tx([[contract.pkScript, 333_334n, ck.id]], outs)),
       };
     },
   });
@@ -98,20 +103,51 @@ test("an LP that lost by the price cannot pay back only what was put in", async 
   assert.deepEqual([s.signed(), s.position().status], [false, "open"]);
 });
 
-test("after a roll the wallet put nothing in: the refund still pays what it is worth", async () => {
+test("a contract made by a roll is never refunded: the wallet put nothing in", async () => {
   // the roll paid the yield out, so its own share even counts as less than nothing
   const roll = { inputs: [[contract.pkScript, 334_334n]], extras: [[mine.pkScript, 1_000n]], spot: 60_000 };
-  let s = setup({ ...roll, payout: 330 });
-  await assert.rejects(s.w.closePosition("a"), /pays 330 sats; the position is worth 166667/);
-  assert.deepEqual([s.signed(), s.position().status], [false, "open"]);
-  // the same for a contract without a position: nothing here says what is owed
-  await assert.rejects(
-    s.w.refundOrphanContract({ contractTxid: "00", createTx: tx(roll.inputs, [[contract.pkScript, 1_000n], ...roll.extras]), checkpoints: [], target: {} }),
-    /share is not known/
-  );
-  s = setup({ ...roll, payout: 166_667 });
-  await s.w.closePosition("a");
-  assert.equal(s.position().status, "closed");
+  for (const payout of [330, 166_667]) {
+    const s = setup({ ...roll, payout });
+    await assert.rejects(s.w.closePosition("a"), /not made by an open.*Nostracles/);
+    assert.deepEqual([s.asked, s.signed(), s.position().status], [["close/propose"], false, "open"]);
+  }
+});
+
+test("a refund or close of one contract cannot take another one with the same script and amount", async () => {
+  const other = "ab".repeat(32);
+  let s = setup({ inputs: opened, payout: 166_667, spot: 60_000, spends: other });
+  await assert.rejects(s.w.closePosition("a"), /another coin of yours/);
+  assert.equal(s.signed(), false);
+  s = setup({ inputs: opened, payout: 166_667, spot: 60_000, spends: other, known: true });
+  await assert.rejects(s.w.closePosition("a"), /another coin of yours/);
+  assert.deepEqual([s.asked, s.signed()], [["close/propose"], false]);
+  assert.equal(s.position().pendingClose, undefined);
+});
+
+test("a refund goes through the settle leaf of the contract, not another one the LP names", async () => {
+  const s = setup({ inputs: opened, payout: 166_667, spot: 60_000, leaf: "52" });
+  await assert.rejects(s.w.closePosition("a"), /settle leaf/);
+  assert.equal(s.signed(), false);
+});
+
+test("a position counts as closed only when its own coin is spent, into the payment the LP names", async () => {
+  const id = (c) => c.repeat(64);
+  const paid = { txid: id("c"), vout: 0, value: 5_000, script: hex.encode(mine.pkScript) };
+  const s = setup({ inputs: opened, payout: 166_667, spot: 60_000 });
+  const start = s.position().vtxoTxid;
+  const closes = async (coins) => {
+    W.savePositions({ a: { ...s.position(), status: "open" } });
+    s.w.callLp = async () => ({ positions: [{ positionId: "a", status: "closed", closeTxid: id("c") }] });
+    s.w.indexerProvider.getVtxos = async ({ outpoints: [o] }) => ({ vtxos: [o.txid === id("c") ? paid : coins[o.txid]].filter(Boolean) });
+    return Boolean(await s.w.confirmClosedPosition("a"));
+  };
+  const spent = (arkTxId) => ({ isSpent: true, arkTxId });
+  assert.equal(await closes({ [start]: { isSpent: false } }), false, "still there: the LP named another payment");
+  assert.equal(await closes({}), false, "Arkade does not know it");
+  assert.equal(await closes({ [start]: spent(id("c")) }), true);
+  assert.equal(await closes({ [start]: spent(id("d")), [id("d")]: spent(id("c")) }), true, "rolled elsewhere, then closed");
+  assert.equal(await closes({ [start]: spent(id("d")), [id("d")]: { isSpent: false } }), false, "rolled elsewhere, still open");
+  assert.equal(await closes({ [start]: { isSpent: true, settledBy: id("e") } }), true, "renewed in a batch: cannot be followed");
 });
 
 test("without a price of its own the wallet signs no refund", async () => {
