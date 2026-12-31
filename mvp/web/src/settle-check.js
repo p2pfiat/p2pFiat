@@ -127,6 +127,30 @@ export function checkClosePayout(pos, { spot, payoutSats, nowSecs }) {
   }
 }
 
+/** What a refund of a position the LP says it does not know may pay less than its worth, in %. */
+export const REFUND_MAX_LOSS_PCT = 1;
+
+/**
+ * Throws unless a refund pays (about) what the position is worth at `spot`, the wallet's own price.
+ * A refund gives both sides back what they put in, for an open that failed at the LP: then the price
+ * is still about the same. Later that is not what the user is owed, and for a contract made by a roll
+ * the wallet put in nothing at all. An LP that lost by the price could then say it does not know the
+ * position.
+ */
+export function checkRefundPayout(pos, { spot, payoutSats, nowSecs }) {
+  if (!(Number(spot) > 0)) {
+    const err = new Error("No independent BTC price to check the refund with; try again later");
+    err.noIndependentSpot = true;
+    throw err;
+  }
+  const due = userEquitySats(pos, Number(spot), nowSecs);
+  if (!(Number(payoutSats) >= due * (1 - REFUND_MAX_LOSS_PCT / 100) - tolerance(pos))) {
+    throw new Error(
+      `The LP says it does not know this position, and its refund pays ${payoutSats} sats; the position is worth ${due} — refusing to sign. You can close it through the Nostracles, without the LP`
+    );
+  }
+}
+
 /** Interest still carried after a roll: none when it was part of a payout. */
 export function carriedAfterRoll(pos, { newTotalSats, userPaidSats, nowSecs }) {
   const lpPaid = Number(pos.totalCollateralSats) - Number(newTotalSats) - Number(userPaidSats || 0);

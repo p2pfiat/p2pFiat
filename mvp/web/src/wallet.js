@@ -160,6 +160,7 @@ import {
   accruedFiat,
   carriedAfterRoll,
   checkClosePayout,
+  checkRefundPayout,
   checkRollSplit,
   checkSpotDrift,
   checkTopUpSplit,
@@ -3541,8 +3542,9 @@ export class BrowserP2pFiatWallet {
    * Arkade had taken the transaction, so the LP never stored it. The contract is finished on
    * Arkade first when it is still pending; then the LP pays both sides back exactly what they put
    * in (no profit or loss: for the LP the position never existed), through the cooperative settle
-   * leaf. The wallet checks it gets back at least its own share before signing. The position is
-   * then marked closed, as refunded.
+   * leaf. The wallet checks it gets back at least its own share, and about what the position is worth
+   * at its own price, before signing (see checkRefundPayout). The position is then marked closed, as
+   * refunded.
    */
   async refundUnknownPosition(positionId, { onStatus = null } = {}) {
     const status = (text) => {
@@ -3571,7 +3573,14 @@ export class BrowserP2pFiatWallet {
     for (let i = 0; i < createTx.inputsLength; i++) ckTxids.push(hex.encode(createTx.getInput(i).txid));
     const ckRes = await this.indexerProvider.getVirtualTxs(ckTxids);
     const checkpoints = (ckRes?.txs || []).map((b) => Transaction.fromPSBT(base64.decode(b), { allowUnknown: true }));
-    const refund = await this.refundOrphanContract({ contractTxid: txid, createTx, checkpoints, target });
+    const spot = await this._independentSpot(pos);
+    const refund = await this.refundOrphanContract({
+      contractTxid: txid,
+      createTx,
+      checkpoints,
+      target,
+      checkPayout: (payoutSats) => checkRefundPayout(pos, { spot, payoutSats, nowSecs: Math.floor(Date.now() / 1000) }),
+    });
     const closedAt = Math.floor(Date.now() / 1000);
     const m = loadPositions();
     if (m[positionId]) {
@@ -3595,9 +3604,11 @@ export class BrowserP2pFiatWallet {
    * Pay back a contract (output 0 of `contractTxid`) that neither side has a record of. Its tap
    * tree comes from a position of this wallet with the same contract address (same keys and
    * terms give the same address). The LP builds the refund through the cooperative settle leaf;
-   * the wallet checks it gets back at least what it put in before signing.
+   * the wallet checks it gets back at least what it put in before signing. `checkPayout(sats)`: throws
+   * when the wallet knows that it is owed more. Without it the wallet must have put something in: a
+   * contract made by a roll says nothing about what is owed.
    */
-  async refundOrphanContract({ contractTxid, createTx, checkpoints, target }) {
+  async refundOrphanContract({ contractTxid, createTx, checkpoints, target, checkPayout = null }) {
     const contractPkHex = hex.encode(createTx.getOutput(0).script);
     const twin = Object.values(loadPositions()).find(
       (p) => String(p.contractPkScriptHex || "").toLowerCase() === contractPkHex && p.contractTapTreeHex
@@ -3608,6 +3619,7 @@ export class BrowserP2pFiatWallet {
       checkpoints,
       ownPkScriptHex: hex.encode(this.userArkScript.pkScript),
     });
+    if (!checkPayout && !(myShare > 0n)) throw new Error("This wallet put nothing into this contract; its share is not known here");
     const prop = await this.callLp(target, "refund/propose", {
       contractTxid,
       contractVout: 0,
@@ -3624,6 +3636,7 @@ export class BrowserP2pFiatWallet {
     if (BigInt(out0.amount) < myShare) {
       throw new Error(`LP refund pays ${out0.amount} sats, less than the ${myShare} sats this wallet put in`);
     }
+    checkPayout?.(Number(out0.amount));
     const settleScript = hex.decode(prop.settleScriptHex);
     const settleLeafHash = tapLeafHash(settleScript);
     const total = BigInt(createTx.getOutput(0).amount);
