@@ -732,17 +732,14 @@ test("a quote of before someone else took a part is refused before anyone signs"
   assert.equal(wallets.maker._coins.size(), reserved);
 });
 
-test("the change of the last part is still on its way: the taker's app hears to ask again", async () => {
+test("the maker's coin is away for a moment: the taker's app asks again", async () => {
   fresh();
   await post({ notional: 50, minNotional: 10, expirySecs: DAY });
   wallets.maker.ownVtxos = async () => [];
-  await assert.rejects(take({}, 10), /lacks sufficient/);
-  wallets.maker._awaitingChange = true;
   let asked = 0;
   tamper = (m, r) => ((asked += m === "quote" ? 1 : 0), r);
   setTimeout(() => {
-    delete wallets.maker.ownVtxos; // there it is
-    wallets.maker._awaitingChange = false;
+    delete wallets.maker.ownVtxos; // renewed, or the change of the last part is there
   }, 1_000);
   assert.equal((await take({}, 10)).status, "open");
   assert.equal(asked, 2);

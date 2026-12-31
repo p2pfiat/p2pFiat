@@ -2155,15 +2155,10 @@ export class BrowserP2pFiatWallet {
 
   /** After a part was taken: the rest goes to the order book again, as soon as the change of the coin is there. */
   async _showWhatIsLeft(ord) {
-    this._awaitingChange = true;
-    try {
-      for (let i = 0; i < 6; i++) {
-        const { problem } = await this._orderParts(ord, Math.round(await this._orderSpot(ord)));
-        if (!problem?.coins) break;
-        await new Promise((r) => setTimeout(r, 1_500));
-      }
-    } finally {
-      this._awaitingChange = false;
+    for (let i = 0; i < 6; i++) {
+      const { problem } = await this._orderParts(ord, Math.round(await this._orderSpot(ord)));
+      if (!problem?.coins) break;
+      await new Promise((r) => setTimeout(r, 1_500));
     }
     await this._keeping?.catch(() => {});
     ord.checkedAt = 0;
@@ -2367,8 +2362,7 @@ export class BrowserP2pFiatWallet {
       notWhileFilling();
       checkAmount(quote.notional); // someone else may have taken a part since the quote
       const myVtxo = pickCoin(myVtxos.filter((v) => !this._coins.isReserved(v)), quote.lpCollateralSats);
-      // right after a part was taken the change is on its way: the taker's app asks again
-      if (!myVtxo) throw new Error(this._awaitingChange ? BEING_FILLED : "Maker lacks sufficient spendable Arkade VTXO");
+      if (!myVtxo) throw new Error("Maker lacks sufficient spendable Arkade VTXO"); // the taker's app asks again
       if (locked && (!firstExpiry([myVtxo]) || !outlivesTerm(myVtxo, coinTermSecs(quote)))) {
         throw new Error("The other side's coin expires on Arkade too soon for this term; try again in a few minutes");
       }

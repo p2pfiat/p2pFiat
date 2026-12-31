@@ -14,9 +14,13 @@ export const OPEN_RETRY_MS = 5_000;
 export const OPEN_COIN_WAIT_MS = 60_000;
 export const OPEN_COIN_POLL_MS = 5_000;
 
-/** An order of a user is filled one part at a time (15 to 25 s each): then the taker's app waits for its turn. */
+/**
+ * An order of a user is filled one part at a time (15 to 25 s each), and its coin can be away for a moment:
+ * the change of the last part is on its way, or the maker's app renews its coins. The taker's app waits.
+ */
+const MAKER_BUSY = /being filled right now|maker lacks sufficient spendable/i;
 const TURN_TRIES = 8;
-export const openTries = (err) => (/being filled right now/i.test(String(err?.message || err || "")) ? TURN_TRIES : OPEN_TRIES);
+export const openTries = (err) => (MAKER_BUSY.test(String(err?.message || err || "")) ? TURN_TRIES : OPEN_TRIES);
 
 /** Combining coins sends a little more than needed, so a new quote a moment later still fits. */
 export const COMBINE_MARGIN = 1.003;
@@ -27,9 +31,8 @@ export const COMBINE_MARGIN = 1.003;
  */
 export function isRetryableOpenError(err) {
   if (err?.spotMismatch || err?.noIndependentSpot) return false;
-  return /timeout|timed out|no reliable BTC\/[A-Z]{3} price|renewing its coins|being filled right now|quote expired|unknown quoteId/i.test(
-    String(err?.message || err || "")
-  );
+  const text = String(err?.message || err || "");
+  return MAKER_BUSY.test(text) || /timeout|timed out|no reliable BTC\/[A-Z]{3} price|renewing its coins|quote expired|unknown quoteId/i.test(text);
 }
 
 /** True when the LP refuses because it no longer has the proposal: it submitted nothing then. */
