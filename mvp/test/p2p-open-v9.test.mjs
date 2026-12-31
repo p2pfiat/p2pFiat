@@ -341,7 +341,15 @@ test("an order for more than the largest coin combines the coins first, and can 
       const only = [...ark.coins.values()].find((c) => c.owner === "maker");
       only.value = need - 4;
       ark.coins.set(`${"e".repeat(64)}:0`, { ...only, txid: "e".repeat(64), value: 5_000, expiresAt: new Date(Date.now() + DAY * 500) });
-      await assert.rejects(post(over), /split over small coins/);
+      const none = [];
+      await assert.rejects(post({ ...over, onStatus: (text) => none.push(text) }), /split over small coins/);
+      assert.deepEqual([published.length, none.length], [0, 0]);
+
+      // a swept coin fills no order, however large
+      fresh();
+      published.length = 0;
+      [...ark.coins.values()].find((c) => c.owner === "maker").isSwept = true;
+      await assert.rejects(post({ ...over, longLock: false, termSecs: DAY }), /Need a spendable Arkade VTXO/);
       assert.equal(published.length, 0);
     } finally {
       delete w.send;

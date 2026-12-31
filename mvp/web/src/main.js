@@ -9338,6 +9338,7 @@ async function boot() {
     const btn = $("p2p-publish-btn");
     btn.disabled = true;
     btn.textContent = "Publishing to Order Book…";
+    combiner.reset(); // nothing is combined for another amount while the order is out
     try {
       const onOrderFilled = async (pos) => {
         renderMyP2pOrderBanner();

@@ -1919,13 +1919,13 @@ export class BrowserP2pFiatWallet {
       const why = lockedOrderRefusal({ termSecs, totalCollateralSats: priced.totalCollateralSats, watchtowerPubHex: getWatchtowerPubkey() });
       if (why) throw new Error(why);
     }
-    // An order is filled with one coin
-    if (!(await this.ownVtxos()).some((v) => Number(v.value) >= requiredSats)) {
-      tellApp(onStatus, "Combining your coins into one for this order…");
-      await this.combineAhead({ need: requiredSats, termSecs: coinTermSecs({ termSecs, longLock }) }, { forOrder: true });
-    }
+    // An order is filled with one coin: combine first when none is large enough
+    await this.combineAhead(
+      { need: requiredSats, termSecs: coinTermSecs({ termSecs, longLock }) },
+      { forOrder: true, onSend: () => tellApp(onStatus, "Combining your coins into one for this order…") }
+    );
     if (longLock) await this._renewForLockedTerm(requiredSats, { termSecs, longLock });
-    const vtxos = await this.ownVtxos();
+    const vtxos = (await this.ownVtxos()).filter((v) => isLiveCoin(v)); // no other can fill it
     const spendable = vtxos.filter((v) => Number(v.value) >= requiredSats);
     const totalAvail = vtxos.reduce((s, v) => s + Number(v.value || 0), 0);
     if (spendable.length === 0) {
