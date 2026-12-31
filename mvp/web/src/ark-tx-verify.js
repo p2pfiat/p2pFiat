@@ -9,6 +9,7 @@ import { Transaction, toXOnly } from "@arkade-os/sdk";
 import * as btc from "@scure/btc-signer";
 import { base64, hex } from "@scure/base";
 import { schnorr } from "@noble/curves/secp256k1.js";
+import { adaptorComplete, adaptorVerify, secretOf } from "./adaptor.js";
 import { tapLeafHashOf } from "./pending-recovery.js";
 
 const PSBT_OPTS = { allowUnknown: true, allowUnknownInputs: true, allowUnknownOutputs: true };
@@ -222,4 +223,50 @@ export function verifyServerSignedCheckpoint({
     }
   }
   throw new Error("Server checkpoint lacks valid Arkade server signature");
+}
+
+/** What the signers of a checkpoint sign: { hash, leafHash }, from its own coin and leaf. */
+export function checkpointSighash(ck) {
+  const { witnessUtxo, tapLeafScript } = ck.getInput(0);
+  const leaf = tapLeafScript[0][1].subarray(0, -1);
+  return {
+    hash: ck.preimageWitnessV1(0, [witnessUtxo.script], btc.SigHash.DEFAULT, [BigInt(witnessUtxo.amount)], -1, leaf, 0xc0),
+    leafHash: tapLeafHashOf(leaf),
+  };
+}
+
+const withSigs = (ck, sigs) => {
+  ck.updateInput(0, { tapScriptSig: [...(ck.getInput(0).tapScriptSig || []), ...sigs] });
+  return base64.encode(ck.toPSBT());
+};
+
+/**
+ * Renewal in one transaction, where the LP signs first and the user last: check the LP's signature on
+ * both checkpoints and Arkade's on that of the LP's coin (`lpCk`), then add the user's own. Returns
+ * both checkpoints with every signature. Arkade's signature on `localCk` is checked by the caller.
+ * The user's own is the one that `link` promised the LP: whoever puts the LP's coin on Bitcoin shows
+ * the secret of the link, and with it the LP can finish the transaction too.
+ */
+export function verifyLpSignedLast({
+  step1, localCk, ckHash, settleLeafHash, lpCk, userPubHex, lpPubHex, link, linkSecretHex, serverXOnly, deprecatedServerPubkeys = [],
+}) {
+  const lpPub = hex.decode(lpPubHex);
+  const bytes = (h) => (/^[0-9a-f]{128}$/i.test(String(h)) ? hex.decode(String(h)) : new Uint8Array(64));
+  if (!link?.sigHex || !linkSecretHex) throw new Error("The link of this renewal is missing — not signing it");
+  const lpSig = bytes(step1.lpCkSigHex);
+  if (!schnorr.verify(lpSig, ckHash, lpPub)) throw new Error("The LP did not sign the checkpoint of the contract first — not signing it");
+  const { serverCk: lpServerCk } = verifyServerSignedCheckpoint({ serverCkB64: step1.lpCoinCkB64, localCk: lpCk, serverXOnly, deprecatedServerPubkeys });
+  const coin = checkpointSighash(lpCk);
+  const lpCoinSig = bytes(step1.lpCoinSigHex);
+  if (!adaptorVerify(lpCoinSig, lpPub, coin.hash, link.pointHex)) throw new Error("The LP did not sign the checkpoint of its own coin first — not signing it");
+  const secret = secretOf(linkSecretHex);
+  const serverCk = Transaction.fromPSBT(base64.decode(String(step1.serverCkB64).trim()), PSBT_OPTS);
+  if (serverCk.id !== localCk.id) throw new Error("The checkpoint of the contract is not the agreed one");
+  return [
+    withSigs(serverCk, [
+      [{ pubKey: hex.decode(userPubHex), leafHash: settleLeafHash }, adaptorComplete(bytes(link.sigHex), secret)],
+      [{ pubKey: lpPub, leafHash: settleLeafHash }, lpSig],
+    ]),
+    withSigs(lpServerCk, [[{ pubKey: lpPub, leafHash: coin.leafHash }, adaptorComplete(lpCoinSig, secret)]]),
+  ];
 }

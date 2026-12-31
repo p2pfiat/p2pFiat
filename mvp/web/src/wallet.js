@@ -248,7 +248,9 @@ import {
   verifyServerSignedCheckpoint,
   serverCheckpointFor,
   deprecatedServerXOnlyKeys,
+  verifyLpSignedLast,
 } from "./ark-tx-verify.js";
+import { adaptorSign, newLink } from "./adaptor.js";
 import {
   getOrCreateNostrAccount,
   getActiveIdentity,
@@ -433,25 +435,6 @@ function schnorrSign(signer, msg32) {
     const sig = new Uint8Array(64);
     sig.set(rx, 0);
     sig.set(bigIntToBytes32(s), 32);
-    return sig;
-  }
-}
-
-function adaptorSign(signer, msg32, adaptorPointT) {
-  while (true) {
-    const kBytes = new Uint8Array(32);
-    crypto.getRandomValues(kBytes);
-    const k = bytesToBigInt(kBytes);
-    if (k <= 0n || k >= N) continue;
-    const R = G.multiply(k).add(adaptorPointT);
-    if (!hasEvenY(R)) continue;
-    const rx = pointToXOnly(R);
-    const e = bytesToBigInt(taggedHash("BIP0340/challenge", rx, signer.pubXOnly, msg32)) % N;
-    const sPrime = (k + e * signer.d) % N;
-    if (sPrime === 0n) continue;
-    const sig = new Uint8Array(64);
-    sig.set(rx, 0);
-    sig.set(bigIntToBytes32(sPrime), 32);
     return sig;
   }
 }
@@ -3519,6 +3502,11 @@ export class BrowserP2pFiatWallet {
    * tx: an LP that already submitted it answers from what it stored, without submitting again.
    * Then this wallet checks those copies, signs its checkpoint and sends it (step 2). Resolves
    * once the LP finalized or the tx is final on Arkade; `reply` is the LP's step-2 reply or null.
+   *
+   * With a coin of the LP in it (`lpCk`, a renewal in one transaction) there is no step 2: the LP has
+   * signed both checkpoints, and this wallet signs last and finishes it with Arkade itself. So the LP
+   * never has this wallet's last signature while its own coin can still keep the transaction off
+   * Bitcoin. `linkSecretHex`: see `link` in roll/finalize of the LP.
    */
   async _twoStepFinalize({
     target,
@@ -3528,6 +3516,7 @@ export class BrowserP2pFiatWallet {
     arkTx,
     ck,
     lpCk = null, // of the coin the LP adds: the LP alone signs that one
+    linkSecretHex = null,
     ckHash,
     settleLeafHash,
     partyKeys,
@@ -3572,6 +3561,29 @@ export class BrowserP2pFiatWallet {
       serverXOnly: this.serverXOnly,
       deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
     });
+    if (lpCk) {
+      const signed = verifyLpSignedLast({
+        step1,
+        localCk: ck,
+        ckHash,
+        settleLeafHash,
+        lpCk,
+        userPubHex: partyKeys[0],
+        lpPubHex: partyKeys[1],
+        link: step1Extras.link,
+        linkSecretHex,
+        serverXOnly: this.serverXOnly,
+        deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
+      });
+      const fl = loadPositions()[idParams.positionId]?.checkpointInFlight;
+      if (fl?.arkTxid !== arkTx.id) throw new Error("The record of this renewal is gone — not signing it");
+      // kept before it goes out: from here on this wallet can finish it without the LP
+      this._setCheckpointInFlight(idParams.positionId, { ...fl, finalArkTxB64: step1.finalArkTxB64, signedCks: signed });
+      tellApp(onLastSignature);
+      await this._finishSignedStep(arkTx.id, signed, delaysMs);
+      tellApp(onCommitted);
+      return { reply: null };
+    }
     // from here on the LP can finish this without the user, also on Bitcoin (see late-step.js)
     const flight = loadPositions()[idParams?.positionId]?.checkpointInFlight;
     if (flight?.arkTxid === arkTx.id) this._setCheckpointInFlight(idParams.positionId, { ...flight, finalArkTxB64: step1.finalArkTxB64 });
@@ -3589,6 +3601,27 @@ export class BrowserP2pFiatWallet {
       if (await isFinal()) return { reply: null };
       throw err;
     }
+  }
+
+  /** Hand Arkade every signature of a step that this wallet signed last; resolves once it is final. */
+  async _finishSignedStep(arkTxid, signedCks, delaysMs = this.checkpointStepRetryMs || CHECKPOINT_STEP_RETRY_MS) {
+    let lastErr = null;
+    for (const waitMs of [0, ...delaysMs]) {
+      if (waitMs) await new Promise((r) => setTimeout(r, waitMs));
+      try {
+        return await this.arkProvider.finalizeTx(arkTxid, signedCks);
+      } catch (err) {
+        lastErr = err;
+        if (await this._txFinal(arkTxid).catch(() => false)) return; // only the answer was lost
+      }
+    }
+    throw lastErr;
+  }
+
+  /** Tell the LP that a step went through that this wallet finished; without it the LP looks itself. */
+  async _tellLpFinished(target, method, positionId, arkTxid) {
+    const told = this.callLp(target, method, { positionId, arkTxid, finished: true }).catch(() => {});
+    await Promise.race([told, new Promise((r) => setTimeout(r, 5_000))]);
   }
 
   /** True unless Arkade shows the position's contract coin as unspent (unknown counts as spent). */
@@ -3655,7 +3688,8 @@ export class BrowserP2pFiatWallet {
       throw err;
     }
     this._markStepFailed(positionId);
-    const e = new Error(notDoneText(what, `the LP did not finish it (${err?.message || err})`));
+    const who = loadPositions()[positionId]?.checkpointInFlight?.signedCks ? "Arkade" : "the LP";
+    const e = new Error(notDoneText(what, `${who} did not finish it (${err?.message || err})`));
     e.code = "CHECKPOINT_IN_FLIGHT";
     throw e;
   }
@@ -3750,6 +3784,13 @@ export class BrowserP2pFiatWallet {
         throw e;
       }
     }
+    if (fl.signedCks) {
+      await this._finishSignedStep(fl.arkTxid, fl.signedCks, []);
+      await this._assertWentThrough(fl.arkTxid, fl.kind);
+      apply();
+      await this._tellLpFinished(fl.target, fl.method, positionId, fl.arkTxid);
+      return "finished";
+    }
     const arkTx = Transaction.fromPSBT(base64.decode(fl.signedArkTxB64));
     const ck = Transaction.fromPSBT(base64.decode(fl.ckB64));
     if (arkTx.id !== fl.arkTxid) throw new Error("Saved two-step transaction does not match its id");
@@ -3769,6 +3810,7 @@ export class BrowserP2pFiatWallet {
       arkTx,
       ck,
       lpCk: fl.lpCkB64 ? Transaction.fromPSBT(base64.decode(fl.lpCkB64)) : null,
+      linkSecretHex: fl.linkSecretHex,
       ckHash,
       settleLeafHash: tapLeafHash(settleScript),
       partyKeys: fl.partyKeys,
@@ -3778,6 +3820,7 @@ export class BrowserP2pFiatWallet {
       throw new Error("The LP finished the step, but the transaction is not visible on Arkade yet; trying again later");
     }
     apply();
+    if (fl.lpCkB64) await this._tellLpFinished(fl.target, fl.method, positionId, fl.arkTxid);
     return "finished";
   }
 
@@ -5301,6 +5344,7 @@ export class BrowserP2pFiatWallet {
     const ck = Transaction.fromPSBT(base64.decode(prop.ckB64));
     // an LP that does not know top-ups answers with a plain roll
     if (topUp && !prop.lpCkB64) throw new Error("This LP cannot add its side in one transaction");
+    if (topUp && prop.userSignsLast !== true) throw new Error("This LP wants the last signature of a renewal in one transaction itself: that is not safe");
     const lpCk = topUp ? Transaction.fromPSBT(base64.decode(prop.lpCkB64)) : null;
     const contractCoin = { txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) };
     const [, lpCoin] = checkSpends(arkTx, [{ ck, ...contractCoin }, ...(lpCk ? [{ ck: lpCk }] : [])]);
@@ -5560,9 +5604,12 @@ export class BrowserP2pFiatWallet {
 
     status(`Signed the ${what}; waiting for Arkade, usually 15 to 25 seconds. ${KEEP_OPEN_TEXT}`);
     const safe = () => tellApp(onSafeToClose, loadPositions()[positionId] || pos);
+    // The LP signs for its coin first; this link keeps that coin from being burnt with it
+    const { secretHex: linkSecretHex, link } = lpCk ? newLink(this.userKey, ckHash) : {};
     const step1Extras = {
       userManifestSigHex: disputeManifest?.user_manifest_sig_hex,
       userRefundSigHex: preSignedRefundSigHex || undefined,
+      ...(link ? { link } : {}),
     };
 
     // Saved before step 1: if the reply or step 2 is lost, resumeCheckpointInFlight finishes it
@@ -5576,6 +5623,7 @@ export class BrowserP2pFiatWallet {
         signedArkTxB64: base64.encode(arkTx.toPSBT()),
         ckB64: base64.encode(ck.toPSBT()),
         lpCkB64: lpCk ? prop.lpCkB64 : null,
+        linkSecretHex,
         partyKeys,
         agreedSpot: Number(prop.rollSpotUsd),
         step1Extras,
@@ -5592,17 +5640,20 @@ export class BrowserP2pFiatWallet {
         arkTx,
         ck,
         lpCk,
+        linkSecretHex,
         ckHash,
         settleLeafHash,
         partyKeys,
-        onLastSignature: () => status(`Arkade has signed; sending your last signature to the LP. ${KEEP_OPEN_TEXT}`),
+        onLastSignature: () => status(`Arkade has signed; sending your last signature to ${lpCk ? "Arkade" : "the LP"}. ${KEEP_OPEN_TEXT}`),
         onCommitted: safe,
       });
     } catch (err) {
       await this._afterTwoStepFailure(positionId, pos, err, what);
     }
     await this._assertWentThrough(arkTx.id, what, { positionId, status });
-    return this._saveRolled(rolled);
+    const saved = this._saveRolled(rolled);
+    if (lpCk) await this._tellLpFinished(target, "roll/finalize", positionId, arkTx.id);
+    return saved;
   }
 
   async rollPosition(positionId, opts = {}) {

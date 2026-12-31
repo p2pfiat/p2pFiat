@@ -22,6 +22,9 @@ import { positionResult } from "../src/lp-result.mjs";
 import { coverFallPct } from "../web/src/renew-cover.js";
 import { checkTopUpSplit, coverPrice, topUpSats, userEquitySats } from "../web/src/settle-check.js";
 import { createCoinReservations } from "../web/src/tx-queue.js";
+import { adaptorComplete, adaptorSecret, adaptorSign, adaptorVerify, newLink, secretOf } from "../web/src/adaptor.js";
+import { checkpointSighash } from "../web/src/ark-tx-verify.js";
+import { schnorr } from "@noble/curves/secp256k1.js";
 const W = await import("../web/src/wallet.js");
 
 const DAY = 86_400;
@@ -366,4 +369,125 @@ test("users who leave it half done lock at most two coins of the LP", async () =
   assert.deepEqual(position(third.positionId), third);
   assert.equal(await wallet.resumeCheckpointInFlight(held[0].positionId, { nowSpot: price, maxLossBps: 10_000 }), "finished");
   assert.equal((await wallet.topUpPosition(third.positionId)).status, "open");
+});
+
+test("the user signs last: the LP never gets the last signature, and finishes nothing itself", async () => {
+  const pos = await fallen();
+  const calls = [];
+  const inStore = [];
+  change = (m, p, r) => {
+    if (m === "roll/finalize") {
+      calls.push(p);
+      inStore.push(lpStore().pendingCheckpoints[`roll:${pos.positionId}`]);
+    }
+    return r;
+  };
+  const done = await wallet.topUpPosition(pos.positionId);
+  change = null;
+  const [first, second] = calls;
+  assert.deepEqual(second, { positionId: pos.positionId, arkTxid: done.vtxoTxid, finished: true }, "only told, after Arkade had it");
+  assert.equal(first.signedCkB64, undefined);
+  // the signature it did get is worth nothing without the secret
+  const { hash } = checkpointSighash(decode(inStore[0].ckUnsignedB64));
+  const promised = hex.decode(inStore[0].link.sigHex);
+  assert.equal(schnorr.verify(promised, hash, user.pubXOnly), false);
+  assert.equal(adaptorVerify(promised, user.pubXOnly, hash, first.link.pointHex), true);
+  assert.equal(JSON.stringify(calls).includes("linkSecretHex"), false);
+});
+
+test("the LP is gone after its signatures: the app finishes it alone, and the LP finds out itself", async () => {
+  const pos = await fallen();
+  const finalize = arkade.finalizeTx;
+  arkade.finalizeTx = async () => {
+    throw new Error("Arkade is busy");
+  };
+  await assert.rejects(wallet.topUpPosition(pos.positionId), (e) => e.code === "CHECKPOINT_IN_FLIGHT" && /Arkade did not finish it/.test(e.message));
+  arkade.finalizeTx = finalize;
+  assert.equal(position(pos.positionId).checkpointInFlight.signedCks.length, 2);
+  const call = wallet.callLp;
+  wallet.callLp = async () => {
+    throw new Error("the LP is gone");
+  };
+  assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId, { nowSpot: price }), "finished");
+  wallet.callLp = call;
+  const done = position(pos.positionId);
+  assert.equal(done.checkpointInFlight, undefined);
+  assert.equal(lpStore().positions[pos.positionId].vtxoTxid, pos.vtxoTxid, "the LP does not know yet");
+  // the LP looks every 30 s; a round that is under way may have been before this
+  for (let i = 0; i < 100 && lpStore().positions[pos.positionId].vtxoTxid === pos.vtxoTxid; i++) {
+    await lp.retryPendingFinalizes();
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(lpStore().positions[pos.positionId].vtxoTxid, done.vtxoTxid);
+  assert.equal(lpStore().pendingCheckpoints[`roll:${pos.positionId}`], undefined);
+  assert.equal((await wallet.closePosition(pos.positionId, { nowSpot: price })).status, "closed");
+});
+
+test("an LP that keeps back or falsifies one of its signatures gets no last signature", async () => {
+  const cases = [
+    [(r) => (r.lpCkSigHex = "11".repeat(64)), /did not sign the checkpoint of the contract/],
+    [(r) => delete r.lpCkSigHex, /did not sign the checkpoint of the contract/],
+    [(r) => (r.lpCoinSigHex = "11".repeat(64)), /did not sign the checkpoint of its own coin/],
+    [(r) => delete r.lpCoinCkB64, /missing server checkpoint/],
+  ];
+  for (const [tamper, why] of cases) {
+    const pos = await fallen();
+    change = (m, p, r) => {
+      if (m === "roll/finalize" && r.step) tamper(r);
+      return r;
+    };
+    await assert.rejects(wallet.topUpPosition(pos.positionId), (e) => e.code === "CHECKPOINT_IN_FLIGHT" && why.test(e.message));
+    change = null;
+    assert.equal(position(pos.positionId).checkpointInFlight.signedCks, undefined, "nothing was signed");
+    assert.equal(coins.has(`${position(pos.positionId).checkpointInFlight.arkTxid}:0`), false);
+    // an honest answer to the same question finishes it
+    assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId, { nowSpot: price, maxLossBps: 10_000 }), "finished");
+  }
+  const pos = await fallen();
+  change = (m, p, r) => (delete r.userSignsLast, r);
+  await assert.rejects(wallet.topUpPosition(pos.positionId), /wants the last signature/);
+  change = null;
+  assert.deepEqual(position(pos.positionId), pos);
+});
+
+test("the LP hands over nothing without the link, and with it the user cannot burn its coin", async () => {
+  const pos = await fallen();
+  const call = wallet.callLp;
+  for (const link of [undefined, { pointHex: "02" + "11".repeat(32), sigHex: "11".repeat(64) }]) {
+    wallet.callLp = (t, m, p) => call(t, m, m === "roll/finalize" ? { ...p, link } : p);
+    await assert.rejects(wallet.topUpPosition(pos.positionId), /needs the user's linked signature/);
+    assert.deepEqual(position(pos.positionId), pos);
+    assert.equal(coins.get(`${pos.vtxoTxid}:0`).isSpent, false, "refused before Arkade");
+  }
+  wallet.callLp = call;
+  // the user puts the checkpoint of the LP's coin on Bitcoin: from what everybody sees there, the LP
+  // makes the user's signature on the other one
+  const finalize = arkade.finalizeTx;
+  arkade.finalizeTx = async () => {
+    throw new Error("Arkade is busy");
+  };
+  await assert.rejects(wallet.topUpPosition(pos.positionId));
+  arkade.finalizeTx = finalize;
+  const cp = lpStore().pendingCheckpoints[`roll:${pos.positionId}`];
+  const shown = decode(position(pos.positionId).checkpointInFlight.signedCks[1]).getInput(0).tapScriptSig.find(([k]) => hex.encode(k.pubKey) === lpKey.pubHex)[1];
+  const secret = adaptorSecret(hex.decode(cp.lpCoinSigHex), shown, cp.link.pointHex);
+  const { hash } = checkpointSighash(decode(cp.ckUnsignedB64));
+  assert.equal(schnorr.verify(adaptorComplete(hex.decode(cp.link.sigHex), secret), hash, user.pubXOnly), true);
+  assert.equal(await wallet.resumeCheckpointInFlight(pos.positionId, { nowSpot: price }), "finished");
+});
+
+test("linked signatures", () => {
+  const [a, b] = [user, lpKey];
+  const m = (n) => new Uint8Array(32).fill(n);
+  const { secretHex, link } = newLink(a, m(1));
+  const mine = hex.decode(link.sigHex);
+  const theirs = adaptorSign(b, m(2), link.pointHex);
+  assert.equal(adaptorVerify(mine, a.pubXOnly, m(1), link.pointHex), true);
+  assert.equal(adaptorVerify(mine, a.pubXOnly, m(2), link.pointHex), false, "another message");
+  assert.equal(adaptorVerify(theirs, b.pubXOnly, m(2), newLink(a, m(1)).link.pointHex), false, "another secret");
+  const used = adaptorComplete(theirs, secretOf(secretHex));
+  assert.equal(schnorr.verify(used, m(2), b.pubXOnly), true);
+  const found = adaptorSecret(theirs, used, link.pointHex);
+  assert.equal(schnorr.verify(adaptorComplete(mine, found), m(1), a.pubXOnly), true);
+  assert.equal(adaptorSecret(mine, used, link.pointHex), null, "these two do not belong together");
 });
