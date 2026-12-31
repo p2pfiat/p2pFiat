@@ -8,6 +8,7 @@ const TOP = 22; // room for the label of the market line
 const BOTTOM = 20;
 const LEFT = 34;
 const HANDLE = 54;
+const MARKS = 58; // room between today and the handle, for the markers of the other orders
 const YEAR_MS = 365 * 86_400_000;
 
 const pct = (v) => `${v.toFixed(1)}%`;
@@ -34,7 +35,7 @@ export function createRateChart(host, { onChange, onRelease }) {
     const { range, weeks, today, label, takeable, competing, rate, name, nowMs } = shown;
     const width = host.clientWidth;
     const plotEnd = width - HANDLE - 4;
-    const now = plotEnd - 38; // the markers stand to the right of today
+    const now = plotEnd - MARKS; // the markers stand to the right of today
     const x = (at) => LEFT + (1 - (nowMs - at) / YEAR_MS) * (now - LEFT);
     svg.setAttribute("width", width);
 
@@ -54,9 +55,13 @@ export function createRateChart(host, { onChange, onRelease }) {
     if (points.length > 1) out += `<path class="market" d="M${points.map((p) => p.map((c) => c.toFixed(1)).join(" ")).join("L")}"/>`;
     if (today !== null) out += `<circle class="market-now" cx="${now}" cy="${y(clamp(today))}" r="4"/>`;
     out += `<text data-label x="${LEFT}" y="10"></text>`;
-    const marks = (list, shape) => list.map((o) => shape(y(clamp(o.apr))) + "<title></title></g>").join("");
+    // those of about the same rate stand next to each other
+    const marks = (list, shape) => {
+      const ys = list.map((o) => y(clamp(o.apr)));
+      return ys.map((cy, i) => shape(cy, ys.slice(0, i).filter((other) => Math.abs(other - cy) < 9).length) + "<title></title></g>").join("");
+    };
     out += marks(takeable, (cy) => `<g class="take"><rect x="-5" y="-5" width="10" height="10" transform="translate(${now + 14} ${cy}) rotate(45)"/>`);
-    out += marks(competing, (cy) => `<g class="compete"><circle cx="${now + 31}" cy="${cy}" r="5"/>`);
+    out += marks(competing, (cy, beside) => `<g class="compete"><circle cx="${now + 29 + beside * 11}" cy="${cy}" r="5.5"/>`);
     back.innerHTML = out;
     back.querySelector("[data-label]").textContent = label;
     // names come from strangers' orders: as text, never as markup

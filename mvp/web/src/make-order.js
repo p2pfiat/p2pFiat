@@ -7,7 +7,6 @@ import { rateAt } from "./market-curve.js";
 import { MAX_P2P_SPREAD_BPS, priceP2pQuote } from "./p2p-close.js";
 
 const DAY = 86_400;
-const STEP = 0.1; // the smallest change of a rate in the form
 const MAX_APR = 100; // more than this is no serious order
 const EPS = 1e-9;
 export const RATE_LIMITS = { min: -20, max: 40 }; // what the user can set
@@ -69,64 +68,54 @@ export function takerApr({ apr, days, feeBps }, takerSide) {
   return takerSide === "long" ? apr + fee : apr - fee;
 }
 
-/**
- * Orders of other terms are compared by their distance to the market rate of their own term.
- * They keep their own term, because their open fee is spread over that.
- */
-const atTerm = (o, days, market) => {
-  const [own, mine] = [rateAt(market, o.days), rateAt(market, days)];
-  return own && mine ? { ...o, apr: o.apr - own.apr + mine.apr } : o;
-};
-
-/** The offer that a counterparty would take instead: { apr (without the fee), net (after the fee) }, or null. */
-function bestCompeting(competing, { side, days, market }) {
-  const taker = side === "short" ? "long" : "short";
-  const s = taker === "short" ? 1 : -1; // a long wants to pay little, a short to get much
-  let best = null;
-  for (const o of competing) {
-    const moved = atTerm(o, days, market);
-    const [apr, net] = [moved.apr, takerApr(moved, taker)];
-    if (!best || s * (net - best.net) > EPS || (Math.abs(net - best.net) <= EPS && s * (apr - best.apr) > 0)) best = { apr, net };
-  }
-  return best;
-}
-
-/** True when this order is better for the other side than every competing one. */
-export function isFirstInLine(competing, { side, days, market = null, apr, feeBps = 0 }) {
-  const best = bestCompeting(competing, { side, days, market });
-  if (!best) return true;
-  const mine = takerApr({ apr, days, feeBps }, side === "short" ? "long" : "short");
-  return side === "short" ? mine < best.net - EPS : mine > best.net + EPS;
-}
-
+const SHOWN_RIVALS = 3;
 /** An order further from the market than this (in points) is no serious one: it does not steer the others. */
 const SERIOUS = 10;
-const serious = (competing, { side, days, market }, mkt) => {
-  const taker = side === "short" ? "long" : "short";
-  return competing.filter((o) => Math.abs(takerApr(atTerm(o, days, market), taker) - mkt) <= SERIOUS + EPS);
-};
-/** With yield in the market, a short never starts by giving more than all of it away. */
-const shortFloor = (mkt) => (mkt > 0 ? 0 : -Infinity);
+const takerOf = (side) => (side === "short" ? "long" : "short");
 
 /**
- * The most competitive rate, to start with: { apr }, or null without a market rate.
- * - a short asks the lowest yield: the market rate, or less when another order asks less
- * - a long pays the highest: the market rate, or more when another order pays more
+ * The competing orders to go by: at most three, those with the same term first and then those with the
+ * nearest shorter or longer one. Of the same term the best for the other side come first.
  */
-export function suggestRate(competing, { side, days, market = null, feeBps = 0 }) {
+export function nearestRivals(competing, { side, days, market = null }) {
+  const taker = takerOf(side);
+  const s = side === "short" ? 1 : -1; // a long wants to pay little, a short to get much
+  const gap = (o) => Math.round(Math.abs(Math.log(o.days / days)) * 1000); // 2 months lie between 1 and 4
+  const serious = (o) => {
+    const mkt = rateAt(market, o.days)?.apr;
+    return mkt === undefined || [o.apr, takerApr(o, taker)].every((apr) => Math.abs(apr - mkt) <= SERIOUS + EPS);
+  };
+  return competing
+    .filter(serious)
+    .sort((a, b) => gap(a) - gap(b) || s * (takerApr(a, taker) - takerApr(b, taker)))
+    .slice(0, SHOWN_RIVALS);
+}
+
+/**
+ * How this order stands against its rivals, seen by the other side: "first", "equal" to the best,
+ * "behind", or "alone" without any.
+ */
+export function standing(rivals, { side, days, apr, feeBps = 0 }) {
+  if (!rivals.length) return "alone";
+  const s = side === "short" ? 1 : -1;
+  const net = (o) => s * takerApr(o, takerOf(side));
+  const behind = net({ apr, days, feeBps }) - Math.min(...rivals.map(net));
+  const rounding = 0.07 + (feeBps ? 1.9 / days : 0); // of a rate to 0.1% a year and a fee to 1 bps
+  return behind > rounding ? "behind" : behind < -rounding ? "first" : "equal";
+}
+
+/**
+ * The most competitive rate, to start with: { apr }, or null without a market rate. It is that of the
+ * best rival: the lowest yield for a short, the highest for a long. The market rate without rivals.
+ */
+export function suggestRate(rivals, { side, days, market = null }) {
   const mkt = rateAt(market, days)?.apr;
   if (mkt === undefined) return null;
-  const best = bestCompeting(serious(competing, { side, days, market }, mkt), { side, days, market });
-  if (!best) return { apr: roundRate(mkt) };
-  const fee = (feeBps * 365) / 100 / days;
-  // seen from the user: the higher `s * apr`, the better for him
-  const s = side === "short" ? 1 : -1;
-  const most = Math.min(s * mkt, s * best.net - fee);
-  let v = Math.floor(most / STEP + 1e-6) * STEP;
-  if (v + fee >= s * best.net - EPS) v -= STEP; // as good as the best is not first in line
-  // nothing asks less than the market: that rate as it is shown, not rounded down
-  if (s * roundRate(mkt) + fee < s * best.net - EPS) v = s * roundRate(mkt);
-  return { apr: roundRate(side === "short" ? Math.max(v, shortFloor(mkt)) : s * v) };
+  const rates = rivals.map((o) => o.apr);
+  if (!rates.length) return { apr: roundRate(mkt) };
+  if (side === "long") return { apr: roundRate(Math.max(...rates)) };
+  // with yield in the market, a short never starts by paying
+  return { apr: roundRate(Math.max(Math.min(...rates), mkt > 0 ? 0 : -Infinity)) };
 }
 
 // ---- The opening fee of a locked term: from the short to the long, whoever placed the order. It pays
@@ -143,45 +132,24 @@ export const paybackDays = (apr, bps) => (bps > 0 && apr > 0 ? Math.ceil((bps * 
 /** The same fee as an order states it: from the taker to the maker. */
 export const lockedFeeBps = (side, bps) => (side === "short" ? -bps : bps) + 0;
 
-/** The part of the yield that the short gives away in this offer, 0 to 1. `makerSide`: the maker's side. */
-export function feeShare({ apr, days, feeBps }, makerSide) {
-  const all = (apr * days * 100) / 365;
-  const given = lockedFeeBps(makerSide, feeBps);
-  return all > 0 ? Math.max(0, Math.min(1, given / all)) : given > 0 ? 1 : 0;
-}
+/** The opening fee that the short gives in this offer, as much per day over a term of `days`. */
+export const feeAtTerm = (o, { makerSide, days }) => Math.max(0, (lockedFeeBps(makerSide, o.feeBps) * days) / o.days);
 
 /**
- * The most competitive opening fee with the rate `apr` that the user chose: { feeBps }, from short to long.
- * Just enough to be first in line: a short gives at most the whole yield, a long asks at most the fair fee
- * (0 when his rate is too low to be first). Half of the yield when nothing competes.
+ * The most competitive opening fee: { feeBps }, from short to long. It is that of the best rival: the
+ * highest for a short, the lowest for a long, and never more than the whole yield with the user's rate.
+ * Half of the yield without rivals.
  */
-export function suggestFee(competing, { side, days, market = null, apr }) {
-  const fair = fairFeeBps(apr, days);
-  const mkt = rateAt(market, days)?.apr;
-  const rivals = mkt === undefined ? competing : serious(competing, { side, days, market }, mkt);
-  const best = bestCompeting(rivals, { side, days, market });
-  if (!best) return { feeBps: fair };
-  const equal = ((apr - best.net) * days * 100) / 365; // with this fee it is as good as the best
-  const feeBps = side === "short" ? Math.min(wholeFeeBps(apr, days), Math.floor(equal + 1e-6) + 1) : Math.min(fair, Math.ceil(equal - 1e-6) - 1);
-  return { feeBps: Math.max(0, feeBps) };
+export function suggestFee(rivals, { side, days, apr }) {
+  if (!rivals.length) return { feeBps: fairFeeBps(apr, days) };
+  const fees = rivals.map((o) => feeAtTerm(o, { makerSide: side, days }));
+  return { feeBps: Math.min(wholeFeeBps(apr, days), Math.round(side === "short" ? Math.max(...fees) : Math.min(...fees))) };
 }
 
 /** What an order with a locked term starts with: { apr, feeBps } (as above), or null without a market rate. */
-export function suggestLocked(competing, { side, days, market = null }) {
-  const mkt = rateAt(market, days)?.apr;
-  if (mkt === undefined) return null;
-  const best = bestCompeting(serious(competing, { side, days, market }, mkt), { side, days, market });
-  // The market rate; the fee makes the difference. Not the rate of the best order: a high rate with a high
-  // fee is worth the same to the other side, but the short does not get the fee back when he leaves early.
-  let apr = roundRate(mkt);
-  if (best) {
-    const above = roundRate((Math.floor(best.net / STEP + 1e-6) + 1) * STEP);
-    const below = roundRate((Math.ceil(best.net / STEP - 1e-6) - 1) * STEP);
-    // a long pays more when others do; a short without a yield to give a fee from asks less
-    if (side === "long") apr = Math.max(apr, above);
-    else if (!(apr > 0)) apr = Math.min(apr, below);
-  }
-  return { apr, ...suggestFee(competing, { side, days, market, apr }) };
+export function suggestLocked(rivals, terms) {
+  const rate = suggestRate(rivals, terms);
+  return rate && { ...rate, ...suggestFee(rivals, { ...terms, apr: rate.apr }) };
 }
 
 /** What the order brings its maker over the term. */

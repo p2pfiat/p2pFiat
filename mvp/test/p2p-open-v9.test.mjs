@@ -308,7 +308,7 @@ test("such orders are off: not posted, not shown, never picked by the app itself
 
 test("an order needs a term of whole weeks or months, a watchtower, an amount that pays it, and a coin that lasts", async () => {
   fresh();
-  for (const days of [1, 6, 30, 35, 90, 304, 365]) await assert.rejects(post({ termSecs: days * DAY }), /1 to 4 whole weeks or 2 to 9 whole months/);
+  for (const days of [1, 6, 28, 35, 90, 304, 365]) await assert.rejects(post({ termSecs: days * DAY }), /1 to 3 whole weeks or 1 to 9 whole months/);
   await assert.rejects(post({ notional: 1 }), /too small/);
   stores.maker.set("p2pfiat_watchtower_pubkey", "");
   await assert.rejects(post(), /needs a watchtower/);
@@ -317,8 +317,8 @@ test("an order needs a term of whole weeks or months, a watchtower, an amount th
   fresh({ sats: 20_000 });
   await assert.rejects(post(), /Need a spendable Arkade VTXO/);
   assert.equal(published.length, 0);
-  assert.deepEqual(LOCKED_TERM_DAYS, [7, 14, 21, 28, 61, 91, 122, 152, 183, 213, 243, 274]);
-  assert.deepEqual([7, 28, 61, 274, 30].map((d) => lockedTermText(d * DAY)), ["1 week", "4 weeks", "2 months", "9 months", ""]);
+  assert.deepEqual(LOCKED_TERM_DAYS, [7, 14, 21, 30, 61, 91, 122, 152, 183, 213, 243, 274]);
+  assert.deepEqual([7, 30, 61, 274, 28].map((d) => lockedTermText(d * DAY)), ["1 week", "1 month", "2 months", "9 months", ""]);
   for (const days of LOCKED_TERM_DAYS) {
     fresh();
     const { m } = await open({ termSecs: days * DAY });

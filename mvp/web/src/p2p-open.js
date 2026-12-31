@@ -18,12 +18,12 @@ const DAY = 86_400;
 const count = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
 export const monthsText = (n) => count(n, "month");
 /**
- * The terms that lock the long side: 1 to 4 weeks, then 2 to 9 months, each a twelfth of a year.
+ * The terms that lock the long side: 1 to 3 weeks, then 1 to 9 months, each a twelfth of a year.
  * Not much longer: with the refund's 60 days after it, the lock must stay under MAX_LONG_LOCK_SECS.
  */
 const LOCKED_TERMS = new Map([
-  ...[1, 2, 3, 4].map((n) => [n * 7, count(n, "week")]),
-  ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => [Math.round((n * 365) / 12), monthsText(n)]),
+  ...[1, 2, 3].map((n) => [n * 7, count(n, "week")]),
+  ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [Math.round((n * 365) / 12), monthsText(n)]),
 ]);
 /** The same in days, shortest first. */
 export const LOCKED_TERM_DAYS = [...LOCKED_TERMS.keys()];
@@ -76,7 +76,7 @@ export function p2pBackupWatchtowers(primary, backups = [], makerWatchtower = nu
 
 /** Why this user cannot post an order with a locked term, or null. */
 export function lockedOrderRefusal({ termSecs, totalCollateralSats, watchtowerPubHex }) {
-  if (!isLockedTerm(termSecs)) return "A term that locks the long side is 1 to 4 whole weeks or 2 to 9 whole months";
+  if (!isLockedTerm(termSecs)) return "A term that locks the long side is 1 to 3 whole weeks or 1 to 9 whole months";
   if (!watchtowerKeyOf(watchtowerPubHex)) return "A term that locks the long side needs a watchtower: set one in Settings first";
   if (Number(bountyForCollateral(totalCollateralSats)) < WATCHTOWER_MIN_BOUNTY_SATS) {
     return "This amount is too small for a term that locks the long side: it cannot pay a watchtower";
