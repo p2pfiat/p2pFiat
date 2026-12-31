@@ -103,7 +103,7 @@ import {
   computeP2pCloseSplit,
   verifyP2pCloseFinalize,
 } from "./p2p-close.js";
-import { ORDER_REFRESH_SECS, ORDER_SHOWN_SECS, clearMyOrder, fillState, loadMyOrder, saveMyOrder } from "./my-order.js";
+import { BEING_FILLED, ORDER_REFRESH_SECS, ORDER_SHOWN_SECS, clearAllMyOrders, clearMyOrder, fillAlone, fillState, loadMyOrder, saveMyOrder } from "./my-order.js";
 import {
   LOCKED_P2P_ORDERS,
   checkTakerCoin,
@@ -1009,6 +1009,7 @@ export function importPrivKeyHex(privHex) {
 export async function restoreFromBackupKey(nsecOrHex) {
   logoutNip07Extension();
   clearAllPositionBuckets();
+  clearAllMyOrders();
   localStorage.removeItem(LS_ACTIVITY);
   clearAllBalanceSnapshots(localStorage);
   clearAllUnrollCaches(localStorage);
@@ -1028,6 +1029,7 @@ export async function restoreFromBackupKey(nsecOrHex) {
 export function createFreshNostrWallet() {
   logoutNip07Extension();
   clearAllPositionBuckets();
+  clearAllMyOrders();
   localStorage.removeItem(LS_ACTIVITY);
   clearAllBalanceSnapshots(localStorage);
   clearAllUnrollCaches(localStorage);
@@ -1964,7 +1966,7 @@ export class BrowserP2pFiatWallet {
     this._p2pQuotes = new Map();
     this._p2pPendingOpens = new Map();
     ord.id = event.id;
-    ord.kept = saveMyOrder(ord, this.nostrKey.pubHex);
+    ord.kept = saveMyOrder(ord, this.nostrKey.pubHex, getArkUrl());
     this.activeP2pOrder = ord;
     return { order: ord, event, ...pub };
   }
@@ -2006,16 +2008,27 @@ export class BrowserP2pFiatWallet {
   liveP2pOrder() {
     const ord = this.activeP2pOrder;
     if (!ord) return null;
-    const nowSecs = Math.floor(Date.now() / 1000);
-    const kept = ord.kept ? loadMyOrder(this.nostrKey.pubHex) : ord;
-    const gone = nowSecs > ord.expiresAt || kept?.id !== ord.id;
-    const state = gone || this._p2pOpening ? "free" : fillState(kept.filling, loadPositions(), nowSecs);
-    if (gone || state === "filled") {
-      clearMyOrder(ord.id);
+    const state = this._orderState(ord);
+    if (state === "gone" || (state === "filled" && !this._p2pOpening)) {
+      clearMyOrder(ord.id, getArkUrl());
       this.activeP2pOrder = null;
       return null;
     }
-    return state === "free" ? ord : null;
+    return state === "free" || this._p2pOpening ? ord : null;
+  }
+
+  /** "gone" (expired, or another copy of the app cancelled or replaced it), or what fillState says. */
+  _orderState(ord) {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const kept = ord.kept ? loadMyOrder(this.nostrKey.pubHex, getArkUrl()) : ord;
+    if (nowSecs > ord.expiresAt || kept?.id !== ord.id) return "gone";
+    return fillState(kept.filling, loadPositions(), nowSecs);
+  }
+
+  /** The order of this user while someone takes it and Arkade has not confirmed that yet, or null. */
+  fillingP2pOrder() {
+    const ord = this.activeP2pOrder;
+    return ord && (this._p2pOpening || this._orderState(ord) === "busy") ? ord : null;
   }
 
   /** The app's own fresh price, `(currency) => price or 0`, to price this user's order with. */
@@ -2040,11 +2053,16 @@ export class BrowserP2pFiatWallet {
     return (ord.longLock ? priceLockedP2pQuote : priceP2pQuote)(terms);
   }
 
+  /** Why the long side cannot be locked at this price and with the watchtower of now, or null. */
+  _lockRefusal(ord, { totalCollateralSats }) {
+    return ord.longLock ? lockedOrderRefusal({ ...ord, totalCollateralSats, watchtowerPubHex: getWatchtowerPubkey() }) : null;
+  }
+
   /** Why the order cannot be taken at this price, { text, coins } (`coins`: readyP2pOrder may help), or null. */
   async _orderProblem(ord, spot) {
     if (!(spot > 0)) return { text: "this app has no recent BTC price" };
     const priced = this._priceOrder(ord, spot);
-    const why = ord.longLock && lockedOrderRefusal({ ...ord, totalCollateralSats: priced.totalCollateralSats, watchtowerPubHex: getWatchtowerPubkey() });
+    const why = this._lockRefusal(ord, priced);
     if (why) return { text: why };
     const need = priced.lpCollateralSats;
     const fits = (v) => isLiveCoin(v) && Number(v.value) >= need && (!ord.longLock || (firstExpiry([v]) && outlivesTerm(v, coinTermSecs(ord))));
@@ -2090,8 +2108,8 @@ export class BrowserP2pFiatWallet {
 
   /** Keeps the order as it is now, but never one that is gone, and never forgets that it is being filled. */
   _saveOrder(ord, change = {}) {
-    const kept = ord.kept && loadMyOrder(this.nostrKey.pubHex);
-    if (kept?.id === ord.id) saveMyOrder({ ...ord, filling: kept.filling, ...change }, this.nostrKey.pubHex);
+    const kept = ord.kept && loadMyOrder(this.nostrKey.pubHex, getArkUrl());
+    if (kept?.id === ord.id) saveMyOrder({ ...ord, filling: kept.filling, ...change }, this.nostrKey.pubHex, getArkUrl());
   }
 
   /** Makes a coin ready for an order that is paused for the lack of one. Goes through the app's queue. */
@@ -2105,7 +2123,7 @@ export class BrowserP2pFiatWallet {
 
   /** After a reload: goes on with the order that this browser kept. Returns it, or null. */
   async resumeP2pOrder({ onOrderFilled = null, lockedOrders = LOCKED_P2P_ORDERS } = {}) {
-    const ord = this.activeP2pOrder ? null : loadMyOrder(this.nostrKey?.pubHex);
+    const ord = this.activeP2pOrder ? null : loadMyOrder(this.nostrKey?.pubHex, getArkUrl());
     if (!ord || (ord.longLock && !lockedOrders)) return null;
     this._p2pQuotes = new Map();
     this._p2pPendingOpens = new Map();
@@ -2132,7 +2150,7 @@ export class BrowserP2pFiatWallet {
     this._p2pQuotes?.clear();
     this._p2pPendingOpens?.clear();
     if (!ord) return null;
-    clearMyOrder(ord.id);
+    clearMyOrder(ord.id, getArkUrl());
     await this._keeping?.catch(() => {}); // or the order that is being sent now would come after this
     const cancelEv = this._orderEvent(ord, { cancel: true });
     const res = await publishOfferEvent(cancelEv, getNostrRelays());
@@ -2195,7 +2213,13 @@ export class BrowserP2pFiatWallet {
       };
     }
 
+    // An order is filled once: nobody else gets a price, or holds a coin, while someone takes it
+    const notWhileFilling = () => {
+      if (this._p2pOpening) throw new Error(BEING_FILLED);
+    };
+
     if (method === "quote") {
+      notWhileFilling();
       const reqSide = String(params.side || ord.takerSide).toLowerCase() === "long" ? "long" : "short";
       if (reqSide !== ord.takerSide) {
         throw new Error(`This P2P order matches ${ord.takerSide === "long" ? "2x Long BTC" : `${ord.currency} backed by BTC`} only`);
@@ -2210,7 +2234,11 @@ export class BrowserP2pFiatWallet {
       const spotPrice = Math.round(await this._orderSpot(ord));
       if (!(spotPrice > 0)) throw new Error("The other side's app has no recent BTC price; try again in a minute");
       if (this.liveP2pOrder() !== ord) throw new Error("No active P2P order");
+      notWhileFilling();
       const priced = this._priceOrder(ord, spotPrice);
+      // BTC or the settings may have changed since the order was posted
+      const refusal = this._lockRefusal(ord, priced);
+      if (refusal) throw new Error(`The other side cannot fill this order now: ${refusal}`);
       const quoteId = `p2pq-${hex.encode(crypto.getRandomValues(new Uint8Array(6)))}`;
       const quote = {
         quoteId,
@@ -2242,6 +2270,7 @@ export class BrowserP2pFiatWallet {
     }
 
     if (method === "open/propose") {
+      notWhileFilling();
       const quote = this._p2pQuotes.get(params.quoteId);
       if (!quote) throw new Error("Unknown or expired P2P quoteId");
       if (Math.floor(Date.now() / 1000) > quote.expiresAt) throw new Error("P2P quote expired");
@@ -2277,6 +2306,7 @@ export class BrowserP2pFiatWallet {
       const takerCoin = locked ? await this._coinOnArkade(params.userInput) : null;
       if (locked) checkTakerCoin(takerCoin, params.userInput, quote);
       const myVtxos = await this.ownVtxos();
+      notWhileFilling();
       const myVtxo = pickCoin(myVtxos.filter((v) => !this._coins.isReserved(v)), quote.lpCollateralSats);
       if (!myVtxo) throw new Error("Maker lacks sufficient spendable Arkade VTXO");
       if (locked && (!firstExpiry([myVtxo]) || !outlivesTerm(myVtxo, coinTermSecs(quote)))) {
@@ -2512,7 +2542,7 @@ export class BrowserP2pFiatWallet {
       if (String(senderPubkey || "").toLowerCase() !== String(pend.senderPubkey || "").toLowerCase()) {
         throw new Error("This open was proposed to someone else");
       }
-      if (this._p2pOpening) throw new Error("This order is being filled right now"); // an order is filled once
+      notWhileFilling();
       if (Date.now() - pend.at > P2P_OPEN_TTL_MS) throw new Error("Open proposal expired; request a new quote");
       const signedArkTx = Transaction.fromPSBT(base64.decode(String(params.signedArkTxB64 || "")));
       if (signedArkTx.id !== pend.arkTxid) throw new Error("Signed transaction is not the proposed open");
@@ -2589,31 +2619,37 @@ export class BrowserP2pFiatWallet {
       this._p2pPendingOpens.delete(params.positionId); // used
       attachTapscriptSig(signedArkTx, 1, this.userKey.pubXOnly, pend.makerLeafHash, pend.makerArkSig);
 
-      // Kept before the open is sent: when this app or the reply is lost now, `reconcilePendingPositions`
-      // finds out on Arkade whether the contract is there.
-      {
-        const map = loadPositions();
-        map[makerPos.positionId] = {
-          ...makerPos,
-          status: "pending",
-          pendingSince: Math.floor(Date.now() / 1000),
-          inputOutpoint: { txid: pend.reservedCoin.txid, vout: Number(pend.reservedCoin.vout) },
-        };
-        savePositions(map);
-      }
-
-      this._saveOrder(pend.ord, { filling: { positionId: makerPos.positionId, at: Math.floor(Date.now() / 1000) } });
       this._p2pOpening = true;
       try {
-        await this._sendP2pOpen(pend, signedArkTx, takerCkSigned).catch((err) => {
+        await fillAlone(pend.ord.id, async () => {
+          // another copy of the app may have begun, or cancelled the order
+          const state = this._orderState(pend.ord);
+          if (state !== "free") throw new Error(state === "busy" ? BEING_FILLED : "This order is not open any more");
+          // Kept before the open is sent: when this app or the reply is lost now, `reconcilePendingPositions`
+          // finds out on Arkade whether the contract is there.
           const map = loadPositions();
-          if (err?.openRefused && map[makerPos.positionId]) map[makerPos.positionId].openRefused = true; // dropped later, unless Arkade has it
+          const nowSecs = Math.floor(Date.now() / 1000);
+          map[makerPos.positionId] = {
+            ...makerPos,
+            status: "pending",
+            pendingSince: nowSecs,
+            inputOutpoint: { txid: pend.reservedCoin.txid, vout: Number(pend.reservedCoin.vout) },
+          };
           savePositions(map);
-          throw err;
+          pend.ord.filling = { positionId: makerPos.positionId, at: nowSecs }; // also when the browser keeps nothing
+          this._saveOrder(pend.ord, { filling: pend.ord.filling });
+          tellApp(this.onMyOrderChanged);
+          await this._sendP2pOpen(pend, signedArkTx, takerCkSigned).catch((err) => {
+            const map = loadPositions();
+            if (err?.openRefused && map[makerPos.positionId]) map[makerPos.positionId].openRefused = true; // dropped later, unless Arkade has it
+            savePositions(map);
+            throw err;
+          });
         });
       } finally {
         this._p2pOpening = false;
         this._coins.release(pend.reservedCoin); // held until here: Arkade takes 15 to 25 seconds
+        tellApp(this.onMyOrderChanged);
       }
 
       const map = loadPositions();

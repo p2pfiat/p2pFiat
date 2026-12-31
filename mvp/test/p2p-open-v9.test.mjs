@@ -13,6 +13,10 @@ globalThis.localStorage = {
   getItem: (k) => mem().get(k) ?? null,
   setItem: (k, v) => mem().set(k, String(v)),
   removeItem: (k) => mem().delete(k),
+  key: (i) => [...mem().keys()][i] ?? null,
+  get length() {
+    return mem().size;
+  },
 };
 // relays that accept every order
 globalThis.WebSocket = class {
@@ -45,6 +49,7 @@ import { pickAutoOffer } from "../web/src/oracle-choice.js";
 import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, checkTakerCoin, lockedTermText, openFeeText, orderAmountInput, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
 import { buildQuorumForPreset } from "../web/src/offerbook.js";
 import { setServerKeys } from "../web/src/server-key.js";
+import { clearAllWalletAuth } from "../web/src/nostr-account.js";
 import { createCoinReservations } from "../web/src/tx-queue.js";
 import { bountyScriptOf } from "../web/src/watchtower-bounty.js";
 import * as W from "../web/src/wallet.js";
@@ -514,8 +519,135 @@ test("two open copies of the app fill an order once, also when one of them stops
     assert.ok(await reload(), "Arkade refused it: the order is still open");
     set({ openRefused: undefined, status: "open" });
     assert.equal(await reload(), null, "it was filled after all");
+
+    // Arkade has the open but it is not finished: the order is used up, and holds up nothing else
+    fresh();
+    await post({ expirySecs: 7 * DAY });
+    await assert.rejects(take(), /connection lost/);
+    assert.equal(await as("maker", (w) => w.liveP2pOrder()), null);
+    assert.ok(await as("maker", (w) => w.fillingP2pOrder()), "the user sees that it is being taken");
+    const [stuck] = Object.keys(records("maker"));
+    stores.maker.set(LS_POSITIONS, JSON.stringify({ [stuck]: { ...records("maker")[stuck], awaitingFinalize: true } }));
+    assert.equal(await as("maker", (w) => w.liveP2pOrder()), null);
+    assert.equal(wallets.maker.activeP2pOrder, null);
+    assert.equal(await reload(), null);
+
+    // a browser that keeps nothing: the app itself still knows that it was being filled
+    fresh();
+    const { order } = await post({ expirySecs: DAY });
+    order.kept = false;
+    await assert.rejects(take(), /connection lost/);
+    assert.equal(await as("maker", (w) => w.liveP2pOrder()), null);
   } finally {
     delete wallets.maker._sendP2pOpen;
+  }
+});
+
+test("two copies that get a signed open at the same moment send one", async () => {
+  // as in a browser: a lock that all copies of the app share, granted a moment later
+  const held = new Set();
+  const own = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const request = async (name, { ifAvailable }, fn) => {
+    assert.equal(ifAvailable, true);
+    await new Promise((r) => setTimeout(r, 1));
+    if (held.has(name)) return fn(null);
+    held.add(name);
+    try {
+      return await fn({ name });
+    } finally {
+      held.delete(name);
+    }
+  };
+  Object.defineProperty(globalThis, "navigator", { value: { locks: { request } }, configurable: true });
+  const real = ark.submitTx;
+  let sent = 0;
+  let second;
+  try {
+    fresh();
+    await post({ expirySecs: DAY });
+    const copy = Object.assign(Object.create(Object.getPrototypeOf(wallets.maker)), wallets.maker, { activeP2pOrder: null, _coins: createCoinReservations() });
+    await who.run("maker", () => copy.resumeP2pOrder({ lockedOrders: true }));
+    // neither sees what the other one notes, as another tab may see it later
+    copy._orderState = wallets.maker._orderState = () => "free";
+    forge = (m, p) => {
+      if (m === "open/finalize") {
+        copy._p2pPendingOpens.set(p.positionId, { ...wallets.maker._p2pPendingOpens.get(p.positionId), ord: copy.activeP2pOrder });
+        second = who.run("maker", () => copy._handleP2pMakerRpc(m, p, nostr.taker.pubHex)).then(() => null, (e) => e);
+      }
+      return p;
+    };
+    ark.submitTx = async function (...args) {
+      sent += 1;
+      await new Promise((r) => setTimeout(r, 20));
+      return real.apply(this, args);
+    };
+    const first = await take().then(() => null, (e) => e);
+    const refused = [first, await second].filter(Boolean);
+    assert.deepEqual(refused.map((e) => e.message), ["This order is being filled right now"]);
+    assert.equal(sent, 1);
+    assert.equal(held.size, 0);
+  } finally {
+    ark.submitTx = real;
+    delete wallets.maker._orderState;
+    if (own) Object.defineProperty(globalThis, "navigator", own);
+    else delete globalThis.navigator;
+  }
+});
+
+test("while someone takes the order nobody else gets a price or holds a coin", async () => {
+  fresh();
+  await post();
+  const ask = () => as("taker", (w) => w.callLp({ pubkey: nostr.maker.pubHex }, "quote", { side: "short", longLock: true, maxManifestVersion: 9 }));
+  const early = await ask();
+  wallets.maker._p2pOpening = true;
+  await assert.rejects(ask(), /being filled right now/);
+  await assert.rejects(as("taker", (w) => w.callLp({ pubkey: nostr.maker.pubHex }, "open/propose", { quoteId: early.quoteId, maxManifestVersion: 9 })), /being filled right now/);
+  assert.equal(wallets.maker._coins.size(), 0);
+  // it started while the price was being looked up
+  wallets.maker._p2pOpening = false;
+  wallets.maker.setOwnSpot(() => ((wallets.maker._p2pOpening = true), SPOT));
+  await assert.rejects(ask(), /being filled right now/);
+  wallets.maker.setOwnSpot(null);
+  wallets.maker._p2pOpening = false;
+  assert.equal((await take()).status, "open");
+});
+
+test("each quote checks again that the lock can be made at the price of now", async () => {
+  fresh();
+  await post();
+  const ask = () => as("taker", (w) => w.callLp({ pubkey: nostr.maker.pubHex }, "quote", { side: "short", longLock: true, maxManifestVersion: 9 }));
+  spot = SPOT * 1_000; // the same dollars are too few sats for a watchtower
+  wallets.maker._lastOrderSpot = null;
+  await assert.rejects(ask(), /cannot fill this order now: This amount is too small/);
+  spot = SPOT;
+  wallets.maker._lastOrderSpot = null;
+  stores.maker.set("p2pfiat_watchtower_pubkey", "");
+  await assert.rejects(ask(), /cannot fill this order now: .*needs a watchtower/);
+  stores.maker.set("p2pfiat_watchtower_pubkey", watchtowers.maker);
+  assert.ok((await ask()).quoteId);
+});
+
+test("an order belongs to its Arkade server, and goes with the positions of a wallet", async () => {
+  fresh();
+  await post({ expirySecs: 7 * DAY });
+  const url = () => as("maker", () => W.getArkUrl());
+  const before = await url();
+  const server = (arkUrl) => as("maker", () => W.setArkServerConfig({ ...W.getArkServerConfig(), arkUrl }));
+  await server("https://ark.example.test");
+  assert.notEqual(await url(), before, "the setting works");
+  assert.equal(await reload(), null, "not on another server");
+  await server(before);
+  assert.ok(await reload(), "still there on its own");
+
+  const mine = () => [...stores.maker.keys()].filter((k) => k.startsWith("p2pfiat_my_p2p_order"));
+  for (const wipe of [W.createFreshNostrWallet, () => W.restoreFromBackupKey(nostr.maker.privHex), clearAllWalletAuth]) {
+    fresh();
+    await post({ expirySecs: 7 * DAY });
+    stores.maker.set("p2pfiat_my_p2p_order__ark_example_test", "{}");
+    assert.equal(mine().length, 2);
+    await who.run("maker", wipe);
+    assert.deepEqual(mine(), []);
+    assert.equal(await reload(), null);
   }
 });
 

@@ -2144,13 +2144,19 @@ function renderOrderBook() {
 function renderMyP2pOrderBanner() {
   const el = $("my-p2p-order-banner");
   if (!el) return;
-  const ord = appWallet?.liveP2pOrder();
+  const filling = appWallet?.fillingP2pOrder();
+  const ord = filling || appWallet?.liveP2pOrder();
   if (!ord) {
     el.classList.add("hidden");
     el.innerHTML = "";
     return;
   }
   const sideTxt = ord.makerSide === "long" ? "🚀 2× Long BTC" : `🛡 ${ord.currency} backed by BTC`;
+  if (filling) {
+    el.innerHTML = `<span>⏳ <strong>Someone is taking your P2P order:</strong> ${fmtFiat(ord.notional, ord.currency)} ${sideTxt}. Waiting for Arkade; keep this tab open.</span>`;
+    el.classList.remove("hidden");
+    return;
+  }
   el.innerHTML = `
     <span>${ord.paused ? "⏸ <strong>Your P2P Order is paused:</strong>" : "🟢 <strong>Your P2P Order is Live:</strong>"} ${fmtFiat(ord.notional, ord.currency)} ${sideTxt} (${fmtYield(ord.makerFundingBps)} · ${fmtTimeLeft(ord.expiresAt - Math.floor(Date.now() / 1000))} left · keep tab open)${ord.paused ? `<br/>Nobody can take it: ${escapeHtml(ord.paused.text)}.` : ""}</span>
     <button id="cancel-p2p-btn" class="btn small danger" style="flex:0 0 auto">Cancel</button>
@@ -2178,6 +2184,11 @@ async function onOrderFilled(pos) {
   );
   await refresh();
 }
+
+// another open copy of the app took, filled or cancelled it
+window.addEventListener("storage", (e) => {
+  if (e.key?.startsWith("p2pfiat_my_p2p_order")) renderMyP2pOrderBanner();
+});
 
 let orderCoinTriedAt = 0;
 /** Every minute: keeps the user's own order in the order book, and gets a coin ready when it lacks one. */
@@ -10100,6 +10111,7 @@ async function boot() {
   };
   appWallet.onRenewWanted = onRenewWanted;
   appWallet.ensureP2pCloseListener();
+  appWallet.onMyOrderChanged = renderMyP2pOrderBanner;
   appWallet
     .resumeP2pOrder({ onOrderFilled })
     .catch((e) => console.warn("[my order] not resumed yet:", e?.message || e))
