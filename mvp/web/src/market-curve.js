@@ -177,6 +177,22 @@ function connect({ WebSocketImpl, timeoutMs }) {
   };
 }
 
+/** Today's curve, or null when Deribit cannot be read. */
+async function fetchToday(deribit, nowMs) {
+  const curve = curveOf(await deribit.ask("get_book_summary_by_currency", { currency: "BTC", kind: "future" }), nowMs);
+  return curve.length ? curve : null;
+}
+
+/** Only today's curve, for an LP. */
+export async function loadTodayCurve({ WebSocketImpl = globalThis.WebSocket, nowMs = Date.now(), timeoutMs = 8_000 } = {}) {
+  const deribit = connect({ WebSocketImpl, timeoutMs });
+  try {
+    return await fetchToday(deribit, nowMs);
+  } finally {
+    deribit.close();
+  }
+}
+
 async function fetchHistory(deribit, nowMs) {
   const candles = (name) =>
     deribit.ask("get_tradingview_chart_data", { instrument_name: name, start_timestamp: nowMs - (WEEKS * 7 + 1) * DAY_MS, end_timestamp: nowMs, resolution: "1D" });
@@ -221,9 +237,8 @@ export async function loadMarketRates({ WebSocketImpl = globalThis.WebSocket, st
   const deribit = needToday || needWeeks ? connect({ WebSocketImpl, timeoutMs }) : null;
   try {
     if (needToday) {
-      const curve = curveOf(await deribit.ask("get_book_summary_by_currency", { currency: "BTC", kind: "future" }), nowMs);
-      cache.today = curve.length ? curve : null;
-      cache.todayAt = curve.length ? nowMs : 0;
+      cache.today = await fetchToday(deribit, nowMs);
+      cache.todayAt = cache.today ? nowMs : 0;
       save();
     }
     onToday?.({ today: cache.today, weeks: cache.weeks });

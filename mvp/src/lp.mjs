@@ -91,12 +91,16 @@ import { chooseCoin, chooseStrictCoin, chooseTopUpCoin, LP_MAX_STEPS, renewFee, 
 import { OPEN_MODES, openChange, planStrictOpen, planUserPaidAnchor } from "../web/src/open-modes.js";
 import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
+import { createLockedOffers } from "./lp-locked-offers.mjs";
+import { P2P_EXIT_RESERVE_BPS, offerFeeBps } from "../web/src/p2p-close.js";
+import { lockedQuoteFields, priceLockedP2pQuote } from "../web/src/p2p-open.js";
 import { ExitEsploraProvider } from "../web/src/exit-esplora.js";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { KEY_CLOSED_TEXT, contractKeyState, movedSats, onScript, onServerKey, setServerKeys } from "../web/src/server-key.js";
 import { FREE_REFRESH_SECS, chainHops, coinTermSecs, outlivesTerm, refreshPlan, secsLeft } from "../web/src/vtxo-refresh.js";
+import { lowestPart } from "../web/src/order-parts.js";
 import { batchExpiresAt, firstExpiry, setBountyNetwork } from "../web/src/watchtower-bounty.js";
-import { lastDisputeDelaySecs, lockedUntil, longExitDelaySecs, longLockOf, longPubHex } from "../web/src/long-lock.js";
+import { LOCKED_NO_ROLL_TEXT, lastDisputeDelaySecs, lockedUntil, longExitDelaySecs, longLockOf, longPubHex } from "../web/src/long-lock.js";
 import {
   computeRefundLockTime,
   manifestNotional,
@@ -594,6 +598,8 @@ export async function createLpServer({
   // v9: offer terms during which the long side cannot leave, to an app that asks for one. Only once
   // every oracle of the quorum and the watchtower know v9.
   manifestV9 = process.env.MANIFEST_V9 === "1",
+  // what it offers for those terms; by default at the market rate (see lp-locked-offers.mjs)
+  lockedOffers = createLockedOffers(),
   // opt-in: Arkade charges 0.2% of a fresh coin, which the LP pays for every batch-at-open
   batchAtOpen = process.env.LP_BATCH_AT_OPEN === "1",
   // called once the LP is idle after Arkade changed its key: this server must then be started again
@@ -655,6 +661,12 @@ export async function createLpServer({
         : await onchainProvider.getFeeRate().catch(() => 2);
     return Math.max(floor, computeMinNotionalFiat({ feeRateSatVb: rate, spotPrice }));
   };
+  /** The same for a locked term with this opening fee: its contract must also pay a watchtower. */
+  const lockedMinNotional = async (spotPrice, lockFeeBps) =>
+    Math.max(
+      await effectiveMinNotional(spotPrice),
+      lowestPart({ longLock: true, takerSide: "short", spreadBps: lockFeeBps }, spotPrice, maxNotional)
+    );
   // In use now: the configured relays plus any backups (changed in place, see topUpRelays)
   const relays = [...configuredRelays];
   const relayPool = createRelayPool({ configured: configuredRelays });
@@ -666,6 +678,7 @@ export async function createLpServer({
     const n = Number(reqTermSecs);
     return tiers.find((t) => t.termSecs === n) || tiers[0];
   };
+  const offersLocks = manifestV9 && useV7Server;
   const store = new JsonStore(path.join(dataDir, "lp.json"), {
     lpKeyHex: null,
     quotes: {},
@@ -1206,17 +1219,19 @@ export async function createLpServer({
     const offerTtlSecs = Math.max(300, Math.ceil((publishIntervalMs / 1000) * 2.5));
 
     const minUsdOffer = await effectiveMinNotional(spotsByCur.USD || spotsByCur.EUR || 0);
+    const lockedTerms = offersLocks ? await lockedOffers.refresh() : [];
     for (const pair of pairs) {
       const currency = pair.includes("-") ? pair.split("-")[1].toUpperCase() : "USD";
       const spotPrice = spotsByCur[currency];
       if (!spotPrice) continue;
-      for (const tier of tiers) {
-        const bidPrice = Math.round(spotPrice * (1 - tier.spreadBps / 10_000));
-        const askPrice = Math.round(spotPrice * (1 + tier.spreadBps / 10_000));
-        // the rail names the network, so wallets on another network do not show this offer
-        const rail = `arkade-${String(info.network || "mutinynet").toLowerCase()}`;
-        const dTag =
-          tier.termSecs === 86_400 ? `p2pfiat:v1:${pair}:${rail}` : `p2pfiat:v1:${pair}:${rail}:${tier.termSecs}s`;
+      // the rail names the network, so wallets on another network do not show this offer
+      const rail = `arkade-${String(info.network || "mutinynet").toLowerCase()}`;
+      // the terms that lock the long side go in one event together
+      for (const tier of [...tiers, ...(lockedTerms.length ? [{ lockedTerms }] : [])]) {
+        const { lockedTerms: locked, spreadBps: s = 0 } = tier;
+        const bidPrice = Math.round(spotPrice * (1 - s / 10_000));
+        const askPrice = Math.round(spotPrice * (1 + s / 10_000));
+        const dTag = `p2pfiat:v1:${pair}:${rail}${locked ? ":locked" : tier.termSecs === 86_400 ? "" : `:${tier.termSecs}s`}`;
         const event = createSignedOfferEvent(
           lpKey,
           {
@@ -1231,21 +1246,25 @@ export async function createLpServer({
             askPrice,
             bidUsd: bidPrice,
             askUsd: askPrice,
-            spreadBps: tier.spreadBps,
-            fundingRateBpsPerDay: tier.fundingRateBpsPerDay,
-            minNotionalUsd: dynamicMinNotional ? await effectiveMinNotional(spotPrice) : minUsdOffer,
+            ...(locked ? { lockedTerms: locked } : { spreadBps: s, fundingRateBpsPerDay: tier.fundingRateBpsPerDay, termSecs: tier.termSecs }),
+            // one minimum for all locked terms: that of the lowest opening fee, which is the highest
+            minNotionalUsd: locked
+              ? await lockedMinNotional(spotPrice, Math.min(...locked.map((t) => t.lockFeeBps)))
+              : dynamicMinNotional
+                ? await effectiveMinNotional(spotPrice)
+                : minUsdOffer,
             maxNotionalUsd: maxNotional,
             manifestV7: useV7Server,
             ...(useV7Server
               ? {
-                  openingFeeBps: activeOpeningFeeBps,
-                  exitReserveBps: activeExitReserveBps,
-                  oracleFeeSats: activeOracleFeeSats,
-                  wipeoutThresholdBps: activeWipeoutBps,
+                  // a locked term has the fees and reserve of an order between users
+                  openingFeeBps: locked ? 0 : activeOpeningFeeBps,
+                  exitReserveBps: locked ? P2P_EXIT_RESERVE_BPS : activeExitReserveBps,
+                  oracleFeeSats: locked ? 0 : activeOracleFeeSats,
+                  wipeoutThresholdBps: locked ? DEFAULT_WIPEOUT_THRESHOLD_BPS : activeWipeoutBps,
                 }
               : {}),
             availableLiquiditySats: Number(bal.available || 0),
-            termSecs: tier.termSecs,
             endpointUrl,
             transports,
             nip17Relays: liveNip17Relays,
@@ -1254,10 +1273,10 @@ export async function createLpServer({
           },
           { ttlSecs: offerTtlSecs }
         );
-        if (!latestOfferEvents[pair] || tier.termSecs === tiers[0].termSecs) {
+        if (!latestOfferEvents[pair] || tier === tiers[0]) {
           latestOfferEvents[pair] = event;
         }
-        latestOfferEvents[`${pair}:${tier.termSecs}`] = event;
+        latestOfferEvents[`${pair}:${locked ? "locked" : tier.termSecs}`] = event;
         events.push(event);
       }
     }
@@ -1634,7 +1653,7 @@ export async function createLpServer({
                 arkServerPubkeyHex: hex.encode(serverXOnly),
               }
             : {}),
-          ...(useV6 ? { earlyExitFeeBps: useV7 && Number(quote.openingFeeBps || 0) > 0 ? 0 : EARLY_EXIT_FEE_BPS } : {}),
+          ...(useV6 ? { earlyExitFeeBps: quote.longLock || (useV7 && Number(quote.openingFeeBps || 0) > 0) ? 0 : EARLY_EXIT_FEE_BPS } : {}),
           ...(useV7
             ? {
                 openingFeeBps: Number(quote.openingFeeBps ?? activeOpeningFeeBps),
@@ -1751,6 +1770,7 @@ export async function createLpServer({
         spreadBps,
         fundingRateBpsPerDay,
         offerTiers: tiers,
+        ...(offersLocks ? { lockedOffers: lockedOffers.current() } : {}),
         oracleQuorum,
         relays,
         transports: [
@@ -1829,11 +1849,14 @@ export async function createLpServer({
         throw new RpcError(400, "notional must be > 0");
       }
       if (notional > maxNotional) throw new RpcError(400, `at most ${maxNotional} ${currency} per position`);
-      const tier = findTierForTerm(termSecs);
-      // only for a term on offer: a lock at the rate of another term is not what the LP priced
-      const longLock = body.longLock === true && manifestV9 && useV7Server && Number(body.maxManifestVersion) >= 9;
+      const longLock = body.longLock === true && offersLocks && Number(body.maxManifestVersion) >= 9;
       if (body.longLock === true && !longLock) throw new RpcError(400, "this LP offers no terms that lock the long side");
-      if (longLock && tier.termSecs !== termSecs) throw new RpcError(400, "this LP does not offer this term");
+      // only for a term on offer: a lock at the rate of another term is not what the LP priced
+      // (without relays nothing is published, so nothing else asked for the market rate yet)
+      const lockedNow = !longLock ? [] : lockedOffers.current().length ? lockedOffers.current() : await lockedOffers.refresh();
+      const lockedOffer = lockedNow.find((t) => t.termSecs === termSecs);
+      if (longLock && !lockedOffer) throw new RpcError(400, "this LP does not offer this term");
+      const tier = lockedOffer || findTierForTerm(termSecs);
       if (longLock) {
         const now = Math.floor(Date.now() / 1000);
         try {
@@ -1843,22 +1866,30 @@ export async function createLpServer({
         }
       }
       const spot = await requireSpot(currency);
-      const minUsd = await effectiveMinNotional(spot.price);
+      const minUsd = lockedOffer ? await lockedMinNotional(spot.price, lockedOffer.lockFeeBps) : await effectiveMinNotional(spot.price);
       if (notional < minUsd) throw new RpcError(400, `at least ${minUsd} ${currency} per position`);
-      const effectiveSpot =
-        side === "long"
+      // a locked term has the same price, fees and reserve as an order between users
+      const locked = lockedOffer
+        ? priceLockedP2pQuote({ side, notional, spotPrice: spot.price, spreadBps: offerFeeBps(lockedOffer, side) })
+        : null;
+      const quoteSpreadBps = locked ? locked.spreadBps : tier.spreadBps;
+      const effectiveSpot = locked
+        ? locked.effectiveSpot
+        : side === "long"
           ? Math.round(spot.price * (1 + tier.spreadBps / 10_000))
           : Math.round(spot.price * (1 - tier.spreadBps / 10_000));
       const sideFundingBps = side === "long" ? -tier.fundingRateBpsPerDay : tier.fundingRateBpsPerDay;
-      const split = useV7Server
-        ? computeOpenCollateralSplit({
-            notional,
-            effectiveSpot,
-            openingFeeBps: activeOpeningFeeBps,
-            feePayerRole: "user",
-            exitReserveBps: activeExitReserveBps,
-          })
-        : null;
+      const split =
+        locked ||
+        (useV7Server
+          ? computeOpenCollateralSplit({
+              notional,
+              effectiveSpot,
+              openingFeeBps: activeOpeningFeeBps,
+              feePayerRole: "user",
+              exitReserveBps: activeExitReserveBps,
+            })
+          : null);
       const userCollateralSats = split
         ? split.userCollateralSats
         : Math.max(1_000, Math.round((notional / effectiveSpot) * 1e8));
@@ -1876,9 +1907,8 @@ export async function createLpServer({
         spotPrice: spot.price,
         spotUsd: spot.price,
         effectiveSpotUsd: effectiveSpot,
-        spreadBps: tier.spreadBps,
+        spreadBps: quoteSpreadBps,
         termSecs,
-        ...(longLock ? { longLock: true } : {}),
         fundingRateBpsPerDay: sideFundingBps,
         userCollateralSats,
         lpCollateralSats,
@@ -1896,6 +1926,7 @@ export async function createLpServer({
               minNotionalUsd: minUsd,
             }
           : {}),
+        ...(locked ? lockedQuoteFields(locked) : {}),
         lpPubkey: lpKey.pubHex,
         oracleQuorum,
         expiresAt: Math.floor(Date.now() / 1000) + QUOTE_TTL_SECS,
@@ -2923,6 +2954,7 @@ export async function createLpServer({
       if (!pos) throw new RpcError(404, "unknown positionId");
       if (pos.status !== "open") throw new RpcError(400, `position is ${pos.status}`);
       if (contractKeyState(pos) === "closed") throw new RpcError(400, KEY_CLOSED_TEXT);
+      if (longLockOf(pos.disputeManifest)) throw new RpcError(400, LOCKED_NO_ROLL_TEXT);
 
       const cur = (pos.currency || "USD").toUpperCase();
       const side = pos.side === "long" ? "long" : "short";
@@ -3004,17 +3036,6 @@ export async function createLpServer({
       const termSecs = Number(body.termSecs || pos.termSecs || tiers[0].termSecs);
       if (topUp && findTierForTerm(termSecs).termSecs !== termSecs) throw new RpcError(400, "this LP does not offer this term");
       const rolledAt = Math.floor(Date.now() / 1000);
-      // a v9 contract stays one: the new term locks the long side again
-      let longLock = null;
-      if (longLockOf(pos.disputeManifest)) {
-        if (!(Number(body.maxManifestVersion) >= 9)) throw new RpcError(400, "refresh the app: it does not know this contract");
-        // the LP is locked itself when it is long: only for a term it offers
-        if (findTierForTerm(termSecs).termSecs !== termSecs) throw new RpcError(400, "this LP does not offer this term");
-        if (side === "long" && rolledAt + termSecs < Number(pos.disputeManifest.ends_at)) {
-          throw new RpcError(400, "a new term cannot end before the one this long is locked for");
-        }
-        longLock = newLongLock({ side, userPubHex: pos.userPubHex, openedAt: rolledAt, endsAt: rolledAt + termSecs });
-      }
       // the new term's contract: a roll moves an older one to the rule of two out of three parties
       const { vtxoScript: newScript, settleClosure, exitClosure, disputeClosure } = buildDlcContractScript(
         userPubXOnly,
@@ -3022,11 +3043,11 @@ export async function createLpServer({
         serverXOnly,
         exitDelaySecs,
         posQuorum,
-        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7, longLock }
+        { offchainDisputeV5: useV5, blindOracleV6: useV6, manifestV7: useV7 }
       );
       if (!disputeClosure) throw new RpcError(400, "this contract has no oracles; close it and lock again");
 
-      const rollCoinTerm = coinTermSecs({ termSecs, longLock: Boolean(longLock) });
+      const rollCoinTerm = coinTermSecs({ termSecs });
       const added = topUp ? await pickLpInput(Number(addedSats), rollCoinTerm, chooseTopUpCoin) : null;
       const outputs = [{ script: newScript.pkScript, amount: newTotal }];
       if (userSurplus >= DUST) outputs.push({ script: userArkScript.pkScript, amount: userSurplus });
@@ -3130,8 +3151,7 @@ export async function createLpServer({
                 expiresAt: added ? firstExpiry([rollCoin, added.coin]) : batchExpiresAt(rollCoin),
                 endsAt: rolledAt + termSecs,
                 openedAt: rolledAt,
-              }, longLock),
-              longExitDelaySecs: longLock?.delaySecs,
+              }),
             }
           : {}),
       });

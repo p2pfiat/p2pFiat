@@ -109,7 +109,9 @@ test("unknown, unconfirmed and already sent: nothing to press", () => {
 });
 
 test("a contract on Bitcoin never rolls by itself, is not 'refreshing', and is named in the simple view", () => {
-  const pos = { ...position("short"), autoRoll: true, openedAt: MADE, termSecs: 28 * DAY };
+  // without a lock: a locked position does not roll at all
+  const free = { ...position("short").disputeManifest, manifest_version: 8 };
+  const pos = { ...position("short"), disputeManifest: free, autoRoll: true, openedAt: MADE, termSecs: 28 * DAY };
   assert.equal(isAutoRollDue({ ...pos, onchain: false }, ENDS + 1), true);
   assert.equal(isAutoRollDue(pos, ENDS + 1), false);
   assert.deepEqual(positionSummary({ p: pos }, { nowSecs: ENDS - 1, expiringIds: ["p"] }), { attention: 0, refreshing: 0 });

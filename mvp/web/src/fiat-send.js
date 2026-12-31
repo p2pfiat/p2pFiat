@@ -5,6 +5,7 @@
 // What is left to do is stored before and after the payment, so it can be finished later: a payment
 // must not be forgotten because an LP did not answer.
 // Pure and DOM-free (the wallet is passed in), so it can be unit-tested in Node.
+import { longLockOf } from "./long-lock.js";
 import { contractKeyState } from "./server-key.js";
 
 export const LS_FIAT_SEND = "p2pfiat_fiat_send";
@@ -128,7 +129,8 @@ export function planFiatSend({ positions, debit, currency, rate = () => 1, first
       lpUrl: p.lpUrl || "",
       lpName: p.lpName || "",
       lpTransport: p.lpTransport || "",
-      termSecs: Number(p.termSecs || 86_400),
+      // not a locked term again: the app does not take one by itself (see appMayTake)
+      termSecs: longLockOf(p.disputeManifest) ? 86_400 : Number(p.termSecs || 86_400),
       autoRoll: p.autoRoll === true,
       autoCover: p.autoCover === true,
       oracleQuorum: p.oracleQuorum || null,

@@ -520,11 +520,12 @@ export function checkOpenOutputs(tx, expected) {
 
 /**
  * Throws unless a quote's collateral matches its notional, price, and any v7 fee/reserve bounds.
- * `p2pFeeBps`: for an order of another user, the open fee that order shows (0 for none, below 0 when the user gets it). It is part
+ * `p2pFeeBps`: for an order of another user or an LP's locked term, the open fee that order shows (0 for none, below 0 when the user gets it). It is part
  * of the entry price, as in `priceP2pQuote`, so the collateral must then be exactly that: the only
  * other part is the exit reserve of a locked contract, which its manifest gives back.
+ * `rateBps`: what the user gets per day in the offer they saw; the quote may not be worse.
  */
-export function checkQuote(q, { notional, side, currency, termSecs, longLock = false, p2pFeeBps = null, limits = null }) {
+export function checkQuote(q, { notional, side, currency, termSecs, longLock = false, p2pFeeBps = null, rateBps = null, limits = null }) {
   const refuse = (what) => {
     throw new Error(`LP quote has the wrong ${what} — refusing`);
   };
@@ -536,6 +537,7 @@ export function checkQuote(q, { notional, side, currency, termSecs, longLock = f
   if (termSecs && q.termSecs && Number(q.termSecs) !== Number(termSecs)) refuse("term");
   // the long side cannot leave during a locked term: only when that was asked for, and always then
   if (Boolean(q.longLock) !== Boolean(longLock)) refuse(longLock ? "term: it does not lock the long side" : "term: it locks the long side");
+  if (rateBps !== null && !(Number(q.fundingRateBpsPerDay) >= rateBps - 1e-6)) refuse("rate: worse than in the offer, which may just have changed. Look at the offer again");
   const spot = Number(q.spotPrice ?? q.spotUsd);
   const p2p = p2pFeeBps !== null;
   if (p2p && !isP2pFeeBps(p2pFeeBps, { takerSide: side, longLock })) refuse("open fee");

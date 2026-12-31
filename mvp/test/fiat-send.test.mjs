@@ -31,6 +31,12 @@ test("only open fiat positions that can be closed cooperatively pay for a send",
   }
 });
 
+test("the rest of a locked position is not asked back in its locked term", () => {
+  const locked = { termSecs: 91 * 86_400, disputeManifest: { manifest_version: 9, side: "short", ends_at: 1, long_exit_delay_secs: 1, user_pubkey_hex: "a", lp_pubkey_hex: "b" } };
+  assert.equal(plan([pos("a", 20, locked)], 5).from.termSecs, 86_400);
+  assert.equal(plan([pos("a", 20, { termSecs: 7 * 86_400 })], 5).from.termSecs, 7 * 86_400);
+});
+
 test("an exact position is preferred: nothing to open again", () => {
   const p = plan([pos("a", 20), pos("b", 7.5), pos("c", 5)], 7.5);
   assert.deepEqual(ids(p), ["b"]);

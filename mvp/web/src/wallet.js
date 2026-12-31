@@ -95,6 +95,8 @@ import { KEEP_OPEN_TEXT } from "./confirming.js";
 import { forgetSignedCoin, loadSignedCoins, rememberSignedCoin, signedCoinDue } from "./signed-coins.js";
 import {
   isP2pFeeBps,
+  offerFeeBps,
+  offerRateBps,
   sanitizeP2pSpreadBps,
   counterpartyPubHex,
   isP2pMaker,
@@ -187,7 +189,7 @@ import {
   MAX_CLOCK_SKEW_SECS,
 } from "./contract-check.js";
 import {
-  LOCKED_AUTO_ROLL_TEXT,
+  LOCKED_NO_ROLL_TEXT,
   checkRenewedDelay,
   csvSequenceOf,
   lastDisputeDelaySecs,
@@ -3254,6 +3256,12 @@ export class BrowserP2pFiatWallet {
         // an order of another user, by the offer the user saw: a quote cannot make it one
         ...(targetOrUrl.offer?.makerType === "p2p" || targetOrUrl.p2p === true
           ? { p2p: true, p2pFeeBps: sanitizeP2pSpreadBps(targetOrUrl.offer ? targetOrUrl.offer.spreadBps : targetOrUrl.p2pFeeBps) }
+          : targetOrUrl.longLock === true // of an LP: what the short gives the long
+            ? { lockFeeBps: Number((targetOrUrl.offer || targetOrUrl).lockFeeBps || 0) }
+            : {}),
+        // the rate of the offer, from the side that the offer states it from (see offerRateBps)
+        ...(Number.isFinite(targetOrUrl.offer?.fundingRateBpsPerDay ?? targetOrUrl.fundingRateBpsPerDay)
+          ? { fundingRateBpsPerDay: targetOrUrl.offer?.fundingRateBpsPerDay ?? targetOrUrl.fundingRateBpsPerDay }
           : {}),
       };
     }
@@ -4334,7 +4342,9 @@ export class BrowserP2pFiatWallet {
       currency: cur,
       termSecs: t.termSecs,
       longLock: Boolean(t.longLock),
-      p2pFeeBps: t.p2p ? t.p2pFeeBps : null, // the fee the user saw in the order, no other
+      // the fee the user saw in the order or the locked term, no other
+      p2pFeeBps: t.p2p ? t.p2pFeeBps : t.longLock ? offerFeeBps(t, posSide) : null,
+      rateBps: t.longLock && t.fundingRateBpsPerDay !== undefined ? offerRateBps(t.fundingRateBpsPerDay, { p2p: Boolean(t.p2p), side: posSide }) : null,
       limits: t.limits || null,
     });
     if (!t.p2p && (q.makerType === "p2p" || String(q.quoteId).startsWith("p2pq-"))) {
@@ -4865,9 +4875,9 @@ export class BrowserP2pFiatWallet {
     // The coin this lock spends: while it is unspent the tx was never submitted and the record
     // may be dropped; once spent, a pending tx holds it and the record must stay.
     pendingPos.inputOutpoint = { txid: userVtxo.txid, vout: Number(userVtxo.vout) };
-    // a P2P maker answers no roll requests
+    // a P2P maker answers no roll requests, and a new lock is a new contract with a new opening fee
     pendingPos.p2p = String(q.quoteId).startsWith("p2pq-");
-    pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !pendingPos.p2p;
+    pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !pendingPos.p2p && !q.longLock;
     pendingPos.autoCover = (opts.autoCover ?? autoCoverNewPositions()) && pendingPos.side !== "long";
     pendingPos.openMode = openMode;
     if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
@@ -5174,7 +5184,7 @@ export class BrowserP2pFiatWallet {
         pendingPos.openMode = "strict";
         pendingPos.disputeManifest = papers.disputeManifest;
         pendingPos.exitSuite = papers.exitSuite;
-        pendingPos.autoRoll = opts.autoRoll ?? autoRollNewPositions();
+        pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !q.longLock;
         pendingPos.autoCover = (opts.autoCover ?? autoCoverNewPositions()) && pendingPos.side !== "long";
         if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
       },
@@ -5390,12 +5400,12 @@ export class BrowserP2pFiatWallet {
     if (q.longLock) this._checkLockedBounty(manifest);
   }
 
-  /** A term of weeks needs the user's own watchtower, at the opening and at every roll. */
+  /** A term of weeks needs the user's own watchtower, paid enough to accept it. */
   _checkLockedBounty(manifest) {
-    if (!(Number(manifest.watchtower_bounty_sats) > 0)) {
+    if (!(Number(manifest.watchtower_bounty_sats) >= WATCHTOWER_MIN_BOUNTY_SATS)) {
       throw new Error(
         getWatchtowerPubkey()
-          ? "This contract pays no watchtower, which a locked term needs — refusing to sign"
+          ? "This contract does not pay a watchtower enough for a locked term — refusing to sign"
           : "A term that locks the long side needs a watchtower: set one in Settings first"
       );
     }
@@ -5593,8 +5603,7 @@ export class BrowserP2pFiatWallet {
     if (pos.status !== "open") throw new Error(`Position is ${pos.status}`);
     if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
     if (contractKeyState(pos) === "closed") throw new Error(KEY_CLOSED_TEXT);
-    // a new term locks a long again: only on the user's own tap
-    if (auto && longLockOf(pos.disputeManifest) && pos.side === "long") throw new Error(LOCKED_AUTO_ROLL_TEXT);
+    if (longLockOf(pos.disputeManifest)) throw new Error(LOCKED_NO_ROLL_TEXT);
     const target = {
       url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
       pubkey: pos.lpPubkey || pos.lpPubHex || null,
@@ -5651,7 +5660,6 @@ export class BrowserP2pFiatWallet {
       offchainDisputeV5: isV5,
       blindOracleV6: isV6,
       manifestV7: isV7,
-      longLock: this._longLock(prop.disputeManifest, pos.side === "long" ? "long" : "short", lpPubHex),
     });
     if (!next.disputeClosure) throw new Error("This contract has no oracles; close it and lock again");
     const newPkScriptHex = hex.encode(next.contractScript.pkScript);
@@ -5691,12 +5699,11 @@ export class BrowserP2pFiatWallet {
     const coinExpiresAt = needsExpiry ? await this._expiryOf([contractCoin, ...(lpCoin ? [lpCoin] : [])]) : null;
     if (needsExpiry && !coinExpiresAt) throw new Error("Arkade does not say when the coin expires; try again in a minute");
     if (
-      (rollManifestVer >= 9 || topUp) &&
-      !outlivesTerm({ expiresAt: coinExpiresAt * 1000 }, coinTermSecs({ termSecs, longLock: rollManifestVer >= 9 }))
+      topUp &&
+      !outlivesTerm({ expiresAt: coinExpiresAt * 1000 }, coinTermSecs({ termSecs }))
     ) {
-      throw new Error(`The ${topUp ? "new" : "contract"} coin expires on Arkade too soon for a new term; renew it first`);
+      throw new Error("The new coin expires on Arkade too soon for a new term; renew it first");
     }
-    if (rollManifestVer >= 9) this._checkLockedBounty(prop.disputeManifest);
     checkManifest(prop.disputeManifest, {
       contractId: positionId,
       outpoint: `${arkTx.id}:0`,
@@ -5765,7 +5772,6 @@ export class BrowserP2pFiatWallet {
       carried,
       auto,
       losesBounty,
-      locksLongUntil: isLong && longLockOf(prop.disputeManifest) ? rollEndsAt : 0,
       preparedAt: proposedAt,
     };
   }

@@ -95,13 +95,8 @@ export function ownExitDelaySecs(pos, exitDelaySecs = pos?.exitDelaySecs) {
   return lock ? lock.delaySecs : Number(exitDelaySecs);
 }
 
-/** Why a locked long does not roll by itself: a new term locks it again. */
-export const LOCKED_AUTO_ROLL_TEXT = "a new term locks this long again; roll it yourself if you want that";
-
-/** Asked before a click rolls a long into a new locked term. */
-export function lockAgainText(endsAt) {
-  return `This long will be locked until ${new Date(endsAt * 1000).toLocaleString()}: you cannot close it before that.\n\nRoll anyway?`;
-}
+/** Why a position with a locked long is not rolled, by the app and by an LP. */
+export const LOCKED_NO_ROLL_TEXT = "a position with a locked term is not rolled: a new lock is a new contract with a new opening fee. Close it and open again";
 
 /**
  * Throws unless `delaySecs`, proposed by the counterparty for a renewed coin, is the rest of the term
