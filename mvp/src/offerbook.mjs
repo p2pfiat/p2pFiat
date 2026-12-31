@@ -127,6 +127,12 @@ export function createSignedOfferEvent(
     proofMode: offerPayload.proofMode || "arkade-default-vtxo",
     updatedAt: now,
   };
+  // One event for all terms that lock the long side. It has no rate, fee or term of its own, so that
+  // an app that does not know `lockedTerms` leaves it out instead of showing something else.
+  if (offerPayload.lockedTerms) {
+    for (const k of ["spreadBps", "fundingRateBpsPerDay", "termSecs"]) delete contentObj[k];
+    Object.assign(contentObj, { longLock: true, lockedTerms: offerPayload.lockedTerms });
+  }
 
   const tags = [
     ["d", dTag],

@@ -5,7 +5,7 @@
 
 import { rateAt } from "./market-curve.js";
 import { amountForOrder } from "./order-parts.js";
-import { MAX_P2P_SPREAD_BPS, priceP2pQuote } from "./p2p-close.js";
+import { MAX_P2P_SPREAD_BPS, offerFeeBps, priceP2pQuote } from "./p2p-close.js";
 
 const DAY = 86_400;
 const MAX_APR = 100; // more than this is no serious order
@@ -22,10 +22,10 @@ export function offerApr(offer) {
   return offer.makerType === "p2p" && offer.makerSide === "long" ? 0 - apr : apr;
 }
 
-/** The offers in a usable form: { offer, apr, days, feeBps }. */
-const usable = (offers) =>
+/** The offers in a usable form: { offer, apr, days, feeBps }, the fee for a taker who is `takerSide`. */
+const usable = (offers, takerSide) =>
   offers
-    .map((offer) => ({ offer, apr: offerApr(offer), days: Number(offer.termSecs || DAY) / DAY, feeBps: Number(offer.spreadBps || 0) }))
+    .map((offer) => ({ offer, apr: offerApr(offer), days: Number(offer.termSecs || DAY) / DAY, feeBps: offerFeeBps(offer, takerSide) }))
     .filter((o) => Number.isFinite(o.apr) && Math.abs(o.apr) <= MAX_APR && o.days > 0 && (o.feeBps >= 0 || o.offer.longLock === true));
 
 /**
@@ -49,7 +49,7 @@ export function isFunded(offer, { amount, spot }) {
  */
 export function splitOffers(offers, { side, days, longLock = false, ownPubkey = "" }) {
   // canFill false: no coins behind it, so it cannot be taken and competes with nobody
-  const others = usable(offers.filter((o) => o.canFill !== false && (!ownPubkey || o.pubkey !== ownPubkey)));
+  const others = offers.filter((o) => o.canFill !== false && (!ownPubkey || o.pubkey !== ownPubkey));
   const fits = (o) => {
     // a short who wants the lock gets it, a long who does not want it stays free
     if (side === "short" ? longLock && !o.offer.longLock : !longLock && o.offer.longLock) return false;
@@ -57,10 +57,10 @@ export function splitOffers(offers, { side, days, longLock = false, ownPubkey = 
     return side === "short" ? o.days >= days : o.days <= days; // the lock: a minimum for the short, a maximum for the long
   };
   return {
-    takeable: others
+    takeable: usable(others, side)
       .filter((o) => (o.offer.makerType !== "p2p" || o.offer.takerSide === side) && fits(o))
       .sort((a, b) => (side === "short" ? takerApr(b, "short") - takerApr(a, "short") : takerApr(a, "long") - takerApr(b, "long"))),
-    competing: others.filter((o) => Boolean(o.offer.longLock) === longLock && (o.offer.makerType !== "p2p" || o.offer.makerSide === side)),
+    competing: usable(others, takerOf(side)).filter((o) => Boolean(o.offer.longLock) === longLock && (o.offer.makerType !== "p2p" || o.offer.makerSide === side)),
   };
 }
 

@@ -95,6 +95,8 @@ import { KEEP_OPEN_TEXT } from "./confirming.js";
 import { forgetSignedCoin, loadSignedCoins, rememberSignedCoin, signedCoinDue } from "./signed-coins.js";
 import {
   isP2pFeeBps,
+  offerFeeBps,
+  offerRateBps,
   sanitizeP2pSpreadBps,
   counterpartyPubHex,
   isP2pMaker,
@@ -3251,6 +3253,12 @@ export class BrowserP2pFiatWallet {
         // an order of another user, by the offer the user saw: a quote cannot make it one
         ...(targetOrUrl.offer?.makerType === "p2p" || targetOrUrl.p2p === true
           ? { p2p: true, p2pFeeBps: sanitizeP2pSpreadBps(targetOrUrl.offer ? targetOrUrl.offer.spreadBps : targetOrUrl.p2pFeeBps) }
+          : targetOrUrl.longLock === true // of an LP: what the short gives the long
+            ? { lockFeeBps: Number((targetOrUrl.offer || targetOrUrl).lockFeeBps || 0) }
+            : {}),
+        // the rate of the offer, from the side that the offer states it from (see offerRateBps)
+        ...(Number.isFinite(targetOrUrl.offer?.fundingRateBpsPerDay ?? targetOrUrl.fundingRateBpsPerDay)
+          ? { fundingRateBpsPerDay: targetOrUrl.offer?.fundingRateBpsPerDay ?? targetOrUrl.fundingRateBpsPerDay }
           : {}),
       };
     }
@@ -4312,7 +4320,9 @@ export class BrowserP2pFiatWallet {
       currency: cur,
       termSecs: t.termSecs,
       longLock: Boolean(t.longLock),
-      p2pFeeBps: t.p2p ? t.p2pFeeBps : null, // the fee the user saw in the order, no other
+      // the fee the user saw in the order or the locked term, no other
+      p2pFeeBps: t.p2p ? t.p2pFeeBps : t.longLock ? offerFeeBps(t, posSide) : null,
+      rateBps: t.longLock && t.fundingRateBpsPerDay !== undefined ? offerRateBps(t.fundingRateBpsPerDay, { p2p: Boolean(t.p2p), side: posSide }) : null,
       limits: t.limits || null,
     });
     if (!t.p2p && (q.makerType === "p2p" || String(q.quoteId).startsWith("p2pq-"))) {
@@ -4843,9 +4853,9 @@ export class BrowserP2pFiatWallet {
     // The coin this lock spends: while it is unspent the tx was never submitted and the record
     // may be dropped; once spent, a pending tx holds it and the record must stay.
     pendingPos.inputOutpoint = { txid: userVtxo.txid, vout: Number(userVtxo.vout) };
-    // a P2P maker answers no roll requests
+    // a P2P maker answers no roll requests, and a new lock is a new contract with a new opening fee
     pendingPos.p2p = String(q.quoteId).startsWith("p2pq-");
-    pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !pendingPos.p2p;
+    pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !pendingPos.p2p && !q.longLock;
     pendingPos.openMode = openMode;
     if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
     // kept with the record: the app may be closed before the LP replies (a lean contract has no
@@ -5151,7 +5161,7 @@ export class BrowserP2pFiatWallet {
         pendingPos.openMode = "strict";
         pendingPos.disputeManifest = papers.disputeManifest;
         pendingPos.exitSuite = papers.exitSuite;
-        pendingPos.autoRoll = opts.autoRoll ?? autoRollNewPositions();
+        pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !q.longLock;
         if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
       },
       onForfeit: async (forfeits) => {

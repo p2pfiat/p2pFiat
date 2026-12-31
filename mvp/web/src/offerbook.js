@@ -6,7 +6,7 @@
  */
 
 import { containsMarkup } from "./markup.js";
-import { isP2pFeeBps, sanitizeP2pSpreadBps } from "./p2p-close.js";
+import { MAX_P2P_SPREAD_BPS, isP2pFeeBps, sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { offerFitsSide, takerCostBps } from "./oracle-choice.js";
 import { parseIrohRoute, rememberIrohRoute } from "./iroh-transport.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
@@ -260,6 +260,35 @@ export async function publishOfferEvent(signedEvent, relays = DEFAULT_RELAYS, ti
   };
 }
 
+const MAX_LOCKED_TERMS = 24;
+/** The terms of an LP's event with locked terms: each a rate, an opening fee and a length of its own. */
+const validLockedTerms = (terms) =>
+  Array.isArray(terms) &&
+  terms.length > 0 &&
+  terms.length <= MAX_LOCKED_TERMS &&
+  new Set(terms.map((t) => t?.termSecs)).size === terms.length &&
+  terms.every(
+    (t) =>
+      Number.isInteger(t?.termSecs) &&
+      t.termSecs > 0 &&
+      Number.isFinite(t.fundingRateBpsPerDay) &&
+      Number.isInteger(t.lockFeeBps) &&
+      t.lockFeeBps >= 0 &&
+      t.lockFeeBps <= MAX_P2P_SPREAD_BPS
+  );
+
+/** An LP's event with locked terms as one offer per term; any other offer as it is. */
+export function offersPerTerm(offer) {
+  if (!offer.lockedTerms) return [offer];
+  const { lockedTerms, ...rest } = offer;
+  return lockedTerms.map(({ termSecs, fundingRateBpsPerDay, lockFeeBps }) => {
+    // the fee lowers the entry price of both sides: the long gets it, the short gives it
+    const entry = Math.round(offer.spotPrice * (1 - lockFeeBps / 10_000));
+    const prices = { bidPrice: entry, askPrice: entry, bidUsd: entry, askUsd: entry };
+    return { ...rest, ...prices, termSecs, fundingRateBpsPerDay, lockFeeBps, spreadBps: 0, longLock: true, offerKey: `${offer.offerKey}:${termSecs}` };
+  });
+}
+
 export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000)) {
   try {
     if (!event || typeof event !== "object") return null;
@@ -290,11 +319,13 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
     const spotVal = Number(content.spotPrice ?? content.spotUsd);
     if (!Number.isFinite(spotVal) || spotVal <= 0) return null;
     if (!Number.isFinite(content.availableLiquiditySats) || content.availableLiquiditySats < 0) return null;
-    if (!Number.isFinite(content.spreadBps)) return null;
+    const perTerm = content.lockedTerms !== undefined;
+    if (perTerm && (content.makerType === "p2p" || !validLockedTerms(content.lockedTerms))) return null;
+    if (!perTerm && !Number.isFinite(content.spreadBps)) return null;
     // an order has a maker on one side and a taker on the other
     if (content.makerType === "p2p" && !["long,short", "short,long"].includes(`${content.makerSide},${content.takerSide}`)) return null;
     if (content.makerType === "p2p" ? !isP2pFeeBps(content.spreadBps, content) : content.spreadBps < 0) return null;
-    if (!Number.isFinite(content.fundingRateBpsPerDay)) return null;
+    if (!perTerm && !Number.isFinite(content.fundingRateBpsPerDay)) return null;
 
     const pair = content.pair || "BTC-USD";
     const currency = content.currency || (pair.includes("-") ? pair.split("-")[1] : "USD");
@@ -514,7 +545,7 @@ export class LocalOrderBook {
     this.pruneExpired(nowSecs);
     const notional = notionalFiat || notionalUsd;
     const list = [];
-    for (const rawOffer of this.offers.values()) {
+    for (const rawOffer of [...this.offers.values()].flatMap(offersPerTerm)) {
       if (pair && rawOffer.pair !== pair) continue;
       if (this.network && offerNetwork(rawOffer) !== this.network) continue;
       if (rawOffer.longLock && !this.lockedOrders) continue;
@@ -620,6 +651,12 @@ export class LocalOrderBook {
         const w = weightFn(o);
         if (!Number.isFinite(w) || w <= 0) continue;
         const spot = o.spotPrice ?? o.spotUsd;
+        if (o.lockFeeBps !== undefined) {
+          // its price has the opening fee in it, which says nothing about the market
+          shortItems.push({ value: spot, weight: w });
+          longItems.push({ value: spot, weight: w });
+          continue;
+        }
         const bid = Number.isFinite(o.bidPrice ?? o.bidUsd) ? (o.bidPrice ?? o.bidUsd) : spot;
         const ask = Number.isFinite(o.askPrice ?? o.askUsd) ? (o.askPrice ?? o.askUsd) : spot;
         if (o.makerType === "p2p") {

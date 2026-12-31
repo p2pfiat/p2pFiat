@@ -50,8 +50,8 @@ import {
   spotFromHealth,
 } from "./autoroll.js";
 import { l1CloseLabel, l1CloseTimes, l1PositionText } from "./l1-position.js";
-import { lockAgainText, ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
-import { LOCKED_P2P_ORDERS, lockLongText, lockedTermText, openFeeText } from "./p2p-open.js";
+import { lockAgainText, longLockOf, ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
+import { LOCKED_P2P_ORDERS, isLpLockedOffer, lockLongText, lockedTermText, openFeeText } from "./p2p-open.js";
 import {
   BrowserP2pFiatWallet,
   ARK_SERVER_PRESETS,
@@ -109,7 +109,7 @@ import {
   fetchCuratedNostracleList,
   fetchCuratedWatchtowerList,
 } from "./nostracle-client.js";
-import { isP2pPosition, priceP2pQuote } from "./p2p-close.js";
+import { isP2pPosition, offerFeeBps, priceP2pQuote } from "./p2p-close.js";
 import { lateExitText, settledOnBitcoinText } from "./late-step.js";
 import { closeProgress, isPositionGoneError, positionsToResume } from "./close-recovery.js";
 import {
@@ -1729,12 +1729,12 @@ function offerOraclesHtml(quorum) {
   return `Oracles ${r.threshold} of ${r.oracles.length}: ${items.join(" · ")}`;
 }
 
-/** The Auto-Roll choice next to the Lock button; off and fixed for a P2P maker, who cannot roll. */
+/** The Auto-Roll choice next to the Lock button; off and fixed for a P2P maker and a locked term, which cannot roll. */
 function renderLockAutoRoll(selected) {
   const box = $("lock-autoroll");
-  const p2p = selected.offer?.makerType === "p2p";
-  box.disabled = p2p;
-  box.checked = !p2p && autoRollNewPositions();
+  const never = selected.offer?.makerType === "p2p" || selected.longLock;
+  box.disabled = never;
+  box.checked = !never && autoRollNewPositions();
 }
 
 /** Tell which oracles the selected offer uses, next to the quote. */
@@ -2116,12 +2116,12 @@ function renderOrderBook() {
       const shownRate = isP2p || long ? 0 - Number(o.fundingRateBpsPerDay || 0) : Number(o.fundingRateBpsPerDay || 0);
       const rateLabel = long ? "Funding" : "Yield";
       const termTxt = (o.longLock && lockedTermText(o.termSecs)) || fmtTermShort(o.termSecs);
-      const fee = Number(o.spreadBps || 0);
+      const fee = offerFeeBps(o, long ? "long" : "short");
       const feeTxt = fee > 0 ? ` · Fee ${(fee / 100).toFixed(2)}%` : fee < 0 ? ` · Opening fee to you ${(-fee / 100).toFixed(2)}%` : "";
       const metaLine =
         `Entry <strong>${sym}${entryPrice.toLocaleString()}</strong> · Term <strong>${termTxt}</strong> · <span class="${shownRate >= 0 ? "accent-green" : "accent-red"}">${rateLabel} ${fmtYield(shownRate)}</span> · ` +
-        (isP2p
-          ? `Takes ${rangeText(orderRange(o), (x) => fmtFiat(x, o.currency))} → <strong>${takerSideLabel}</strong>${feeTxt}${o.longLock ? " · 🔒 the long side cannot close before the end of the term" : ""}`
+        (isP2p || o.longLock
+          ? `Takes ${rangeText(orderRange(o), (x) => fmtFiat(x, o.currency))}${isP2p ? ` → <strong>${takerSideLabel}</strong>` : ""}${feeTxt}${o.longLock ? " · 🔒 the long side cannot close before the end of the term" : ""}`
           : o.pofVerified
           ? `Max VTXO ${Number(o.maxVtxoSats).toLocaleString()} sats`
           : `Claimed ${Number(o.availableLiquiditySats).toLocaleString()} sats`);
@@ -2609,7 +2609,7 @@ function getRollReason(pos, nowSecs) {
     side: pos.side === "long" ? "long" : "short",
     notionalFiat: Number(pos.notional ?? pos.notionalUsd ?? 0),
   });
-  return formatRollReason(pos, liveOffers, nowSecs);
+  return formatRollReason(pos, liveOffers.filter((o) => !o.longLock), nowSecs);
 }
 
 let closedPositionsOpen = false; // renderPositions rewrites the list, so keep these outside it
@@ -2816,7 +2816,9 @@ function renderPositions() {
         isLong && isOpen ? longPnl(p, pSpot, nowSecs) : { fiat: 0, pct: 0 };
       const longPnlSign = longPnlFiat >= 0 ? "+" : "-";
       const keyClosed = isOpen && contractKeyState(p, nowSecs) === "closed"; // Arkade signs no more for it
-      const rollHint = isOpen && !keyClosed ? getRollReason(p, nowSecs) : null;
+      // a contract that locks the long side is not rolled: a new lock is a new contract and opening fee
+      const noRoll = Boolean(longLockOf(p.disputeManifest));
+      const rollHint = isOpen && !keyClosed && !noRoll ? getRollReason(p, nowSecs) : null;
       const wtStatusHtml = configuredWt
         ? watchtowerConfirmed(p, configuredWt)
           ? isOpen && !p.onchain && tooDeepForWatchtower(contractCoins[p.vtxoTxid])
@@ -3002,7 +3004,7 @@ function renderPositions() {
              </div>
              ${l1DrawerHtml}`
           : `<div class="action-row">
-               <button class="btn ${rollHint?.urgent || rollHint?.good ? "primary" : "secondary"} small" data-roll="${p.positionId}" ${legacy || !arkOnlineState || !policy.canRollOrRenew ? "disabled" : ""}>Roll Position</button>
+               ${noRoll ? "" : `<button class="btn ${rollHint?.urgent || rollHint?.good ? "primary" : "secondary"} small" data-roll="${p.positionId}" ${legacy || !arkOnlineState || !policy.canRollOrRenew ? "disabled" : ""}>Roll Position</button>`}
                <button class="btn danger small" data-close="${p.positionId}" ${legacy || !arkOnlineState || !closeVerdict?.ok ? "disabled" : ""} title="${escapeHtml(closeVerdict?.title || "")}">Close at Spot</button>
                ${closeVerdict && !closeVerdict.ok ? `<span class="close-reason" title="${escapeHtml(closeVerdict.title)}">⚠ ${escapeHtml(closeVerdict.text)}${closeVerdict.offerNostracles ? ` · <button class="link-btn warn" data-nostracle-exit="${p.positionId}" title="Opens ⚡ Emergency with the forced exit through the Nostracles, which settles without the LP">Exit with the Nostracles →</button>` : ""}</span>` : ""}
              </div>
@@ -3010,7 +3012,7 @@ function renderPositions() {
              <div class="wt-footer">
                <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
                  ${wtStatusHtml}
-                 ${legacy ? "" : `<label class="autoroll-toggle" title="Automatically roll when 50% of the contract term has elapsed (while wallet is open, with ±0.5% spot verification)">
+                 ${legacy || noRoll ? "" : `<label class="autoroll-toggle" title="Automatically roll when 50% of the contract term has elapsed (while wallet is open, with ±0.5% spot verification)">
                    <input type="checkbox" data-autoroll="${p.positionId}" ${p.autoRoll ? "checked" : ""} />
                    <span>Auto-Roll (50%)</span>
                  </label>`}
@@ -5665,7 +5667,8 @@ async function releasedForCover(positionId) {
 /** Where the rest is locked again: the same LP, with its current offer when there is one. */
 function fiatReopenTarget(from, notional) {
   const offers = orderBook.getOffers({ pair: `BTC-${from.currency}`, notionalFiat: notional });
-  const lpOffers = offers.filter((o) => o.makerType !== "p2p");
+  // not one with a locked term: that would ask an opening fee again without the user seeing it
+  const lpOffers = offers.filter((o) => o.makerType !== "p2p" && !o.longLock);
   if (isP2pPosition(from)) {
     const offer =
       lpOffers.find((o) => Number(o.termSecs || 86_400) === Number(from.termSecs || 86_400)) || lpOffers[0];
@@ -6789,10 +6792,10 @@ async function fetchQuoteUi() {
         ? ` · <strong>2× Leverage</strong> · Liq: <strong>${sym}${liquidationPriceOf(q, sp).toLocaleString()}</strong>`
         : "";
     const notionalFiat = Number(q.notional ?? q.notionalUsd ?? (side === "long" ? (amt / 1e8) * sp : amt));
-    // of another user's order: the fee it shows, which the open is checked against
+    // of another user's order or a locked term: the fee it shows, which the open is checked against
     const p2pPrice =
-      selected.offer?.makerType === "p2p"
-        ? priceP2pQuote({ side, notional: notionalFiat, spotPrice: sp, spreadBps: selected.offer.spreadBps })
+      selected.offer?.makerType === "p2p" || isLpLockedOffer(selected.offer)
+        ? priceP2pQuote({ side, notional: notionalFiat, spotPrice: sp, spreadBps: offerFeeBps(selected.offer, side) })
         : null;
     const effEntry = Number(p2pPrice?.effectiveSpot ?? q.effectiveSpotUsd ?? sp);
     const spreadBps = p2pPrice ? p2pPrice.spreadBps : Math.max(0, Number(q.spreadBps ?? 0)); // below 0: the user gets it
@@ -9453,7 +9456,7 @@ async function boot() {
     };
     const selected = getSelectedLp();
     if (selected.longLock && activeSide === "long" && !window.confirm(lockLongText(selected.termSecs))) return resetOpenBtn();
-    const feeText = openFeeText(selected.offer, amt, curSym());
+    const feeText = openFeeText(selected.offer, amt, curSym(), activeSide);
     if (feeText && !window.confirm(feeText)) return resetOpenBtn();
     const prepared = openPreparer.take(openPrepareKey(selected));
     combiner.reset(); // the user may well be done after this one: only for a new choice

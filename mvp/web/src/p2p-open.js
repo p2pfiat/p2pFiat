@@ -9,7 +9,7 @@ import { computeRefundLockTime } from "./contract-check.js";
 import { bountyTermsOf, buildDisputeManifest, buildDisputeSpec, buildRefundSuite, watchtowerKeyOf } from "./contract-papers.js";
 import { DEFAULT_WIPEOUT_THRESHOLD_BPS, computeOpenCollateralSplit } from "./dispute-manifest.js";
 import { lastDisputeDelaySecs, longExitDelaySecs, longPubHex } from "./long-lock.js";
-import { P2P_EXIT_RESERVE_BPS, P2P_FEE_ASK_BPS, priceP2pQuote, sanitizeP2pSpreadBps } from "./p2p-close.js";
+import { P2P_EXIT_RESERVE_BPS, P2P_FEE_ASK_BPS, offerFeeBps, priceP2pQuote, sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { buildContractScript } from "./position-scan.js";
 import { coinTermSecs, outlivesTerm } from "./vtxo-refresh.js";
 import { WATCHTOWER_MIN_BOUNTY_SATS, backupWatchtowers, bountyForCollateral, firstExpiry } from "./watchtower-bounty.js";
@@ -219,11 +219,14 @@ export function orderAmountInput(offer, notional) {
   return sats > 0 && Number.isFinite(sats) ? String(sats) : null;
 }
 
-/** Asked before an order with such a fee is taken, or null. `offer`: as the order book has it. */
-export function openFeeText(offer, notionalFiat, symbol = "$") {
-  const bps = offer?.makerType === "p2p" ? sanitizeP2pSpreadBps(offer.spreadBps) : 0;
+/** Whether this is an LP's offer for a term that locks the long side: priced as an order of a user. */
+export const isLpLockedOffer = (offer) => offer?.longLock === true && offer.makerType !== "p2p";
+
+/** Asked before a user who is `side` takes an offer with such a fee, or null. `offer`: as the order book has it. */
+export function openFeeText(offer, notionalFiat, symbol = "$", side = offer?.takerSide) {
+  const bps = offer?.makerType === "p2p" || isLpLockedOffer(offer) ? sanitizeP2pSpreadBps(offerFeeBps(offer, side)) : 0;
   if (!(bps > P2P_FEE_ASK_BPS)) return null;
-  return `This order has an open fee of ${(bps / 100).toFixed(2)}% (about ${symbol}${((Number(notionalFiat) * bps) / 10_000).toFixed(2)}). You pay it to the other side at the start and do not get it back, also when either side closes early.\n\nGo on?`;
+  return `${offer.makerType === "p2p" ? "This order" : "This offer"} has an open fee of ${(bps / 100).toFixed(2)}% (about ${symbol}${((Number(notionalFiat) * bps) / 10_000).toFixed(2)}). You pay it to the other side at the start and do not get it back, also when either side closes early.\n\nGo on?`;
 }
 
 /** Asked before a long is locked for a term. `termSecs` from now. */

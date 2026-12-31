@@ -50,8 +50,13 @@ quotes contracts whose long side cannot leave before the end of the term, whoeve
 short together can end it earlier. The short side can leave at any time. The lock is in the script: offchain
 the long's leaves open at the end of the term, onchain they wait for the rest of the term, counted from
 when the coin goes onchain. So a long whose coin goes onchain can wait up to one coin lifetime longer.
-Only an app that asks for the lock (`longLock: true` in the quote) gets such a contract; there is no
-button for it yet. Set `MANIFEST_V9` only when all Nostracles of the quorum and the watchtower know
+Only an app that asks for the lock (`longLock: true` in the quote) gets such a contract.
+
+The LP then offers the same locked terms as users can choose for their own orders, 1 week to 9 months, next
+to its other offers: at the market rate of each term (Deribit's futures, looked up every 15 minutes), with
+half of the yield as an opening fee from the short to the long, whichever side the LP is on. The contract,
+price, fees and reserve are the same as between two users. Without a market rate for a day it stops
+offering them. A locked position is not rolled: a new lock is a new contract with a new opening fee. Set `MANIFEST_V9` only when all Nostracles of the quorum and the watchtower know
 manifest v9.
 
 ## Tests

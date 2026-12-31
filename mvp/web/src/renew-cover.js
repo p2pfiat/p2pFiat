@@ -11,6 +11,7 @@
 import { canFundSend, MIN_NOTIONAL, settleFiatSend } from "./fiat-send.js";
 import { longLockOf } from "./long-lock.js";
 import { reviewQuorum } from "./oracle-choice.js";
+import { offerFeeBps } from "./p2p-close.js";
 import { coverPrice, equalReservePrice } from "./settle-check.js";
 
 /** The fall since both sides had the same reserve from which the protection is renewed. */
@@ -60,7 +61,7 @@ export function pickCoverOffer(
       o.makerType !== "p2p" &&
       o.canFill &&
       o.pofVerified &&
-      Number(o.spreadBps || 0) <= limits.maxFeeBps &&
+      offerFeeBps(o, "short") <= limits.maxFeeBps &&
       Number(o.fundingRateBpsPerDay) >= limits.minRateBps &&
       reviewQuorum(o.oracleQuorum, approved).allApproved
   );
@@ -68,12 +69,15 @@ export function pickCoverOffer(
   const fits = untried.length ? untried : all;
   const seen = offerKey && fits.find((o) => keyOf(o) === offerKey);
   if (seen) return seen;
-  const best = (longLockOf(pos?.disputeManifest) && fits.find((o) => o.longLock)) || fits.find((o) => !o.longLock) || null;
+  const locked = longLockOf(pos?.disputeManifest) ? fits.filter((o) => o.longLock) : [];
+  const sameTerm = (o) => Number(o.termSecs) === Number(pos.termSecs);
+  const best = locked.find(sameTerm) || locked[0] || fits.find((o) => !o.longLock) || null;
   // at the same terms the long there is comes first: with it, one transaction can do
   const asGood = (o) =>
     Boolean(o.longLock) === Boolean(best.longLock) &&
+    (!best.longLock || Number(o.termSecs) === Number(best.termSecs)) &&
     Number(o.fundingRateBpsPerDay) >= Number(best.fundingRateBpsPerDay) &&
-    Number(o.spreadBps || 0) <= Number(best.spreadBps || 0);
+    offerFeeBps(o, "short") <= offerFeeBps(best, "short");
   return (best && fits.find((o) => sameLong(pos, o) && asGood(o))) || best;
 }
 
@@ -83,12 +87,14 @@ const sameLong = (pos, offer) => Boolean(offer?.pubkey) && low(offer.pubkey) ===
 
 /**
  * Whether the renewal can be tried in one transaction: with the LP that is there, for the whole
- * `amount`, and with the long side as free or as locked as it is now.
+ * `amount`, and with the long side as free or as locked as it is now. Not with an offer that asks an
+ * opening fee for the lock: one transaction does not pay it.
  */
 export function canTopUp(pos, offer, amount) {
   return (
     !pos.p2p &&
     offer.makerType !== "p2p" &&
+    offer.lockFeeBps === undefined &&
     sameLong(pos, offer) &&
     Number(amount) === Number(pos.notional ?? pos.notionalUsd) &&
     Boolean(longLockOf(pos.disputeManifest)) === Boolean(offer.longLock)
@@ -199,7 +205,7 @@ export async function resumeCover(record, wallet) {
 /** What the user agrees to before anything happens; the rate and the fee are those of the LP's `quote`. */
 export function coverConfirmText({ pos, amount = Number(pos.notional ?? pos.notionalUsd), offer, quote, spot, fmt, rate, sym = "$", oneStep = false }) {
   const notional = Number(pos.notional ?? pos.notionalUsd);
-  const feeBps = Math.max(Number(offer.spreadBps || 0), String(quote.feePayerRole || "user") === "user" ? Number(quote.openingFeeBps || 0) : 0);
+  const feeBps = Math.max(offerFeeBps(offer, "short"), String(quote.feePayerRole || "user") === "user" ? Number(quote.openingFeeBps || 0) : 0);
   const fee = (amount * feeBps) / 10_000;
   const down = (price) => `${sym}${Math.round(price).toLocaleString("en-US")}`;
   return [

@@ -3,7 +3,7 @@
 // the oracles of the offer that was taken.
 // Pure and DOM-free so it can be unit-tested in Node.
 
-import { P2P_FEE_ASK_BPS, sanitizeP2pSpreadBps } from "./p2p-close.js";
+import { P2P_FEE_ASK_BPS, offerFeeBps, offerRateBps, sanitizeP2pSpreadBps } from "./p2p-close.js";
 
 const HEX_64 = /^[0-9a-f]{64}$/;
 
@@ -52,9 +52,8 @@ export const offerFitsSide = (offer, side) => offer?.makerType !== "p2p" || offe
  * locked term counts per day of that term.
  */
 export function takerCostBps(offer, side) {
-  const rate = Number(offer.fundingRateBpsPerDay);
-  const fee = Number(offer.spreadBps || 0);
-  const paid = offer.makerType === "p2p" || side === "long" ? rate : -rate;
+  const fee = offerFeeBps(offer, side);
+  const paid = 0 - offerRateBps(offer.fundingRateBpsPerDay, { p2p: offer.makerType === "p2p", side });
   return paid + (offer.longLock ? fee / Math.max(1, (Number(offer.termSecs) || 0) / 86_400) : fee);
 }
 
