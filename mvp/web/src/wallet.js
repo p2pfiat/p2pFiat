@@ -249,6 +249,7 @@ import {
   serverCheckpointFor,
   deprecatedServerXOnlyKeys,
   verifyLpSignedLast,
+  checkLpCoinSigners,
 } from "./ark-tx-verify.js";
 import { adaptorSign, newLink } from "./adaptor.js";
 import {
@@ -3564,6 +3565,7 @@ export class BrowserP2pFiatWallet {
     if (lpCk) {
       const signed = verifyLpSignedLast({
         step1,
+        arkTx,
         localCk: ck,
         ckHash,
         settleLeafHash,
@@ -3760,6 +3762,7 @@ export class BrowserP2pFiatWallet {
     };
     if (await this._txFinal(fl.arkTxid)) {
       apply();
+      if (fl.lpCkB64 && !applyOnly) await this._tellLpFinished(fl.target, fl.method, positionId, fl.arkTxid);
       return "final";
     }
     if (applyOnly) return null;
@@ -3817,7 +3820,7 @@ export class BrowserP2pFiatWallet {
       step1DelaysMs: [], // the caller tries again later; do not hold up other transactions
     });
     if (!(await this._txFinal(fl.arkTxid).catch(() => false))) {
-      throw new Error("The LP finished the step, but the transaction is not visible on Arkade yet; trying again later");
+      throw new Error("The step was finished, but the transaction is not visible on Arkade yet; trying again later");
     }
     apply();
     if (fl.lpCkB64) await this._tellLpFinished(fl.target, fl.method, positionId, fl.arkTxid);
@@ -5348,6 +5351,10 @@ export class BrowserP2pFiatWallet {
     const lpCk = topUp ? Transaction.fromPSBT(base64.decode(prop.lpCkB64)) : null;
     const contractCoin = { txid: pos.vtxoTxid, vout: Number(pos.vtxoVout || 0) };
     const [, lpCoin] = checkSpends(arkTx, [{ ck, ...contractCoin }, ...(lpCk ? [{ ck: lpCk }] : [])]);
+    if (lpCk) {
+      const lpPub = pos.lpPubHex || pos.lpPubkey;
+      checkLpCoinSigners({ lpCk, arkTx, lpPubHex: lpPub, serverXOnly: this.serverXOnly, deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info) });
+    }
     const settleScript = hex.decode(pos.settleScriptHex);
     const settleLeafHash = tapLeafHash(settleScript);
     const contractPkScript = hex.decode(pos.contractPkScriptHex);

@@ -59,6 +59,7 @@ export function adaptorComplete(sig, secret) {
 
 /** The secret, from an adaptor signature and what it became; null when these two do not belong together. */
 export function adaptorSecret(sig, completed, T) {
+  if (![sig, completed].every((x) => x instanceof Uint8Array && x.length === 64)) return null;
   if (hex.encode(sig.subarray(0, 32)) !== hex.encode(completed.subarray(0, 32))) return null;
   const secret = (((toBig(completed.subarray(32, 64)) - toBig(sig.subarray(32, 64))) % N) + N) % N;
   return secret > 0n && G.multiply(secret).equals(pointOf(T)) ? secret : null;

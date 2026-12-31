@@ -910,15 +910,20 @@ export async function createLpServer({
   async function settleUserSigned(cpKey, cp) {
     const r = await indexerProvider.getVtxos({ outpoints: [{ txid: cp.arkTxid, vout: 0 }] });
     if (!(r?.vtxos || []).length) return null;
-    store.update((d) => {
-      const spec = cp.finalizeSpec;
-      const exit = d.positions?.[spec.positionId]?.forcedExit;
-      // an exit that had not reached Bitcoin was of the old coin
+    const spec = cp.finalizeSpec;
+    const taken = store.update((d) => {
+      // the app's message and the LP's own look can come together: the first one takes it over
+      if (d.pendingCheckpoints?.[cpKey]?.arkTxid !== cp.arkTxid) return false;
+      const pos = d.positions?.[spec.positionId];
+      if (pos?.status !== "open" || pos.vtxoTxid !== spec.patch.prevVtxoTxid) return false;
+      const exit = pos.forcedExit;
+      if (["waiting", "signed"].includes(exit?.stage)) return false; // the old coin is on Bitcoin: that goes on
       const patch = { ...spec.patch, ...(exit ? { forcedExit: { ...exit, stage: "dropped" } } : {}) };
       queuePendingFinalize(d, cp.arkTxid, { ...spec, patch, checkpoints: [] });
-      delete d.pendingCheckpoints?.[cpKey];
+      delete d.pendingCheckpoints[cpKey];
+      return true;
     });
-    return applyFinalized(cp.arkTxid);
+    return taken ? applyFinalized(cp.arkTxid) : null;
   }
   function checkpointReply(finalized, refund, arkTxid, finalArkTxB64) {
     if (!refund) return finalized;
@@ -3215,16 +3220,16 @@ export async function createLpServer({
     }
 
     if (method === "roll/finalize") {
-      refuseWhileRenewing(body.positionId);
-      refuseWhileExiting(body.positionId);
       const cpKey = `roll:${body.positionId}`;
       if (body.finished) {
         const cp = readPendingCheckpoints()[cpKey];
-        if (!cp?.link || cp.arkTxid !== body.arkTxid) throw new RpcError(404, "unknown renewal");
+        if (!cp?.link || cp.arkTxid !== String(body.arkTxid || "").toLowerCase()) throw new RpcError(404, "unknown renewal");
         const pos = await settleUserSigned(cpKey, cp);
-        if (!pos) throw new RpcError(409, "Arkade does not show this renewal yet");
+        if (!pos) throw new RpcError(409, "this renewal cannot be taken over now");
         return { positionId: body.positionId, vtxoTxid: pos.vtxoTxid };
       }
+      refuseWhileRenewing(body.positionId);
+      refuseWhileExiting(body.positionId);
       if (body.signedCkB64 && body.arkTxid && !body.signedArkTxB64) {
         return finishTwoStepCheckpoint(cpKey, body, "roll");
       }
