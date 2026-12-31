@@ -48,6 +48,8 @@ test("positions that need attention vs routine automatic refresh", () => {
 test("the hint separates routine refreshes from problems, and is silent otherwise", () => {
   assert.equal(simpleViewHint({}), null);
   assert.deepEqual(simpleViewHint({ coverFiat: "$10.00" }), { text: "⚠ BTC fell a lot: the protection of $10.00 is halved. Tap here to renew it", warn: true });
+  assert.match(simpleViewHint({ coverFiat: "$10.00", coverKind: "auto" }).text, /is halved\. The app renews it; keep it open/);
+  assert.match(simpleViewHint({ coverFiat: "$10.00", coverKind: "refused" }).text, /other side does not renew.*Tap here to decide/);
   assert.deepEqual(simpleViewHint({ spendingSats: 20_000, spendingFiat: "$11.89" }), {
     text: "Spending wallet 20,000 sats ≈ $11.89",
     warn: false,

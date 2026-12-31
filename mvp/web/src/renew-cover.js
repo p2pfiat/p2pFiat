@@ -77,6 +77,30 @@ export function pickCoverOffer(
   return (best && fits.find((o) => sameLong(pos, o) && asGood(o))) || best;
 }
 
+/**
+ * The first offer whose LP answers with a good quote: { target, quote }, or null without an offer.
+ * `find()` gives the best target that is not in `failed` (or one that is, when there is no other),
+ * `quote(target)` asks its LP. An LP that does not answer goes in `failed` and the next one is asked;
+ * when none is left the last error comes out. Without a price of our own no LP can be checked.
+ */
+export async function firstQuote({ find, quote, keyOf, failed }) {
+  let last = null;
+  for (;;) {
+    const target = await find();
+    if (!target || failed.has(keyOf(target))) {
+      if (last) throw last;
+      return null;
+    }
+    try {
+      return { target, quote: await quote(target) };
+    } catch (err) {
+      if (err?.noIndependentSpot) throw err;
+      failed.add(keyOf(target));
+      last = err;
+    }
+  }
+}
+
 const low = (x) => String(x || "").toLowerCase();
 /** Whether `offer` is of the LP that is on the other side of `pos` now. */
 const sameLong = (pos, offer) => Boolean(offer?.pubkey) && low(offer.pubkey) === low(pos?.lpPubkey || pos?.lpPubHex);
@@ -127,7 +151,7 @@ export function coverAmount({ notional, quote, releasedSats, spendingSats }) {
 export const coverMaxSats = (releasedSats) => Math.floor(Number(releasedSats) * (1 + SPENDING_SHARE));
 
 /** The record of a renewal, as fiat-send.js stores one: close `pos`, open `amount` again (all of it by default). */
-export function coverRecord(pos, { amount = null, offerKey = null, autoRoll = pos.autoRoll === true, id = `cover-${Date.now().toString(36)}`, now = Date.now } = {}) {
+export function coverRecord(pos, { amount = null, offerKey = null, autoRoll = pos.autoRoll === true, autoCover = pos.autoCover === true, id = `cover-${Date.now().toString(36)}`, now = Date.now } = {}) {
   const value = Math.round(Number(pos.notional ?? pos.notionalUsd) * 100) / 100;
   const notional = amount ?? value;
   if (!(notional >= MIN_NOTIONAL)) throw new Error("This position is too small to open again");
@@ -150,6 +174,7 @@ export function coverRecord(pos, { amount = null, offerKey = null, autoRoll = po
       lpPubkey: pos.lpPubkey || pos.lpPubHex || null,
       termSecs: Number(pos.termSecs || 86_400),
       autoRoll,
+      autoCover,
       offerKey,
       disputeManifest: longLockOf(pos.disputeManifest)
         ? { manifest_version: pos.disputeManifest.manifest_version, side: pos.disputeManifest.side }
