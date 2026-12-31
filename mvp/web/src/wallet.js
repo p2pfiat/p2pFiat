@@ -2682,6 +2682,12 @@ export class BrowserP2pFiatWallet {
       this._p2pOpening = true;
       let stillLeft = 0;
       let fill = null;
+      let opened = false;
+      let state = null;
+      const updateOrderBook = async () => {
+        const shown = state && this._orderAfterFill(pend.ord, state).catch(() => {}); // else in a minute
+        if (state !== "free") await shown; // the rest may wait for the change of the coin
+      };
       try {
         await fillAlone(pend.ord.id, async () => {
           // another copy of the app may have begun, or cancelled the order
@@ -2711,13 +2717,13 @@ export class BrowserP2pFiatWallet {
           this._noteFill(pend.ord, { ...fill, done: true });
           stillLeft = this.leftOfOrder(pend.ord).left; // now: an order that is filled is forgotten at once
         });
+        opened = true;
       } finally {
         this._p2pOpening = false;
         this._coins.release(pend.reservedCoin); // held until here: Arkade takes 15 to 25 seconds
-        const state = fill && this._orderState(pend.ord); // before the app hears it, which forgets a filled order
+        state = fill && this._orderState(pend.ord); // before the app hears it, which forgets a filled order
         tellApp(this.onMyOrderChanged);
-        const shown = state && this._orderAfterFill(pend.ord, state).catch(() => {}); // else in a minute
-        if (state !== "free") await shown; // the rest may wait for the change of the coin
+        if (!opened) await updateOrderBook();
       }
 
       const map = loadPositions();
@@ -2731,6 +2737,7 @@ export class BrowserP2pFiatWallet {
         this.registerWithWatchtower(makerPos.positionId, makerWt).catch(() => {});
       }
 
+      await updateOrderBook(); // the position is kept by now
       tellApp(pend.ord.onOrderFilled, makerPos, stillLeft);
       return takerPos;
     }
