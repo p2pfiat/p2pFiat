@@ -162,9 +162,10 @@ export function buildP2pOrderEvent(
     expirySecs = 900,
     oracleQuorum = DEFAULT_NOSTRACLE_QUORUM,
     cancel = false,
+    after = 0, // `created_at` of the event this one replaces: relays keep the newest
   }
 ) {
-  const now = Math.floor(Date.now() / 1000);
+  const now = Math.max(Math.floor(Date.now() / 1000), after + 1);
   const expiresAt = cancel ? now + 30 : now + Math.max(60, Number(expirySecs || 900));
   const takerSide = makerSide === "long" ? "short" : "long";
   const cleanSpread = sanitizeP2pSpreadBps(spreadBps);

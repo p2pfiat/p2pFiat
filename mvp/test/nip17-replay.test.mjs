@@ -5,6 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as node from "../src/nip17.mjs";
+import { isOpenOutcomeUnknown } from "../web/src/open-recovery.js";
 import * as web from "../web/src/nip17.js";
 import { randomEvenKey } from "../src/crypto.mjs";
 
@@ -154,7 +155,7 @@ test("an app that is open twice: the copy without the order does not speak for t
   }
 });
 
-test("without another copy the refusal stands: soon, and at a finalize when the time is up", async () => {
+test("without another copy the refusal stands soon, but at a finalize nobody knows", async () => {
   const soon = asker("health", 60_000);
   const t0 = Date.now();
   await soon.answer(refuse("No active P2P order"));
@@ -164,7 +165,8 @@ test("without another copy the refusal stands: soon, and at a finalize when the 
 
   const late = asker("open/finalize", 300);
   await late.answer(refuse("Unknown pending P2P open"));
-  await assert.rejects(late.reply, /Unknown pending P2P open/);
+  // live 2026-12-31: Arkade took 40 s, and the refusal of the other copy was shown while the open succeeded
+  await assert.rejects(late.reply, (err) => /Unknown pending P2P open/.test(err.message) && isOpenOutcomeUnknown(err));
 
   // any other refusal is one at once, also after the copy without the order
   const real = asker("quote", 60_000);

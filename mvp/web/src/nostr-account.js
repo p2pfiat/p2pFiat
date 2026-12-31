@@ -17,6 +17,7 @@ import { hex, bech32 } from "@scure/base";
 import { computeEventId, DEFAULT_RELAYS, withLegacyReadRelays, pubkeyHexToNpub, publishOfferEvent } from "./offerbook.js";
 import { getConversationKey, nip44Decrypt } from "./nip17.js";
 import { clearAllBalanceSnapshots } from "./balance-cache.js";
+import { clearAllMyOrders } from "./my-order.js";
 
 const LS_NOSTR_PRIVKEY = "p2pfiat_nostr_privkey_hex";
 const LS_AUTH_MODE = "p2pfiat_auth_mode";
@@ -134,6 +135,7 @@ export function clearAllWalletAuth() {
     if (k && k.startsWith("p2pfiat_user_positions__")) posKeys.push(k);
   }
   for (const k of posKeys) localStorage.removeItem(k);
+  clearAllMyOrders();
   localStorage.removeItem("p2pfiat_activity_log");
   clearAllBalanceSnapshots(localStorage);
 }

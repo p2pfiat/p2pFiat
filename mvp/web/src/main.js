@@ -2095,19 +2095,21 @@ function renderOrderBook() {
         : "";
       const takerSideLabel =
         o.takerSide === "long" ? "🚀 2× Long BTC" : `🛡 ${o.currency || activeCurrency} backed by BTC`;
-      const entryPrice =
-        activeSide === "long"
-          ? Number(o.askPrice ?? o.askUsd)
-          : Number(o.bidPrice ?? o.bidUsd);
-      const shownRate =
-        activeSide === "long" ? -Number(o.fundingRateBpsPerDay || 0) : Number(o.fundingRateBpsPerDay || 0);
-      const rateLabel = activeSide === "long" ? "Funding" : "Yield";
+      // the same line for everyone; an order of a user has one side and amount, and states its rate from there
+      const long = (isP2p ? o.takerSide : activeSide) === "long";
+      const entryPrice = long ? Number(o.askPrice ?? o.askUsd) : Number(o.bidPrice ?? o.bidUsd);
+      const shownRate = isP2p || long ? 0 - Number(o.fundingRateBpsPerDay || 0) : Number(o.fundingRateBpsPerDay || 0);
+      const rateLabel = long ? "Funding" : "Yield";
       const termTxt = (o.longLock && lockedTermText(o.termSecs)) || fmtTermShort(o.termSecs);
       const fee = Number(o.spreadBps || 0);
       const feeTxt = fee > 0 ? ` · Fee ${(fee / 100).toFixed(2)}%` : fee < 0 ? ` · Opening fee to you ${(-fee / 100).toFixed(2)}%` : "";
-      const metaLine = isP2p
-        ? `Exact ${fmtFiat(o.exactNotional ?? o.minNotionalUsd, o.currency)} · Term <strong>${termTxt}</strong> · Match → <strong>${takerSideLabel}</strong> · ${fmtYield(-Number(o.fundingRateBpsPerDay || 0))}${feeTxt}${o.longLock ? " · 🔒 the long side cannot close before the end of the term" : ""}`
-        : `Entry <strong>${sym}${entryPrice.toLocaleString()}</strong> · Term <strong>${termTxt}</strong> · <span class="${shownRate >= 0 ? "accent-green" : "accent-red"}">${rateLabel} ${fmtYield(shownRate)}</span> · ${o.pofVerified ? `Max VTXO ${Number(o.maxVtxoSats).toLocaleString()} sats` : `Claimed ${Number(o.availableLiquiditySats).toLocaleString()} sats`}`;
+      const metaLine =
+        `Entry <strong>${sym}${entryPrice.toLocaleString()}</strong> · Term <strong>${termTxt}</strong> · <span class="${shownRate >= 0 ? "accent-green" : "accent-red"}">${rateLabel} ${fmtYield(shownRate)}</span> · ` +
+        (isP2p
+          ? `Exact ${fmtFiat(o.exactNotional ?? o.minNotionalUsd, o.currency)} → <strong>${takerSideLabel}</strong>${feeTxt}${o.longLock ? " · 🔒 the long side cannot close before the end of the term" : ""}`
+          : o.pofVerified
+          ? `Max VTXO ${Number(o.maxVtxoSats).toLocaleString()} sats`
+          : `Claimed ${Number(o.availableLiquiditySats).toLocaleString()} sats`);
       return `
         <div class="ob-row ${isSelected ? "selected" : ""}" data-offer-key="${escapeHtml(oKey)}">
           <div class="ob-row-top">
@@ -2142,15 +2144,21 @@ function renderOrderBook() {
 function renderMyP2pOrderBanner() {
   const el = $("my-p2p-order-banner");
   if (!el) return;
-  const ord = appWallet?.activeP2pOrder;
+  const filling = appWallet?.fillingP2pOrder();
+  const ord = filling || appWallet?.liveP2pOrder();
   if (!ord) {
     el.classList.add("hidden");
     el.innerHTML = "";
     return;
   }
   const sideTxt = ord.makerSide === "long" ? "🚀 2× Long BTC" : `🛡 ${ord.currency} backed by BTC`;
+  if (filling) {
+    el.innerHTML = `<span>⏳ <strong>Someone is taking your P2P order:</strong> ${fmtFiat(ord.notional, ord.currency)} ${sideTxt}. Waiting for Arkade; keep this tab open.</span>`;
+    el.classList.remove("hidden");
+    return;
+  }
   el.innerHTML = `
-    <span>🟢 <strong>Your P2P Order is Live:</strong> ${fmtFiat(ord.notional, ord.currency)} ${sideTxt} (${fmtYield(ord.makerFundingBps)} · keep tab open)</span>
+    <span>${ord.paused ? "⏸ <strong>Your P2P Order is paused:</strong>" : "🟢 <strong>Your P2P Order is Live:</strong>"} ${fmtFiat(ord.notional, ord.currency)} ${sideTxt} (${fmtYield(ord.makerFundingBps)} · ${fmtTimeLeft(ord.expiresAt - Math.floor(Date.now() / 1000))} left · keep tab open)${ord.paused ? `<br/>Nobody can take it: ${escapeHtml(ord.paused.text)}.` : ""}</span>
     <button id="cancel-p2p-btn" class="btn small danger" style="flex:0 0 auto">Cancel</button>
   `;
   el.classList.remove("hidden");
@@ -2165,6 +2173,34 @@ function renderMyP2pOrderBanner() {
       showToast(`Cancel failed: ${e.message}`, 4000);
     }
   };
+}
+
+/** Called for the user's own order when someone took it. */
+async function onOrderFilled(pos) {
+  renderMyP2pOrderBanner();
+  showToast(
+    `🎉 Your P2P order matched! Opened ${fmtFiat(pos.notional, pos.currency)} (${pos.side === "long" ? "2× Long BTC" : `${pos.currency} backed by BTC`})`,
+    6000
+  );
+  await refresh();
+}
+
+// another open copy of the app took, filled or cancelled it
+window.addEventListener("storage", (e) => {
+  if (e.key?.startsWith("p2pfiat_my_p2p_order")) renderMyP2pOrderBanner();
+});
+
+let orderCoinTriedAt = 0;
+/** Every minute: keeps the user's own order in the order book, and gets a coin ready when it lacks one. */
+async function keepMyOrder() {
+  if (!appWallet?.activeP2pOrder) return;
+  const warn = (e) => console.warn("[my order]", e?.message || e);
+  await appWallet.keepP2pOrder().catch(warn);
+  if (appWallet.liveP2pOrder()?.paused?.coins && !walletTx.busy() && Date.now() - orderCoinTriedAt > 10 * 60_000) {
+    orderCoinTriedAt = Date.now();
+    await runWithStatus("Getting a coin ready for your order", (onStatus) => runOwnPayoutOp(() => appWallet.readyP2pOrder(onStatus), () => 0)).catch(warn);
+  }
+  renderMyP2pOrderBanner();
 }
 
 let pofBusy = false;
@@ -9327,7 +9363,6 @@ async function boot() {
   };
 
   $("p2p-publish-btn").onclick = async () => {
-    const expirySecs = Number($("p2p-expiry-select").value || 900);
     const { error, ...order } = makeOrderForm.order();
     if (error) {
       showToast(error);
@@ -9340,18 +9375,10 @@ async function boot() {
     btn.textContent = "Publishing to Order Book…";
     combiner.reset(); // nothing is combined for another amount while the order is out
     try {
-      const onOrderFilled = async (pos) => {
-        renderMyP2pOrderBanner();
-        showToast(
-          `🎉 Your P2P order matched! Opened ${fmtFiat(pos.notional, pos.currency)} (${pos.side === "long" ? "2× Long BTC" : `${pos.currency} backed by BTC`})`,
-          6000
-        );
-        await refresh();
-      };
       // in the queue: a transaction that is still running may be using the coin for this order
       const res = await runWithStatus("Posting your order", (onStatus) =>
         runOwnPayoutOp(
-          () => appWallet.postP2pOrder({ ...order, expirySecs, displayName: nostrProfile?.name || "", onOrderFilled, onStatus }),
+          () => appWallet.postP2pOrder({ ...order, displayName: nostrProfile?.name || "", onOrderFilled, onStatus }),
           () => 0
         )
       );
@@ -10062,6 +10089,10 @@ async function boot() {
       () => 0 // the wallet then refuses with its own message
     )
   );
+  appWallet.setOwnSpot((cur) => {
+    const own = liveSpot.getSpot(cur);
+    return own.source === "own" ? own.price : 0;
+  });
   $("privkey-input").value = appWallet.userKey.privHex;
   renderNostrAccount();
   refreshNostrProfile();
@@ -10080,6 +10111,11 @@ async function boot() {
   };
   appWallet.onRenewWanted = onRenewWanted;
   appWallet.ensureP2pCloseListener();
+  appWallet.onMyOrderChanged = renderMyP2pOrderBanner;
+  appWallet
+    .resumeP2pOrder({ onOrderFilled })
+    .catch((e) => console.warn("[my order] not resumed yet:", e?.message || e))
+    .finally(renderMyP2pOrderBanner);
   startContactMessageListener();
   refreshContacts({ silent: true });
   restorePositionsFromNostr()
@@ -10259,6 +10295,7 @@ async function boot() {
   setTimeout(finishFiatSend, 15_000);
   setInterval(finishFiatSend, 60_000);
   setInterval(checkRenewals, 60_000);
+  setInterval(keepMyOrder, 60_000);
   setInterval(checkAutoUnrolls, 60_000);
   setInterval(triggerAutoRecovery, 30_000);
   setInterval(tickBlindExits, 1_000);
@@ -10285,6 +10322,7 @@ async function boot() {
     if (document.visibilityState === "visible") {
       tickInterest();
       checkAutoRolls();
+      keepMyOrder(); // a phone stops the app while it is in the background
     } else {
       stopNearbyBroadcast();
       stopNearbyScan();

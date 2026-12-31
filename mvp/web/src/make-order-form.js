@@ -32,6 +32,9 @@ import { createRateChart } from "./rate-chart.js";
 const DAY = 86_400;
 const SNAP = 0.11; // the line sticks to the market rate
 const TAKE_ROWS = 3;
+/** How long an order can stay open: the slider's steps, [seconds, text]. */
+const OPEN_FOR = [[900, "15 minutes"], [3_600, "1 hour"], [4 * 3_600, "4 hours"], [8 * 3_600, "8 hours"], [DAY, "1 day"], [2 * DAY, "2 days"], [7 * DAY, "7 days"]];
+const RUN_LP_URL = "https://github.com/p2pfiat/p2pFiat/tree/main/mvp#quick-start";
 const COSTLY = 2; // so many points worse than the market rate is worth a warning
 const FAR = 5; // an order this many points from the market rate does not stretch the chart: it is shown at the edge
 
@@ -60,6 +63,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
   const isOpen = () => !$("p2p-order-form").classList.contains("hidden");
   const amount = () => Number(Number($("p2p-amt-input").value || 0).toFixed(2));
   const days = () => (lockedTerms ? LOCKED_TERM_DAYS[Number($("p2p-lock-input").value)] : Math.max(1, Number($("p2p-term-select").value || 1)));
+  const openFor = () => OPEN_FOR[Number($("p2p-expiry-input").value)];
   const lockedFee = () => Math.round(share * wholeFeeBps(rate ?? 0, days())); // from short to long
   const feeBps = () => (lockedTerms ? lockedFeeBps(side, lockedFee()) : Math.max(0, sanitizeP2pSpreadBps($("p2p-spread-input").value || 0)));
   const chart = createRateChart($("p2p-rate-chart"), {
@@ -262,6 +266,9 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
     const note = rateNote(mkt, v.terms.days);
     $("p2p-rate-note").textContent = note ? ` · ${note}` : "";
 
+    $("p2p-expiry-value").textContent = openFor()[1];
+    $("p2p-expiry-input").setAttribute("aria-valuetext", openFor()[1]);
+
     const res = orderResult({ side, apr: rate ?? 0, days: v.terms.days, feeBps: feeBps(), notional: Math.max(0, v.amt) });
     const signed = (x) => (x < 0 ? "−" : "+") + money(x, v.symbol);
     $("p2p-res-interest-label").textContent = `${short ? "Yield" : "Interest"} over ${T}`;
@@ -286,6 +293,8 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
   $("p2p-rate-source").href = MARKET_SOURCE_URL;
   $("p2p-amt-input").oninput = change(false);
   $("p2p-spread-input").oninput = change(false);
+  $("p2p-expiry-input").oninput = change(false);
+  $("p2p-lp-link").href = RUN_LP_URL;
   $("p2p-term-select").onchange = $("p2p-lock-input").oninput = change(true);
   $("p2p-best-btn").onclick = () => {
     suggest();
@@ -363,6 +372,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
         fundingRateBpsPerDay: aprToBpsPerDay(side === "short" ? rate : -rate) + 0,
         termSecs: days() * DAY,
         longLock: lockedTerms,
+        expirySecs: openFor()[0],
       };
     },
   };
