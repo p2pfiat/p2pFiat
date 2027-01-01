@@ -63,6 +63,10 @@ test("the offer: the best LP within the limits, with known oracles and proven fu
   assert.equal(pick([offer("x"), offer("y", { canFill: false })], { offerKey: "y" }), "x", "unless it is gone");
   assert.equal(pick([offer("x"), offer("y")], { offerKey: "x", failed: new Set(["x"]) }), "y", "or just failed");
   assert.equal(pick([offer("x")], { offerKey: "x", failed: new Set(["x"]) }), "x", "unless it is the only one");
+  // a renewal left half done before every long was locked can still name an offer without a lock
+  const free = offer("free", { longLock: undefined });
+  assert.equal(pick([free, offer("x")], { offerKey: "free" }), "x");
+  assert.equal(pick([free], { offerKey: "free" }), null, "then it waits for one that locks");
 });
 
 test("the offer: always one that locks the long side, for the nearest term", () => {
