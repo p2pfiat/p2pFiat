@@ -25,6 +25,7 @@ import {
   wholeFeeBps,
   yieldBps,
 } from "./make-order.js";
+import { lockedRules } from "./locked-rules.js";
 import { MARKET_SOURCE_URL, rateAt, rateNote } from "./market-curve.js";
 import { lowestPart, orderRange, orderTakes, rangeText } from "./order-parts.js";
 import { sanitizeP2pSpreadBps } from "./p2p-close.js";
@@ -51,7 +52,7 @@ const aboutText = (days) => (days < 60 ? daysText(days) : monthsText(Math.round(
 
 /**
  * - `lockedTerms`: whether the terms lock the long side
- * - `market()`: { currency, symbol, spot, offers, ownPubkey } as of now
+ * - `market()`: { currency, symbol, spot, offers, ownPubkey, renews } as of now (`renews`: see lockedRules)
  * - `loadRates({ onToday })`: see loadMarketRates
  * - `onTake(offer, side, amount)`: the user takes an offer of the book instead
  */
@@ -213,21 +214,6 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
     $("p2p-fee-marks").replaceChildren(...v.takeable.map((o) => mark(o, "take", other)), ...(v.guided ? [] : v.rivals).map((o) => mark(o, "compete", side)));
   }
 
-  /** What locked terms mean for each side: who can close when, and how it ends. */
-  function rules(T) {
-    return side === "short"
-      ? [
-          `🔒 The other side cannot close for ${T}. You can close at any time, but you do not get the opening fee back.`,
-          "You are protected as long as BTC does not fall more than about 50%. Below that you get all the bitcoin in the position, which is then worth less than your amount. Nothing closes it for you, so close in time.",
-          `After ${T} the yield stops.`,
-        ]
-      : [
-          `🔒 You cannot close for ${T}, in rare cases up to a month longer. The other side can close at any time; you keep the opening fee.`,
-          "If BTC falls about 50%, your money is gone. The other side can close before that.",
-          `After ${T} you pay nothing more and can close when you like.`,
-        ];
-  }
-
   function render() {
     if (!isOpen()) return;
     const v = look();
@@ -250,7 +236,7 @@ export function createMakeOrderForm({ lockedTerms = false, market, loadRates, on
       $("p2p-lock-label").textContent = short ? "I want to be protected for" : "I stay long for at most";
       $("p2p-lock-value").textContent = T;
       $("p2p-lock-input").setAttribute("aria-valuetext", T);
-      $("p2p-rules").replaceChildren(...rules(T).map((text) => Object.assign(document.createElement("li"), { textContent: text })));
+      $("p2p-rules").replaceChildren(...lockedRules({ side, term: T, currency: v.currency, renews: v.renews }).map((text) => Object.assign(document.createElement("li"), { textContent: text })));
     }
     $("p2p-amt-label").textContent = `Amount (${v.currency})${v.amt > 0 && v.spot > 0 ? ` ≈ ${Math.round((v.amt / v.spot) * 1e8).toLocaleString("en-US")} sats` : ""}`;
 
