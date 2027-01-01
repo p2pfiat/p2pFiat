@@ -2,6 +2,7 @@
 // Pure and DOM-free so it can be unit-tested in Node.
 
 import { confirmingKind, stuckStep } from "./confirming.js";
+import { renewLeftOf } from "./term-renewal.js";
 
 /** "↑ To USD" makes sense once the rest is shown and there is bitcoin to lock. */
 export function showToFiat({ advanced, spendingSats, vaultSats }) {
@@ -11,8 +12,8 @@ export function showToFiat({ advanced, spendingSats, vaultSats }) {
 /**
  * Summarize open/pending positions into:
  *  - `attention`: real problems the user should act on (pending locks to recover, swept coins,
- *    blocked auto-rolls, stuck txs, or expired terms without autoRoll).
- *  - `refreshing`: healthy positions scheduled for a routine automatic VTXO refresh or auto-roll.
+ *    renewals that wait for the user, stuck txs, or ended terms that the app does not renew).
+ *  - `refreshing`: healthy positions scheduled for a routine automatic VTXO refresh or a new term.
  * A position with a problem is counted only once under `attention`, never under `refreshing`.
  */
 export function positionSummary(
@@ -37,8 +38,8 @@ export function positionSummary(
       blockedIds.includes(p.positionId) ||
       sweptIds.includes(p.positionId) ||
       Boolean(stuckStep(p, nowSecs)) ||
-      (expired && !p.autoRoll);
-    const willRefresh = expiringIds.includes(p.positionId) || (expired && p.autoRoll === true);
+      (expired && !renewLeftOf(p));
+    const willRefresh = expiringIds.includes(p.positionId) || (expired && renewLeftOf(p) > 0);
     if (hasProblem) attention++;
     else if (willRefresh) refreshing++;
   }

@@ -20,6 +20,8 @@ export const RENEW_COVER_FALL_PCT = 25;
 export const RENEW_COVER_LIMITS = { maxFeeBps: 50, minRateBps: 0 };
 /** What the user may accept beyond that, seeing the cost first: 5%, and about 110% a year. Worse is no offer. */
 export const DEARER_COVER_LIMITS = { maxFeeBps: 500, minRateBps: -30 };
+/** For a new term without a tap (see term-renewal.js): a fee that the yield of that term pays back, and never above 2%. */
+export const TERM_LIMITS = { withinYield: true, maxFeeBps: 200, minRateBps: 0 };
 /** What Spending may add, for the spread between closing and opening: 1% of what closing released. */
 const SPENDING_SHARE = 0.01;
 
@@ -52,7 +54,20 @@ export function coverRenewalText(pos, spot, sym = "$") {
 const openingFeeBps = (o) => (String(o?.feePayerRole || "user") === "user" ? Math.max(0, Number(o?.openingFeeBps || 0)) : 0);
 /** All that opening with `offer` costs the stable side: what is in the price, and the opening fee. */
 export const coverCostBps = (offer) => offerFeeBps(offer, "short") + openingFeeBps(offer);
-const within = (o, limits) => coverCostBps(o) <= limits.maxFeeBps && Number(o.fundingRateBpsPerDay) >= limits.minRateBps;
+/**
+ * `limits` in numbers, for `offer` and for the quote of its LP (see checkQuote). Those of a new term follow
+ * from the offer; its rate is then a limit too, as the fee was weighed against it.
+ */
+export function limitsFor(offer, limits) {
+  if (!limits.withinYield) return limits;
+  const rate = Number(offer.fundingRateBpsPerDay);
+  const earned = (rate * Number(offer.termSecs)) / 86_400;
+  return { maxFeeBps: Math.min(limits.maxFeeBps, earned > 0 ? earned : 0), minRateBps: Math.max(limits.minRateBps, rate - 1e-6) };
+}
+const within = (o, limits) => {
+  const { maxFeeBps, minRateBps } = limitsFor(o, limits);
+  return coverCostBps(o) <= maxFeeBps && Number(o.fundingRateBpsPerDay) >= minRateBps;
+};
 
 /** The same for what the LP answers: in a quote all that is in the price is in `spreadBps`, also for a locked term. */
 const quoteCostBps = (quote, offer) => Number(quote.spreadBps ?? offerFeeBps(offer, "short")) + openingFeeBps(quote);
@@ -64,6 +79,15 @@ export const agreedCoverLimits = (offer, feeBps = coverCostBps(offer)) => ({
 });
 /** What the user agreed to in coverConfirmText: the `quote` they saw, not the offer, which can be worse. */
 export const confirmedCoverLimits = (quote, offer) => agreedCoverLimits(quote, quoteCostBps(quote, offer));
+
+/**
+ * The limits of a new term once its `quote` is known, for when that offer is gone after the close: another
+ * one may not cost more than this quote, or than the app accepts after a fall.
+ */
+export const quotedTermLimits = (quote, offer) => ({
+  ...TERM_LIMITS,
+  maxFeeBps: Math.min(TERM_LIMITS.maxFeeBps, Math.max(RENEW_COVER_LIMITS.maxFeeBps, quoteCostBps(quote, offer))),
+});
 
 /** Like pickCoverOffer, but the best offer that costs more than `limits`: only the user can accept it. */
 export function pickDearerOffer(offers, { limits = RENEW_COVER_LIMITS, ...opts }) {
@@ -199,9 +223,10 @@ export const coverMaxSats = (releasedSats) => Math.floor(Number(releasedSats) * 
 
 /**
  * The record of a renewal, as fiat-send.js stores one: close `pos`, open `amount` again (all of it by
- * default). `limits`: what the user agreed to, when that is more than the app accepts by itself.
+ * default). `limits`: what the user agreed to, when that is more than the app accepts by itself. `term`: it
+ * is for a new term.
  */
-export function coverRecord(pos, { amount = null, offerKey = null, limits = null, autoRoll = pos.autoRoll === true, autoCover = pos.autoCover === true, id = `cover-${Date.now().toString(36)}`, now = Date.now } = {}) {
+export function coverRecord(pos, { amount = null, offerKey = null, limits = null, term = false, autoRoll = pos.autoRoll === true, autoCover = pos.autoCover === true, renewLeftPct = pos.renewLeftPct ?? null, id = `cover-${Date.now().toString(36)}`, now = Date.now } = {}) {
   const value = Math.round(Number(pos.notional ?? pos.notionalUsd) * 100) / 100;
   const notional = amount ?? value;
   if (!(notional >= MIN_NOTIONAL)) throw new Error("This position is too small to open again");
@@ -209,6 +234,7 @@ export function coverRecord(pos, { amount = null, offerKey = null, limits = null
   return {
     id,
     cover: true,
+    ...(term ? { term: true } : {}),
     state: "sent",
     at: now(),
     currency,
@@ -225,6 +251,7 @@ export function coverRecord(pos, { amount = null, offerKey = null, limits = null
       termSecs: Number(pos.termSecs || 86_400),
       autoRoll,
       autoCover,
+      renewLeftPct,
       offerKey,
       ...(limits ? { limits } : {}),
       disputeManifest: longLockOf(pos.disputeManifest)
@@ -274,17 +301,17 @@ export async function resumeCover(record, wallet) {
 
 /**
  * What the user agrees to before anything happens; the rate and the fee are those of the LP's `quote`.
- * `dearer`: the offer costs more than the app accepts by itself.
+ * `dearer`: the offer costs more than the app accepts by itself. `term`: it is for a new term.
  */
-export function coverConfirmText({ pos, amount = Number(pos.notional ?? pos.notionalUsd), offer, quote, spot, fmt, rate, sym = "$", oneStep = false, dearer = false }) {
+export function coverConfirmText({ pos, amount = Number(pos.notional ?? pos.notionalUsd), offer, quote, spot, fmt, rate, sym = "$", oneStep = false, dearer = false, term = false }) {
   const notional = Number(pos.notional ?? pos.notionalUsd);
   const feeBps = quoteCostBps(quote, offer);
   const down = (price) => `${sym}${Math.round(price).toLocaleString("en-US")}`;
   return [
-    `Renew the protection of ${fmt(notional)}?`,
+    term ? `Lock ${fmt(notional)} for a new term?` : `Renew the protection of ${fmt(notional)}?`,
     "",
     ...(dearer
-      ? [`⚠ This costs more than usual: there is no offer now with an opening fee of at most ${RENEW_COVER_LIMITS.maxFeeBps / 100}% and a yield of 0% or more. If you do not take it, nothing changes: your position stays as it is.`, ""]
+      ? [`⚠ This costs more than usual: there is no offer now ${term ? `with an opening fee of at most ${TERM_LIMITS.maxFeeBps / 100}% that its yield pays back` : `with an opening fee of at most ${RENEW_COVER_LIMITS.maxFeeBps / 100}% and a yield of 0% or more`}. If you do not take it, nothing changes: your position stays as it is.`, ""]
       : []),
     `• Your position is closed and opened again at about ${down(spot)}, with ${offer.lpName || "LP"} on the other side.`,
     ...(amount < notional ? [`• What it releases is worth less than before: about ${fmt(amount)} is opened again, not ${fmt(notional)}.`] : []),

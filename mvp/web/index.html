@@ -479,6 +479,14 @@
           <input id="lock-autocover" type="checkbox" checked />
           <span>Renew protection at −25%</span>
         </label>
+        <div id="lock-renew-box" class="renew-term">
+          <label class="autoroll-toggle lock-autoroll" title="A new term is a new contract: the app closes the position and opens it again at the price of that moment, with the best offer of then. Only while this app is open, only when the yield pays the opening fee back and that is at most 2%, and only when the other side signs along. When not, the position stays open and you decide.">
+            <input id="lock-renew-on" type="checkbox" checked />
+            <span>Renew before the term ends</span>
+          </label>
+          <div id="lock-renew-slide" class="order-slider"></div>
+          <div id="lock-renew-off" class="order-note" hidden></div>
+        </div>
 
         <div id="lp-status-feed" class="lp-status-feed hidden" role="status"></div>
 

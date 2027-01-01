@@ -22,8 +22,14 @@ test("a long is told that the other side normally closes at -25%, with half of t
   assert.ok(worth("long", 30_000) < 0.2, "only what an output needs at least");
 });
 
+test("a short is told when the app renews the term, and when it does not", () => {
+  const last = (renewLeftPct) => lockedRules({ side: "short", term: "3 months", termSecs: 90 * 86_400, currency: "USD", renews: true, renewLeftPct }).at(-1);
+  assert.match(last(10), /renews the term by itself about 9 days before the end, when it is open.*Otherwise the yield stops after 3 months and the other side can close/);
+  assert.match(last(0), /^After 3 months the yield stops and the other side can close\. The app does not renew it: that is switched off/);
+});
+
 test("a short is told what the app does at -25%, and only when it does", () => {
-  const rules = (renews) => lockedRules({ side: "short", term: "3 months", currency: "USD", renews }).join(" ");
+  const rules = (renews) => lockedRules({ side: "short", term: "3 months", termSecs: 90 * 86_400, currency: "USD", renews, renewLeftPct: 10 }).join(" ");
   assert.match(rules(true), /falls 25%, the app renews your protection by itself while it is open.*does not sign along, you decide.*fallen about 50%/);
   assert.doesNotMatch(rules(true), /switched off/);
   assert.match(rules(false), /falls 25%.*you can renew it.*switched off/);

@@ -573,6 +573,9 @@ body {
 }
 .order-line .link-btn { flex: 0 0 auto; white-space: nowrap; }
 .order-slider { margin: 14px 0; }
+.renew-term { margin-top: 8px; }
+.renew-term .order-slider { margin: 8px 0 0; }
+.renew-term .order-note + .order-note { margin-top: 6px; }
 .order-rules { margin: 0 0 12px; padding-left: 16px; }
 .order-slider input[type="range"] { display: block; width: 100%; margin: 4px 0; accent-color: var(--accent); }
 /* as wide as the way that the middle of the slider's knob can go */

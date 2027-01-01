@@ -241,7 +241,7 @@ export function createMakeOrderForm({ lockedTerms = true, market, loadRates, onT
       $("p2p-lock-label").textContent = short ? "I want to be protected for" : "I stay long for at most";
       $("p2p-lock-value").textContent = T;
       $("p2p-lock-input").setAttribute("aria-valuetext", T);
-      $("p2p-rules").replaceChildren(...rules({ side, term: T, currency: v.currency, renews: v.renews }).map((text) => Object.assign(document.createElement("li"), { textContent: text })));
+      $("p2p-rules").replaceChildren(...rules({ side, term: T, termSecs: v.terms.days * 86_400, currency: v.currency, renews: v.renews, renewLeftPct: v.renewLeftPct }).map((text) => Object.assign(document.createElement("li"), { textContent: text })));
     }
     $("p2p-amt-label").textContent = `Amount (${v.currency})${v.amt > 0 && v.spot > 0 ? ` ≈ ${Math.round((v.amt / v.spot) * 1e8).toLocaleString("en-US")} sats` : ""}`;
 
