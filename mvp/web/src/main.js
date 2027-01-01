@@ -54,7 +54,7 @@ import {
 import { l1CloseLabel, l1CloseTimes, l1PositionText } from "./l1-position.js";
 import { lockLongText } from "./locked-rules.js";
 import { longLockOf, ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
-import { LOCKED_P2P_ORDERS, isLpLockedOffer, lockedTermText, openFeeText } from "./p2p-open.js";
+import { isLpLockedOffer, lockedTermText, openFeeText } from "./p2p-open.js";
 import {
   BrowserP2pFiatWallet,
   ARK_SERVER_PRESETS,
@@ -990,7 +990,6 @@ async function runOwnPayoutOp(fn, payoutOf) {
 let vaultDirection = "vault-to-ark"; // "vault-to-ark" | "ark-to-vault"
 let vaultIsMax = false;
 const orderBook = new LocalOrderBook();
-orderBook.lockedOrders = LOCKED_P2P_ORDERS;
 let relaySub = null;
 const offerPick = createOfferPick();
 const syncedLpKeys = new Set();
@@ -9287,7 +9286,6 @@ async function boot() {
   });
 
   makeOrderForm = createMakeOrderForm({
-    lockedTerms: LOCKED_P2P_ORDERS, // in this build or not
     market: () => ({
       currency: activeCurrency,
       symbol: curSym(),

@@ -25,7 +25,6 @@ const event = (over = {}) =>
   );
 const book = (...events) => {
   const ob = new LocalOrderBook();
-  ob.lockedOrders = true;
   for (const e of events) assert.equal(ob.ingest(e, NOW), true);
   ob.setVerification(key.pubHex, { verifiedLiquiditySats: 400_000, maxVtxoSats: 400_000, vtxoCount: 1 });
   return ob;
@@ -78,9 +77,6 @@ test("one event becomes one offer per term; an app that does not know it leaves 
   assert.equal(new Set(list.map((o) => o.offerKey)).size, 12);
   assert.ok(list.every((o) => o.longLock && o.spreadBps === 0 && o.lockedTerms === undefined && o.canFill));
   assert.equal(term(91).bidPrice, Math.round(SPOT * (1 - term(91).lockFeeBps / 10_000)));
-  const plain = book(event());
-  plain.lockedOrders = false;
-  assert.equal(offers(plain).length, 0, "nor a build without locked terms");
   assert.equal(verifyOld(event(), NOW), null);
 });
 

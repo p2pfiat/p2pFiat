@@ -75,7 +75,6 @@ test("an order of another user fits only the side it asks for, an LP both", () =
 
 test("the offers are sorted by what they cost the side the user wants", () => {
   const book = new LocalOrderBook();
-  book.lockedOrders = true;
   const add = (id, o) =>
     book.offers.set(id, { id, pubkey: id, pair: "BTC-USD", spreadBps: 0, termSecs: 86_400, availableLiquiditySats: 1e6, expiresAt: 9e9, createdAt: 1, ...o });
   const order = (side) => book.getOffers({ side, nowSecs: 1 }).map((o) => o.id);

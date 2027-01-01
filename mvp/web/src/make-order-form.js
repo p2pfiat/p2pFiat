@@ -56,7 +56,7 @@ const aboutText = (days) => (days < 60 ? daysText(days) : monthsText(Math.round(
  * - `loadRates({ onToday })`: see loadMarketRates
  * - `onTake(offer, side, amount)`: the user takes an offer of the book instead
  */
-export function createMakeOrderForm({ lockedTerms = false, market, loadRates, onTake }) {
+export function createMakeOrderForm({ lockedTerms = true, market, loadRates, onTake }) {
   let side = "short";
   let rate = null; // the user's APR; null: nothing to go by, he must set it
   let own = false; // set by the user himself, so a change of the term leaves it alone

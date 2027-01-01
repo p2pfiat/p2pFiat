@@ -28,9 +28,6 @@ const LOCKED_TERMS = new Map([
 /** The same in days, shortest first. */
 export const LOCKED_TERM_DAYS = [...LOCKED_TERMS.keys()];
 
-/** Whether this build offers and shows orders with a locked term. Off unless the build says so. */
-export const LOCKED_P2P_ORDERS = import.meta.env?.VITE_P2P_LOCKED_TERMS === "1";
-
 export function isLockedTerm(termSecs) {
   return LOCKED_TERMS.has(Number(termSecs) / DAY);
 }

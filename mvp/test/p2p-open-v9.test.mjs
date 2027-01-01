@@ -46,7 +46,7 @@ import { l1CloseTimes } from "../web/src/l1-position.js";
 import { longLockOf, ownExitDelaySecs, ownLockedUntil } from "../web/src/long-lock.js";
 import { LocalOrderBook, computeEventId, verifyOfferEvent } from "../web/src/offerbook.js";
 import { pickAutoOffer } from "../web/src/oracle-choice.js";
-import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, checkTakerCoin, lockedTermText, openFeeText, orderAmountInput, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
+import { LOCKED_TERM_DAYS, checkTakerCoin, lockedTermText, openFeeText, orderAmountInput, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
 import { buildQuorumForPreset } from "../web/src/offerbook.js";
 import { openTries } from "../web/src/open-recovery.js";
 import { setServerKeys } from "../web/src/server-key.js";
@@ -144,7 +144,7 @@ const withoutTheRule = () => Object.values(wallets).forEach((w) => (w._refuseUnl
 const post = (over = {}) => {
   if (over.longLock === false) withoutTheRule();
   return as("maker", (w) =>
-    w.postP2pOrder({ side: "long", notional: 50, spotPrice: SPOT, fundingRateBpsPerDay: -2, termSecs: TERM, longLock: true, lockedOrders: true, ...over })
+    w.postP2pOrder({ side: "long", notional: 50, spotPrice: SPOT, fundingRateBpsPerDay: -2, termSecs: TERM, longLock: true, ...over })
   );
 };
 const offer = () => verifyOfferEvent(published.findLast((e) => e.kind === 38384 && JSON.parse(e.content).availableLiquiditySats > 0));
@@ -301,19 +301,14 @@ test("a renewal keeps the lock and both watchtowers", async () => {
   }
 });
 
-test("without the build flag such orders are off: not posted and not shown", async () => {
-  assert.equal(LOCKED_P2P_ORDERS, false);
+test("an order with a lock is in the order book of every build, and the app picks no other", async () => {
   fresh();
-  await assert.rejects(post({ lockedOrders: undefined }), /not available yet/);
-  assert.equal(published.length, 0);
   await post();
   const o = offer();
   assert.equal(o.longLock, true);
   assert.equal(o.termSecs, TERM);
   const book = new LocalOrderBook();
   assert.ok(book.ingest(published[0]));
-  assert.equal(book.getOffers().length, 0);
-  book.lockedOrders = true;
   assert.equal(book.getOffers().length, 1);
   const approved = o.oracleQuorum.oracles.map((x) => ({ pubkey: x.pubkey }));
   assert.equal(pickAutoOffer(book.getOffers(), approved).id, o.id);
@@ -375,9 +370,9 @@ test("an order for more than the largest coin combines the coins first, and can 
 const shownOrders = () => published.filter((e) => e.kind === 38384).map((e) => ({ ...JSON.parse(e.content), at: e.created_at, until: Number(e.tags.find((t) => t[0] === "expiration")[1]) }));
 const nowSecs = () => Math.floor(Date.now() / 1000);
 /** The app after a reload: only what it kept in the browser is left (a map, as timers from before still run here). */
-const reload = (over = {}) => {
+const reload = () => {
   Object.assign(wallets.maker, { activeP2pOrder: null, _p2pQuotes: undefined, _p2pPendingOpens: new Map(), _lastOrderSpot: null });
-  return as("maker", (w) => w.resumeP2pOrder({ lockedOrders: true, ...over }));
+  return as("maker", (w) => w.resumeP2pOrder());
 };
 
 test("whoever takes an order gets the BTC price of that moment, not that of when it was posted", async () => {
@@ -481,10 +476,9 @@ test("after a reload the app goes on with its order, once", async () => {
   assert.ok(gone.at > shown.at && gone.availableLiquiditySats === 0);
   assert.ok(verifyOfferEvent(published[1]), "apps accept it");
   assert.equal(await reload(), null);
-  // not of another account, nor in an app without such orders
+  // not of another account
   fresh();
   await post({ expirySecs: 7 * DAY });
-  assert.equal(await reload({ lockedOrders: false }), null);
   const own = wallets.maker.nostrKey;
   wallets.maker.nostrKey = W.keyFromHex(randomEvenKey().privHex);
   assert.equal(await reload(), null);
@@ -497,7 +491,7 @@ test("two open copies of the app fill an order once, also when one of them stops
   await post({ expirySecs: DAY });
   const copy = Object.assign(Object.create(Object.getPrototypeOf(wallets.maker)), wallets.maker, { activeP2pOrder: null });
   const live = () => who.run("maker", () => Boolean(copy.liveP2pOrder()));
-  const resume = () => who.run("maker", () => copy.resumeP2pOrder({ lockedOrders: true }));
+  const resume = () => who.run("maker", () => copy.resumeP2pOrder());
   assert.ok(await resume());
   const send = W.BrowserP2pFiatWallet.prototype._sendP2pOpen;
   let during = null;
@@ -572,7 +566,7 @@ test("two copies that get a signed open at the same moment send one", async () =
     fresh();
     await post({ expirySecs: DAY });
     const copy = Object.assign(Object.create(Object.getPrototypeOf(wallets.maker)), wallets.maker, { activeP2pOrder: null, _coins: createCoinReservations() });
-    await who.run("maker", () => copy.resumeP2pOrder({ lockedOrders: true }));
+    await who.run("maker", () => copy.resumeP2pOrder());
     // neither sees what the other one notes, as another tab may see it later
     copy._orderState = wallets.maker._orderState = () => "free";
     forge = (m, p) => {
@@ -1360,7 +1354,7 @@ test("this app makes no contract that leaves the long free, as the short or the 
   for (const side of ["long", "short"]) {
     for (const longLock of [false, null, "true", 1]) {
       fresh();
-      await assert.rejects(as("maker", (w) => w.postP2pOrder({ side, notional: 50, spotPrice: SPOT, termSecs: TERM, longLock, lockedOrders: true })), text);
+      await assert.rejects(as("maker", (w) => w.postP2pOrder({ side, notional: 50, spotPrice: SPOT, termSecs: TERM, longLock })), text);
       assert.equal(published.length, 0);
     }
     // an order or an LP offer without the lock: not even a quote is asked
@@ -1377,6 +1371,29 @@ test("this app makes no contract that leaves the long free, as the short or the 
       await assert.rejects(as("taker", (w) => w.openPosition(50, target, "x", "USD", o.takerSide, { openMode: "fast", minNotional: 40 })), text);
     }
     assert.equal(asked, 0);
+    nothingHappened();
+  }
+});
+
+test("the maker's app signs nothing without a lock either, whatever order or quote it still has", async () => {
+  const text = /does not lock the long side until the end of its term/;
+  for (const side of ["long", "short"]) {
+    fresh();
+    await post({ side, longLock: false, termSecs: DAY, fundingRateBpsPerDay: 0 }); // turns the rule off for both
+    delete wallets.maker._refuseUnlocked;
+    const asked = [];
+    forge = (m, p) => (asked.push(m), p);
+    await assert.rejects(take(), text, "no quote");
+    assert.ok(!asked.includes("open/propose"));
+    nothingHappened();
+    // a quote from before
+    withoutTheRule();
+    forge = (m, p) => {
+      if (m === "open/propose") delete wallets.maker._refuseUnlocked;
+      return p;
+    };
+    await assert.rejects(take(), text, "no contract");
+    assert.equal(wallets.maker._p2pPendingOpens.size, 0);
     nothingHappened();
   }
 });

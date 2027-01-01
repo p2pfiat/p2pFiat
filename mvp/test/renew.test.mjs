@@ -1565,7 +1565,6 @@ test("v9: the LP quotes a lock only for a term it offers and can lock, and only 
     // the app takes the quote as it does one of another user: exactly the price, fee and rate of the offer
     const event = await on.handleRpc("offer", { pair: "BTC-USD:locked" });
     const book = new LocalOrderBook();
-    book.lockedOrders = true;
     book.ingest(event);
     const offer = book.getOffers().find((o) => o.termSecs === 28 * DAY);
     assert.deepEqual([offer.lockFeeBps, offer.openingFeeBps, offer.exitReserveBps, offer.oracleFeeSats], [120, 0, 200, 0]);

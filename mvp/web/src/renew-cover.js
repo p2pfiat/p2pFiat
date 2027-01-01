@@ -151,17 +151,17 @@ const sameLong = (pos, offer) => Boolean(offer?.pubkey) && low(offer.pubkey) ===
 
 /**
  * Whether the renewal can be tried in one transaction: with the LP that is there, for the whole
- * `amount`, and with the long side as free or as locked as it is now. Not with an offer that asks an
- * opening fee for the lock: one transaction does not pay it.
+ * `amount`, and without a lock. A lock is always a new contract, and the app takes no offer without
+ * one any more, so now this is never so.
  */
 export function canTopUp(pos, offer, amount) {
   return (
     !pos.p2p &&
     offer.makerType !== "p2p" &&
-    offer.lockFeeBps === undefined &&
+    !offer.longLock &&
+    !longLockOf(pos.disputeManifest) &&
     sameLong(pos, offer) &&
-    Number(amount) === Number(pos.notional ?? pos.notionalUsd) &&
-    Boolean(longLockOf(pos.disputeManifest)) === Boolean(offer.longLock)
+    Number(amount) === Number(pos.notional ?? pos.notionalUsd)
   );
 }
 

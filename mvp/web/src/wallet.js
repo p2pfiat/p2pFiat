@@ -108,7 +108,6 @@ import {
 import { BEING_FILLED, ORDER_REFRESH_SECS, ORDER_SHOWN_SECS, clearAllMyOrders, clearMyOrder, fillAlone, loadFills, loadMyOrder, saveFills, saveMyOrder } from "./my-order.js";
 import { orderLeft, partsNow, pricePart, smallestPart } from "./order-parts.js";
 import {
-  LOCKED_P2P_ORDERS,
   checkTakerCoin,
   lockedContract,
   lockedOpenPapers,
@@ -1899,7 +1898,6 @@ export class BrowserP2pFiatWallet {
     displayName = "",
     onOrderFilled = null,
     longLock = false, // the long side cannot leave before the end of the term (contract v9)
-    lockedOrders = LOCKED_P2P_ORDERS,
     onStatus = null,
   }) {
     const cur = String(currency || "USD").toUpperCase();
@@ -1908,7 +1906,6 @@ export class BrowserP2pFiatWallet {
     const takerSide = makerSide === "long" ? "short" : "long";
     const cleanSpread = sanitizeP2pSpreadBps(spreadBps);
     this._refuseUnlocked(longLock);
-    if (!lockedOrders) throw new Error("Orders that lock the long side are not available yet");
     if (!isP2pFeeBps(cleanSpread, { takerSide, longLock })) throw new Error("Only a long who is locked for the term can be paid an opening fee");
     if (!(Number(minNotional) > 0 && Number(minNotional) <= Number(notional))) throw new Error("The smallest part must be above 0 and at most the whole amount");
     const terms = { takerSide, notional: Number(notional), minNotional: Number(minNotional), spreadBps: cleanSpread, termSecs: Number(termSecs || 86_400), longLock: Boolean(longLock) };
@@ -2138,10 +2135,10 @@ export class BrowserP2pFiatWallet {
   }
 
   /** After a reload: goes on with the order that this browser kept. Returns it, or null. */
-  async resumeP2pOrder({ onOrderFilled = null, lockedOrders = LOCKED_P2P_ORDERS } = {}) {
+  async resumeP2pOrder({ onOrderFilled = null } = {}) {
     const ord = this.activeP2pOrder ? null : loadMyOrder(this.nostrKey?.pubHex, getArkUrl());
     if (ord && !ord.longLock) clearMyOrder(ord.id, getArkUrl()); // from before every long was locked
-    if (!ord?.longLock || !lockedOrders) return null;
+    if (!ord?.longLock) return null;
     this._p2pQuotes = new Map();
     this._p2pPendingOpens = new Map();
     this.activeP2pOrder = { ...ord, kept: true, checkedAt: 0, onOrderFilled };
@@ -2278,6 +2275,7 @@ export class BrowserP2pFiatWallet {
     };
 
     if (method === "quote") {
+      this._refuseUnlocked(ord.longLock);
       notWhileFilling();
       const reqSide = String(params.side || ord.takerSide).toLowerCase() === "long" ? "long" : "short";
       if (reqSide !== ord.takerSide) {
@@ -2334,6 +2332,7 @@ export class BrowserP2pFiatWallet {
       notWhileFilling();
       const quote = this._p2pQuotes.get(params.quoteId);
       if (!quote) throw new Error("Unknown or expired P2P quoteId");
+      this._refuseUnlocked(quote.longLock); // this app signs for it below, as the taker does in _checkLockAgreed
       if (Math.floor(Date.now() / 1000) > quote.expiresAt) throw new Error("P2P quote expired");
       const locked = Boolean(quote.longLock);
       if (!(Number(locked ? params.maxManifestVersion : params.manifestVersion) >= (locked ? 9 : 4))) {

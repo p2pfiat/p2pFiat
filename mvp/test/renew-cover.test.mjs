@@ -308,7 +308,7 @@ test("the app stopped before the close: nothing happens later without the user",
   assert.deepEqual([w.log, w.record(), w.map.a.status], [[], null, "open"]);
 });
 
-test("one transaction only with the same long, for the whole amount and with the same lock", () => {
+test("one transaction only with the same long, for the whole amount and without a lock", () => {
   const own = offer("own", { pubkey: "LP", longLock: false });
   assert.equal(canTopUp(pos(), own, 100), true);
   assert.equal(canTopUp(pos(), own, 80), false, "a smaller position is a new one");
@@ -319,7 +319,7 @@ test("one transaction only with the same long, for the whole amount and with the
   const locked = pos({ disputeManifest: { manifest_version: 9, side: "short", lp_pubkey_hex: pk("1"), user_pubkey_hex: pk("2"), long_exit_delay_secs: 9, ends_at: 9 } });
   assert.equal(canTopUp(locked, own, 100), false, "the lock would go");
   assert.equal(canTopUp(pos(), offer("own", { pubkey: "lp" }), 100), false, "a lock is a new contract");
-  assert.equal(canTopUp(locked, offer("own", { pubkey: "lp", longLock: true }), 100), true);
+  assert.equal(canTopUp(locked, offer("own", { pubkey: "lp", longLock: true }), 100), false, "nor does a locked one get another term");
 });
 
 test("at the same terms the long there is comes first, at worse ones not", () => {

@@ -411,8 +411,6 @@ export class LocalOrderBook {
     this.relaysAnswered = false;
     // Only offers for this network are shown and traded (null: all)
     this.network = null;
-    // Whether offers with a term that locks the long side are shown (see LOCKED_P2P_ORDERS)
-    this.lockedOrders = false;
   }
 
   /** Show only offers for the wallet's network (`mutinynet`, `bitcoin`, ...). */
@@ -548,7 +546,6 @@ export class LocalOrderBook {
     for (const rawOffer of [...this.offers.values()].flatMap(offersPerTerm)) {
       if (pair && rawOffer.pair !== pair) continue;
       if (this.network && offerNetwork(rawOffer) !== this.network) continue;
-      if (rawOffer.longLock && !this.lockedOrders) continue;
       const ver = this.verifications.get(rawOffer.pubkey) || null;
       const pofVerified = ver !== null;
       const verifiedLiquiditySats = ver ? ver.verifiedLiquiditySats : null;
