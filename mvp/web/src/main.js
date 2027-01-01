@@ -130,7 +130,7 @@ import {
 } from "./nostracle-client.js";
 import { isOrder, isP2pPosition, offerFeeBps, priceP2pQuote } from "./p2p-close.js";
 import { lateExitText, settledOnBitcoinText } from "./late-step.js";
-import { closeProgress, isPositionGoneError, positionsToResume } from "./close-recovery.js";
+import { closeProgress, isPositionGoneError, plainError, positionsToResume } from "./close-recovery.js";
 import {
   STALE_FINISH_AFTER_MS,
   loadStaleFinishMaxLossBps,
@@ -655,7 +655,7 @@ function renderStuckTxs() {
         : `<button class="btn primary small" data-recover-tx="${escapeHtml(t.arkTxid)}">Recover &amp; refund</button>`;
       const errHtml =
         !st?.inFlight && st?.lastError
-          ? `<div class="muted">Auto-recovery failed: ${escapeHtml(st.lastError)}</div>`
+          ? `<div class="muted">Auto-recovery failed: ${escapeHtml(plainError(st.lastError))}</div>`
           : "";
       return `
       <div class="pos-item">
@@ -1623,7 +1623,7 @@ function computeAccruedInterestUsd(pos, nowMs = Date.now()) {
 
 function showToast(msg, ms = 3500) {
   const el = $("toast");
-  el.textContent = msg;
+  el.textContent = plainError(msg);
   el.classList.remove("hidden");
   clearTimeout(showToast._t);
   showToast._t = setTimeout(() => el.classList.add("hidden"), ms);
@@ -3102,7 +3102,7 @@ function renderPositions() {
                       : recSt?.inFlight
                       ? `<br/><button class="btn small primary" disabled>Recovering automatically…</button>`
                       : `<br/><button class="btn small primary" data-recover="${escapeHtml(p.positionId)}">Recover lock</button> <span class="muted">signs your part again and asks the LP to finish it</span>` +
-                        (recSt?.lastError ? `<div class="muted">Auto-recovery failed: ${escapeHtml(recSt.lastError)}</div>` : "");
+                        (recSt?.lastError ? `<div class="muted">Auto-recovery failed: ${escapeHtml(plainError(recSt.lastError))}</div>` : "");
                     return (
                       `<span class="accent-red">⏳ ${p.awaitingFinalize ? "Waiting for Arkade to finalize this lock — your coin is held by a submitted transaction" : "Waiting for Arkade confirmation"}. Not active yet and not counted in your balances.</span>` +
                       recCtrl
@@ -5150,7 +5150,7 @@ function renewHtml(p, coin) {
   const possible = coin.swept || (left > 0 && left < FREE_REFRESH_SECS);
   if (p.status !== "open" || (hasLegacyDisputeLeaf(p) && !coin.swept)) return "";
   const last = renewTries()[p.positionId];
-  const lastHtml = last ? `<br/><span class="muted">Last try failed ${fmtTxWhen(last.at)}: ${escapeHtml(last.text)}</span>` : "";
+  const lastHtml = last ? `<br/><span class="muted">Last try failed ${fmtTxWhen(last.at)}: ${escapeHtml(plainError(last.text))}</span>` : "";
   if (!possible) {
     // too deep for the watchtower and not free yet: the user may pay the Arkade fee now
     if (p.onchain || !manualAnchorOffer(coin, { lpUserPaid: lpTakesUserPaidAnchor(p) })) return "";
@@ -5768,7 +5768,7 @@ let fiatSendError = "";
 function renderFiatSendPending(error) {
   const el = $("fiat-send-pending");
   if (!el) return;
-  if (error !== undefined) fiatSendError = error || "";
+  if (error !== undefined) fiatSendError = plainError(error || "");
   const record = loadFiatSend(fiatOwner());
   const kind = pendingKind(record);
   // while the send itself runs there is nothing to tell; a renewal says why the balance is gone for a moment
@@ -6993,7 +6993,7 @@ async function fetchQuoteUi() {
   } catch (e) {
     reportCaught(e, "fmtSmallFiat");
     if (reqSeq !== quoteReqSeq) return;
-    $("quote-box").textContent = `Quote error (${selected.lpName}): ${e.message}`;
+    $("quote-box").textContent = `Quote error (${selected.lpName}): ${plainError(e.message)}`;
   }
 }
 
@@ -7143,7 +7143,7 @@ async function boot() {
       autoStabilizeInFlightSats = 0;
       pendingDeltas.remove("incoming-receive");
       renderPendingDeltas();
-      banner.innerHTML = `⚠ Auto-Stabilize paused: ${escapeHtml(e.message)} (your sats are safe in Spending BTC).`;
+      banner.innerHTML = `⚠ Auto-Stabilize paused: ${escapeHtml(plainError(e.message))} (your sats are safe in Spending BTC).`;
       await refresh().catch(() => {});
     } finally {
       stableRecvChecking = false;
@@ -7939,7 +7939,7 @@ async function boot() {
       if (pendingAddrWaiter?.pubHex === c.pubHex) pendingAddrWaiter = null;
       if (inlineContactSend?.pubHex === c.pubHex) {
         inlineContactSend.askingAddr = false;
-        inlineContactSend.statusText = `⚠ Address request failed: ${err?.message || err}`;
+        inlineContactSend.statusText = `⚠ Address request failed: ${plainError(err?.message || err)}`;
         renderAllContactLists();
       }
       showToast(`Address request failed: ${err?.message || err}`, 4500);
@@ -9349,7 +9349,7 @@ async function boot() {
       $("bug-report-note").value = "";
       status.textContent = "Sent — thank you.";
     } catch (e) {
-      status.textContent = `Could not send: ${e.message}`;
+      status.textContent = `Could not send: ${plainError(e.message)}`;
     } finally {
       $("bug-report-btn").disabled = false;
     }
@@ -10409,14 +10409,14 @@ async function boot() {
           reportCaught(err, "runMutinynetOnboarding");
           localStorage.removeItem(faucetFlag);
           if (banner) {
-            banner.innerHTML = `⚠ Free $10 USD delayed (${escapeHtml(err?.message || "timeout")}) — <button id="faucet-retry-btn" class="btn small secondary" style="margin-left:6px">Retry $10 USD</button>`;
+            banner.innerHTML = `⚠ Free $10 USD delayed (${escapeHtml(plainError(err?.message || "no answer in time"))}) — <button id="faucet-retry-btn" class="btn small secondary" style="margin-left:6px">Retry $10 USD</button>`;
             $("faucet-retry-btn").onclick = async () => {
               localStorage.setItem(faucetFlag, "1");
               try {
                 await runMutinynetOnboarding(banner, faucetFlag);
               } catch (e2) {
                 localStorage.removeItem(faucetFlag);
-                banner.innerHTML = `⚠ Faucet error: ${escapeHtml(e2?.message || "retry later")}`;
+                banner.innerHTML = `⚠ Faucet error: ${escapeHtml(plainError(e2?.message || "retry later"))}`;
               }
             };
           }

@@ -6,6 +6,7 @@
 // starts that by itself.
 //
 // Pure and DOM-free, so it can be unit-tested in Node.
+import { plainError } from "./close-recovery.js";
 import { MIN_NOTIONAL } from "./fiat-send.js";
 import { RENEW_COVER_FALL_PCT, coverRenewalDue } from "./renew-cover.js";
 
@@ -81,7 +82,7 @@ const ARKADE_DOWN = /Arkade server cannot be reached/i;
  */
 export function coverProblem(err, nowMs, prev = null) {
   const text = String(err?.message || err || "unknown error");
-  const problem = { kind: "wait", text: short(text), at: nowMs };
+  const problem = { kind: "wait", text: short(plainError(text)), at: nowMs };
   if (err?.coverSmaller) return { ...problem, kind: "smaller" };
   if (err?.coverDearer) return { ...problem, kind: "dearer" };
   if (!err?.otherSide || err.noIndependentSpot || ARKADE_DOWN.test(text)) return problem;
