@@ -370,9 +370,9 @@ test("an order for more than the largest coin combines the coins first, and can 
 const shownOrders = () => published.filter((e) => e.kind === 38384).map((e) => ({ ...JSON.parse(e.content), at: e.created_at, until: Number(e.tags.find((t) => t[0] === "expiration")[1]) }));
 const nowSecs = () => Math.floor(Date.now() / 1000);
 /** The app after a reload: only what it kept in the browser is left (a map, as timers from before still run here). */
-const reload = () => {
+const reload = (opts) => {
   Object.assign(wallets.maker, { activeP2pOrder: null, _p2pQuotes: undefined, _p2pPendingOpens: new Map(), _lastOrderSpot: null });
-  return as("maker", (w) => w.resumeP2pOrder());
+  return as("maker", (w) => w.resumeP2pOrder(opts));
 };
 
 test("whoever takes an order gets the BTC price of that moment, not that of when it was posted", async () => {
