@@ -683,18 +683,8 @@ input[type="number"], input[type="text"], input[type="password"], .select-input 
   border: 1px solid var(--card-border);
 }
 
-.positions-list, .orderbook-list { display: flex; flex-direction: column; gap: 10px; }
+.positions-list { display: flex; flex-direction: column; gap: 10px; }
 .ob-pills { display: flex; align-items: center; gap: 8px; }
-.ob-oracle-bar {
-  background: #0e141f;
-  border: 1px solid var(--card-border);
-  border-radius: 10px;
-  padding: 9px 12px;
-  font-size: 0.82rem;
-  margin-bottom: 10px;
-  color: var(--muted);
-}
-.ob-oracle-bar strong { color: var(--text); }
 .nostracles-box {
   background: #0e141f;
   border: 1px solid var(--card-border);
@@ -723,20 +713,51 @@ input[type="number"], input[type="text"], input[type="password"], .select-input 
 }
 .nostracle-chip:hover { border-color: var(--accent); }
 .nostracle-chip code { font-size: 0.72rem; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ob-row {
-  background: #0e141f;
-  border: 1px solid var(--card-border);
-  border-radius: 12px;
-  padding: 10px 12px;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  transition: border-color 0.15s;
+/* Compare Offers: a table of one line per term, made for a thumb on a phone */
+.ob-legend { display: flex; flex-wrap: wrap; gap: 2px 16px; font-size: 0.78rem; }
+.ob-legend[hidden] { display: none; }
+.ob-legend .mark { display: inline-block; width: 9px; height: 9px; margin-right: 6px; }
+.ob-legend .mark.market { height: 2px; width: 12px; vertical-align: middle; background: #5b9dff; }
+.rate-chart.ob-chart { height: 124px; margin-bottom: 14px; }
+.ob-chart svg { touch-action: pan-y; }
+.rate-chart .cross { stroke: var(--muted); }
+.ob-head, .ob-row {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr 1fr 1fr;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 0 10px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
-.ob-row:hover { border-color: rgba(247, 147, 26, 0.55); }
-.ob-row.selected { border-color: var(--accent); background: rgba(247, 147, 26, 0.06); }
-.ob-row-top { display: flex; justify-content: space-between; align-items: center; font-size: 0.86rem; }
+.ob-head > :first-child, .ob-row > :first-child { text-align: left; }
+.ob-head { padding-bottom: 4px; font-size: 0.72rem; color: var(--muted); }
+.ob-row {
+  min-height: 46px;
+  border: 0;
+  border-top: 1px solid var(--card-border);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.88rem;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.ob-row:hover { background: rgba(247, 147, 26, 0.05); }
+.ob-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ob-row small { display: block; font-size: 0.7rem; color: var(--muted); }
+.ob-row small.accent-red { color: var(--red); }
+.ob-row .fee { color: var(--muted); }
+.ob-row .net { font-weight: 700; }
+.ob-row.off { opacity: 0.55; }
+.ob-row.selected, .ob-detail { background: rgba(247, 147, 26, 0.08); box-shadow: inset 3px 0 var(--accent); }
+.ob-detail { padding: 2px 10px 10px; font-size: 0.78rem; line-height: 1.6; }
+.ob-detail .order-line { font-size: inherit; }
+.ob-detail .order-line > :first-child { color: var(--muted); }
+.ob-warn { padding: 0 10px 8px; font-size: 0.74rem; color: var(--muted); }
+.ob-more { display: block; width: 100%; min-height: 40px; text-align: center; }
+.ob-foot { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--card-border); }
 .ob-row-meta { font-size: 0.76rem; color: var(--muted); }
 .pill.best { color: var(--accent); border-color: rgba(247, 147, 26, 0.5); }
 details.pos-group { margin-bottom: 10px; }

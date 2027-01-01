@@ -607,18 +607,26 @@
 
         <div id="orderbook-drawer" class="ob-drawer hidden">
           <div class="card-head" style="margin-bottom:8px">
-            <strong style="font-size:0.84rem">Live Order Book</strong>
+            <strong id="ob-title" style="font-size:0.86rem">Compare offers</strong>
             <div class="ob-pills">
-              <span id="relay-status" class="pill muted-pill">Network: connecting…</span>
-              <button id="ob-auto-btn" class="btn small secondary">Auto Best</button>
+              <button id="ob-auto-btn" class="link-btn" type="button" hidden>Choose for me</button>
               <button class="close-x" data-close-panel="orderbook-drawer" aria-label="Close">✕</button>
             </div>
           </div>
-          <div id="ob-oracle-bar" class="ob-oracle-bar">
-            Orderbook Price Oracle: <strong>—</strong> <span class="muted">(waiting for signed LP offers)</span>
+          <div id="ob-chart-legend" class="ob-legend">
+            <span><i class="mark take"></i><span id="ob-legend-offer"></span></span>
+            <span><i class="mark market"></i><span id="ob-legend-market" aria-live="off"></span></span>
           </div>
+          <div id="ob-chart" class="rate-chart ob-chart"></div>
           <div id="orderbook-list" class="orderbook-list">
-            <div class="empty">Listening for live LP offers…</div>
+            <div class="empty">Listening for live offers…</div>
+          </div>
+          <div class="ob-foot order-note">
+            <div id="ob-note"></div>
+            <div class="order-line order-note">
+              <span>Market rate: <a id="ob-rate-source" class="tx-link" target="_blank" rel="noopener noreferrer">Deribit, BTC futures ↗</a><span id="ob-rate-note"></span></span>
+              <span id="relay-status">Relays: …</span>
+            </div>
           </div>
         </div>
         </div>

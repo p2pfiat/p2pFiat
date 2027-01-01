@@ -41,7 +41,10 @@ import {
   setAutoCoverNewPositions,
 } from "./auto-cover.js";
 import { createMakeOrderForm } from "./make-order-form.js";
-import { loadMarketRates } from "./market-curve.js";
+import { MARKET_SOURCE_URL, loadMarketRates, rateAt, rateNote } from "./market-curve.js";
+import { chartRange, offerApr } from "./make-order.js";
+import { offersByTerm, shownRows } from "./offer-list.js";
+import { createRateChart } from "./rate-chart.js";
 import {
   chooseGuardSpot,
   fetchSpotReadings,
@@ -1721,17 +1724,16 @@ function getSelectedLp() {
   };
 }
 
-/** The oracles of an offer: ☑ on the user's list, ☐ not. */
-function offerOraclesHtml(quorum) {
+/** A warning that names the oracles of an offer that are not on the user's list; "" when all are on it. */
+function unknownOraclesHtml(quorum) {
   const r = reviewQuorum(quorum, getEffectiveNostraclePool());
   if (!r.valid) return `<span class="accent-red">⚠ No valid oracles</span>`;
-  const items = r.oracles.map((o) => {
-    const npub = pubkeyHexToNpub(o.pubkey);
-    const label = o.approved ? escapeHtml(o.name || shortNpub(npub)) : shortNpub(npub);
-    const why = o.own ? "you added this oracle" : o.approved ? "on the p2pFiat list" : "not on the p2pFiat list";
-    return `<span class="${o.approved ? "accent-green" : "accent-red"}" title="${why}">${o.approved ? "☑" : "☐"}</span> <a class="tx-link" data-oracle-link href="${nostrProfileUrl(npub)}" target="_blank" rel="noopener noreferrer" title="${why}: ${npub}">${label}</a>`;
+  if (r.allApproved) return "";
+  const unknown = r.oracles.filter((o) => !o.approved).map(({ pubkey }) => {
+    const npub = pubkeyHexToNpub(pubkey);
+    return `<a class="tx-link" href="${nostrProfileUrl(npub)}" target="_blank" rel="noopener noreferrer" title="${npub}">${shortNpub(npub)}</a>`;
   });
-  return `Oracles ${r.threshold} of ${r.oracles.length}: ${items.join(" · ")}`;
+  return `<span class="accent-red">⚠ ${unknown.length} of its ${r.oracles.length} oracles not on your list:</span> ${unknown.join(" · ")}`;
 }
 
 /** What the app does for a new position by itself, next to the Lock button. */
@@ -1769,22 +1771,17 @@ const renewSliderHtml = (attrs, pct) =>
    <div class="order-note" data-renew-when></div>
    <div class="order-note" data-renew-yield></div>`;
 
-/** Tell which oracles the selected offer uses, next to the quote. */
+/** Warn next to the quote when the offer in use has oracles that are not on the user's list. */
 function renderSelectedOracles(selected) {
   const el = $("offer-oracles");
   if (!el) return;
-  el.hidden = !selected.offer;
-  if (!selected.offer) return;
-  const r = reviewQuorum(selected.offer.oracleQuorum, getEffectiveNostraclePool());
-  el.innerHTML =
-    offerOraclesHtml(selected.offer.oracleQuorum) +
-    (r.valid && !r.allApproved
-      ? `<br/><span class="accent-red">${
-          selected.acceptOracles
-            ? "⚠ You picked an offer with oracles that are not on your list. In a dispute they decide the payout."
-            : "⚠ These oracles are not all on your list. Pick the offer under Compare Offers to accept them, or choose another."
-        }</span>`
-      : "");
+  const warning = selected.offer ? unknownOraclesHtml(selected.offer.oracleQuorum) : "";
+  el.hidden = !warning;
+  el.innerHTML = warning && `${warning}<br/>${
+    selected.acceptOracles
+      ? "You picked this offer. In a dispute its oracles decide the payout."
+      : "Pick the offer under Compare Offers to accept them, or choose another."
+  }`;
 }
 
 function shortNpub(npub) {
@@ -2075,6 +2072,120 @@ function noOfferText(pair = activePair()) {
   return `${noLiveOfferText({ answered: true, lastSeen: orderBook.getLastSeenLp() })}. Quotes appear as soon as an LP publishes again.`;
 }
 
+const openTerms = new Set(); // "side:term" of which Compare Offers lists every offer
+let otherSideShown = false;
+let offerListHtml = "";
+let offerChart = null;
+let offerRates = { today: null, weeks: [] };
+let offerRatesAt = 0;
+let offerRatesLoading = false;
+let offerChartPoint = () => {};
+
+const apr1 = (v) => `${(Math.round(v * 10) / 10 + 0).toFixed(1)}%`;
+
+/** The offers for a taker who is `side`, as a table with a line per term. */
+function offerTableHtml(offers, side, selectedKey) {
+  const long = side === "long";
+  const inUse = ({ offer }) => offerKeyOf(offer) === selectedKey;
+  const row = (r, rest) => {
+    const o = r.offer;
+    const term = lockedTermText(o.termSecs) || fmtTermShort(o.termSecs);
+    const fee = `${(((long ? -1 : 1) * r.feeBps) / 100 + 0).toFixed(2)}%`;
+    const sub = r.own ? "Your order" : !r.funded ? "No coins for this now" : rest > 0 ? `+${rest} more` : "";
+    const label = `${term}: ${long ? "interest" : "yield"} ${apr1(r.apr)} a year, ${long ? "you get" : "fee"} ${fee}, net ${apr1(r.net)} a year`;
+    return (
+      `<button type="button" class="ob-row${inUse(r) ? " selected" : ""}${r.own || !r.funded ? " off" : ""}" data-offer-key="${escapeHtml(offerKeyOf(o))}" aria-pressed="${inUse(r)}" aria-label="${escapeHtml(label)}${sub ? `, ${sub}` : ""}">` +
+      `<span>${term}${sub ? `<small>${sub}</small>` : ""}</span><span>${apr1(r.apr)}</span><span class="fee">${fee}</span><span class="net">${apr1(r.net)}</span></button>` +
+      // picking an offer accepts its oracles, so unknown ones show before that
+      (r.oraclesOk ? "" : `<div class="ob-warn">${unknownOraclesHtml(o.oracleQuorum)}</div>`) +
+      (inUse(r) ? offerDetailHtml(r, long) : "")
+    );
+  };
+  const groups = offersByTerm(offers, { side, approved: getEffectiveNostraclePool(), ownPubkey: appWallet?.nostrKey?.pubHex });
+  return (
+    `<div class="ob-head"><span>Term</span><span>${long ? "Interest" : "Yield"}</span><span>${long ? "You get" : "Fee"}</span><span>${long ? "Net cost" : "Net yield"}</span></div>` +
+    groups
+      .map(({ termSecs, rows }) => {
+        const id = `${side}:${termSecs}`;
+        const open = openTerms.has(id);
+        const shown = shownRows(rows, { open, inUse });
+        const rest = rows.length - shown.length;
+        // once a line of this term is in use, the others are a tap away
+        const more = rows.length > 1 && (open || shown.some(inUse));
+        const moreTxt = open ? `Show less${rest > 0 ? ` (${rest} more not listed)` : ""}` : `Show ${rest} more for ${lockedTermText(termSecs) || fmtTermShort(termSecs)}`;
+        return shown.map((r, i) => row(r, i || open || more ? 0 : rest)).join("") + (more && (open || rest > 0) ? `<button type="button" class="link-btn ob-more" data-term="${id}">${moreTxt}</button>` : "");
+      })
+      .join("")
+  );
+}
+
+/** What else there is to know of the offer in use. */
+function offerDetailHtml({ offer: o }, long) {
+  const line = (name, value) => `<div class="order-line"><span>${name}</span><span>${value}</span></div>`;
+  const entry = long ? Number(o.askPrice ?? o.askUsd) : Number(o.bidPrice ?? o.bidUsd);
+  const user = o.makerType === "p2p";
+  const coins = !o.pofVerified ? "checking…" : o.verifiedLiquiditySats > 0 ? `✓ ${o.verifiedLiquiditySats.toLocaleString("en-US")} sats` : `<span class="accent-red">none found</span>`;
+  return (
+    `<div class="ob-detail">` +
+    line("Entry price", `${curSym()}${entry.toLocaleString("en-US")}`) +
+    line("Amount", rangeText(orderRange(o), (x) => fmtFiat(x))) +
+    line("Offered by", user ? `a user, for ${fmtTimeLeft(o.expiresAt - Math.floor(Date.now() / 1000))} more` : "an LP") +
+    line("Coins behind it", coins) +
+    `</div>`
+  );
+}
+
+/** The market rate of the past year for the term of the offer in use, with the rate of that offer. */
+function renderOfferChart(selected) {
+  const offer = selected.offer;
+  for (const id of ["ob-chart", "ob-chart-legend"]) $(id).hidden = !offer;
+  if (!offer || $("orderbook-drawer").classList.contains("hidden")) return;
+  loadOfferRates().catch((e) => console.warn("[market rate]", e?.message || e));
+  const days = Number(offer.termSecs || 86_400) / 86_400;
+  const term = lockedTermText(offer.termSecs) || fmtTermShort(offer.termSecs);
+  const apr = offerApr(offer);
+  const now = rateAt(offerRates.today, days);
+  const weeks = offerRates.weeks.map((w) => ({ at: w.at, apr: rateAt(w.curve, days).apr }));
+  const marketText = (w) =>
+    w && w.apr !== undefined
+      ? `Market${w.at && Date.now() - w.at > 3 * 86_400_000 ? `, ${new Date(w.at).toLocaleDateString("en-US", { day: "numeric", month: "short" })}` : " now"}: ${apr1(w.apr)}`
+      : offerRatesLoading ? "Loading the market rate…" : "Market rate not available";
+  $("ob-legend-offer").textContent = `This offer, ${term}: ${apr1(apr)}`;
+  $("ob-legend-market").textContent = marketText(now);
+  const note = rateNote(now, days);
+  $("ob-rate-note").textContent = `${activeCurrency === "USD" ? "" : " (USD)"}${note ? ` · ${note}` : ""}`;
+  offerChartPoint = (w) => ($("ob-legend-market").textContent = marketText(w || now));
+  offerChart ||= createRateChart($("ob-chart"), { height: 124, onPoint: (w) => offerChartPoint(w) });
+  offerChart.render({
+    nowMs: Date.now(),
+    range: chartRange([...weeks.map((w) => w.apr), now?.apr, apr]),
+    weeks,
+    today: now?.apr ?? null,
+    label: "",
+    takeable: [{ apr, title: $("ob-legend-offer").textContent }],
+    competing: [],
+    rate: null,
+  });
+}
+
+/** Loads the market rates for Compare Offers, at most every 5 minutes. */
+async function loadOfferRates() {
+  if (Date.now() - offerRatesAt < 5 * 60_000) return;
+  offerRatesAt = Date.now();
+  offerRatesLoading = true;
+  const use = (r) => {
+    offerRates = r;
+    renderOfferChart(getSelectedLp());
+  };
+  try {
+    const rates = await loadMarketRates({ storage: localStorage, onToday: use });
+    offerRatesLoading = false;
+    use(rates);
+  } finally {
+    offerRatesLoading = false;
+  }
+}
+
 let pickFits = true; // whether the picked offer is the one in use
 
 function renderOrderBook() {
@@ -2082,9 +2193,7 @@ function renderOrderBook() {
   if (offerPick.dropIfGone(orderBook)) fetchQuoteUi(); // the quote shown is of that order
   const amt = getActiveTradeNotionalFiat();
   const pair = activePair();
-  const sym = curSym();
   const offers = takeableOffers({ pair, side: activeSide, notionalFiat: amt });
-  const oracle = orderBook.getOrderbookPrice({ pair });
   const selected = getSelectedLp();
   // Someone else took a part of the picked order, or the user wants more than it takes: another offer is used
   // now, so the quote on screen may not stay
@@ -2099,102 +2208,51 @@ function renderOrderBook() {
   renderSelectedOracles(selected);
   renderLockChoices(selected);
 
-  if (oracle.medianMidUsd) {
-    const pofTag = oracle.isSybilResistant
-      ? `<span class="pill ok">✓ PoF-Weighted (${oracle.verifiedLpCount} LPs · ${oracle.totalVerifiedSats.toLocaleString()} sats)</span>`
-      : `<span class="muted">(${oracle.lpCount} LP${oracle.lpCount === 1 ? "" : "s"} · verifying PoF…)</span>`;
-    $("ob-oracle-bar").innerHTML = `
-      ${pair} Price Oracle: <strong>${sym}${oracle.medianMidUsd.toLocaleString()}</strong> ${pofTag}
-    `;
-  } else {
-    $("ob-oracle-bar").innerHTML = `
-      ${pair} Price Oracle: <strong>—</strong> <span class="muted">(waiting for signed LP offers)</span>
-    `;
-  }
-
-  const best = pickAutoOffer(offers.filter((o) => offerFitsSide(o, activeSide) && !isOwnOrder(o)), getEffectiveNostraclePool(), activeSide);
-  $("ob-auto-btn").textContent = offerPick.key ? "Switch to Auto Best" : "Auto Best ✓";
-
+  const long = activeSide === "long";
+  const mine = offers.filter((o) => offerFitsSide(o, activeSide));
+  const others = offers.filter((o) => !offerFitsSide(o, activeSide)); // orders that only the other side can take
+  $("ob-auto-btn").hidden = !offerPick.key;
+  $("ob-title").textContent = `Offers for ${fmtFiat(amt)} ${long ? "2× Long BTC" : `${activeCurrency} yield`}`;
   const obToggle = $("ob-toggle-btn");
   if (obToggle) {
     const isOpen = !$("orderbook-drawer")?.classList.contains("hidden");
-    const bestLabel = best?.lpName || selected.lpName;
-    const countTxt = offers.length > 0 ? `${offers.length} offer${offers.length === 1 ? "" : "s"} · Best: ${bestLabel}` : "no offers";
-    obToggle.textContent = isOpen ? `Hide Order Book (${countTxt}) ▴` : `Compare Offers (${countTxt}) ▾`;
+    obToggle.textContent = `${isOpen ? "Hide" : "Compare"} Offers (${mine.length || "none"}) ${isOpen ? "▴" : "▾"}`;
   }
+  renderOfferChart(selected);
+  $("ob-note").textContent = mine.length
+    ? `Yearly rates. Net: after the ${long ? "fee you get" : "fee"}, when held for the whole term. 🔒 ${long ? "You cannot close before the end of the term; the other side can." : "The long side cannot close before the end of the term; you can."}`
+    : "";
 
+  const otherSide = long ? "short" : "long";
+  const otherName = long ? `${activeCurrency} yield` : "2× Long BTC";
+  const html =
+    (mine.length ? offerTableHtml(mine, activeSide, selected.offerKey) : `<div class="empty">${noOfferText(pair)}</div>`) +
+    (others.length
+      ? `<button type="button" class="link-btn ob-more" data-other-side>${otherSideShown ? "Hide" : "Show"} ${others.length} order${others.length === 1 ? "" : "s"} for ${otherName} ${otherSideShown ? "▴" : "▾"}</button>` +
+        (otherSideShown ? offerTableHtml(others, otherSide, selected.offerKey) : "")
+      : "");
   const container = $("orderbook-list");
-  if (offers.length === 0) {
-    container.innerHTML = `<div class="empty">${noOfferText(pair)}</div>`;
-    return;
+  // offers come in all the time: only touch the list when it changed, and keep the keyboard focus
+  if (html !== offerListHtml) {
+    const focused = container.contains(document.activeElement) ? document.activeElement.dataset.offerKey : null;
+    container.innerHTML = offerListHtml = html;
+    if (focused) [...container.querySelectorAll("[data-offer-key]")].find((el) => el.dataset.offerKey === focused)?.focus({ preventScroll: true });
   }
-
-  container.innerHTML = offers
-    .map((o) => {
-      const oKey = offerKeyOf(o);
-      const isBest = o === best && o.canFill;
-      const isSelected = selected.offerKey ? selected.offerKey === oKey : selected.pubkey === o.pubkey;
-      const pofBadge = o.pofVerified
-        ? o.verifiedLiquiditySats > 0
-          ? `<span class="pill ok">✓ PoF ${o.verifiedLiquiditySats.toLocaleString()} sats</span>`
-          : `<span class="pill err">PoF 0 sats</span>`
-        : `<span class="pill muted-pill">Checking PoF…</span>`;
-      const isP2p = o.makerType === "p2p";
-      const isMine = isOwnOrder(o);
-      const transportPill = isP2p
-        ? `<span class="pill best">P2P Peer</span>`
-        : !o.endpointUrl
-        ? `<span class="pill ok">NIP-17 P2P</span>`
-        : o.transports?.includes("nostr-nip17")
-        ? `<span class="pill muted-pill">HTTP+NIP17</span>`
-        : "";
-      const takerSideLabel =
-        o.takerSide === "long" ? "🚀 2× Long BTC" : `🛡 ${o.currency || activeCurrency} backed by BTC`;
-      // the same line for everyone; an order of a user has one side and amount, and states its rate from there
-      const oneSide = isOrder(o);
-      const long = (oneSide ? o.takerSide : activeSide) === "long";
-      const entryPrice = long ? Number(o.askPrice ?? o.askUsd) : Number(o.bidPrice ?? o.bidUsd);
-      const shownRate = isP2p || long ? 0 - Number(o.fundingRateBpsPerDay || 0) : Number(o.fundingRateBpsPerDay || 0);
-      const rateLabel = long ? "Funding" : "Yield";
-      const termTxt = (o.longLock && lockedTermText(o.termSecs)) || fmtTermShort(o.termSecs);
-      const fee = offerFeeBps(o, long ? "long" : "short");
-      const feeTxt = fee > 0 ? ` · Fee ${(fee / 100).toFixed(2)}%` : fee < 0 ? ` · Opening fee to you ${(-fee / 100).toFixed(2)}%` : "";
-      const metaLine =
-        `Entry <strong>${sym}${entryPrice.toLocaleString()}</strong> · Term <strong>${termTxt}</strong> · <span class="${shownRate >= 0 ? "accent-green" : "accent-red"}">${rateLabel} ${fmtYield(shownRate)}</span> · ` +
-        (isP2p || o.longLock
-          ? `Takes ${rangeText(orderRange(o), (x) => fmtFiat(x, o.currency))}${oneSide ? ` → <strong>${takerSideLabel}</strong>` : ""}${feeTxt}${o.longLock ? " · 🔒 the long side cannot close before the end of the term" : ""}`
-          : o.pofVerified
-          ? `Max VTXO ${Number(o.maxVtxoSats).toLocaleString()} sats`
-          : `Claimed ${Number(o.availableLiquiditySats).toLocaleString()} sats`);
-      return `
-        <div class="ob-row ${isSelected ? "selected" : ""}" data-offer-key="${escapeHtml(oKey)}">
-          <div class="ob-row-top">
-            <span><strong>${escapeHtml(o.lpName || "LP")}</strong>${isMine ? ` <span class="muted">(You)</span>` : ""} <code>${o.pubkey.slice(0, 8)}…</code></span>
-            <span class="ob-pills">
-              ${transportPill}
-              ${pofBadge}
-              ${isBest && !isP2p ? `<span class="pill best">BEST</span>` : ""}
-              ${isSelected ? `<span class="pill ok">ACTIVE</span>` : ""}
-            </span>
-          </div>
-          <div class="ob-row-meta">${metaLine}</div>
-          <div class="ob-row-meta">${offerOraclesHtml(o.oracleQuorum)}</div>
-        </div>`;
-    })
-    .join("");
-
-  container.querySelectorAll("[data-offer-key]").forEach((row) => {
-    row.onclick = (e) => {
-      if (e.target.closest?.("[data-oracle-link]")) return; // opens the oracle's feed
-      const oKey = row.getAttribute("data-offer-key");
-      const clicked = offers.find((o) => offerKeyOf(o) === oKey);
-      if (clicked && isOwnOrder(clicked)) {
-        showToast("This is your own live P2P order — waiting for a peer to match it");
-        return;
-      }
-      pickOffer(oKey, clicked);
-    };
-  });
+  container.onclick = (e) => {
+    const btn = e.target.closest("button"); // a link opens the feed of an oracle
+    if (!btn) return;
+    if (btn.dataset.term) {
+      if (!openTerms.delete(btn.dataset.term)) openTerms.add(btn.dataset.term);
+      renderOrderBook();
+    } else if ("otherSide" in btn.dataset) {
+      otherSideShown = !otherSideShown;
+      renderOrderBook();
+    } else {
+      const clicked = offers.find((o) => offerKeyOf(o) === btn.dataset.offerKey);
+      if (clicked && isOwnOrder(clicked)) showToast("This is your own live order, waiting for someone to take it");
+      else pickOffer(btn.dataset.offerKey, clicked);
+    }
+  };
 }
 
 function renderMyP2pOrderBanner() {
@@ -2311,7 +2369,7 @@ function startOrderBookSubscription() {
       const backups = Object.keys(s).filter((u) => !relays.includes(u));
       const pill = $("relay-status");
       pill.textContent = `Relays: ${live}/${values.length}`;
-      pill.className = `pill ${live > 0 ? "ok" : "muted-pill"}`;
+      pill.className = live > 0 ? "" : "accent-red";
       pill.title = backups.length
         ? `Fewer than ${MIN_WORKING_RELAYS} of your relays work, so backup relays were added: ${backups.join(", ")}`
         : "";
@@ -9369,7 +9427,7 @@ async function boot() {
     renderOrderBook();
     refresh();
     fetchQuoteUi();
-    showToast("Auto-selecting best LP from orderbook");
+    showToast("The app chooses the offer again");
   };
 
   document.querySelectorAll("[data-copy]").forEach((btn) => {
@@ -9553,6 +9611,7 @@ async function boot() {
     }
   };
 
+  $("ob-rate-source").href = MARKET_SOURCE_URL;
   $("ob-toggle-btn").onclick = () => {
     $("orderbook-drawer").classList.toggle("hidden");
     renderOrderBook();
