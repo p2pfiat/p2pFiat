@@ -92,7 +92,7 @@ export function closeProgress(show, { everyMs = 10_000, now = Date.now, setInter
   const timer = setIntervalFn(render, everyMs);
   return {
     set(text) {
-      msg = String(text || "");
+      msg = plainError(text || "");
       render();
     },
     stop() {

@@ -29,6 +29,11 @@ test("the user reads plain words when the other side does not answer", () => {
   assert.equal(plainError("Only 1/2 signed (NIP-17 RPC timeout for sign_dispute, NIP-17 RPC timeout)"), "Only 1/2 signed (no answer in time, no answer in time)");
   for (const same of ["position is closed", "the other side did not answer in time", ""]) assert.equal(plainError(same), same);
   assert.equal(plainError(undefined), "");
+  const shown = [];
+  const progress = closeProgress((t) => shown.push(t), { setIntervalFn: () => 0, clearIntervalFn: () => {} });
+  progress.set("The LP did not give a quote (NIP-17 RPC timeout for quote); asking again in 3 s…");
+  assert.deepEqual(shown, ["The LP did not give a quote (no answer in time); asking again in 3 s…"]);
+  assert.match(closeAtSpotVerdict({ state: "unreachable", error: "NIP-17 RPC timeout for health" }, null).title, /^The LP cannot be reached \(no answer in time\)\./);
 });
 
 test("the LP, Arkade and the Nostracles saying the coin is gone all count as gone", () => {

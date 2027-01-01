@@ -655,7 +655,7 @@ function renderStuckTxs() {
         : `<button class="btn primary small" data-recover-tx="${escapeHtml(t.arkTxid)}">Recover &amp; refund</button>`;
       const errHtml =
         !st?.inFlight && st?.lastError
-          ? `<div class="muted">Auto-recovery failed: ${escapeHtml(st.lastError)}</div>`
+          ? `<div class="muted">Auto-recovery failed: ${escapeHtml(plainError(st.lastError))}</div>`
           : "";
       return `
       <div class="pos-item">
@@ -3102,7 +3102,7 @@ function renderPositions() {
                       : recSt?.inFlight
                       ? `<br/><button class="btn small primary" disabled>Recovering automatically…</button>`
                       : `<br/><button class="btn small primary" data-recover="${escapeHtml(p.positionId)}">Recover lock</button> <span class="muted">signs your part again and asks the LP to finish it</span>` +
-                        (recSt?.lastError ? `<div class="muted">Auto-recovery failed: ${escapeHtml(recSt.lastError)}</div>` : "");
+                        (recSt?.lastError ? `<div class="muted">Auto-recovery failed: ${escapeHtml(plainError(recSt.lastError))}</div>` : "");
                     return (
                       `<span class="accent-red">⏳ ${p.awaitingFinalize ? "Waiting for Arkade to finalize this lock — your coin is held by a submitted transaction" : "Waiting for Arkade confirmation"}. Not active yet and not counted in your balances.</span>` +
                       recCtrl
@@ -5150,7 +5150,7 @@ function renewHtml(p, coin) {
   const possible = coin.swept || (left > 0 && left < FREE_REFRESH_SECS);
   if (p.status !== "open" || (hasLegacyDisputeLeaf(p) && !coin.swept)) return "";
   const last = renewTries()[p.positionId];
-  const lastHtml = last ? `<br/><span class="muted">Last try failed ${fmtTxWhen(last.at)}: ${escapeHtml(last.text)}</span>` : "";
+  const lastHtml = last ? `<br/><span class="muted">Last try failed ${fmtTxWhen(last.at)}: ${escapeHtml(plainError(last.text))}</span>` : "";
   if (!possible) {
     // too deep for the watchtower and not free yet: the user may pay the Arkade fee now
     if (p.onchain || !manualAnchorOffer(coin, { lpUserPaid: lpTakesUserPaidAnchor(p) })) return "";
@@ -7143,7 +7143,7 @@ async function boot() {
       autoStabilizeInFlightSats = 0;
       pendingDeltas.remove("incoming-receive");
       renderPendingDeltas();
-      banner.innerHTML = `⚠ Auto-Stabilize paused: ${escapeHtml(e.message)} (your sats are safe in Spending BTC).`;
+      banner.innerHTML = `⚠ Auto-Stabilize paused: ${escapeHtml(plainError(e.message))} (your sats are safe in Spending BTC).`;
       await refresh().catch(() => {});
     } finally {
       stableRecvChecking = false;
@@ -10409,14 +10409,14 @@ async function boot() {
           reportCaught(err, "runMutinynetOnboarding");
           localStorage.removeItem(faucetFlag);
           if (banner) {
-            banner.innerHTML = `⚠ Free $10 USD delayed (${escapeHtml(err?.message || "timeout")}) — <button id="faucet-retry-btn" class="btn small secondary" style="margin-left:6px">Retry $10 USD</button>`;
+            banner.innerHTML = `⚠ Free $10 USD delayed (${escapeHtml(plainError(err?.message || "no answer in time"))}) — <button id="faucet-retry-btn" class="btn small secondary" style="margin-left:6px">Retry $10 USD</button>`;
             $("faucet-retry-btn").onclick = async () => {
               localStorage.setItem(faucetFlag, "1");
               try {
                 await runMutinynetOnboarding(banner, faucetFlag);
               } catch (e2) {
                 localStorage.removeItem(faucetFlag);
-                banner.innerHTML = `⚠ Faucet error: ${escapeHtml(e2?.message || "retry later")}`;
+                banner.innerHTML = `⚠ Faucet error: ${escapeHtml(plainError(e2?.message || "retry later"))}`;
               }
             };
           }

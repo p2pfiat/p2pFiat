@@ -77,7 +77,7 @@ function baseVerdict(check, own, { limitPct = 0.5, sym = "$", p2p = false } = {}
       ok: false,
       kind: "unreachable",
       text: "Cannot reach the LP",
-      title: `The LP did not answer over NIP-17${check.error ? ` (${plainError(check.error)})` : ""}. Use ⚡ Emergency below if it stays offline.`,
+      title: `The LP cannot be reached${check.error ? ` (${plainError(check.error)})` : ""}. Use ⚡ Emergency below if it stays offline.`,
     };
   }
   const ownSpot = Number(own?.price || 0);
