@@ -23,6 +23,11 @@ export function isTimeoutError(err) {
   return /timeout|timed out/i.test(String(err?.message || err || ""));
 }
 
+/** An error text as the user reads it. The error itself keeps its text: the code and the logs use that. */
+export function plainError(text) {
+  return String(text ?? "").replace(/NIP-17 RPC timeout(?: for [\w./-]*\w)?(?: \(another copy of the other app: [^)]*\))?/g, "no answer in time");
+}
+
 /**
  * The LP, Arkade or the Nostracles say the position's coin is gone: the position was closed,
  * renewed or exited elsewhere (another device, a lost reply), not that this request failed.

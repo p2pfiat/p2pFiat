@@ -9,6 +9,7 @@ import {
   isLpNoPriceError,
   isPositionGoneError,
   pendingCloseRecord,
+  plainError,
   positionsToResume,
 } from "../web/src/close-recovery.js";
 import { closeAtSpotVerdict, lpSpotFromHealth, LP_SPOT_MAX_AGE_MS } from "../web/src/position-lp-check.js";
@@ -19,6 +20,15 @@ test("an LP without a fresh price is asked again; other refusals are not", () =>
   assert.ok(isLpNoPriceError(new Error("no reliable BTC/EUR price right now; try again later")));
   assert.ok(!isLpNoPriceError(new Error("position is closed")));
   assert.ok(!isLpNoPriceError(new Error("NIP-17 RPC timeout for close/propose")));
+});
+
+test("the user reads plain words when the other side does not answer", () => {
+  assert.equal(plainError("NIP-17 RPC timeout for close/propose"), "no answer in time");
+  assert.equal(plainError("Not renewed: NIP-17 RPC timeout for close_l1/finalize."), "Not renewed: no answer in time.");
+  assert.equal(plainError("x (NIP-17 RPC timeout for roll/finalize (another copy of the other app: unknown positionId)) — y"), "x (no answer in time) — y");
+  assert.equal(plainError("Only 1/2 signed (NIP-17 RPC timeout for sign_dispute, NIP-17 RPC timeout)"), "Only 1/2 signed (no answer in time, no answer in time)");
+  for (const same of ["position is closed", "the other side did not answer in time", ""]) assert.equal(plainError(same), same);
+  assert.equal(plainError(undefined), "");
 });
 
 test("the LP, Arkade and the Nostracles saying the coin is gone all count as gone", () => {

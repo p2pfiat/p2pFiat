@@ -73,6 +73,7 @@ test("a refusal is only what the other side did", () => {
   assert.equal(coverProblem(err("x".repeat(500)), 7).text.length, 161);
   assert.equal(coverProblem(err("no price of our own", { otherSide: true, noIndependentSpot: true }), 7).kind, "wait");
   assert.equal(coverProblem(err("no offer"), 7).kind, "wait");
+  assert.equal(coverProblem(err("NIP-17 RPC timeout for close/propose", { otherSide: true }), 7).text, "no answer in time");
   // only dearer offers: looked at again like any other wait, but the user hears that a tap can do
   const dearer = coverProblem(err("The best offer costs 0.8%", { coverDearer: true }), 7);
   assert.equal(dearer.kind, "dearer");

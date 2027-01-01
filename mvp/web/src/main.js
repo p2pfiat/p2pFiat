@@ -130,7 +130,7 @@ import {
 } from "./nostracle-client.js";
 import { isOrder, isP2pPosition, offerFeeBps, priceP2pQuote } from "./p2p-close.js";
 import { lateExitText, settledOnBitcoinText } from "./late-step.js";
-import { closeProgress, isPositionGoneError, positionsToResume } from "./close-recovery.js";
+import { closeProgress, isPositionGoneError, plainError, positionsToResume } from "./close-recovery.js";
 import {
   STALE_FINISH_AFTER_MS,
   loadStaleFinishMaxLossBps,
@@ -1623,7 +1623,7 @@ function computeAccruedInterestUsd(pos, nowMs = Date.now()) {
 
 function showToast(msg, ms = 3500) {
   const el = $("toast");
-  el.textContent = msg;
+  el.textContent = plainError(msg);
   el.classList.remove("hidden");
   clearTimeout(showToast._t);
   showToast._t = setTimeout(() => el.classList.add("hidden"), ms);
@@ -5768,7 +5768,7 @@ let fiatSendError = "";
 function renderFiatSendPending(error) {
   const el = $("fiat-send-pending");
   if (!el) return;
-  if (error !== undefined) fiatSendError = error || "";
+  if (error !== undefined) fiatSendError = plainError(error || "");
   const record = loadFiatSend(fiatOwner());
   const kind = pendingKind(record);
   // while the send itself runs there is nothing to tell; a renewal says why the balance is gone for a moment
@@ -6993,7 +6993,7 @@ async function fetchQuoteUi() {
   } catch (e) {
     reportCaught(e, "fmtSmallFiat");
     if (reqSeq !== quoteReqSeq) return;
-    $("quote-box").textContent = `Quote error (${selected.lpName}): ${e.message}`;
+    $("quote-box").textContent = `Quote error (${selected.lpName}): ${plainError(e.message)}`;
   }
 }
 
@@ -7939,7 +7939,7 @@ async function boot() {
       if (pendingAddrWaiter?.pubHex === c.pubHex) pendingAddrWaiter = null;
       if (inlineContactSend?.pubHex === c.pubHex) {
         inlineContactSend.askingAddr = false;
-        inlineContactSend.statusText = `⚠ Address request failed: ${err?.message || err}`;
+        inlineContactSend.statusText = `⚠ Address request failed: ${plainError(err?.message || err)}`;
         renderAllContactLists();
       }
       showToast(`Address request failed: ${err?.message || err}`, 4500);
@@ -9349,7 +9349,7 @@ async function boot() {
       $("bug-report-note").value = "";
       status.textContent = "Sent — thank you.";
     } catch (e) {
-      status.textContent = `Could not send: ${e.message}`;
+      status.textContent = `Could not send: ${plainError(e.message)}`;
     } finally {
       $("bug-report-btn").disabled = false;
     }
