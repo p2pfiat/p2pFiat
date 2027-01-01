@@ -10,7 +10,7 @@
 // fiat-send.js). Pure and DOM-free (the wallet is passed in), so it can be unit-tested in Node.
 import { canFundSend, MIN_NOTIONAL, settleFiatSend } from "./fiat-send.js";
 import { AUTO_LOCK_SECS, longLockOf } from "./long-lock.js";
-import { locksLong, nearestTerm, reviewQuorum } from "./oracle-choice.js";
+import { locksLong, nearestTerm, offerFitsSide, reviewQuorum } from "./oracle-choice.js";
 import { offerFeeBps } from "./p2p-close.js";
 import { coverPrice, equalReservePrice } from "./settle-check.js";
 
@@ -102,6 +102,7 @@ export function pickCoverOffer(
     (o) =>
       o.makerType !== "p2p" &&
       locksLong(o) &&
+      offerFitsSide(o, "short") &&
       o.canFill &&
       o.pofVerified &&
       within(o, limits) &&

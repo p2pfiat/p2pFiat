@@ -112,7 +112,7 @@ import {
   fetchCuratedNostracleList,
   fetchCuratedWatchtowerList,
 } from "./nostracle-client.js";
-import { isP2pPosition, offerFeeBps, priceP2pQuote } from "./p2p-close.js";
+import { isOrder, isP2pPosition, offerFeeBps, priceP2pQuote } from "./p2p-close.js";
 import { lateExitText, settledOnBitcoinText } from "./late-step.js";
 import { closeProgress, isPositionGoneError, positionsToResume } from "./close-recovery.js";
 import {
@@ -1662,7 +1662,7 @@ function closedToastText(id, closed) {
 }
 
 function getActiveTradeNotionalFiat() {
-  const ofOrder = offerPick.notional($("usd-input")?.value, activeSide, orderBook.offers);
+  const ofOrder = offerPick.notional($("usd-input")?.value, activeSide, orderBook);
   if (ofOrder) return ofOrder; // exactly that, whatever the price does meanwhile
   const raw = Number($("usd-input")?.value || 0);
   if (activeSide === "long") {
@@ -2000,12 +2000,12 @@ function renderNostracles() {
 let makeOrderForm = null;
 
 /**
- * The user picks this offer of the order book. An order of another user sets the side and amount too:
+ * The user picks this offer of the order book. An order (of another user or an LP) sets the side and amount too:
  * `wanted` when it can be taken for that, else the nearest amount.
  */
 function pickOffer(offerKey, offer, wanted = getActiveTradeNotionalFiat()) {
   const input = offerPick.choose(offerKey, offer, wanted);
-  if (offer?.makerType === "p2p") {
+  if (offerPick.isOrder) {
     activeSide = offer.takerSide === "long" ? "long" : "short";
     if (input) {
       clearAmountChips(); // or the next applyCurrencyUi puts their amount back
@@ -2030,7 +2030,7 @@ let pickFits = true; // whether the picked offer is the one in use
 
 function renderOrderBook() {
   makeOrderForm?.refresh();
-  if (offerPick.dropIfGone(orderBook.offers)) fetchQuoteUi(); // the quote shown is of that order
+  if (offerPick.dropIfGone(orderBook)) fetchQuoteUi(); // the quote shown is of that order
   const amt = getActiveTradeNotionalFiat();
   const pair = activePair();
   const sym = curSym();
@@ -2042,7 +2042,7 @@ function renderOrderBook() {
   const fits = !offerPick.key || selected.offerKey === offerPick.key;
   if (fits !== pickFits) {
     pickFits = fits;
-    const range = !fits && offerPick.isOrder && orderRange(orderBook.offers.get(offerPick.key));
+    const range = !fits && offerPick.isOrder && orderRange(orderBook.get(offerPick.key));
     if (range) showToast(`The order you picked takes ${rangeText(range, (x) => fmtFiat(x))} now; for your amount the app uses ${selected.lpName}`, 6000);
     fetchQuoteUi();
   }
@@ -2102,7 +2102,8 @@ function renderOrderBook() {
       const takerSideLabel =
         o.takerSide === "long" ? "🚀 2× Long BTC" : `🛡 ${o.currency || activeCurrency} backed by BTC`;
       // the same line for everyone; an order of a user has one side and amount, and states its rate from there
-      const long = (isP2p ? o.takerSide : activeSide) === "long";
+      const oneSide = isOrder(o);
+      const long = (oneSide ? o.takerSide : activeSide) === "long";
       const entryPrice = long ? Number(o.askPrice ?? o.askUsd) : Number(o.bidPrice ?? o.bidUsd);
       const shownRate = isP2p || long ? 0 - Number(o.fundingRateBpsPerDay || 0) : Number(o.fundingRateBpsPerDay || 0);
       const rateLabel = long ? "Funding" : "Yield";
@@ -2112,7 +2113,7 @@ function renderOrderBook() {
       const metaLine =
         `Entry <strong>${sym}${entryPrice.toLocaleString()}</strong> · Term <strong>${termTxt}</strong> · <span class="${shownRate >= 0 ? "accent-green" : "accent-red"}">${rateLabel} ${fmtYield(shownRate)}</span> · ` +
         (isP2p || o.longLock
-          ? `Takes ${rangeText(orderRange(o), (x) => fmtFiat(x, o.currency))}${isP2p ? ` → <strong>${takerSideLabel}</strong>` : ""}${feeTxt}${o.longLock ? " · 🔒 the long side cannot close before the end of the term" : ""}`
+          ? `Takes ${rangeText(orderRange(o), (x) => fmtFiat(x, o.currency))}${oneSide ? ` → <strong>${takerSideLabel}</strong>` : ""}${feeTxt}${o.longLock ? " · 🔒 the long side cannot close before the end of the term" : ""}`
           : o.pofVerified
           ? `Max VTXO ${Number(o.maxVtxoSats).toLocaleString()} sats`
           : `Claimed ${Number(o.availableLiquiditySats).toLocaleString()} sats`);
@@ -9297,7 +9298,7 @@ async function boot() {
     loadRates: (opts) => loadMarketRates({ storage: localStorage, ...opts }),
     onTake(offer, side, amount) {
       makeOrderForm.close();
-      if (offer.makerType !== "p2p") {
+      if (!isOrder(offer)) {
         const sp = spots[activeCurrency] || spots.USD || 60000;
         activeSide = side;
         clearAmountChips();

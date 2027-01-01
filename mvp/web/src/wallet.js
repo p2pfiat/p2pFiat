@@ -3255,6 +3255,8 @@ export class BrowserP2pFiatWallet {
         acceptOracles: Boolean(targetOrUrl.acceptOracles),
         ...(Number.isFinite(termSecs) && termSecs > 0 ? { termSecs } : {}),
         ...(targetOrUrl.longLock === true ? { longLock: true } : {}),
+        // one of the LP's own orders, which it must know to quote it
+        ...(targetOrUrl.offer?.orderId || targetOrUrl.orderId ? { orderId: targetOrUrl.offer?.orderId || targetOrUrl.orderId } : {}),
         ...(targetOrUrl.limits ? { limits: targetOrUrl.limits } : {}), // see checkQuote
         // an order of another user, by the offer the user saw: a quote cannot make it one
         ...(targetOrUrl.offer?.makerType === "p2p" || targetOrUrl.p2p === true
@@ -4296,6 +4298,7 @@ export class BrowserP2pFiatWallet {
       ...(t.termSecs ? { termSecs: t.termSecs } : {}),
       // v9: the long side cannot leave before the end of the term (see long-lock.js)
       ...(t.longLock ? { longLock: true, maxManifestVersion: MAX_MANIFEST_VERSION } : {}),
+      ...(t.orderId ? { orderId: t.orderId } : {}),
     });
   }
 

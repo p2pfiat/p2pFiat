@@ -28,6 +28,22 @@ export function lockedRules({ side, term, currency, renews }) {
       ];
 }
 
+/** The same for an order of an LP: nobody sits at its screen, so it stays in a position until the other side acts. */
+export function lpRules({ side, term, currency }) {
+  return side === "short"
+    ? [
+        `🔒 The other side cannot close for ${term}. The LP stays in the position, and does not get the opening fee back.`,
+        `The LP does not renew the protection of its ${currency} value when BTC falls: below about 50% it gets all the bitcoin in the position, which is then worth less than the amount.`,
+        `After ${term} the yield stops, and the other side can close when it likes.`,
+      ]
+    : [
+        `🔒 The LP cannot close for ${term}, in rare cases up to a month longer. The other side can close at any time; the LP keeps the opening fee.`,
+        `If BTC falls ${RENEW_COVER_FALL_PCT}%, the other side normally closes. The LP then gets back about half of the ${currency} value it put in.`,
+        "If BTC falls about 50% and nobody closed, that money is gone.",
+        `After ${term} the LP pays nothing more.`,
+      ];
+}
+
 /** Asked before a long is locked for a term. `termSecs` from now. */
 export function lockLongText(termSecs, currency, nowMs = Date.now()) {
   return `You will be long and locked until about ${new Date(nowMs + Number(termSecs) * 1000).toLocaleString()}: you cannot close before that. In rare cases it takes up to a month longer. The other side can close at any time.\n\n${longAtFall(currency)}\n\nGo on?`;

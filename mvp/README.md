@@ -60,6 +60,18 @@ offering them. The smallest amount is one whose contract can pay a watchtower. A
 rolled: a new lock is a new contract with a new opening fee. Set `MANIFEST_V9` only when all Nostracles of
 the quorum and the watchtower know manifest v9.
 
+**Your own orders, and cancelling offers.** With locks switched on, the operator can also make orders as users
+do with Make Order: one side, an amount that others can take in parts, a term, a rate and an opening fee. An
+order stays open until it is filled, until its end, or until it is cancelled, also after a restart. Every offer
+that the LP makes by itself can be cancelled too, and offered again: each locked term, and each offer without a
+lock. Positions stay as they are. This goes through the LP's admin folder (`makeOrder`, `cancelOffer`,
+`offerAgain`, `orderMarket`), which a console can use; on the command line there are `offers`,
+`cancel-offer <id>` and `offer-again <id>`:
+
+```bash
+docker compose -f docker-compose.lp.yml exec p2pfiat-lp node src/lp-admin.mjs offers
+```
+
 ## Tests
 
 ```bash

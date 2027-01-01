@@ -261,31 +261,39 @@ export async function publishOfferEvent(signedEvent, relays = DEFAULT_RELAYS, ti
 }
 
 const MAX_LOCKED_TERMS = 24;
-/** The terms of an LP's event with locked terms: each a rate, an opening fee and a length of its own. */
-const validLockedTerms = (terms) =>
-  Array.isArray(terms) &&
-  terms.length > 0 &&
-  terms.length <= MAX_LOCKED_TERMS &&
-  new Set(terms.map((t) => t?.termSecs)).size === terms.length &&
-  terms.every(
-    (t) =>
-      Number.isInteger(t?.termSecs) &&
-      t.termSecs > 0 &&
-      Number.isFinite(t.fundingRateBpsPerDay) &&
-      Number.isInteger(t.lockFeeBps) &&
-      t.lockFeeBps >= 0 &&
-      t.lockFeeBps <= MAX_P2P_SPREAD_BPS
-  );
+/** Each a rate, an opening fee and a length of its own. */
+const validTerm = (t) =>
+  Number.isInteger(t?.termSecs) &&
+  t.termSecs > 0 &&
+  Number.isFinite(t.fundingRateBpsPerDay) &&
+  Number.isInteger(t.lockFeeBps) &&
+  t.lockFeeBps >= 0 &&
+  t.lockFeeBps <= MAX_P2P_SPREAD_BPS;
+/** One of the LP's own orders: also an id, one side for the taker, and the amounts it can be taken for. */
+const validOrder = (o) =>
+  validTerm(o) &&
+  /^[a-z0-9-]{1,40}$/.test(typeof o.id === "string" ? o.id : "") &&
+  ["short", "long"].includes(o.takerSide) &&
+  [o.minNotional, o.maxNotional].every(Number.isFinite) &&
+  o.minNotional > 0 &&
+  o.maxNotional >= o.minNotional;
+const validList = (list, valid, key) =>
+  Array.isArray(list) && list.length > 0 && list.length <= MAX_LOCKED_TERMS && list.every(valid) && new Set(list.map((x) => x[key])).size === list.length;
+/** An LP's event with locked terms (for either side) or with its own orders. */
+const validLocked = ({ lockedTerms, lockedOrders }) =>
+  lockedOrders === undefined ? validList(lockedTerms, validTerm, "termSecs") : lockedTerms === undefined && validList(lockedOrders, validOrder, "id");
 
-/** An LP's event with locked terms as one offer per term; any other offer as it is. */
+/** An LP's event with locked terms, or with orders, as one offer for each; any other offer as it is. */
 export function offersPerTerm(offer) {
-  if (!offer.lockedTerms) return [offer];
-  const { lockedTerms, ...rest } = offer;
-  return lockedTerms.map(({ termSecs, fundingRateBpsPerDay, lockFeeBps }) => {
+  const { lockedTerms, lockedOrders, ...rest } = offer;
+  const list = lockedTerms || lockedOrders;
+  if (!list) return [offer];
+  return list.map(({ id, takerSide, termSecs, fundingRateBpsPerDay, lockFeeBps, minNotional, maxNotional }) => {
     // the fee lowers the entry price of both sides: the long gets it, the short gives it
     const entry = Math.round(offer.spotPrice * (1 - lockFeeBps / 10_000));
     const prices = { bidPrice: entry, askPrice: entry, bidUsd: entry, askUsd: entry };
-    return { ...rest, ...prices, termSecs, fundingRateBpsPerDay, lockFeeBps, spreadBps: 0, longLock: true, offerKey: `${offer.offerKey}:${termSecs}` };
+    const order = lockedOrders && { orderId: id, takerSide, makerSide: takerSide === "long" ? "short" : "long", minNotionalUsd: minNotional, maxNotionalUsd: maxNotional };
+    return { ...rest, ...prices, ...order, termSecs, fundingRateBpsPerDay, lockFeeBps, spreadBps: 0, longLock: true, offerKey: `${offer.offerKey}:${id ?? termSecs}` };
   });
 }
 
@@ -319,13 +327,15 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
     const spotVal = Number(content.spotPrice ?? content.spotUsd);
     if (!Number.isFinite(spotVal) || spotVal <= 0) return null;
     if (!Number.isFinite(content.availableLiquiditySats) || content.availableLiquiditySats < 0) return null;
-    const perTerm = content.lockedTerms !== undefined;
-    if (perTerm && (content.makerType === "p2p" || !validLockedTerms(content.lockedTerms))) return null;
-    if (!perTerm && !Number.isFinite(content.spreadBps)) return null;
+    const perTerm = content.lockedTerms !== undefined || content.lockedOrders !== undefined;
+    if (perTerm && (content.makerType === "p2p" || !validLocked(content))) return null;
+    // an LP that no longer makes this offer: kept out of the lists, and older copies of it out of the book
+    const cancelled = content.cancelled === true && content.makerType !== "p2p" && !perTerm;
+    if (!perTerm && !cancelled && !Number.isFinite(content.spreadBps)) return null;
     // an order has a maker on one side and a taker on the other
     if (content.makerType === "p2p" && !["long,short", "short,long"].includes(`${content.makerSide},${content.takerSide}`)) return null;
     if (content.makerType === "p2p" ? !isP2pFeeBps(content.spreadBps, content) : content.spreadBps < 0) return null;
-    if (!perTerm && !Number.isFinite(content.fundingRateBpsPerDay)) return null;
+    if (!perTerm && !cancelled && !Number.isFinite(content.fundingRateBpsPerDay)) return null;
 
     const pair = content.pair || "BTC-USD";
     const currency = content.currency || (pair.includes("-") ? pair.split("-")[1] : "USD");
@@ -457,6 +467,16 @@ export class LocalOrderBook {
     return true;
   }
 
+  /** The offer with this key, also one of several in an event of an LP (see offersPerTerm), or undefined. */
+  get(offerKey) {
+    for (const offer of this.offers.values()) {
+      if (offer.cancelled || !String(offerKey).startsWith(offer.offerKey)) continue;
+      const found = offersPerTerm(offer).find((o) => o.offerKey === offerKey);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
   setVerification(pubkey, record) {
     this.verifications.set(pubkey, {
       verifiedLiquiditySats: Number(record.verifiedLiquiditySats || 0),
@@ -543,7 +563,7 @@ export class LocalOrderBook {
     this.pruneExpired(nowSecs);
     const notional = notionalFiat || notionalUsd;
     const list = [];
-    for (const rawOffer of [...this.offers.values()].flatMap(offersPerTerm)) {
+    for (const rawOffer of [...this.offers.values()].filter((o) => !o.cancelled).flatMap(offersPerTerm)) {
       if (pair && rawOffer.pair !== pair) continue;
       if (this.network && offerNetwork(rawOffer) !== this.network) continue;
       const ver = this.verifications.get(rawOffer.pubkey) || null;

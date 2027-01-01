@@ -9,7 +9,7 @@ import { computeRefundLockTime } from "./contract-check.js";
 import { bountyTermsOf, buildDisputeManifest, buildDisputeSpec, buildRefundSuite, watchtowerKeyOf } from "./contract-papers.js";
 import { DEFAULT_WIPEOUT_THRESHOLD_BPS, computeOpenCollateralSplit } from "./dispute-manifest.js";
 import { lastDisputeDelaySecs, longExitDelaySecs, longPubHex } from "./long-lock.js";
-import { P2P_EXIT_RESERVE_BPS, P2P_FEE_ASK_BPS, offerFeeBps, priceP2pQuote, sanitizeP2pSpreadBps } from "./p2p-close.js";
+import { P2P_EXIT_RESERVE_BPS, P2P_FEE_ASK_BPS, isOrder, offerFeeBps, priceP2pQuote, sanitizeP2pSpreadBps } from "./p2p-close.js";
 import { buildContractScript } from "./position-scan.js";
 import { coinTermSecs, outlivesTerm } from "./vtxo-refresh.js";
 import { WATCHTOWER_MIN_BOUNTY_SATS, backupWatchtowers, bountyForCollateral, firstExpiry } from "./watchtower-bounty.js";
@@ -207,10 +207,10 @@ export function lockedOpenPapers({
 
 /**
  * What the amount field must say to take `notional` of the order `offer`: a long is entered in sats.
- * Null for an LP's offer, or without a price to turn it into sats.
+ * Null for an LP's offer for both sides, or without a price to turn it into sats.
  */
 export function orderAmountInput(offer, notional) {
-  if (offer?.makerType !== "p2p" || !(notional > 0)) return null;
+  if (!isOrder(offer) || !(notional > 0)) return null;
   if (offer.takerSide !== "long") return String(notional);
   const sats = Math.round((notional / Number(offer.spotPrice)) * 1e8);
   return sats > 0 && Number.isFinite(sats) ? String(sats) : null;

@@ -22,6 +22,7 @@ import { hex, base64 } from "@scure/base";
 import { keyFromHex, randomEvenKey } from "../src/crypto.mjs";
 import { buildDlcContractScript, buildDisputeManifest, buildDefaultArkScript } from "../src/contract.mjs";
 import { createLpServer } from "../src/lp.mjs";
+import { askLp } from "../src/lp-admin-channel.mjs";
 import { checkQuote, watchtowerBountyTerms, manifestSigValid, payoutScriptHex } from "../web/src/contract-check.js";
 import { bountyScriptOf } from "../web/src/watchtower-bounty.js";
 import {
@@ -1633,6 +1634,130 @@ test("v9: the LP quotes a lock only for a term it offers and can lock, and only 
     globalThis.fetch = mocked;
     await on.close?.();
     await off.close?.();
+  }
+});
+
+test("an order of the operator: shown, quoted in parts, and cancelled like the other offers", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "lp-orders-"));
+  const locks = [{ termSecs: 30 * DAY, fundingRateBpsPerDay: 2, lockFeeBps: 120 }];
+  const start = () =>
+    createLpServer({
+      enableHttp: false, dataDir, lpName: "orders", lpKeyHex: lpKey.privHex, relays: [], manifestV7: true, manifestV8: true, manifestV9: true,
+      offerTiers: [1, 30].map((d) => ({ termSecs: d * DAY, fundingRateBpsPerDay: 1, spreadBps: 5 })), lockedOffers: { current: () => locks, refresh: async () => locks },
+    });
+  const mocked = globalThis.fetch;
+  globalThis.fetch = async (u, o) => {
+    const url = String(u?.url || u);
+    if (/coinbase\.com/.test(url)) return Response.json({ data: { amount: "60000" } });
+    if (/bitstamp/.test(url)) return Response.json({ last: "60000" });
+    return mocked(u, o);
+  };
+  let server = await start();
+  const ask = (c, p) => askLp(path.join(dataDir, "admin"), c, p, { timeoutMs: 20_000 });
+  const quote = (extra) => server.handleRpc("quote", { notional: 10, currency: "USD", side: "short", termSecs: 7 * DAY, longLock: true, maxManifestVersion: 9, ...extra });
+  const book = new LocalOrderBook();
+  const publish = async () => {
+    const { events } = await server.publishOffer();
+    for (const e of events) book.ingest(e);
+    return book.getOffers({ pair: "BTC-USD" });
+  };
+  try {
+    const wanted = { side: "long", currency: "USD", notional: 60, minNotional: 5, termSecs: 7 * DAY, fundingRateBpsPerDay: -3, spreadBps: 40, expirySecs: null };
+    await assert.rejects(ask("makeOrder", { ...wanted, termSecs: DAY }), /locks the long side/);
+    const order = await ask("makeOrder", wanted);
+    await ask("makeOrder", { ...wanted, currency: "EUR" });
+    const offer = (await publish()).find((o) => o.orderId === order.id);
+    assert.deepEqual([offer.takerSide, offer.fundingRateBpsPerDay, offer.lockFeeBps, offer.minNotionalUsd, offer.maxNotionalUsd], ["short", 3, 40, 5, 60]);
+
+    // the app takes a part of it, and checks it as any other locked offer
+    const q = await quote({ orderId: order.id });
+    assert.deepEqual([q.orderId, q.longLock, q.fundingRateBpsPerDay, q.spreadBps], [order.id, true, 3, 40]);
+    const w = Object.assign(Object.create(wallet), { callLp: (_t, m, body) => server.handleRpc(m, body), _independentSpot: async () => 60_000, _approvedOracles: () => offer.oracleQuorum.oracles });
+    const target = { pubkey: server.lpKey.pubHex, offer, termSecs: offer.termSecs, longLock: true };
+    for (const t of [target, w._normalizeTarget(target)]) assert.equal((await w.checkedQuote(10, t, "USD", "short")).orderId, order.id);
+    for (const [extra, why] of [
+      [{ side: "long" }, /not what the order offers/],
+      [{ termSecs: 30 * DAY }, /not what the order offers/],
+      [{ currency: "EUR" }, /not what the order offers/],
+      [{ notional: 4 }, /for 5 to 60/],
+      [{ notional: 61 }, /for 5 to 60/],
+      [{ orderId: "order-none" }, /order is gone/],
+      [{ longLock: undefined }, /locks the long side/],
+    ]) await assert.rejects(quote({ orderId: order.id, ...extra }), why, JSON.stringify(extra));
+    await assert.rejects(quote(), /does not offer this term/, "only as the order");
+
+    // what was taken counts, also of a position that is closed
+    server.store.update((d) => void (d.positions = { p1: { positionId: "p1", status: "closed", orderId: order.id, notional: 52 } }));
+    const mine = async () => (await ask("overview")).offers.orders.find((o) => o.id === order.id);
+    assert.deepEqual([(await mine()).left, (await mine()).state], [8, "open"]);
+    assert.equal((await publish()).find((o) => o.orderId === order.id).maxNotionalUsd, 8);
+    await assert.rejects(quote({ orderId: order.id }), /for 5 to 8/);
+    server.store.update((d) => void (d.positions.p1.notional = 58));
+    assert.equal((await mine()).state, "filled");
+    assert.equal((await publish()).some((o) => o.orderId === order.id), false);
+    await assert.rejects(quote({ orderId: order.id, notional: 2 }), /order is gone/);
+    server.store.update((d) => void (d.positions = {}));
+
+    // everything can be cancelled; the apps drop it, and it stays cancelled after a restart
+    assert.equal((await publish()).length, 4);
+    for (const id of [order.id, `locked-${30 * DAY}`, `term-${DAY}`]) await ask("cancelOffer", { id });
+    await assert.rejects(ask("cancelOffer", { id: order.id }), /no such offer/);
+    await assert.rejects(ask("cancelOffer", { id: "term-5" }), /no such offer/);
+    assert.deepEqual((await publish()).map((o) => [o.termSecs, o.longLock]), [[30 * DAY, undefined]]);
+    await assert.rejects(quote({ orderId: order.id }), /order is gone/);
+    await server.close();
+    server = await start();
+    await assert.rejects(quote({ termSecs: 30 * DAY }), /does not offer this term/);
+    await assert.rejects(quote({ termSecs: DAY, longLock: undefined }), /does not offer this term/, "and not at the rate of another term");
+    assert.equal((await quote({ termSecs: 30 * DAY, longLock: undefined })).termSecs, 30 * DAY);
+    const { offers } = await ask("overview");
+    assert.deepEqual([offers.orders.map((o) => o.currency), offers.locked.map((t) => t.on), offers.unlocked.map((t) => t.on)], [["EUR"], [false], [false, true]]);
+
+    // without any offer the LP goes on, for the positions that it has
+    await ask("cancelOffer", { id: `term-${30 * DAY}` });
+    await ask("cancelOffer", { id: offers.orders[0].id });
+    assert.ok((await server.publishOffer()).events.every((e) => JSON.parse(e.content).cancelled));
+    await at(3_600, async () => assert.equal((await server.publishOffer()).nothingOffered, true));
+    await assert.rejects(server.handleRpc("offer", { pair: "BTC-USD" }), /offers nothing/);
+    assert.deepEqual((await server.handleRpc("health", {})).offerTiers, []);
+    await ask("offerAgain", { id: `locked-${30 * DAY}` });
+    assert.equal((await quote({ termSecs: 30 * DAY })).longLock, true);
+  } finally {
+    globalThis.fetch = mocked;
+    await server.close?.();
+  }
+});
+
+test("two users cannot take the same part of an order", async () => {
+  const order = { id: "order-race", side: "long", currency: "USD", notional: 15, minNotional: 5, termSecs: LOCK_TERM, fundingRateBpsPerDay: 3, lockFeeBps: 0, createdAt: NOW, expiresAt: null };
+  lp.store.update((d) => void (d.orders = [order]));
+  try {
+    const quote = { orderId: order.id };
+    // the other one is faster: taken between the proposal and the signature of this one
+    let late = null;
+    const other = { positionId: "pos-faster", status: "open", orderId: order.id, notional: 10 };
+    const taken = (on) => lp.store.update((d) => void (on ? (d.positions[other.positionId] = other) : delete d.positions[other.positionId]));
+    await assert.rejects(openLocked("short", { quote, change: (m, r) => (m === "open/propose" && ((late = r), taken(true)), r) }), /order is gone/);
+    assert.ok(late, "the LP had agreed to it before");
+    assert.equal(lp.store.read().pendingOpens?.[late.positionId], undefined);
+    // and when it is gone already, the LP does not start
+    await assert.rejects(openLocked("short", { quote }), /order is gone/);
+    taken(false);
+
+    const pos = await openLocked("short", { quote });
+    assert.equal(atLp(pos.positionId).orderId, order.id);
+    await assert.rejects(openLocked("short", { quote }), /order is gone/, "5 of 15 are left");
+
+    // the same with both coins in one batch
+    lp.store.update((d) => void (d.orders[0].notional = 25));
+    const strict = { manifestV7: true, openingFeeBps: 10, feePayerRole: "user", exitReserveSats: 400, oracleFeeSats: 0, wipeoutThresholdBps: 1_000, longLock: true, termSecs: LOCK_TERM, orderId: order.id };
+    const both = () => (plainCoin(lpKey, 50_000, { days: 3 }), openStrict(strictQuote(strict), plainCoin(user, 30_000, { days: 3 })));
+    await assert.rejects(openStrict(strictQuote(strict), plainCoin(user, 30_000, { days: 3 }), { change: (m, r) => (m === "open/strict/propose" && taken(true), r) }), /order is gone/);
+    taken(false);
+    assert.equal(atLp((await both()).positionId).orderId, order.id);
+    await assert.rejects(both(), /order is gone/);
+  } finally {
+    lp.store.update((d) => void delete d.orders);
   }
 });
 

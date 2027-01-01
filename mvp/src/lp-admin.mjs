@@ -12,6 +12,9 @@ const USAGE = `Usage: node src/lp-admin.mjs <command>
                         force a position's exit; shows what happens and asks first. With
                         --max-fee it may cost more than half of the LP's share.
   overview              everything a console shows, as JSON
+  offers                the operator's orders, and the offers that the LP makes by itself
+  cancel-offer <id>     stop offering it, also after a restart; positions stay as they are
+  offer-again <id>      offer it again (an order of the operator is made again, in the console)
   bitcoin               the LP's money on Bitcoin that can go to its pool on Arkade
   to-arkade <sats>|max  move that much of it to the pool; shows the fee and asks first
   status                requested, running and finished exits
@@ -51,6 +54,17 @@ export function planText(p) {
     ),
     ...(p.lossUnknown ? [`  ! for ${p.lossUnknown} other contracts that could not be checked`] : []),
   ].join("\n");
+}
+
+/** What the LP offers, one line for each with the id to cancel it by. A rate of the short, as APR. */
+export function offerLines({ orders, locked, unlocked }) {
+  const days = (secs) => `${Math.round(secs / 86_400)} days`;
+  const apr = (bps) => `${((bps * 365) / 100).toFixed(2)}% a year`;
+  return [
+    ...orders.map((o) => `${o.id.padEnd(18)} order: ${o.side} ${o.notional} ${o.currency}, ${o.left} left, ${days(o.termSecs)}, ${apr(o.fundingRateBpsPerDay)}, opening fee ${o.lockFeeBps / 100}%, ${o.state}, until ${o.expiresAt ? when(o.expiresAt) : "cancelled"}`),
+    ...locked.map((t) => `${t.id.padEnd(18)} long side locked, ${days(t.termSecs)}, ${apr(t.fundingRateBpsPerDay)}, opening fee ${t.lockFeeBps / 100}%${t.on ? "" : "  CANCELLED"}`),
+    ...unlocked.map((t) => `${t.id.padEnd(18)} long side not locked, ${days(t.termSecs)}, ${apr(t.fundingRateBpsPerDay)}, spread ${t.spreadBps / 100}%${t.on ? "" : "  CANCELLED"}`),
+  ];
 }
 
 /** The LP's money on Bitcoin, in words. */
@@ -103,6 +117,11 @@ export async function run(argv, { dir, print = console.log, confirm, stdin = rea
     if (!(await confirm(question, word))) return print("Not started.");
     await askLp(dir, "exit", { id: p.positionId, seen: p.coinTxid, maxCost, acceptLoss: loss });
     print("Requested. Follow it with: status");
+  } else if (command === "offers") {
+    for (const line of offerLines((await askLp(dir, "overview")).offers)) print(line);
+  } else if ((command === "cancel-offer" || command === "offer-again") && id) {
+    await askLp(dir, command === "offer-again" ? "offerAgain" : "cancelOffer", { id });
+    print(command === "offer-again" ? `${id} is offered again` : `${id} is no longer offered`);
   } else if (command === "bitcoin") {
     print(bitcoinText(await askLp(dir, "bitcoin")));
   } else if (command === "to-arkade" && id) {

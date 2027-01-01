@@ -1,17 +1,18 @@
 /**
  * The offer that the user picked under Compare Offers; none means the automatic choice.
  *
- * An order of another user has one side, so it stays picked only as long as the user keeps that. With an
+ * An order, of another user or an LP, has one side, so it stays picked only as long as the user keeps that. With an
  * order that has one amount the same goes for the amount; one that can be taken in parts stays picked with
  * any amount, as an LP's offer does.
  */
 import { amountForOrder, orderRange } from "./order-parts.js";
+import { isOrder } from "./p2p-close.js";
 import { orderAmountInput } from "./p2p-open.js";
 
 export function createOfferPick() {
   let key = null;
   let quorum = null;
-  let order = null; // { side, input, notional, parts } of an order of another user
+  let order = null; // { side, input, notional, parts } of an order
 
   const pick = {
     get key() {
@@ -32,7 +33,7 @@ export function createOfferPick() {
       key = offerKey;
       quorum = offer?.oracleQuorum || null;
       order = null;
-      if (offer?.makerType !== "p2p") return null;
+      if (!isOrder(offer)) return null;
       const notional = amountForOrder(offer, wanted);
       const range = orderRange(offer);
       order = { side: offer.takerSide === "long" ? "long" : "short", input: orderAmountInput(offer, notional), notional, parts: Boolean(range && range.max > range.min) };
