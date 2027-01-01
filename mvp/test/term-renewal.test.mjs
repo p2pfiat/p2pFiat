@@ -5,7 +5,7 @@ import {
   DEFAULT_RENEW_LEFT, RENEW_LEFT_STEPS, TERM_RETRY, lastRenewLeft, mayRenewTerm, renewLeftNewPositions, renewLeftOf, renewMomentText, setRenewLeftNewPositions,
   termEndOf, termNeedsUser, termOver, termRenewAt, termRenewalDue, termRenewalText, yieldAfterFees, yieldAfterFeesText,
 } from "../web/src/term-renewal.js";
-import { RENEW_COVER_LIMITS, TERM_LIMITS, coverConfirmText, coverRecord, limitsFor, pickCoverOffer, pickDearerOffer } from "../web/src/renew-cover.js";
+import { RENEW_COVER_LIMITS, TERM_LIMITS, coverConfirmText, coverRecord, limitsFor, pickCoverOffer, pickDearerOffer, quotedTermLimits } from "../web/src/renew-cover.js";
 import { planFiatSend } from "../web/src/fiat-send.js";
 
 const DAY = 86_400;
@@ -75,6 +75,9 @@ test("without a tap only an offer whose yield pays its opening fee back", () => 
   // a long term may cost more than 0.5%, when it earns that
   const long = offer("long", { termSecs: 182 * DAY, spreadBps: 100 });
   assert.equal(pick([long]), "long");
+  // but never more than 2%, whatever a long term earns
+  const year = { termSecs: 365 * DAY, fundingRateBpsPerDay: 1.4 };
+  assert.deepEqual([pick([offer("most", { ...year, spreadBps: 200 })]), pick([offer("above", { ...year, spreadBps: 201 })])], ["most", null]);
   assert.equal(pick([offer("pays", { fundingRateBpsPerDay: -0.1, spreadBps: 0 })]), null);
   assert.equal(pick([offer("open", { longLock: false })]), null, "never without the lock");
   // what the user can still accept on a tap
@@ -89,6 +92,16 @@ test("the limits for the quote of the LP are numbers, and its rate is one of the
   // and they survive a restart of the app
   const record = JSON.parse(JSON.stringify(coverRecord(pos(), { limits: TERM_LIMITS })));
   assert.deepEqual(limitsFor(offer("x"), record.from.limits), limitsFor(offer("x"), TERM_LIMITS));
+});
+
+test("when the offer is gone after the close, another may not cost much more than the quote", () => {
+  const longer = (spreadBps) => offer("longer", { termSecs: 182 * DAY, spreadBps });
+  const pick = (o, limits) => pickCoverOffer([o], { pos: pos(), approved: quorum.oracles, limits })?.offerKey ?? null;
+  const after = quotedTermLimits({ spreadBps: 16, fundingRateBpsPerDay: 1.1 }, offer("x"));
+  assert.deepEqual([pick(longer(100), TERM_LIMITS), pick(longer(100), after), pick(longer(50), after)], ["longer", null, "longer"]);
+  assert.equal(pick(offer("dear", { spreadBps: 34 }), after), null, "its yield must still pay it back");
+  assert.equal(quotedTermLimits({ spreadBps: 120 }, longer(120)).maxFeeBps, 120);
+  assert.equal(quotedTermLimits({ spreadBps: 400 }, longer(400)).maxFeeBps, 200);
 });
 
 test("the choice goes along to the position that is opened again", () => {
@@ -124,7 +137,11 @@ test("the card: silent until it is time, then what the app does and what the use
   assert.match(text({ renewLeftPct: 0 }, null, END + 1), /^The term has ended.*Renew it to lock the other side for a new term\.$/);
   assert.match(text({}, at("wait"), END - DAY), /^Not renewed yet: LP timeout\. The app tries again every 15 minutes/);
   assert.match(text({}, at("refused"), END - DAY), /did not sign along \(LP timeout\), so nothing was closed\. The app tries again every 60 minutes/);
-  assert.match(text({ renewLeftPct: 0 }, at("refused"), END - DAY), /so nothing was closed\.$/, "a tap of the user only");
+  // a tap before it is time: the app does not try again by itself until then
+  for (const [extra, when] of [[{ renewLeftPct: 0 }, END - DAY], [{}, END - 9 * DAY]]) {
+    for (const kind of ["refused", "wait", "dearer"]) assert.doesNotMatch(text(extra, at(kind), when), /tries again|keeps looking/, kind);
+    assert.match(text(extra, at("refused"), when), /so nothing was closed\.$/);
+  }
   assert.match(text({}, at("dearer"), END - DAY), /only when you tap the button; it keeps looking/);
   assert.deepEqual(["wait", "refused", "smaller", "dearer"].map((k) => termNeedsUser(at(k))), [false, true, true, true]);
 });
@@ -132,5 +149,5 @@ test("the card: silent until it is time, then what the app does and what the use
 test("a tap shows what a new term comes to before anything happens", () => {
   const args = { pos: pos(), offer: offer("x"), quote: { spreadBps: 16, fundingRateBpsPerDay: 1.1 }, spot: 60_000, fmt: (v) => `$${v}`, rate: (r) => `${r} bps`, term: true };
   assert.match(coverConfirmText(args), /^Lock \$100 for a new term\?[\s\S]*Cost of opening: about \$0\.16 \(0\.16%\)[\s\S]*locked for 30 days/);
-  assert.match(coverConfirmText({ ...args, dearer: true }), /no offer now whose yield pays its opening fee back/);
+  assert.match(coverConfirmText({ ...args, dearer: true }), /no offer now with an opening fee of at most 2% that its yield pays back/);
 });

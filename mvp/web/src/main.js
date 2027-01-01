@@ -187,6 +187,7 @@ import {
   pickDearerOffer,
   renewCover,
   limitsFor,
+  quotedTermLimits,
   TERM_LIMITS,
   resumeCover,
   topUpFirst,
@@ -1737,16 +1738,20 @@ function offerOraclesHtml(quorum) {
 function renderLockChoices(selected) {
   $("lock-autocover-row").classList.toggle("hidden", activeSide === "long");
   $("lock-renew-box").classList.toggle("hidden", activeSide === "long");
-  if (selected) lockRenewOffer = selected.offer || null;
+  if (selected) {
+    // what the app would take by itself, so never an order of another user
+    const lockSecs = Number(selected.offer?.termSecs || AUTO_LOCK_SECS);
+    lockRenew = { termSecs: lockSecs, offer: coverTarget({ currency: activeCurrency, lockSecs }, getActiveTradeNotionalFiat(), { limits: TERM_LIMITS })?.offer || null };
+  }
   const pct = renewLeftNewPositions();
   $("lock-renew-on").checked = pct > 0;
   $("lock-renew-slide").hidden = !pct;
   $("lock-renew-off").hidden = pct > 0;
   if (!pct) return;
   $("lock-renew-left").value = RENEW_LEFT_STEPS.indexOf(pct);
-  showRenewChoice($("lock-renew-slide"), pct, { termSecs: Number(lockRenewOffer?.termSecs || AUTO_LOCK_SECS), offer: lockRenewOffer });
+  showRenewChoice($("lock-renew-slide"), pct, lockRenew);
 }
-let lockRenewOffer = null; // the offer chosen in the Lock card
+let lockRenew = { termSecs: AUTO_LOCK_SECS, offer: null }; // the term chosen in the Lock card, and the offer that would renew it
 
 /** What the slider of a renewal before the end of the term says at `pct`; `end`: when that term ends, if known. */
 function showRenewChoice(box, pct, { termSecs, offer, end = 0 }) {
@@ -3110,7 +3115,7 @@ function renderPositions() {
             ${positionTxLinksHtml(p)}${isOpen ? positionOraclesHtml(p) + contractExpiryHtml(p) : ""}
           </div>
           ${coverWarn ? `<div class="roll-hint">${escapeHtml(coverWarn)}${coverDue ? coverActionsHtml(p) : ""}</div>` : ""}
-          ${isOpen && !coverDue && canRenewCover(p) ? termActionsHtml(p, nowSecs) : ""}
+          ${isOpen && !(coverDue && autoCoverOn(p)) && canRenewCover(p) ? termActionsHtml(p, nowSecs) : ""}
           ${
             isOpen && legacy
               ? `<div class="autoroll-status warn">⚠ ${LEGACY_POSITION_TEXT}</div>`
@@ -3245,7 +3250,7 @@ function renderPositions() {
     const box = range.parentElement;
     const show = () => {
       const p = loadPositions()[id];
-      if (p) showRenewChoice(box, RENEW_LEFT_STEPS[Number(range.value)], { termSecs: Number(p.termSecs), offer: termOffer(p), end: termEndOf(p) });
+      if (p) showRenewChoice(box, RENEW_LEFT_STEPS[Number(range.value)], { termSecs: Number(p.termSecs || 86_400), offer: termOffer(p), end: termEndOf(p) });
     };
     range.oninput = () => {
       renewSliding = true;
@@ -5774,7 +5779,7 @@ function renderFiatSendPending(error) {
   if (!show) return;
   const amount = fmtFiat(record.debit, record.currency);
   el.innerHTML = kind === "settle" || kind === "putback"
-    ? `⏳ ${record.cover ? `The protection of ${fmtFiat(record.parts[0], record.currency)} is being renewed${between ? ": its position is closed, the new one is not open yet. Until then this amount is in bitcoin" : ""}. ${busy ? "Keep the app open." : "The app keeps trying."}` : kind === "settle" && record.debit > 0 ? `${amount} was sent; your ${record.currency} balance is not up to date yet.` : "A position closed for a send that did not happen is not locked again yet."}` +
+    ? `⏳ ${record.cover ? `The ${record.term ? "term" : "protection"} of ${fmtFiat(record.parts[0], record.currency)} is being renewed${between ? ": its position is closed, the new one is not open yet. Until then this amount is in bitcoin" : ""}. ${busy ? "Keep the app open." : "The app keeps trying."}` : kind === "settle" && record.debit > 0 ? `${amount} was sent; your ${record.currency} balance is not up to date yet.` : "A position closed for a send that did not happen is not locked again yet."}` +
       (fiatSendError ? ` <span class="muted">${escapeHtml(fiatSendError)}</span>` : "") +
       (busy ? "" : `<br/><button class="link-btn warn" data-fiat-send="retry">Finish now</button> <button class="link-btn" data-fiat-send="drop">Stop trying</button>`)
     : `⚠ A send of ${amount} was interrupted. Check Recent Activity: did the money leave? The app looks too; when it did not, this goes away by itself.` +
@@ -5819,7 +5824,7 @@ async function finishFiatSend() {
   let done = false;
   try {
     await withFiatSendLock(() =>
-      walletTx.run(loadFiatSend(owner)?.cover ? "Renewing your protection" : "Finishing a send", async () => {
+      walletTx.run(loadFiatSend(owner)?.cover ? "Finishing a renewal" : "Finishing a send", async () => {
         // read again: another tab may have finished it meanwhile
         let record = loadFiatSend(owner);
         const kind = pendingKind(record);
@@ -5898,7 +5903,7 @@ function termRenewHtml(p, nowSecs) {
   const off = arkOnlineState && !coverRenewing && canRenewCover(p) ? "" : "disabled";
   return `<div class="renew-term">
       <div class="order-line">
-        <label class="autoroll-toggle" title="A new term is a new contract: the app closes this position and opens it again at the price of that moment, with the best offer of then. Only when its yield pays the opening fee back, and only when the other side signs along. When not, the position stays open and you decide.">
+        <label class="autoroll-toggle" title="A new term is a new contract: the app closes this position and opens it again at the price of that moment, with the best offer of then. Only when its yield pays the opening fee back and that is at most 2%, and only when the other side signs along. When not, the position stays open and you decide.">
           <input type="checkbox" data-renew-on="${id}" ${pct ? "checked" : ""} />
           <span>Renew before the term ends</span>
         </label>
@@ -6031,7 +6036,8 @@ async function renewCoverOf(id, { autoSpot = 0, term = false } = {}) {
     const record = coverRecord(p, {
       amount,
       offerKey: offerKeyOf(target.offer),
-      limits: target.dearer ? confirmedCoverLimits(quote, target.offer) : term ? TERM_LIMITS : null,
+      limits: target.dearer ? confirmedCoverLimits(quote, target.offer) : term ? quotedTermLimits(quote, target.offer) : null,
+      term,
       autoCover: autoCoverOn(p),
     });
     const smaller = await withFiatSendLock(() =>
@@ -6062,7 +6068,8 @@ async function renewCoverOf(id, { autoSpot = 0, term = false } = {}) {
         return topped ? 0 : renewCover(record, fiatSendWallet());
       })
     );
-    tries.delete(id);
+    coverFalls.delete(id);
+    termTries.delete(id);
     const renewed = fmtFiat(amount - smaller, cur);
     showToast(
       term
@@ -6077,7 +6084,7 @@ async function renewCoverOf(id, { autoSpot = 0, term = false } = {}) {
     const closed = half && now?.status === "closed";
     if (autoSpot && !half && !isOn(now)) return; // switched off meanwhile: nothing to tell
     const problem = coverProblem(err, Date.now(), tries.get(id)?.problem);
-    if (!half && now?.status === "open" && !now.checkpointInFlight && (autoSpot || problem.unclear || problem.kind === "refused")) {
+    if (!half && now?.status === "open" && !now.checkpointInFlight && (!term || termRenewalDue(now) || termOver(now)) && (autoSpot || problem.unclear || problem.kind === "refused")) {
       const state = tries.get(id) || { firstAt: problem.at, lastAt: problem.at };
       tries.set(id, { ...state, triedAt: problem.at, problem });
       if (autoSpot) {
@@ -6145,13 +6152,14 @@ async function checkCoverRenewals() {
 
 /** Renew positions before their term ends, at the moment their user chose (see term-renewal.js). */
 async function checkTermRenewals() {
-  const busy = () => coverRenewing || coverLooking || walletTx.busy() || Boolean(loadFiatSend(fiatOwner()));
-  if (!appWallet || !arkOnlineState || busy()) return;
+  const busy = () => coverRenewing || walletTx.busy() || Boolean(loadFiatSend(fiatOwner()));
+  if (!appWallet || !arkOnlineState || coverLooking || busy()) return;
   const nowMs = Date.now();
   const due = Object.values(loadPositions()).filter(
     (p) => termRenewalDue(p, Math.floor(nowMs / 1000)) && canRenewCover(p) && mayRenewTerm(termTries.get(p.positionId), nowMs)
   );
   const curOf = (p) => (p.currency || "USD").toUpperCase();
+  coverLooking = true;
   try {
     for (const cur of new Set(due.map(curOf))) {
       const spot = autoCoverSpot(await fetchSpotReadings(cur, { browserOnly: true, timeoutMs: GUARD_SOURCE_TIMEOUT_MS }).catch(() => null));
@@ -6164,7 +6172,15 @@ async function checkTermRenewals() {
     }
   } catch (err) {
     reportCaught(err, "checkTermRenewals");
+  } finally {
+    coverLooking = false;
   }
+}
+
+/** One after the other: side by side, a look at a falling price would keep the other from ever starting. */
+async function checkOwnRenewals() {
+  await checkCoverRenewals();
+  await checkTermRenewals();
 }
 
 /** The Nostracles this position committed to when it was opened, with their relay status. */
@@ -10438,10 +10454,8 @@ async function boot() {
     if (document.visibilityState === "visible") refreshNostracleReputation();
   }, 10 * 60_000);
   setInterval(checkHalfDoneSteps, 60_000);
-  setTimeout(checkCoverRenewals, 25_000);
-  setInterval(checkCoverRenewals, 60_000);
-  setTimeout(checkTermRenewals, 40_000);
-  setInterval(checkTermRenewals, 60_000);
+  setTimeout(checkOwnRenewals, 25_000);
+  setInterval(checkOwnRenewals, 60_000);
   setInterval(secureSignedCoins, 60_000);
   setTimeout(checkRenewals, 20_000);
   renderFiatSendPending(); // an unfinished send is shown at once

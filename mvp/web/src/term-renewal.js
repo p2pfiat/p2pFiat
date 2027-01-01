@@ -107,15 +107,15 @@ export const NO_RENEWAL_TEXT = "After the term the yield stops and the other sid
 
 /** What the card says once it is time or the term is over, or "" when there is nothing to say. */
 export function termRenewalText(p, state, nowSecs = Math.floor(Date.now() / 1000)) {
-  const [auto, over, problem] = [renewLeftOf(p) > 0, termOver(p, nowSecs), state?.problem];
-  if (!over && !problem && !termRenewalDue(p, nowSecs)) return "";
+  const [trying, over, problem] = [termRenewalDue(p, nowSecs), termOver(p, nowSecs), state?.problem];
+  if (!over && !problem && !trying) return "";
   const start = over ? "The term has ended: no more yield, and the other side can close at any time. " : "";
-  const again = (ms) => (auto ? ` The app tries again every ${ms / 60_000} minutes; keep it open.` : "");
+  const again = (ms) => (trying ? ` The app tries again every ${ms / 60_000} minutes; keep it open.` : "");
   if (problem?.kind === "refused") return `${start}The other side did not sign along (${problem.text}), so nothing was closed.${again(TERM_RETRY.refusedMs)}`;
   if (problem?.kind === "smaller") return `${start}${problem.text}. The app does that only when you tap the button.`;
-  if (problem?.kind === "dearer") return `${start}${problem.text}. The app takes it only when you tap the button${auto ? "; it keeps looking for a better one" : ""}.`;
+  if (problem?.kind === "dearer") return `${start}${problem.text}. The app takes it only when you tap the button${trying ? "; it keeps looking for a better one" : ""}.`;
   if (problem) return `${start}Not renewed yet: ${problem.text}.${again(TERM_RETRY.waitMs)}`;
-  if (auto) return `${start}The app renews this position in a few minutes, when there is a good offer and the other side signs along. Keep it open.`;
+  if (trying) return `${start}The app renews this position in a few minutes, when there is a good offer and the other side signs along. Keep it open.`;
   return `${start}Renew it to lock the other side for a new term.`;
 }
 
