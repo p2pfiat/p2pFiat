@@ -9655,7 +9655,10 @@ async function boot() {
   $("lock-autoroll").checked = autoRollNewPositions();
   $("lock-autoroll").onchange = (e) => setAutoRollNewPositions(e.target.checked);
   $("lock-autocover").checked = autoCoverNewPositions();
-  $("lock-autocover").onchange = (e) => setAutoCoverNewPositions(e.target.checked);
+  $("lock-autocover").onchange = (e) => {
+    setAutoCoverNewPositions(e.target.checked);
+    makeOrderForm?.refresh(); // its rules say whether the app renews by itself
+  };
   {
     const sel = $("open-mode-select");
     const showDetail = () => ($("open-mode-detail").textContent = OPEN_MODE_TEXT[sel.value].detail);
