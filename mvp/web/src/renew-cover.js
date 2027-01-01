@@ -9,8 +9,8 @@
 // Those steps, and finishing them after an interruption, are those of a send that sends nothing (see
 // fiat-send.js). Pure and DOM-free (the wallet is passed in), so it can be unit-tested in Node.
 import { canFundSend, MIN_NOTIONAL, settleFiatSend } from "./fiat-send.js";
-import { longLockOf } from "./long-lock.js";
-import { reviewQuorum } from "./oracle-choice.js";
+import { AUTO_LOCK_SECS, longLockOf } from "./long-lock.js";
+import { locksLong, nearestTerm, reviewQuorum } from "./oracle-choice.js";
 import { offerFeeBps } from "./p2p-close.js";
 import { coverPrice, equalReservePrice } from "./settle-check.js";
 
@@ -85,11 +85,14 @@ export const dearerCoverText = ({ offer, amount, fmt, rate }) =>
   `The best offer now costs more than the app accepts by itself: opening ${costText({ feeBps: coverCostBps(offer), amount, fmt })}, ` +
   `yield ${yieldText({ rateBps: Number(offer.fundingRateBpsPerDay), amount, fmt, rate })}`;
 
+/** How long the long of the new position should be locked: `pos.lockSecs`, or as long as it was, or about a month. */
+const wantedLockSecs = (pos) => Number(pos?.lockSecs) || (longLockOf(pos?.disputeManifest) && Number(pos.termSecs)) || AUTO_LOCK_SECS;
+
 /**
- * The offer to open again with, from `offers` (best first for the stable side), or null. Only an LP:
- * an order of another user has an amount of its own. Its oracles must be on the user's list and its
- * funds proven. A position whose long is locked gets a locked one again when there is one, for the
- * nearest term. Offers in `failed` (keys) come last.
+ * The offer that the app takes by itself for the stable side, to open `pos` again or to open a new one,
+ * from `offers` (best first for that side), or null. Only an LP: an order of another user has an amount
+ * of its own. Its oracles must be on the user's list, its funds proven and its long side locked; the term
+ * is the nearest to what `pos` wants. Offers in `failed` (keys) come last.
  */
 export function pickCoverOffer(
   offers,
@@ -98,6 +101,7 @@ export function pickCoverOffer(
   const all = (offers || []).filter(
     (o) =>
       o.makerType !== "p2p" &&
+      locksLong(o) &&
       o.canFill &&
       o.pofVerified &&
       within(o, limits) &&
@@ -107,17 +111,14 @@ export function pickCoverOffer(
   const fits = untried.length ? untried : all;
   const seen = offerKey && fits.find((o) => keyOf(o) === offerKey);
   if (seen) return seen;
-  const apart = (o) => Math.abs(Number(o.termSecs) - Number(pos.termSecs));
-  // the term nearest to the one there was; the sort keeps the best first among the same terms
-  const locked = longLockOf(pos?.disputeManifest) ? fits.filter((o) => o.longLock).sort((a, b) => apart(a) - apart(b)) : [];
-  const best = locked[0] || fits.find((o) => !o.longLock) || null;
-  // at the same terms the long there is comes first: with it, one transaction can do
+  const near = nearestTerm(fits, wantedLockSecs(pos));
+  const best = near[0] || null;
+  // at the same terms the long there is comes first
   const asGood = (o) =>
-    Boolean(o.longLock) === Boolean(best.longLock) &&
-    (!best.longLock || Number(o.termSecs) === Number(best.termSecs)) &&
+    Number(o.termSecs) === Number(best.termSecs) &&
     Number(o.fundingRateBpsPerDay) >= Number(best.fundingRateBpsPerDay) &&
     coverCostBps(o) <= coverCostBps(best);
-  return (best && fits.find((o) => sameLong(pos, o) && asGood(o))) || best;
+  return near.find((o) => sameLong(pos, o) && asGood(o)) || best;
 }
 
 /**
@@ -150,17 +151,17 @@ const sameLong = (pos, offer) => Boolean(offer?.pubkey) && low(offer.pubkey) ===
 
 /**
  * Whether the renewal can be tried in one transaction: with the LP that is there, for the whole
- * `amount`, and with the long side as free or as locked as it is now. Not with an offer that asks an
- * opening fee for the lock: one transaction does not pay it.
+ * `amount`, and without a lock. A lock is always a new contract, and the app takes no offer without
+ * one any more, so now this is never so.
  */
 export function canTopUp(pos, offer, amount) {
   return (
     !pos.p2p &&
     offer.makerType !== "p2p" &&
-    offer.lockFeeBps === undefined &&
+    !offer.longLock &&
+    !longLockOf(pos.disputeManifest) &&
     sameLong(pos, offer) &&
-    Number(amount) === Number(pos.notional ?? pos.notionalUsd) &&
-    Boolean(longLockOf(pos.disputeManifest)) === Boolean(offer.longLock)
+    Number(amount) === Number(pos.notional ?? pos.notionalUsd)
   );
 }
 
@@ -289,7 +290,7 @@ export function coverConfirmText({ pos, amount = Number(pos.notional ?? pos.noti
     `• Covered down to about ${down(spot / 2)}, now ${down(coverPrice(pos, spot).price)}.`,
     `• Your yield: ${yieldText({ rateBps: Number(quote.fundingRateBpsPerDay ?? 3), amount, fmt, rate })}, now ${rate(Number(pos.fundingRateBpsPerDay ?? 3))}.`,
     `• Cost of opening: ${costText({ feeBps, amount, fmt })}${longLockOf(pos.disputeManifest) ? ". An opening fee you paid before is not returned" : ""}.`,
-    ...(longLockOf(pos.disputeManifest) && !offer.longLock ? [`• The new other side can close at any time: no offer locks it now${dearer ? "" : " at the usual cost"}.`] : []),
+    `• The new other side is locked for ${Math.round(Number(offer.termSecs) / 86_400)} days; you can close at any time.`,
     ...(oneStep ? ["• First tried in one transaction, so that your amount is never in bitcoin. If the other side does not sign along, in two steps:"] : []),
     "• Between closing and opening, about a minute, this amount is in bitcoin. If BTC falls meanwhile, the new position is smaller. Spending adds at most 1%.",
     "• Keep the app open.",

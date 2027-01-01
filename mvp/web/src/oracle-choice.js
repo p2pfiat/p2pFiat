@@ -3,6 +3,7 @@
 // the oracles of the offer that was taken.
 // Pure and DOM-free so it can be unit-tested in Node.
 
+import { AUTO_LOCK_SECS } from "./long-lock.js";
 import { P2P_FEE_ASK_BPS, offerFeeBps, offerRateBps, sanitizeP2pSpreadBps } from "./p2p-close.js";
 
 const HEX_64 = /^[0-9a-f]{64}$/;
@@ -57,17 +58,28 @@ export function takerCostBps(offer, side) {
   return paid + (offer.longLock ? fee / Math.max(1, (Number(offer.termSecs) || 0) / 86_400) : fee);
 }
 
-/**
- * Whether the app may take this offer by itself, without the user seeing its terms: not an order of
- * another user, and not a locked term. Both can ask an opening fee.
- */
-export const appMayTake = (offer) => offer.makerType !== "p2p" && !offer.longLock;
+/** Whether the long side of `offer` is locked until the end of the term. No other offer is taken, on either side. */
+export const locksLong = (offer) => offer?.longLock === true;
 
-/** The offer to use when the user picked none: the best one whose oracles are all approved. */
-export function pickAutoOffer(offers, approved) {
-  // a term that locks the long side, or a high open fee of another user, is for the user to pick
-  const open = offers.filter((o) => !o.longLock && !(o.makerType === "p2p" && sanitizeP2pSpreadBps(o.spreadBps) > P2P_FEE_ASK_BPS));
-  return open.find((o) => reviewQuorum(o.oracleQuorum, approved).allApproved) || open[0] || null;
+/** The offers with the term nearest to `termSecs`, in the order they have. */
+export function nearestTerm(offers, termSecs) {
+  const apart = (o) => Math.abs(Number(o.termSecs) - termSecs);
+  const least = Math.min(...offers.map(apart));
+  return offers.filter((o) => apart(o) === least);
+}
+
+/**
+ * The offer to use for `side` when the user picked none, from `offers` (best first): one whose oracles
+ * are all approved, when there is one. The stable side gets a term of about a month; a long, who is the
+ * one locked, the shortest there is.
+ */
+export function pickAutoOffer(offers, approved, side = "short") {
+  // a high open fee of another user is for the user to pick
+  const open = offers.filter((o) => locksLong(o) && !(o.makerType === "p2p" && sanitizeP2pSpreadBps(o.spreadBps) > P2P_FEE_ASK_BPS));
+  const known = open.filter((o) => reviewQuorum(o.oracleQuorum, approved).allApproved);
+  const pool = known.length ? known : open;
+  const able = pool.filter((o) => o.canFill !== false);
+  return nearestTerm(able.length ? able : pool, side === "long" ? 0 : AUTO_LOCK_SECS)[0] || null;
 }
 
 /**

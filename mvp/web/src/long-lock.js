@@ -95,6 +95,17 @@ export function ownExitDelaySecs(pos, exitDelaySecs = pos?.exitDelaySecs) {
   return lock ? lock.delaySecs : Number(exitDelaySecs);
 }
 
+/**
+ * Every long is locked, whoever it is: this app makes no contract whose long side can leave before the
+ * end of the term, whether its user is the short or the long.
+ */
+export const NO_LOCK_TEXT = "this contract does not lock the long side until the end of its term, so the long could leave early: refusing";
+/** A position from before that stays as it is. Rolling it would make another such contract. */
+export const UNLOCKED_NO_ROLL_TEXT = "this position is from before every long was locked: it is not rolled. Close it and open again, then the long side is locked";
+
+/** The term of a lock that the app chooses by itself for the stable side; the nearest one on offer is used. */
+export const AUTO_LOCK_SECS = 30 * 86_400;
+
 /** Why a position with a locked long is not rolled, by the app and by an LP. */
 export const LOCKED_NO_ROLL_TEXT = "a position with a locked term is not rolled: a new lock is a new contract with a new opening fee. Close it and open again";
 

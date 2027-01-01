@@ -43,10 +43,24 @@ test("names come from the approved list, never from the LP", () => {
 });
 
 test("without a choice, the best offer with approved oracles is used", () => {
-  const offers = [{ id: 1, oracleQuorum: quorum(["d", "e"]) }, { id: 2, oracleQuorum: quorum(["a", "b"]) }, { id: 3, oracleQuorum: quorum(["a", "c"]) }];
+  const offers = [{ id: 1, oracleQuorum: quorum(["d", "e"]) }, { id: 2, oracleQuorum: quorum(["a", "b"]) }, { id: 3, oracleQuorum: quorum(["a", "c"]) }].map((o) => ({ ...o, termSecs: 30 * 86_400, longLock: true }));
   assert.equal(pickAutoOffer(offers, approved).id, 2);
   assert.equal(pickAutoOffer(offers.slice(0, 1), approved).id, 1, "shown, but locking is refused");
   assert.equal(pickAutoOffer([], approved), null);
+});
+
+test("an offer that does not lock the long side is never used, on either side", () => {
+  const offer = (id, days, extra = {}) => ({ id, oracleQuorum: quorum(["a", "b"]), termSecs: days * 86_400, longLock: true, ...extra });
+  const pick = (offers, side) => pickAutoOffer(offers, approved, side)?.id ?? null;
+  for (const side of ["short", "long"]) {
+    for (const longLock of [undefined, false, "true", 1]) assert.equal(pick([offer("open", 30, { longLock })], side), null);
+    assert.equal(pick([offer("open", 30, { longLock: false }), offer("locked", 270)], side), "locked");
+  }
+  // about a month for the stable side, the shortest for the long, who is the one locked
+  const terms = [offer("270", 270), offer("30", 30), offer("30-worse", 30), offer("7", 7)];
+  assert.deepEqual([pick(terms, "short"), pick(terms, "long")], ["30", "7"]);
+  assert.equal(pick([offer("30", 30, { canFill: false }), offer("60", 60)], "short"), "60", "one that can be filled first");
+  assert.equal(pick([offer("30", 30, { canFill: false })], "short"), "30", "shown, as before");
 });
 
 test("an order of another user fits only the side it asks for, an LP both", () => {
@@ -61,7 +75,6 @@ test("an order of another user fits only the side it asks for, an LP both", () =
 
 test("the offers are sorted by what they cost the side the user wants", () => {
   const book = new LocalOrderBook();
-  book.lockedOrders = true;
   const add = (id, o) =>
     book.offers.set(id, { id, pubkey: id, pair: "BTC-USD", spreadBps: 0, termSecs: 86_400, availableLiquiditySats: 1e6, expiresAt: 9e9, createdAt: 1, ...o });
   const order = (side) => book.getOffers({ side, nowSecs: 1 }).map((o) => o.id);

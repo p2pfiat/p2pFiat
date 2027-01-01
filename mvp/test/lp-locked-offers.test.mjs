@@ -7,7 +7,7 @@ import { createSignedOfferEvent, verifyOfferEvent as verifyOld } from "../src/of
 import { checkQuote } from "../web/src/contract-check.js";
 import { nearestRivals, splitOffers, suggestLocked } from "../web/src/make-order.js";
 import { LocalOrderBook, verifyOfferEvent } from "../web/src/offerbook.js";
-import { appMayTake, pickAutoOffer, takerCostBps } from "../web/src/oracle-choice.js";
+import { locksLong, pickAutoOffer, takerCostBps } from "../web/src/oracle-choice.js";
 import { offerFeeBps } from "../web/src/p2p-close.js";
 import { LOCKED_TERM_DAYS, isLockedTerm, lockedQuoteFields, openFeeText, priceLockedP2pQuote } from "../web/src/p2p-open.js";
 import { canTopUp, pickCoverOffer } from "../web/src/renew-cover.js";
@@ -25,7 +25,6 @@ const event = (over = {}) =>
   );
 const book = (...events) => {
   const ob = new LocalOrderBook();
-  ob.lockedOrders = true;
   for (const e of events) assert.equal(ob.ingest(e, NOW), true);
   ob.setVerification(key.pubHex, { verifiedLiquiditySats: 400_000, maxVtxoSats: 400_000, vtxoCount: 1 });
   return ob;
@@ -78,9 +77,6 @@ test("one event becomes one offer per term; an app that does not know it leaves 
   assert.equal(new Set(list.map((o) => o.offerKey)).size, 12);
   assert.ok(list.every((o) => o.longLock && o.spreadBps === 0 && o.lockedTerms === undefined && o.canFill));
   assert.equal(term(91).bidPrice, Math.round(SPOT * (1 - term(91).lockFeeBps / 10_000)));
-  const plain = book(event());
-  plain.lockedOrders = false;
-  assert.equal(offers(plain).length, 0, "nor a build without locked terms");
   assert.equal(verifyOld(event(), NOW), null);
 });
 
@@ -135,11 +131,10 @@ test("Make Order: the LP competes with a locked order on both sides", () => {
   assert.equal(splitOffers(list, { side: "short", days: 91 }).competing.length, 0);
 });
 
-test("the app picks no locked term by itself", () => {
-  assert.equal(pickAutoOffer(offers(), []), null);
-  assert.ok(!offers().some(appMayTake), "also not one the user picked for another trade");
-  assert.equal(appMayTake({ makerType: "p2p" }), false);
-  assert.equal(appMayTake({ termSecs: DAY }), true);
+test("the app picks a locked term of the LP by itself: about a month as the short, the shortest as the long", () => {
+  const days = (side) => pickAutoOffer(offers(), [], side).termSecs / DAY;
+  assert.ok(offers().every(locksLong));
+  assert.deepEqual([days("short"), days("long")], [30, Math.min(...offers().map((o) => o.termSecs / DAY))]);
 });
 
 const quoteFor = (o, side, over = {}) => {
@@ -173,6 +168,6 @@ test("renewing protection: the same term first, never above the fee limit, and n
   assert.ok(cheap.lockFeeBps <= 10 && cheap.longLock);
   assert.equal(cheap.termSecs, Math.max(...list.filter((o) => o.lockFeeBps <= 10).map((o) => o.termSecs)), "the nearest term that is not too expensive");
   assert.equal(pick(undefined).termSecs, 61 * DAY, "within the limit of an automatic renewal (0.5%)");
-  assert.equal(pick({ maxFeeBps: 100, minRateBps: -5 }, { ...pos, disputeManifest: { manifest_version: 7 } }), null, "a free long stays a free long");
+  assert.equal(pick({ maxFeeBps: 100, minRateBps: -5 }, { ...pos, disputeManifest: { manifest_version: 7 } }).termSecs, 30 * DAY, "one from before gets a lock too");
   assert.equal(canTopUp(pos, term(91), 50), false);
 });

@@ -35,7 +35,7 @@ globalThis.fetch = async () => new Response("{}", { status: 503 });
 
 import { hex } from "@scure/base";
 import * as btc from "@scure/btc-signer";
-import { VtxoScript } from "@arkade-os/sdk";
+import { CSVMultisigTapscript, VtxoScript } from "@arkade-os/sdk";
 import { randomEvenKey, schnorrSign } from "../src/crypto.mjs";
 import { buildDefaultArkScript } from "../src/contract.mjs";
 import { checkQuote, manifestSigValid, quoteFeesExpected, refundDelaySecs, refundSigValid } from "../web/src/contract-check.js";
@@ -46,7 +46,7 @@ import { l1CloseTimes } from "../web/src/l1-position.js";
 import { longLockOf, ownExitDelaySecs, ownLockedUntil } from "../web/src/long-lock.js";
 import { LocalOrderBook, computeEventId, verifyOfferEvent } from "../web/src/offerbook.js";
 import { pickAutoOffer } from "../web/src/oracle-choice.js";
-import { LOCKED_P2P_ORDERS, LOCKED_TERM_DAYS, checkTakerCoin, lockedTermText, openFeeText, orderAmountInput, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
+import { LOCKED_TERM_DAYS, checkTakerCoin, lockedTermText, openFeeText, orderAmountInput, p2pBackupWatchtowers } from "../web/src/p2p-open.js";
 import { buildQuorumForPreset } from "../web/src/offerbook.js";
 import { openTries } from "../web/src/open-recovery.js";
 import { setServerKeys } from "../web/src/server-key.js";
@@ -131,6 +131,7 @@ function fresh({ sats = 200_000, life = { taker: 6 * DAY, maker: 5 * DAY } } = {
     w.activeP2pOrder = w._lastOrderSpot = null;
     w._p2pOpening = false;
     w._answerer = undefined;
+    delete w._refuseUnlocked;
     const id = (++txid).toString(16).padStart(64, "0");
     ark.coins.set(`${id}:0`, {
       txid: id, vout: 0, value: sats, owner: name, isSpent: false, script: hex.encode(w.userArkScript.pkScript),
@@ -138,13 +139,18 @@ function fresh({ sats = 200_000, life = { taker: 6 * DAY, maker: 5 * DAY } } = {
     });
   }
 }
-const post = (over = {}) =>
-  as("maker", (w) =>
-    w.postP2pOrder({ side: "long", notional: 50, spotPrice: SPOT, fundingRateBpsPerDay: -2, termSecs: TERM, longLock: true, lockedOrders: true, ...over })
+/** Until fresh(): the apps as they were before every long was locked, to see what they refuse besides that. */
+const withoutTheRule = () => Object.values(wallets).forEach((w) => (w._refuseUnlocked = () => {}));
+const post = (over = {}) => {
+  if (over.longLock === false) withoutTheRule();
+  return as("maker", (w) =>
+    w.postP2pOrder({ side: "long", notional: 50, spotPrice: SPOT, fundingRateBpsPerDay: -2, termSecs: TERM, longLock: true, ...over })
   );
+};
 const offer = () => verifyOfferEvent(published.findLast((e) => e.kind === 38384 && JSON.parse(e.content).availableLiquiditySats > 0));
 /** Take the order as the app does: from the offer in the order book. */
 const take = (over = {}, notional = 50) => {
+  if (over.longLock === false) withoutTheRule();
   const o = offer();
   const target = { pubkey: o.pubkey, preferNip17: true, offer: o, termSecs: o.termSecs, longLock: o.longLock === true, ...over };
   return as("taker", (w) => w.openPosition(notional, target, o.lpName, "USD", o.takerSide, { openMode: "fast" }));
@@ -295,24 +301,18 @@ test("a renewal keeps the lock and both watchtowers", async () => {
   }
 });
 
-test("such orders are off: not posted, not shown, never picked by the app itself", async () => {
-  assert.equal(LOCKED_P2P_ORDERS, false);
+test("an order with a lock is in the order book of every build, and the app picks no other", async () => {
   fresh();
-  await assert.rejects(post({ lockedOrders: undefined }), /not available yet/);
-  assert.equal(published.length, 0);
   await post();
   const o = offer();
   assert.equal(o.longLock, true);
   assert.equal(o.termSecs, TERM);
   const book = new LocalOrderBook();
   assert.ok(book.ingest(published[0]));
-  assert.equal(book.getOffers().length, 0);
-  book.lockedOrders = true;
   assert.equal(book.getOffers().length, 1);
   const approved = o.oracleQuorum.oracles.map((x) => ({ pubkey: x.pubkey }));
-  assert.equal(pickAutoOffer(book.getOffers(), approved), null);
-  const plain = { ...o, longLock: undefined };
-  assert.equal(pickAutoOffer([o, plain], approved), plain);
+  assert.equal(pickAutoOffer(book.getOffers(), approved).id, o.id);
+  assert.equal(pickAutoOffer([{ ...o, longLock: undefined }], approved), null, "without the lock it is not used");
 });
 
 test("an order for more than the largest coin combines the coins first, and can be taken at once", async () => {
@@ -369,10 +369,10 @@ test("an order for more than the largest coin combines the coins first, and can 
 
 const shownOrders = () => published.filter((e) => e.kind === 38384).map((e) => ({ ...JSON.parse(e.content), at: e.created_at, until: Number(e.tags.find((t) => t[0] === "expiration")[1]) }));
 const nowSecs = () => Math.floor(Date.now() / 1000);
-/** The app after a reload: only what it kept in the browser is left. */
-const reload = (over = {}) => {
-  Object.assign(wallets.maker, { activeP2pOrder: null, _p2pQuotes: undefined, _p2pPendingOpens: undefined, _lastOrderSpot: null });
-  return as("maker", (w) => w.resumeP2pOrder({ lockedOrders: true, ...over }));
+/** The app after a reload: only what it kept in the browser is left (a map, as timers from before still run here). */
+const reload = (opts) => {
+  Object.assign(wallets.maker, { activeP2pOrder: null, _p2pQuotes: undefined, _p2pPendingOpens: new Map(), _lastOrderSpot: null });
+  return as("maker", (w) => w.resumeP2pOrder(opts));
 };
 
 test("whoever takes an order gets the BTC price of that moment, not that of when it was posted", async () => {
@@ -476,10 +476,9 @@ test("after a reload the app goes on with its order, once", async () => {
   assert.ok(gone.at > shown.at && gone.availableLiquiditySats === 0);
   assert.ok(verifyOfferEvent(published[1]), "apps accept it");
   assert.equal(await reload(), null);
-  // not of another account, nor in an app without such orders
+  // not of another account
   fresh();
   await post({ expirySecs: 7 * DAY });
-  assert.equal(await reload({ lockedOrders: false }), null);
   const own = wallets.maker.nostrKey;
   wallets.maker.nostrKey = W.keyFromHex(randomEvenKey().privHex);
   assert.equal(await reload(), null);
@@ -492,7 +491,7 @@ test("two open copies of the app fill an order once, also when one of them stops
   await post({ expirySecs: DAY });
   const copy = Object.assign(Object.create(Object.getPrototypeOf(wallets.maker)), wallets.maker, { activeP2pOrder: null });
   const live = () => who.run("maker", () => Boolean(copy.liveP2pOrder()));
-  const resume = () => who.run("maker", () => copy.resumeP2pOrder({ lockedOrders: true }));
+  const resume = () => who.run("maker", () => copy.resumeP2pOrder());
   assert.ok(await resume());
   const send = W.BrowserP2pFiatWallet.prototype._sendP2pOpen;
   let during = null;
@@ -567,7 +566,7 @@ test("two copies that get a signed open at the same moment send one", async () =
     fresh();
     await post({ expirySecs: DAY });
     const copy = Object.assign(Object.create(Object.getPrototypeOf(wallets.maker)), wallets.maker, { activeP2pOrder: null, _coins: createCoinReservations() });
-    await who.run("maker", () => copy.resumeP2pOrder({ lockedOrders: true }));
+    await who.run("maker", () => copy.resumeP2pOrder());
     // neither sees what the other one notes, as another tab may see it later
     copy._orderState = wallets.maker._orderState = () => "free";
     forge = (m, p) => {
@@ -963,6 +962,36 @@ test("the taker signs nothing when the maker's app changes the contract", async 
   }
 });
 
+test("another user's app that lies about the lock gets no signature, however well its contract fits together", async () => {
+  // it shows a locked order and quote, and makes a sound contract of its own of something else
+  const hiddenWayOut = (r, longPub) => {
+    const way = CSVMultisigTapscript.encode({ pubkeys: [hex.decode(longPub)], timelock: { type: "seconds", value: 512n } });
+    const tree = new VtxoScript([...VtxoScript.decode(hex.decode(r.contractTapTreeHex)).scripts, way.script]);
+    return { ...r, contractTapTreeHex: hex.encode(tree.encode()), contractPkScriptHex: hex.encode(tree.pkScript) };
+  };
+  const lies = {
+    "a lock that ends weeks earlier": [(q) => (q.termSecs = 7 * DAY), (r) => r, /end of term/],
+    "a contract without a lock": [(q) => delete q.longLock, (r) => r, /does not lock the long side/],
+    "one more way out, for the long alone": [() => {}, hiddenWayOut, /wrong contract/],
+  };
+  for (const makerSide of ["long", "short"]) {
+    for (const [name, [inQuote, inReply, why]] of Object.entries(lies)) {
+      fresh();
+      await post({ side: makerSide, fundingRateBpsPerDay: 0 });
+      wallets.maker._refuseUnlocked = () => {}; // its code is not ours to trust
+      const asked = [];
+      forge = (m, p) => (asked.push(m), p);
+      tamper = (m, r) => {
+        if (m === "quote") inQuote(wallets.maker._p2pQuotes.get(r.quoteId));
+        return m === "open/propose" ? inReply(r, keys[makerSide === "long" ? "maker" : "taker"].pubHex) : r;
+      };
+      await assert.rejects(take(), why, `${makerSide}: ${name}`);
+      assert.ok(asked.includes("open/propose") && !asked.includes("open/finalize"), name);
+      nothingHappened();
+    }
+  }
+});
+
 test("the maker sends nothing without the taker's signatures for its own way out", async () => {
   const cases = [
     [{ userManifestSigHex: undefined }, /manifest signature is missing/],
@@ -1306,11 +1335,11 @@ test("the amount of an order fits the amount field: sats for a long, else fiat",
 
 test("the user is asked before an open fee above 0.5%, and the app never picks such an order itself", async () => {
   fresh();
-  await post({ longLock: false, termSecs: DAY, spreadBps: 100 });
+  await post({ spreadBps: 100 });
   const o = offer();
   assert.match(openFeeText(o, 50), /1\.00% \(about \$0\.50\)/);
   assert.equal(openFeeText({ ...o, spreadBps: 50 }, 50), null);
-  assert.equal(openFeeText({ ...o, makerType: "lp" }, 50), null);
+  assert.match(openFeeText({ ...o, makerType: "lp" }, 50), /1\.00%/, "an LP that locks asks an opening fee too");
   assert.equal(openFeeText(undefined, 50), null);
   // an order can only show a whole number of basis points up to 5%
   const event = published.findLast((e) => e.kind === 38384);
@@ -1348,4 +1377,63 @@ test("the maker's watchtower comes first among the backups, once, and never repl
   assert.deepEqual(p2pBackupWatchtowers(p, [a], null), [a]);
   assert.deepEqual(p2pBackupWatchtowers(p, [a], "zz"), [a]);
   assert.deepEqual(p2pBackupWatchtowers("", [a], mine), []);
+});
+
+test("this app makes no contract that leaves the long free, as the short or the long, as the maker or the taker", async () => {
+  const text = /does not lock the long side until the end of its term/;
+  for (const side of ["long", "short"]) {
+    for (const longLock of [false, null, "true", 1]) {
+      fresh();
+      await assert.rejects(as("maker", (w) => w.postP2pOrder({ side, notional: 50, spotPrice: SPOT, termSecs: TERM, longLock })), text);
+      assert.equal(published.length, 0);
+    }
+    // an order or an LP offer without the lock: not even a quote is asked
+    fresh();
+    await post({ side, longLock: false, termSecs: DAY, fundingRateBpsPerDay: 0 });
+    delete wallets.taker._refuseUnlocked;
+    let asked = 0;
+    forge = (_m, p) => (asked++, p);
+    const o = offer();
+    for (const lp of [o, { ...o, makerType: "lp" }]) {
+      const target = { pubkey: o.pubkey, preferNip17: true, offer: lp, termSecs: DAY };
+      await assert.rejects(as("taker", (w) => w.checkedQuote(50, target, "USD", o.takerSide)), text);
+      await assert.rejects(as("taker", (w) => w.openPosition(50, target, "x", "USD", o.takerSide, { openMode: "fast" })), text);
+      await assert.rejects(as("taker", (w) => w.openPosition(50, target, "x", "USD", o.takerSide, { openMode: "fast", minNotional: 40 })), text);
+    }
+    assert.equal(asked, 0);
+    nothingHappened();
+  }
+});
+
+test("the maker's app signs nothing without a lock either, whatever order or quote it still has", async () => {
+  const text = /does not lock the long side until the end of its term/;
+  for (const side of ["long", "short"]) {
+    fresh();
+    await post({ side, longLock: false, termSecs: DAY, fundingRateBpsPerDay: 0 }); // turns the rule off for both
+    delete wallets.maker._refuseUnlocked;
+    const asked = [];
+    forge = (m, p) => (asked.push(m), p);
+    await assert.rejects(take(), text, "no quote");
+    assert.ok(!asked.includes("open/propose"));
+    nothingHappened();
+    // a quote from before
+    withoutTheRule();
+    forge = (m, p) => {
+      if (m === "open/propose") delete wallets.maker._refuseUnlocked;
+      return p;
+    };
+    await assert.rejects(take(), text, "no contract");
+    assert.equal(wallets.maker._p2pPendingOpens.size, 0);
+    nothingHappened();
+  }
+});
+
+test("an order without a lock that the browser kept from before is dropped at the next start", async () => {
+  fresh();
+  await post({ longLock: false, termSecs: DAY, expirySecs: DAY });
+  const key = [...stores.maker.keys()].find((k) => /my_p2p_order/.test(k) && !/fills/.test(k));
+  assert.ok(stores.maker.get(key));
+  delete wallets.maker._refuseUnlocked;
+  assert.equal(await reload(), null);
+  assert.equal(stores.maker.get(key) ?? null, null);
 });

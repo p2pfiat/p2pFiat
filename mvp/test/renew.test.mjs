@@ -165,6 +165,10 @@ let tamper = (_m, r) => r;
 let sent = [];
 const registered = [];
 const wallet = Object.create(W.BrowserP2pFiatWallet.prototype);
+// contracts from before every long was locked: they still have to close, renew and finish
+wallet._refuseUnlocked = () => {};
+/** As the app is: every long is locked. */
+const asInApp = { _refuseUnlocked: W.BrowserP2pFiatWallet.prototype._refuseUnlocked };
 Object.assign(wallet, {
   userKey: W.keyFromHex(user.privHex), serverXOnly: server.pubXOnly, exitDelaySecs: BigInt(INFO.unilateralExitDelay), info: INFO,
   userArkScript: buildDefaultArkScript(user.pubXOnly, server.pubXOnly, BigInt(INFO.unilateralExitDelay)),
@@ -1378,7 +1382,7 @@ test("the bounty names the backup watchtowers, in the refund and the v8 manifest
 
 const LOCK_TERM = 28 * DAY;
 /** Open a v9 contract through the real wallet and LP, offchain. */
-async function openLocked(side, { change, quote = {}, days = 6.5, lpDays = days } = {}) {
+async function openLocked(side, { change, quote = {}, shown = {}, days = 6.5, lpDays = days } = {}) {
   const long = side === "long";
   const q = strictQuote({
     side, termSecs: LOCK_TERM, longLock: true, manifestV7: true, openingFeeBps: 10, feePayerRole: "user", exitReserveSats: 400, oracleFeeSats: 0,
@@ -1392,7 +1396,8 @@ async function openLocked(side, { change, quote = {}, days = 6.5, lpDays = days 
     wallet: { getVtxos: async () => [userCoin] },
     _coins: { isReserved: () => false, reserve: () => {}, release: () => {}, pick: ([c]) => c },
     _pickOpenCoin: async () => userCoin,
-    checkedQuote: async () => q,
+    checkedQuote: async () => ({ ...q, ...shown }),
+    ...asInApp,
   });
   const realCoins = lp.wallet.getVtxos;
   lp.wallet.getVtxos = async () => [plainCoin(lpKey, 50_000, { days: lpDays })];
@@ -1535,6 +1540,32 @@ test("v9: an LP that changes the lock gets no signature, at the opening and at a
   }
 });
 
+test("v9: an LP that shows a lock and makes a sound contract without it, or with a shorter one, gets no signature", async () => {
+  for (const side of ["long", "short"]) {
+    // `quote` is what the LP goes by, `shown` what the user was told
+    for (const [quote, shown, why] of [
+      [{ termSecs: LOCK_TERM - 7 * DAY }, { termSecs: LOCK_TERM }, /end of term/],
+      [{ longLock: undefined, termSecs: DAY }, { longLock: true }, /does not lock the long side/],
+    ]) {
+      await assert.rejects(openLocked(side, { quote, shown }), why, side);
+      assert.ok(sent.includes("open/propose") && !sent.includes("open/finalize"));
+    }
+  }
+  // the same for an open straight into a batch
+  const fees = { manifestV7: true, openingFeeBps: 10, feePayerRole: "user", exitReserveSats: 400, oracleFeeSats: 0, wipeoutThresholdBps: 1_000 };
+  for (const [quote, shown, why] of [
+    [{ termSecs: LOCK_TERM - 7 * DAY, longLock: true }, { termSecs: LOCK_TERM }, /end of term/],
+    [{}, { longLock: true }, /does not lock the long side/],
+  ]) {
+    const q = { ...strictQuote({ ...fees, ...quote }), ...shown };
+    const coin = plainCoin(user, 30_000, { days: 3 });
+    plainCoin(lpKey, 50_000, { days: 3 });
+    await assert.rejects(openStrict(q, coin), why);
+    assert.ok(sent.includes("open/strict/propose") && !sent.includes("open/strict/forfeit"), String(sent));
+    assert.equal(ark.coins.get(`${coin.txid}:0`).isSpent, false);
+  }
+});
+
 test("v9: the LP quotes a lock only for a term it offers and can lock, and only when it is switched on", async () => {
   const start = (manifestV9) =>
     createLpServer({
@@ -1560,7 +1591,6 @@ test("v9: the LP quotes a lock only for a term it offers and can lock, and only 
     // the app takes the quote as it does one of another user: exactly the price, fee and rate of the offer
     const event = await on.handleRpc("offer", { pair: "BTC-USD:locked" });
     const book = new LocalOrderBook();
-    book.lockedOrders = true;
     book.ingest(event);
     const offer = book.getOffers().find((o) => o.termSecs === 28 * DAY);
     assert.deepEqual([offer.lockFeeBps, offer.openingFeeBps, offer.exitReserveBps, offer.oracleFeeSats], [120, 0, 200, 0]);
@@ -1624,6 +1654,19 @@ test("v9: the LP lets a locked long not out, and a short at any time", async () 
   }
 });
 
+test("a position from before every long was locked is not rolled, whatever its version", async () => {
+  const app = Object.assign(Object.create(wallet), asInApp);
+  for (const extra of [{}, { disputeManifest: { manifest_version: 4, ends_at: NOW - DAY } }, { side: "long" }]) {
+    const pos = openPosition(extra, FAR);
+    sent = [];
+    for (const opts of [{}, { auto: true }, { topUp: true }]) {
+      await assert.rejects(app.prepareRoll(pos.positionId, { expectedSpot: PRICE, ...opts }), /is not rolled. Close it and open again/);
+    }
+    assert.deepEqual(sent, [], "the LP is not even asked");
+    unchanged(pos);
+  }
+});
+
 test("v9: a locked position is not rolled, by the app or by the LP", async () => {
   for (const side of ["long", "short"]) {
     const pos = await openLocked(side, { quote: { openingFeeBps: 0 } });
@@ -1649,6 +1692,9 @@ test("v9: the wallet opens no lock that it did not ask for", async () => {
   const q = strictQuote({ manifestV7: true, openingFeeBps: 10, feePayerRole: "user", exitReserveSats: 400, oracleFeeSats: 0, wipeoutThresholdBps: 1_000, longLock: true });
   assert.throws(() => wallet._checkLockAgreed({ ...q, longLock: undefined }, { manifest_version: 9 }), /locks the long side/);
   assert.throws(() => wallet._checkLockAgreed(q, { manifest_version: 8 }), /does not lock/);
+  // and none without a lock, also when quote and contract agree on that
+  const app = Object.assign(Object.create(wallet), asInApp);
+  assert.throws(() => app._checkLockAgreed({ ...q, longLock: undefined }, { manifest_version: 8 }), /does not lock the long side until the end/);
   const locked = await openStrict(q, plainCoin(user, 30_000, { days: 3 }), {}).catch((e) => e);
   // a strict open makes the same contract as an instant one
   assert.equal(locked.disputeManifest?.manifest_version, 9, locked.message);
