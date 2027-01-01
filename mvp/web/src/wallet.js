@@ -136,6 +136,7 @@ import { chainHops, coinTermSecs, isLiveCoin, outlivesTerm, pickCoin, refreshPla
 import { containsMarkup, stripMarkup } from "./markup.js";
 import { autoRollNewPositions } from "./autoroll.js";
 import { autoCoverNewPositions } from "./auto-cover.js";
+import { renewLeftNewPositions } from "./term-renewal.js";
 import { autoExitBegun, autoExitOf, chainExpiresAt, exitUnderway, FUND_RETRY_MS, unrollFunding } from "./auto-unroll.js";
 import {
   checkStrictOpenProposal,
@@ -2674,6 +2675,7 @@ export class BrowserP2pFiatWallet {
         lpName: "P2P Match",
         p2p: true,
         autoCover: pend.ord.makerSide !== "long" && autoCoverNewPositions(),
+        renewLeftPct: pend.ord.makerSide !== "long" ? renewLeftNewPositions() : 0,
         lpPubkey: pend.senderPubkey,
         lpUrl: "",
         lpTransport: "nostr-nip17",
@@ -4420,7 +4422,7 @@ export class BrowserP2pFiatWallet {
   }
 
   /**
-   * `opts.autoRoll` and `opts.autoCover` override the saved choices. For the rest of a fiat send: `opts.fiatSendTag`
+   * `opts.autoRoll`, `opts.autoCover` and `opts.renewLeftPct` override the saved choices. For the rest of a fiat send: `opts.fiatSendTag`
    * marks the position, and `opts.minNotional` lets it be smaller, `opts.maxSats` when it would cost
    * more than that (see _quoteForCoins).
    * `opts.prepared` is what prepareOpen() returned (or a promise of it) and `opts.nowSpot` the price
@@ -4886,6 +4888,7 @@ export class BrowserP2pFiatWallet {
     pendingPos.p2p = String(q.quoteId).startsWith("p2pq-");
     pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !pendingPos.p2p && !q.longLock;
     pendingPos.autoCover = (opts.autoCover ?? autoCoverNewPositions()) && pendingPos.side !== "long";
+    pendingPos.renewLeftPct = pendingPos.side !== "long" ? opts.renewLeftPct ?? renewLeftNewPositions() : 0;
     pendingPos.openMode = openMode;
     if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
     // kept with the record: the app may be closed before the LP replies (a lean contract has no
@@ -5193,6 +5196,7 @@ export class BrowserP2pFiatWallet {
         pendingPos.exitSuite = papers.exitSuite;
         pendingPos.autoRoll = (opts.autoRoll ?? autoRollNewPositions()) && !q.longLock;
         pendingPos.autoCover = (opts.autoCover ?? autoCoverNewPositions()) && pendingPos.side !== "long";
+        pendingPos.renewLeftPct = pendingPos.side !== "long" ? opts.renewLeftPct ?? renewLeftNewPositions() : 0;
         if (opts.fiatSendTag) pendingPos.fiatSendTag = opts.fiatSendTag;
       },
       onForfeit: async (forfeits) => {

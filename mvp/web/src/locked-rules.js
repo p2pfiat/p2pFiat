@@ -1,6 +1,7 @@
 // What a term that locks the long side means for each side, in words: who can close when, what happens
 // when BTC falls, and how it ends. Pure and DOM-free so it can be unit-tested in Node.
 import { RENEW_COVER_FALL_PCT } from "./renew-cover.js";
+import { renewMomentText } from "./term-renewal.js";
 
 /** At that fall a 2x long has half of its value left, and the short's app wants a new long (see renew-cover.js). */
 const longAtFall = (currency) =>
@@ -8,9 +9,9 @@ const longAtFall = (currency) =>
 
 /**
  * The rules under an order. `term`: in words; `renews`: whether the app renews the protection of new
- * positions by itself.
+ * positions by itself. `renewLeftPct`: with how much of the term of `termSecs` left it renews that, in %; 0 is never.
  */
-export function lockedRules({ side, term, currency, renews }) {
+export function lockedRules({ side, term, termSecs = 0, currency, renews, renewLeftPct = 0 }) {
   return side === "short"
     ? [
         `🔒 The other side cannot close for ${term}. You can close at any time, but you do not get the opening fee back.`,
@@ -18,7 +19,9 @@ export function lockedRules({ side, term, currency, renews }) {
           ? `If BTC falls ${RENEW_COVER_FALL_PCT}%, the app renews your protection by itself while it is open: you get a new position at the price of then, with its own yield, term and opening fee. Without a good offer, or when the other side does not sign along, you decide.`
           : `If BTC falls ${RENEW_COVER_FALL_PCT}%, half of your protection is used up. The app tells you, and you can renew it: you get a new position at the price of then, with its own yield, term and opening fee. Renewing by itself is switched off.`,
         "Without a renewal you are protected until BTC has fallen about 50%. Below that you get all the bitcoin in the position, which is then worth less than your amount.",
-        `After ${term} the yield stops.`,
+        renewLeftPct
+          ? `The app renews the term by itself ${renewMomentText(renewLeftPct, termSecs)}, when it is open and the yield of a new offer pays its opening fee back. Otherwise the yield stops after ${term} and the other side can close.`
+          : `After ${term} the yield stops and the other side can close. The app does not renew it: that is switched off.`,
       ]
     : [
         `🔒 You cannot close for ${term}, in rare cases up to a month longer. The other side can close at any time; you keep the opening fee.`,

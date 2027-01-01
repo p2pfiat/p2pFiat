@@ -16,7 +16,7 @@ test("positions that need attention vs routine automatic refresh", () => {
   const map = {
     ok: open({ positionId: "ok" }),
     expiredManual: open({ positionId: "expiredManual", openedAt: now - 3_600 }),
-    expiredAuto: open({ positionId: "expiredAuto", openedAt: now - 3_600, autoRoll: true }),
+    expiredAuto: open({ positionId: "expiredAuto", openedAt: now - 3_600, renewLeftPct: 10 }),
     expiringCoin: open({ positionId: "expiringCoin" }),
     rolled: open({ positionId: "rolled", openedAt: now - 9_999, lastRolledAt: now - 10 }),
     blocked: open({ positionId: "blocked" }),
