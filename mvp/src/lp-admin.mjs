@@ -62,7 +62,7 @@ export function offerLines({ orders, locked, unlocked }) {
   const apr = (bps) => `${((bps * 365) / 100).toFixed(2)}% a year`;
   return [
     ...orders.map((o) => `${o.id.padEnd(18)} order: ${o.side} ${o.notional} ${o.currency}, ${o.left} left, ${days(o.termSecs)}, ${apr(o.fundingRateBpsPerDay)}, opening fee ${o.lockFeeBps / 100}%, ${o.state}, until ${o.expiresAt ? when(o.expiresAt) : "cancelled"}`),
-    ...locked.map((t) => `${t.id.padEnd(18)} long side locked, ${days(t.termSecs)}, ${apr(t.fundingRateBpsPerDay)}, opening fee ${t.lockFeeBps / 100}%${t.on ? "" : "  CANCELLED"}`),
+    ...locked.map((t) => `${t.id.padEnd(18)} long side locked, ${days(t.termSecs)}, ${t.lockFeeBps === null ? "no market rate now" : `${apr(t.fundingRateBpsPerDay)}, opening fee ${t.lockFeeBps / 100}%`}${t.on ? "" : "  CANCELLED"}`),
     ...unlocked.map((t) => `${t.id.padEnd(18)} long side not locked, ${days(t.termSecs)}, ${apr(t.fundingRateBpsPerDay)}, spread ${t.spreadBps / 100}%${t.on ? "" : "  CANCELLED"}`),
   ];
 }

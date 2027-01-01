@@ -6,12 +6,13 @@ import { LocalOrderBook } from "../web/src/offerbook.js";
 
 const KEEP_MS = 60_000;
 /** What the form uses of an offer; the rest (signed event, routes, oracles) stays out. */
-const FIELDS = ["offerKey", "pubkey", "lpName", "makerType", "makerSide", "takerSide", "termSecs", "longLock", "fundingRateBpsPerDay", "spreadBps", "lockFeeBps", "spotPrice", "minNotionalUsd", "maxNotionalUsd", "exactNotional", "availableLiquiditySats", "canFill"];
+const FIELDS = ["offerKey", "orderId", "pubkey", "lpName", "makerType", "makerSide", "takerSide", "termSecs", "longLock", "fundingRateBpsPerDay", "spreadBps", "lockFeeBps", "spotPrice", "minNotionalUsd", "maxNotionalUsd", "exactNotional", "availableLiquiditySats", "canFill"];
 const slim = (offer) => Object.fromEntries(FIELDS.filter((k) => offer[k] !== undefined).map((k) => [k, offer[k]]));
 
 /** The live offers on `relays`, read once: as soon as every relay answered or failed, or after `timeoutMs`. */
 export function readOffers(relays, { network, timeoutMs = 5_000, book = new LocalOrderBook() } = {}) {
   book.setNetwork(network);
+  if (!relays.length) return Promise.resolve(book);
   return new Promise((resolve) => {
     let sub = null;
     const done = () => {

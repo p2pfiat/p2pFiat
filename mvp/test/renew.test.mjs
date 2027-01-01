@@ -1685,6 +1685,7 @@ test("an order of the operator: shown, quoted in parts, and cancelled like the o
       [{ longLock: undefined }, /locks the long side/],
     ]) await assert.rejects(quote({ orderId: order.id, ...extra }), why, JSON.stringify(extra));
     await assert.rejects(quote(), /does not offer this term/, "only as the order");
+    await assert.rejects(quote({ orderId: null }), /does not offer this term/, "null is no order");
 
     // what was taken counts, also of a position that is closed
     server.store.update((d) => void (d.positions = { p1: { positionId: "p1", status: "closed", orderId: order.id, notional: 52 } }));
@@ -1711,7 +1712,7 @@ test("an order of the operator: shown, quoted in parts, and cancelled like the o
     await assert.rejects(quote({ termSecs: DAY, longLock: undefined }), /does not offer this term/, "and not at the rate of another term");
     assert.equal((await quote({ termSecs: 30 * DAY, longLock: undefined })).termSecs, 30 * DAY);
     const { offers } = await ask("overview");
-    assert.deepEqual([offers.orders.map((o) => o.currency), offers.locked.map((t) => t.on), offers.unlocked.map((t) => t.on)], [["EUR"], [false], [false, true]]);
+    assert.deepEqual([offers.orders.map((o) => o.currency), offers.locked.filter((t) => !t.on).map((t) => t.termSecs), offers.unlocked.map((t) => t.on)], [["EUR"], [30 * DAY], [false, true]]);
 
     // without any offer the LP goes on, for the positions that it has
     await ask("cancelOffer", { id: `term-${30 * DAY}` });
@@ -1720,6 +1721,12 @@ test("an order of the operator: shown, quoted in parts, and cancelled like the o
     await at(3_600, async () => assert.equal((await server.publishOffer()).nothingOffered, true));
     await assert.rejects(server.handleRpc("offer", { pair: "BTC-USD" }), /offers nothing/);
     assert.deepEqual((await server.handleRpc("health", {})).offerTiers, []);
+    // with every locked term cancelled nobody asks for the rate after a restart; they can still be offered again
+    for (const t of offers.locked.filter((x) => x.on)) await ask("cancelOffer", { id: t.id });
+    locks.splice(0, 1);
+    const none = (await ask("overview")).offers.locked;
+    assert.ok(none.length === 12 && none.every((t) => !t.on && t.lockFeeBps === null));
+    locks.push({ termSecs: 30 * DAY, fundingRateBpsPerDay: 2, lockFeeBps: 120 });
     await ask("offerAgain", { id: `locked-${30 * DAY}` });
     assert.equal((await quote({ termSecs: 30 * DAY })).longLock, true);
   } finally {
@@ -1743,6 +1750,13 @@ test("two users cannot take the same part of an order", async () => {
     // and when it is gone already, the LP does not start
     await assert.rejects(openLocked("short", { quote }), /order is gone/);
     taken(false);
+    // it ends while the user decides
+    const end = (secs) => lp.store.update((d) => void (d.orders[0].expiresAt = secs));
+    late = null;
+    await assert.rejects(openLocked("short", { quote, change: (m, r) => (m === "open/propose" && ((late = r), end(NOW - 1)), r) }), /order is gone/);
+    assert.ok(late, "the LP had agreed to it before");
+    await assert.rejects(openLocked("short", { quote }), /order is gone/);
+    end(null);
 
     const pos = await openLocked("short", { quote });
     assert.equal(atLp(pos.positionId).orderId, order.id);

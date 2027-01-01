@@ -8,6 +8,7 @@ import { createSignedOfferEvent } from "../src/offerbook.mjs";
 import { randomEvenKey } from "../src/crypto.mjs";
 import { splitOffers } from "../web/src/make-order.js";
 import { LocalOrderBook } from "../web/src/offerbook.js";
+import { isOrder } from "../web/src/p2p-close.js";
 import { createOfferPick } from "../web/src/offer-pick.js";
 import { offerFitsSide, pickAutoOffer } from "../web/src/oracle-choice.js";
 import { pickCoverOffer } from "../web/src/renew-cover.js";
@@ -135,6 +136,10 @@ test("the market for the console is read once a minute, and says only what the f
   assert.deepEqual(r.rates, { today: null, weeks: [] });
   assert.equal(r.offers[0].rawEvent, undefined);
   assert.equal(r.offers[0].takerSide, "short");
+  // an order of another LP stays an order: it competes on its own side only
+  assert.ok(isOrder(r.offers[0]));
+  const split = (side) => splitOffers(r.offers, { side, ownPubkey: "", longLock: true, days: 7 }).competing.length;
+  assert.deepEqual([split("long"), split("short")], [1, 0]);
   assert.equal((await load("EUR")).offers.length, 0);
   assert.equal(reads, 1);
   now += 61_000;
@@ -145,9 +150,10 @@ test("the market for the console is read once a minute, and says only what the f
 test("the list on the command line names everything that can be cancelled", () => {
   const lines = offerLines({
     orders: [{ ...make(), left: 70, state: "open" }],
-    locked: [{ id: "locked-604800", termSecs: 7 * DAY, fundingRateBpsPerDay: 1, lockFeeBps: 5, on: true }],
+    locked: [{ id: "locked-604800", termSecs: 7 * DAY, fundingRateBpsPerDay: 1, lockFeeBps: 5, on: true }, { id: "locked-1209600", termSecs: 14 * DAY, fundingRateBpsPerDay: null, lockFeeBps: null, on: false }],
     unlocked: [{ id: "term-86400", termSecs: DAY, fundingRateBpsPerDay: 1, spreadBps: 10, on: false }],
   });
   assert.match(lines[0], /^order-1 .*long 100 USD, 70 left.*until cancelled$/);
-  assert.match(lines[2], /^term-86400 .*not locked.*CANCELLED$/);
+  assert.match(lines[2], /^locked-1209600 .*no market rate now  CANCELLED$/);
+  assert.match(lines[3], /^term-86400 .*not locked.*CANCELLED$/);
 });

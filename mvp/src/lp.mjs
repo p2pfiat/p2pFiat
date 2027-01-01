@@ -93,7 +93,7 @@ import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { createLockedOffers } from "./lp-locked-offers.mjs";
 import { createOrderMarket } from "./lp-order-market.mjs";
-import { MAX_ORDERS, isOff, leftOf, lockedId, newOrder, offeredOrder, orderNow, switchOffer, tierId } from "./lp-orders.mjs";
+import { MAX_ORDERS, hasEnded, isOff, leftOf, lockedId, newOrder, offeredOrder, orderNow, switchOffer, tierId } from "./lp-orders.mjs";
 import { P2P_EXIT_RESERVE_BPS, offerFeeBps } from "../web/src/p2p-close.js";
 import { LOCKED_TERM_DAYS, lockedQuoteFields, priceLockedP2pQuote } from "../web/src/p2p-open.js";
 import { ExitEsploraProvider } from "../web/src/exit-esplora.js";
@@ -1210,12 +1210,12 @@ export async function createLpServer({
     return [...taken.values()].filter((t) => t?.orderId);
   }
   const ORDER_GONE = "this order is gone: it was taken, cancelled or has ended";
-  /** Right before the LP signs for a part of an order: is that part still there? */
+  /** Right before the LP signs for a part of an order: is that part still there, and the order not over? */
   function refuseIfTaken({ orderId, notional }, positionId) {
     if (!orderId) return;
     const data = store.read();
     const order = (data.orders || []).find((o) => o.id === orderId);
-    if (!order || leftOf(order, takenOfOrders(data, positionId)) < notional) throw new RpcError(410, ORDER_GONE);
+    if (!order || hasEnded(order, Math.floor(Date.now() / 1000)) || leftOf(order, takenOfOrders(data, positionId)) < notional) throw new RpcError(410, ORDER_GONE);
   }
   /** The operator's orders with what is left of each (see orderNow). */
   async function ordersNow(spotOf) {
@@ -1954,7 +1954,7 @@ export async function createLpServer({
       if (body.longLock === true && !longLock) throw new RpcError(400, "this LP offers no terms that lock the long side");
       // only for a term on offer: a lock at the rate of another term is not what the LP priced
       // (without relays nothing is published, so nothing else asked for the market rate yet)
-      const orderId = body.orderId === undefined ? null : String(body.orderId);
+      const orderId = body.orderId ? String(body.orderId) : null;
       if (orderId && !longLock) throw new RpcError(400, "an order of this LP locks the long side");
       let spot = orderId ? await requireSpot(currency) : null;
       const lockedOffer = orderId
@@ -4268,7 +4268,9 @@ export async function createLpServer({
   /** Everything this LP can offer, each with an id to cancel it by. */
   const offersList = async () => {
     const { settings } = store.read();
-    const terms = offersLocks ? lockedOffers.current() : [];
+    // every term, also without a rate now: a cancelled one must stay there to offer it again
+    const rates = new Map(lockedOffers.current().map((t) => [t.termSecs, t]));
+    const terms = !offersLocks ? [] : LOCKED_TERM_DAYS.map((days) => rates.get(days * 86_400) || { termSecs: days * 86_400, fundingRateBpsPerDay: null, lockFeeBps: null });
     return {
       orders: (await ordersNow(warmSpot)).map(({ order, left, state }) => ({ ...order, left, state })),
       locked: terms.map((t) => ({ id: lockedId(t.termSecs), ...t, on: !isOff(settings, lockedId(t.termSecs)) })),
@@ -4347,7 +4349,7 @@ export async function createLpServer({
     /** An order of the operator: others can take it, or parts of it, until it ends or is cancelled. */
     makeOrder: async (params) => {
       if (!offersLocks) throw new Error("this LP makes no contracts that lock the long side: start it with MANIFEST_V7=1 and MANIFEST_V9=1");
-      const order = newOrder(params, { id: `order-${crypto.randomBytes(5).toString("hex")}`, maxNotional, nowSecs: Math.floor(Date.now() / 1000) });
+      const order = newOrder(params, { id: `order-${crypto.randomBytes(5).toString("hex")}`, maxNotional, currencies: pairs.map((p) => p.split("-")[1]), nowSecs: Math.floor(Date.now() / 1000) });
       store.update((d) => {
         if ((d.orders || []).length >= MAX_ORDERS) throw new Error(`at most ${MAX_ORDERS} orders; cancel one first`);
         d.orders = [...(d.orders || []), order];

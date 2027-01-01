@@ -61,6 +61,8 @@ export function leftOf(order, taken) {
   return Math.max(0, cents(order.notional - taken.filter((t) => t.orderId === order.id).reduce((n, t) => n + Number(t.notional), 0)));
 }
 
+export const hasEnded = (order, nowSecs) => order.expiresAt !== null && nowSecs >= order.expiresAt;
+
 /**
  * What someone can take of it now: { left, min, max, state }. `lowest`: the smallest locked position
  * there can be at this price; `state`: "open", "filled" (less than the smallest part is left),
@@ -70,7 +72,7 @@ export function orderNow(order, { taken, lowest, maxNotional, nowSecs }) {
   const left = leftOf(order, taken);
   const min = Math.max(order.minNotional, lowest);
   const max = Math.min(left, maxNotional);
-  const state = order.expiresAt !== null && nowSecs >= order.expiresAt ? "expired" : left < order.minNotional ? "filled" : max < min ? "too small" : "open";
+  const state = hasEnded(order, nowSecs) ? "expired" : left < order.minNotional ? "filled" : max < min ? "too small" : "open";
   return { left, min, max, state };
 }
 
