@@ -131,6 +131,7 @@ function fresh({ sats = 200_000, life = { taker: 6 * DAY, maker: 5 * DAY } } = {
     w.activeP2pOrder = w._lastOrderSpot = null;
     w._p2pOpening = false;
     w._answerer = undefined;
+    delete w._refuseUnlocked;
     const id = (++txid).toString(16).padStart(64, "0");
     ark.coins.set(`${id}:0`, {
       txid: id, vout: 0, value: sats, owner: name, isSpent: false, script: hex.encode(w.userArkScript.pkScript),
@@ -138,13 +139,18 @@ function fresh({ sats = 200_000, life = { taker: 6 * DAY, maker: 5 * DAY } } = {
     });
   }
 }
-const post = (over = {}) =>
-  as("maker", (w) =>
+/** Until fresh(): the apps as they were before every long was locked, to see what they refuse besides that. */
+const withoutTheRule = () => Object.values(wallets).forEach((w) => (w._refuseUnlocked = () => {}));
+const post = (over = {}) => {
+  if (over.longLock === false) withoutTheRule();
+  return as("maker", (w) =>
     w.postP2pOrder({ side: "long", notional: 50, spotPrice: SPOT, fundingRateBpsPerDay: -2, termSecs: TERM, longLock: true, lockedOrders: true, ...over })
   );
+};
 const offer = () => verifyOfferEvent(published.findLast((e) => e.kind === 38384 && JSON.parse(e.content).availableLiquiditySats > 0));
 /** Take the order as the app does: from the offer in the order book. */
 const take = (over = {}, notional = 50) => {
+  if (over.longLock === false) withoutTheRule();
   const o = offer();
   const target = { pubkey: o.pubkey, preferNip17: true, offer: o, termSecs: o.termSecs, longLock: o.longLock === true, ...over };
   return as("taker", (w) => w.openPosition(notional, target, o.lpName, "USD", o.takerSide, { openMode: "fast" }));
@@ -295,7 +301,7 @@ test("a renewal keeps the lock and both watchtowers", async () => {
   }
 });
 
-test("such orders are off: not posted, not shown, never picked by the app itself", async () => {
+test("without the build flag such orders are off: not posted and not shown", async () => {
   assert.equal(LOCKED_P2P_ORDERS, false);
   fresh();
   await assert.rejects(post({ lockedOrders: undefined }), /not available yet/);
@@ -310,9 +316,8 @@ test("such orders are off: not posted, not shown, never picked by the app itself
   book.lockedOrders = true;
   assert.equal(book.getOffers().length, 1);
   const approved = o.oracleQuorum.oracles.map((x) => ({ pubkey: x.pubkey }));
-  assert.equal(pickAutoOffer(book.getOffers(), approved), null);
-  const plain = { ...o, longLock: undefined };
-  assert.equal(pickAutoOffer([o, plain], approved), plain);
+  assert.equal(pickAutoOffer(book.getOffers(), approved).id, o.id);
+  assert.equal(pickAutoOffer([{ ...o, longLock: undefined }], approved), null, "without the lock it is not used");
 });
 
 test("an order for more than the largest coin combines the coins first, and can be taken at once", async () => {
@@ -1306,11 +1311,11 @@ test("the amount of an order fits the amount field: sats for a long, else fiat",
 
 test("the user is asked before an open fee above 0.5%, and the app never picks such an order itself", async () => {
   fresh();
-  await post({ longLock: false, termSecs: DAY, spreadBps: 100 });
+  await post({ spreadBps: 100 });
   const o = offer();
   assert.match(openFeeText(o, 50), /1\.00% \(about \$0\.50\)/);
   assert.equal(openFeeText({ ...o, spreadBps: 50 }, 50), null);
-  assert.equal(openFeeText({ ...o, makerType: "lp" }, 50), null);
+  assert.match(openFeeText({ ...o, makerType: "lp" }, 50), /1\.00%/, "an LP that locks asks an opening fee too");
   assert.equal(openFeeText(undefined, 50), null);
   // an order can only show a whole number of basis points up to 5%
   const event = published.findLast((e) => e.kind === 38384);
@@ -1348,4 +1353,40 @@ test("the maker's watchtower comes first among the backups, once, and never repl
   assert.deepEqual(p2pBackupWatchtowers(p, [a], null), [a]);
   assert.deepEqual(p2pBackupWatchtowers(p, [a], "zz"), [a]);
   assert.deepEqual(p2pBackupWatchtowers("", [a], mine), []);
+});
+
+test("this app makes no contract that leaves the long free, as the short or the long, as the maker or the taker", async () => {
+  const text = /does not lock the long side until the end of its term/;
+  for (const side of ["long", "short"]) {
+    for (const longLock of [false, null, "true", 1]) {
+      fresh();
+      await assert.rejects(as("maker", (w) => w.postP2pOrder({ side, notional: 50, spotPrice: SPOT, termSecs: TERM, longLock, lockedOrders: true })), text);
+      assert.equal(published.length, 0);
+    }
+    // an order or an LP offer without the lock: not even a quote is asked
+    fresh();
+    await post({ side, longLock: false, termSecs: DAY, fundingRateBpsPerDay: 0 });
+    delete wallets.taker._refuseUnlocked;
+    let asked = 0;
+    forge = (_m, p) => (asked++, p);
+    const o = offer();
+    for (const lp of [o, { ...o, makerType: "lp" }]) {
+      const target = { pubkey: o.pubkey, preferNip17: true, offer: lp, termSecs: DAY };
+      await assert.rejects(as("taker", (w) => w.checkedQuote(50, target, "USD", o.takerSide)), text);
+      await assert.rejects(as("taker", (w) => w.openPosition(50, target, "x", "USD", o.takerSide, { openMode: "fast" })), text);
+      await assert.rejects(as("taker", (w) => w.openPosition(50, target, "x", "USD", o.takerSide, { openMode: "fast", minNotional: 40 })), text);
+    }
+    assert.equal(asked, 0);
+    nothingHappened();
+  }
+});
+
+test("an order without a lock that the browser kept from before is dropped at the next start", async () => {
+  fresh();
+  await post({ longLock: false, termSecs: DAY, expirySecs: DAY });
+  const key = [...stores.maker.keys()].find((k) => /my_p2p_order/.test(k) && !/fills/.test(k));
+  assert.ok(stores.maker.get(key));
+  delete wallets.maker._refuseUnlocked;
+  assert.equal(await reload(), null);
+  assert.equal(stores.maker.get(key) ?? null, null);
 });

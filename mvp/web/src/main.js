@@ -43,23 +43,12 @@ import {
 import { createMakeOrderForm } from "./make-order-form.js";
 import { loadMarketRates } from "./market-curve.js";
 import {
-  AUTO_ROLL_MAX_DRIFT_PCT,
-  AUTO_ROLL_RETRY_MS,
-  autoRollNewPositions,
-  autoRollStatusLine,
-  autoRollTermSecs,
   chooseGuardSpot,
-  describeAutoRollError,
   fetchSpotReadings,
   GUARD_SOURCE_TIMEOUT_MS,
-  isAutoRollDue,
   lpRelaysFromOffers,
   peerSpotTargets,
   NO_INDEPENDENT_SPOT_TEXT,
-  formatRollReason,
-  setAutoRollNewPositions,
-  worseRateText,
-  LOST_BOUNTY_TEXT,
   spotFromHealth,
 } from "./autoroll.js";
 import { l1CloseLabel, l1CloseTimes, l1PositionText } from "./l1-position.js";
@@ -139,7 +128,6 @@ import { createOwnPayoutTracker } from "./own-payouts.js";
 import { createTxQueue } from "./tx-queue.js";
 import { confirmingKind, stepShown, stuckStep, SAFE_TO_CLOSE_TEXT, WATCHTOWER_LATER_TEXT } from "./confirming.js";
 import { CLOSE_PREPARED_MAX_AGE_MS, OPEN_PREPARED_MAX_AGE_MS, createCombineAhead, createPreparer } from "./prepared.js";
-import { createRollCoordinator } from "./roll-flow.js";
 import { createAutoRecoverer } from "./auto-recover.js";
 import { coverWarning, estimatedPayoutSats, exitReserveOf, liquidationPriceOf, longPnl, marginSats, payoutText, userEquitySats } from "./settle-check.js";
 import { accrualEnd } from "./dispute-manifest.js";
@@ -170,6 +158,7 @@ import {
   confirmedCoverLimits,
   coverAmount,
   coverConfirmText,
+  coverCostBps,
   coverFallPct,
   coverMaxSats,
   coverRecord,
@@ -186,7 +175,7 @@ import {
 import { positionSummary, showToFiat, simpleViewHint } from "./simple-view.js";
 import { createOfferPick } from "./offer-pick.js";
 import { orderRange, rangeText } from "./order-parts.js";
-import { appMayTake, offerFitsSide, pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
+import { locksLong, offerFitsSide, pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
 import { collectScanInputs } from "./position-scan.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
 import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
@@ -933,25 +922,6 @@ function renderTxSteps() {
     el.hidden = !text;
   });
 }
-
-const rollFlow = createRollCoordinator({
-  prepare: (id, opts) => appWallet.prepareRoll(id, opts),
-  commit: (prepared) =>
-    withTxStatus(
-      (onStatus, onSafe) =>
-        runOwnPayoutOp(
-          () =>
-            appWallet.commitRoll(prepared, {
-              onStatus,
-              onSafeToClose: () => onSafe(prepared.positionId, { newContract: true }),
-            }),
-          (r) => r?.lastRollUserSurplusSats
-        ),
-      { card: prepared.positionId }
-    ),
-  runInQueue: (label, fn) => walletTx.run(label, fn),
-  isBusy: () => walletTx.busy(),
-});
 
 const autoRecoverer = createAutoRecoverer({
   runLock: (id) => walletTx.run(`Recovering ${id}`, () => appWallet.recoverStuckLock(id)),
@@ -1705,21 +1675,18 @@ function getActiveTradeNotionalFiat() {
 /** Whether `o` is the live order of this wallet, which it cannot take itself. */
 const isOwnOrder = (o) => o.makerType === "p2p" && o.pubkey === appWallet?.nostrKey?.pubHex;
 
-/**
- * The offer to use now. `unattended`: for the app itself, which opens the stable side with an amount
- * of its own, so never an order of another user (that has amounts of its own) and never a locked term,
- * also not when the user picked one for a trade of their own: both can ask a high opening fee.
- */
-function getSelectedLp({ unattended = false } = {}) {
+/** The offers that can be taken: with the long side locked. The others only guide the rate of an order. */
+const takeableOffers = (query) => orderBook.getOffers(query).filter(locksLong);
+
+/** The offer to use now for what the user chose; without one, { pubkey: null, url: "" }. */
+function getSelectedLp() {
   const amt = getActiveTradeNotionalFiat();
-  const offers = orderBook
-    .getOffers({ pair: activePair(), side: unattended ? "short" : activeSide, notionalFiat: amt })
-    .filter((o) => (unattended ? appMayTake(o) : offerFitsSide(o, activeSide) && !isOwnOrder(o)));
+  const offers = takeableOffers({ pair: activePair(), side: activeSide, notionalFiat: amt }).filter(
+    (o) => offerFitsSide(o, activeSide) && !isOwnOrder(o)
+  );
   const picked = offerPick.key ? offers.find((o) => offerKeyOf(o) === offerPick.key) : null;
-  const chosen = picked || pickAutoOffer(offers, getEffectiveNostraclePool());
-  if (!chosen) {
-    return { url: getLpUrl(), lpName: "Fallback LP", pubkey: null, fromOrderbook: false };
-  }
+  const chosen = picked || pickAutoOffer(offers, getEffectiveNostraclePool(), activeSide);
+  if (!chosen) return { url: "", lpName: "", pubkey: null };
   return {
     // picking an offer accepts the oracles shown at that moment, not what it says later
     acceptOracles: Boolean(picked) && sameQuorum(offerPick.quorum, picked.oracleQuorum),
@@ -1731,7 +1698,6 @@ function getSelectedLp({ unattended = false } = {}) {
     longLock: chosen.longLock === true,
     preferNip17: !chosen.endpointUrl,
     relays: Array.isArray(chosen.nip17Relays) ? chosen.nip17Relays : [],
-    fromOrderbook: true,
     offer: chosen,
   };
 }
@@ -1749,12 +1715,8 @@ function offerOraclesHtml(quorum) {
   return `Oracles ${r.threshold} of ${r.oracles.length}: ${items.join(" · ")}`;
 }
 
-/** The Auto-Roll choice next to the Lock button; off and fixed for a P2P maker and a locked term, which cannot roll. */
-function renderLockAutoRoll(selected) {
-  const box = $("lock-autoroll");
-  const never = selected.offer?.makerType === "p2p" || selected.longLock;
-  box.disabled = never;
-  box.checked = !never && autoRollNewPositions();
+/** What the app does for a new position by itself, next to the Lock button. */
+function renderLockChoices() {
   $("lock-autocover-row").classList.toggle("hidden", activeSide === "long");
 }
 
@@ -2056,6 +2018,14 @@ function pickOffer(offerKey, offer, wanted = getActiveTradeNotionalFiat()) {
   fetchQuoteUi();
 }
 
+/** Why there is nothing to take for what the user chose. */
+function noOfferText(pair = activePair()) {
+  if (!orderBook.relaysAnswered) return "Scanning Nostr relays for live offers…";
+  if (takeableOffers({ pair }).length) return "No offer takes this side and amount now. Try another amount, or make an order yourself.";
+  if (orderBook.getOffers({ pair }).length) return "No offer locks the long side until the end of a term now, and the app takes no other. You can make an order yourself.";
+  return `${noLiveOfferText({ answered: true, lastSeen: orderBook.getLastSeenLp() })}. Quotes appear as soon as an LP publishes again.`;
+}
+
 let pickFits = true; // whether the picked offer is the one in use
 
 function renderOrderBook() {
@@ -2064,7 +2034,7 @@ function renderOrderBook() {
   const amt = getActiveTradeNotionalFiat();
   const pair = activePair();
   const sym = curSym();
-  const offers = orderBook.getOffers({ pair, side: activeSide, notionalFiat: amt });
+  const offers = takeableOffers({ pair, side: activeSide, notionalFiat: amt });
   const oracle = orderBook.getOrderbookPrice({ pair });
   const selected = getSelectedLp();
   // Someone else took a part of the picked order, or the user wants more than it takes: another offer is used
@@ -2078,7 +2048,7 @@ function renderOrderBook() {
   }
   renderNostracles(selected.offer?.oracleQuorum);
   renderSelectedOracles(selected);
-  renderLockAutoRoll(selected);
+  renderLockChoices();
 
   if (oracle.medianMidUsd) {
     const pofTag = oracle.isSybilResistant
@@ -2089,24 +2059,24 @@ function renderOrderBook() {
     `;
   } else {
     $("ob-oracle-bar").innerHTML = `
-      ${pair} Price Oracle: <strong>—</strong> <span class="muted">(waiting for signed LP offers; using fallback LP)</span>
+      ${pair} Price Oracle: <strong>—</strong> <span class="muted">(waiting for signed LP offers)</span>
     `;
   }
 
-  const best = pickAutoOffer(offers.filter((o) => offerFitsSide(o, activeSide) && !isOwnOrder(o)), getEffectiveNostraclePool());
+  const best = pickAutoOffer(offers.filter((o) => offerFitsSide(o, activeSide) && !isOwnOrder(o)), getEffectiveNostraclePool(), activeSide);
   $("ob-auto-btn").textContent = offerPick.key ? "Switch to Auto Best" : "Auto Best ✓";
 
   const obToggle = $("ob-toggle-btn");
   if (obToggle) {
     const isOpen = !$("orderbook-drawer")?.classList.contains("hidden");
     const bestLabel = best?.lpName || selected.lpName;
-    const countTxt = offers.length > 0 ? `${offers.length} offer${offers.length === 1 ? "" : "s"} · Best: ${bestLabel}` : "fallback LP";
+    const countTxt = offers.length > 0 ? `${offers.length} offer${offers.length === 1 ? "" : "s"} · Best: ${bestLabel}` : "no offers";
     obToggle.textContent = isOpen ? `Hide Order Book (${countTxt}) ▴` : `Compare Offers (${countTxt}) ▾`;
   }
 
   const container = $("orderbook-list");
   if (offers.length === 0) {
-    container.innerHTML = `<div class="empty">No active Nostr <code>kind:38384</code> ${pair} offers yet — fallback LP URL is used.</div>`;
+    container.innerHTML = `<div class="empty">${noOfferText(pair)}</div>`;
     return;
   }
 
@@ -2623,16 +2593,6 @@ function fmtTimeLeft(secs) {
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
-function getRollReason(pos, nowSecs) {
-  const posCur = (pos.currency || "USD").toUpperCase();
-  const liveOffers = orderBook.getOffers({
-    pair: `BTC-${posCur}`,
-    side: pos.side === "long" ? "long" : "short",
-    notionalFiat: Number(pos.notional ?? pos.notionalUsd ?? 0),
-  });
-  return formatRollReason(pos, liveOffers.filter((o) => !o.longLock), nowSecs);
-}
-
 let closedPositionsOpen = false; // renderPositions rewrites the list, so keep these outside it
 // Open by default: a position may need attention (a lock to recover, an expired term)
 let fiatPegsOpen = true;
@@ -2779,7 +2739,6 @@ function updateWalletView() {
     nowSecs: Math.floor(nowMs / 1000),
     expiringIds,
     sweptIds,
-    blockedIds: [...autoRollStatus].filter(([, st]) => st.state === "blocked").map(([id]) => id),
     stuckTxs: stuckTxs.filter((t) => !t.positionId).length,
   });
   const hint = simpleViewHint({
@@ -2847,9 +2806,7 @@ function renderPositions() {
         isLong && isOpen ? longPnl(p, pSpot, nowSecs) : { fiat: 0, pct: 0 };
       const longPnlSign = longPnlFiat >= 0 ? "+" : "-";
       const keyClosed = isOpen && contractKeyState(p, nowSecs) === "closed"; // Arkade signs no more for it
-      // a contract that locks the long side is not rolled: a new lock is a new contract and opening fee
-      const noRoll = Boolean(longLockOf(p.disputeManifest));
-      const rollHint = isOpen && !keyClosed && !noRoll ? getRollReason(p, nowSecs) : null;
+      const unlocked = isOpen && !isLong && !longLockOf(p.disputeManifest);
       const wtStatusHtml = configuredWt
         ? watchtowerConfirmed(p, configuredWt)
           ? isOpen && !p.onchain && tooDeepForWatchtower(contractCoins[p.vtxoTxid])
@@ -3035,18 +2992,13 @@ function renderPositions() {
              </div>
              ${l1DrawerHtml}`
           : `<div class="action-row">
-               ${noRoll ? "" : `<button class="btn ${rollHint?.urgent || rollHint?.good ? "primary" : "secondary"} small" data-roll="${p.positionId}" ${legacy || !arkOnlineState || !policy.canRollOrRenew ? "disabled" : ""}>Roll Position</button>`}
                <button class="btn danger small" data-close="${p.positionId}" ${legacy || !arkOnlineState || !closeVerdict?.ok ? "disabled" : ""} title="${escapeHtml(closeVerdict?.title || "")}">Close at Spot</button>
                ${closeVerdict && !closeVerdict.ok ? `<span class="close-reason" title="${escapeHtml(closeVerdict.title)}">⚠ ${escapeHtml(closeVerdict.text)}${closeVerdict.offerNostracles ? ` · <button class="link-btn warn" data-nostracle-exit="${p.positionId}" title="Opens ⚡ Emergency with the forced exit through the Nostracles, which settles without the LP">Exit with the Nostracles →</button>` : ""}</span>` : ""}
              </div>
-             ${!arkOnlineState ? `<div class="autoroll-status warn">⚠ Arkade server offline — Roll &amp; Close at Spot paused. Use <strong>⚡ Emergency / L1</strong> below to unroll to L1.</div>` : ""}
+             ${!arkOnlineState ? `<div class="autoroll-status warn">⚠ Arkade server offline — Close at Spot paused. Use <strong>⚡ Emergency / L1</strong> below to unroll to L1.</div>` : ""}
              <div class="wt-footer">
                <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
                  ${wtStatusHtml}
-                 ${legacy || noRoll ? "" : `<label class="autoroll-toggle" title="Automatically roll when 50% of the contract term has elapsed (while wallet is open, with ±0.5% spot verification)">
-                   <input type="checkbox" data-autoroll="${p.positionId}" ${p.autoRoll ? "checked" : ""} />
-                   <span>Auto-Roll (50%)</span>
-                 </label>`}
                  ${legacy || isLong ? "" : `<label class="autoroll-toggle" title="When BTC fell 25%, half of the other side's money is gone. The app then closes this position and opens it again at the price of that moment, so that you are covered about 50% down again. The yield and the term are those of the new offer. Only while this app is open, for at most 0.5%, and only when the other side signs along. When it does not, the position stays open and you decide.">
                    <input type="checkbox" data-autocover="${escapeHtml(p.positionId)}" ${autoCoverOn(p) ? "checked" : ""} />
                    <span>Renew at −25%</span>
@@ -3058,7 +3010,7 @@ function renderPositions() {
                </div>
              </div>
              ${drawerHtml}
-             <div data-autoroll-status="${p.positionId}" class="autoroll-status" hidden></div>`
+             ${unlocked ? `<div class="autoroll-status warn">⚠ This position is from before the other side was always locked: it can close at any time. Close it and lock the amount again to have it locked for the term.</div>` : ""}`
         : "";
       return `
         <details class="pos-item" data-pos-details="${escapeHtml(p.positionId)}"${expanded ? " open" : ""}>
@@ -3109,11 +3061,6 @@ function renderPositions() {
           </div>
           ${coverWarn ? `<div class="roll-hint">${escapeHtml(coverWarn)}${coverDue ? coverActionsHtml(p) : ""}</div>` : ""}
           ${
-            isOpen && !p.onchain && rollHint
-              ? `<div class="roll-hint ${rollHint.good ? "good" : ""}">${rollHint.text}</div>`
-              : ""
-          }
-          ${
             isOpen && legacy
               ? `<div class="autoroll-status warn">⚠ ${LEGACY_POSITION_TEXT}</div>`
               : ""
@@ -3159,7 +3106,6 @@ function renderPositions() {
   container.querySelector("details.pos-closed")?.addEventListener("toggle", (e) => {
     closedPositionsOpen = e.target.open;
   });
-  renderAutoRollStatus();
   renderTxSteps();
 
   container.querySelectorAll("[data-copy-text]").forEach((el) => {
@@ -3181,95 +3127,6 @@ function renderPositions() {
     btn.onclick = () => {
       if (walletBusyGuard()) return;
       renewPositionNow(btn.getAttribute("data-anchor"), { allowPaid: true, userPays: true, reason: "batch-at-open" });
-    };
-  });
-
-  container.querySelectorAll("[data-autoroll]").forEach((cb) => {
-    cb.onchange = () => {
-      const id = cb.getAttribute("data-autoroll");
-      const map = loadPositions();
-      if (!map[id]) return;
-      map[id].autoRoll = Boolean(cb.checked);
-      savePositions(map);
-      showToast(
-        cb.checked
-          ? `↻ Auto-Roll enabled for ${id} (rolls automatically at 50% term while this wallet tab is open)`
-          : `Auto-Roll disabled for ${id}`,
-        3500
-      );
-      autoRollStatus.delete(id);
-      autoRollLastAttempt.delete(id);
-      renderAutoRollStatus();
-      if (cb.checked) checkAutoRolls();
-    };
-  });
-
-  container.querySelectorAll("[data-roll]").forEach((btn) => {
-    const posId = btn.getAttribute("data-roll");
-    if (rollFlow.isPreparing(posId)) {
-      btn.disabled = true;
-      btn.textContent = "Checking LP…";
-    }
-    btn.onclick = async () => {
-      const id = btn.getAttribute("data-roll");
-      if (walletBusyGuard()) return;
-      if (rollFlow.isPreparing(id)) return;
-      btn.disabled = true;
-      btn.textContent = "Checking LP…";
-      let rollPendingId = null;
-      try {
-        const curPos = loadPositions()[id];
-        const rolled = await rollFlow.run(id, {
-          label: `Rolling ${id}`,
-          opts: { relays: curPos ? positionLpTarget(curPos).relays : [] },
-          // a click may accept a somewhat worse rate or lose the bounty, but not unseen
-          confirm: (prepared) =>
-            (prepared.newRate >= prepared.baseRate ||
-              window.confirm(worseRateText(prepared.baseRate, prepared.newRate))) &&
-            (!prepared.losesBounty || window.confirm(LOST_BOUNTY_TEXT)),
-          onCommitStart: () => {
-            btn.textContent = "Rolling…";
-            const rCur = (curPos?.currency || activeCurrency || "USD").toUpperCase();
-            const rSpot = spots[rCur] || spots.USD || 0;
-            const estSats =
-              curPos && rSpot > 0
-                ? Math.round((computeAccruedInterestUsd(curPos, Date.now()) / rSpot) * 1e8)
-                : 0;
-            if (estSats >= 330) {
-              rollPendingId = pendingDeltas.add({
-                deltas: { spending: estSats },
-                baseline: currentTierBalances(),
-                sticky: false,
-              });
-              renderPendingDeltas();
-            }
-          },
-        });
-        if (!rolled) {
-          showToast("Not rolled: your position is unchanged", 3500);
-          renderPositions();
-          return;
-        }
-        const rCur = (rolled.currency || "USD").toUpperCase();
-        const rSym = curSym(rCur);
-        const paidSats = Number(rolled.lastRollUserSurplusSats || 0);
-        const carried = Number(rolled.carriedInterestUsd || 0);
-        const detail =
-          paidSats > 0
-            ? `+${paidSats.toLocaleString()} sats (yield & rebalance) added to your Available BTC balance`
-            : `${fmtInterestFiat(carried, rCur)} yield carried forward (pays out to BTC balance once ≥ 330 sats)`;
-        showToast(`Rolled #${rolled.rollCount} at ${rSym}${rolled.openSpotUsd} — ${detail}`, 5500);
-        await refresh();
-      } catch (e) {
-        reportCaught(e, "group");
-        if (e?.code === "already-preparing") return;
-        showToast(`Roll failed: ${e.message}`, 5000);
-        btn.disabled = false;
-        btn.textContent = "Roll Position";
-      } finally {
-        pendingDeltas.remove(rollPendingId);
-        renderPendingDeltas();
-      }
     };
   });
 
@@ -5656,11 +5513,15 @@ function fiatSendPreview(debit, { margin = 0 } = {}) {
     const map = loadPositions();
     const closes = plan.close.map((x) => escapeHtml(fiatPositionText(map[x.positionId]))).join(" and ");
     const rest = restToOpen(plan, plan.debit);
+    const again = rest.length ? coverTarget(plan.from, rest[0])?.offer : null;
+    const cost = again ? (coverCostBps(again) * rest.reduce((s, n) => s + n, 0)) / 10_000 : 0;
     return (
       `↻ Releases ${closes}` +
       (rest.length ? `, then locks ${rest.map((n) => fmtFiat(n, plan.from.currency)).join(" + ")} again.` : ".") +
+      (again ? ` The other side is then locked for ${Math.round(again.termSecs / 86_400)} days; the opening fee is ${cost < 0.01 ? `less than ${fmtFiat(0.01, plan.from.currency)}` : `about ${fmtFiat(cost, plan.from.currency)}`}.` : "") +
+      (rest.length && !again ? ` <span class="accent-red">No LP offer locks the other side for that now, so it cannot be sent this way yet.</span>` : "") +
       (rest.length && lastAvailSats < 100
-        ? ` <span class="muted">Spending is empty, so the LP's spread can make that up to ${fmtFiat(rest.reduce((s, n) => s + slackOf(n), 0), plan.from.currency)} less.</span>`
+        ? ` <span class="muted">Spending is empty, so the opening fee can make that up to ${fmtFiat(rest.reduce((s, n) => s + slackOf(n), 0), plan.from.currency)} less.</span>`
         : "")
     );
   } catch (err) {
@@ -5672,8 +5533,8 @@ function fiatSendPreview(debit, { margin = 0 } = {}) {
 // Offers that just failed to open a renewed position: the next try takes another one, if there is
 const coverFailedOffers = new Set();
 /**
- * Where a position is opened again to renew its protection: the best LP within `limits`, or null (see
- * renew-cover.js). `dearer`: the best one beyond them, which only the user can accept.
+ * Where the app opens a stable position by itself, or opens `pos` again: the best LP within `limits`, or
+ * null (see pickCoverOffer). `dearer`: the best one beyond them, which only the user can accept.
  */
 function coverTarget(pos, notional, { offerKey = null, limits = RENEW_COVER_LIMITS, dearer = false } = {}) {
   const offer = (dearer ? pickDearerOffer : pickCoverOffer)(
@@ -5741,41 +5602,11 @@ async function releasedForCover(positionId) {
   throw new Error("The released bitcoin is not in Spending");
 }
 
-/** Where the rest is locked again: the same LP, with its current offer when there is one. */
-function fiatReopenTarget(from, notional) {
-  const offers = orderBook.getOffers({ pair: `BTC-${from.currency}`, notionalFiat: notional });
-  // not one with a locked term: that would ask an opening fee again without the user seeing it
-  const lpOffers = offers.filter(appMayTake);
-  if (isP2pPosition(from)) {
-    const offer =
-      lpOffers.find((o) => Number(o.termSecs || 86_400) === Number(from.termSecs || 86_400)) || lpOffers[0];
-    if (!offer) {
-      throw new Error(`No live LP offer available to lock the remaining ${from.currency} again`);
-    }
-    return {
-      url: offer.endpointUrl || "",
-      pubkey: offer.pubkey,
-      lpName: offer.lpName || "LP",
-      preferNip17: !offer.endpointUrl,
-      relays: Array.isArray(offer.nip17Relays) ? offer.nip17Relays : [],
-      termSecs: Number(offer.termSecs || from.termSecs || 86_400),
-      offer,
-      acceptOracles: false,
-    };
-  }
-  const mine = lpOffers.filter((o) => o.pubkey === from.lpPubkey);
-  const offer = mine.find((o) => Number(o.termSecs || 86_400) === from.termSecs) || mine[0];
-  return {
-    url: offer ? offer.endpointUrl || "" : from.lpUrl,
-    pubkey: from.lpPubkey,
-    lpName: offer?.lpName || from.lpName || "LP",
-    preferNip17: offer ? !offer.endpointUrl : from.lpTransport === "nostr-nip17",
-    relays: Array.isArray(offer?.nip17Relays) ? offer.nip17Relays : [],
-    termSecs: Number(offer?.termSecs || from.termSecs),
-    offer: offer || { oracleQuorum: from.oracleQuorum },
-    // the user accepted these oracles when opening the position that is now replaced
-    acceptOracles: !offer || sameQuorum(offer.oracleQuorum, from.oracleQuorum),
-  };
+/** The same for an amount that must be locked now: what was received, or the rest of a payment (`from`). */
+function autoLockTarget(from, notional) {
+  const target = coverTarget(from, notional);
+  if (!target) throw new Error(`No LP offer now that locks the other side for ${fmtFiat(notional, from.currency)} at ${RENEW_COVER_LIMITS.maxFeeBps / 100}% or less`);
+  return target;
 }
 
 const fiatOwner = () => appWallet?.userKey?.pubHex || null;
@@ -5818,7 +5649,7 @@ function fiatSendWallet(btn, needSats = 0) {
     open: async ({ notional, minNotional, currency, from, tag }) => {
       if (btn) btn.textContent = `Locking the other ${fmtFiat(notional, currency)}…`;
       const limits = from.limits || RENEW_COVER_LIMITS;
-      const target = from.cover ? await awaitCoverTarget(from, notional, { offerKey: from.offerKey, limits }) : fiatReopenTarget(from, notional);
+      const target = from.cover ? await awaitCoverTarget(from, notional, { offerKey: from.offerKey, limits }) : autoLockTarget(from, notional);
       if (!target) {
         const dear = coverTarget(from, notional, { limits, dearer: true });
         throw new Error(dear ? `${dearerText(dear.offer, notional, currency)}. Tap Finish now to decide` : `No live LP offer available to open ${fmtFiat(notional, currency)} again`);
@@ -5827,7 +5658,6 @@ function fiatSendWallet(btn, needSats = 0) {
       const progress = startTxStatus();
       const pos = await appWallet
         .openPosition(notional, target, target.lpName, currency, "short", {
-          autoRoll: from.autoRoll,
           autoCover: from.autoCover,
           fiatSendTag: tag,
           minNotional,
@@ -6060,7 +5890,6 @@ async function renewCoverOf(id, { autoSpot = 0 } = {}) {
       amount,
       offerKey: offerKeyOf(target.offer),
       limits: target.dearer ? confirmedCoverLimits(quote, target.offer) : null,
-      autoRoll: isP2pPosition(p) ? autoRollNewPositions() : p.autoRoll === true,
       autoCover: autoCoverOn(p),
     });
     const smaller = await withFiatSendLock(() =>
@@ -6198,8 +6027,7 @@ function positionOraclesHtml(p) {
 }
 
 let autoOnboardInFlight = false;
-let autoRollInFlight = false;
-const autoRollLastAttempt = new Map();
+let resumingSteps = false;
 // A roll or close left half done is tried again at most this often (each try waits on the LP)
 const CHECKPOINT_RESUME_RETRY_MS = 5 * 60_000;
 const checkpointResumeLastAttempt = new Map();
@@ -6280,9 +6108,6 @@ async function secureSignedCoins() {
     securingCoins = false;
   }
 }
-
-// Last auto-roll attempt per position: { state: "blocked"|"rolling", text, at }
-const autoRollStatus = new Map();
 
 // A v6 (blind oracle) forced exit has two phases. Phase 1 locks the coin to a price slot at most
 // ~11 min ahead; Phase 2 settles at that slot's price. While the app is open it shows a countdown
@@ -6448,12 +6273,9 @@ async function checkOpenPositionLps() {
   }
 }
 
-// The ±0.5% guard needs a FRESH spot: `spots` is only filled at load and on user actions,
-// so after hours with the tab open it is stale and every LP roll quote looked like a >0.5% deviation.
-// The spot must also be INDEPENDENT of the LP being rolled, else that LP is checked against
-// itself: take the median of other order-book LPs' /health and public exchange feeds, and fall
-// back to the position's own LP /health only when none of them answers (shown on the card).
-const autoRollGuard = new Map(); // positionId -> last chooseGuardSpot() result
+// The price check of a renewal needs a FRESH spot: `spots` is only filled at load and on user actions.
+// It must also be INDEPENDENT of the position's LP, else that LP is checked against itself: the median
+// of other order-book LPs' /health and public exchange feeds.
 
 function withTimeout(promise, ms, what) {
   let timer;
@@ -6489,124 +6311,23 @@ async function fetchGuardSpot(cur, p) {
   const guard = chooseGuardSpot({ independent });
   if (!guard) {
     const lastErr = peerSettled.find((s) => s.status === "rejected")?.reason || null;
-    console.warn(`[auto-roll] ${p.positionId}: no independent ${cur} spot${lastErr?.message ? ` (${lastErr.message})` : ""}`);
+    console.warn(`[guard price] ${p.positionId}: no independent ${cur} spot${lastErr?.message ? ` (${lastErr.message})` : ""}`);
     throw new Error(NO_INDEPENDENT_SPOT_TEXT);
   }
   noteSpot(cur, guard.spot);
-  autoRollGuard.set(p.positionId, guard);
   return guard;
 }
 
-function setAutoRollStatus(p, state, text) {
-  const prev = autoRollStatus.get(p.positionId);
-  autoRollStatus.set(p.positionId, { state, text, at: Date.now() });
-  if (state === "blocked" && prev?.text !== text) {
-    showToast(`⚠ Auto-Roll blocked for ${p.positionId}: ${text}`, 7000);
-  }
-  renderAutoRollStatus();
-}
-
-function renderAutoRollStatus() {
-  const map = loadPositions();
-  document.querySelectorAll("[data-autoroll-status]").forEach((el) => {
-    const id = el.getAttribute("data-autoroll-status");
-    const line = hasLegacyDisputeLeaf(map[id])
-      ? null
-      : autoRollStatusLine(map[id], autoRollStatus.get(id), Date.now(), autoRollGuard.get(id));
-    el.textContent = line ? line.text : "";
-    el.className = `autoroll-status ${line ? line.tone : ""}`;
-    el.hidden = !line;
-  });
-}
-
-async function checkAutoRolls() {
-  if (!appWallet || autoRollInFlight || walletTx.busy()) return;
+/** A roll or close that was left half done goes on (rolls are of before every long was locked). */
+async function checkHalfDoneSteps() {
+  if (!appWallet || resumingSteps || walletTx.busy()) return;
   const nowMs = Date.now();
-  const nowSecs = Math.floor(nowMs / 1000);
-  if (positionsToResume(loadPositions(), nowSecs).length) {
-    autoRollInFlight = true;
-    try {
-      await resumeHalfDoneSteps(nowMs);
-    } finally {
-      autoRollInFlight = false;
-    }
-  }
-  const due = Object.values(loadPositions()).filter(
-    (p) => isAutoRollDue(p, nowSecs) && !hasLegacyDisputeLeaf(p) && !p.checkpointInFlight
-  );
-  renderAutoRollStatus();
-  if (due.length === 0) return;
-
-  autoRollInFlight = true;
+  if (!positionsToResume(loadPositions(), Math.floor(nowMs / 1000)).length) return;
+  resumingSteps = true;
   try {
-    for (const p of due) {
-      const lastTry = autoRollLastAttempt.get(p.positionId) || 0;
-      if (nowMs - lastTry < AUTO_ROLL_RETRY_MS) continue;
-      autoRollLastAttempt.set(p.positionId, nowMs);
-
-      const pCur = (p.currency || "USD").toUpperCase();
-      let autoRollPendingId = null;
-      try {
-        const guard = await fetchGuardSpot(pCur, p);
-        renderAutoRollStatus();
-        const liveSpot = guard.spot;
-        const target = positionLpTarget(p);
-        const rolled = await rollFlow.run(p.positionId, {
-          label: `Auto-Roll ${p.positionId}`,
-          opts: {
-            expectedSpot: liveSpot,
-            maxSpotDriftPct: AUTO_ROLL_MAX_DRIFT_PCT,
-            relays: target.relays,
-            auto: true,
-          },
-          skipIfBusyBeforeCommit: true,
-          onCommitStart: () => {
-            setAutoRollStatus(p, "rolling", "");
-            const estSats =
-              liveSpot > 0
-                ? Math.round((computeAccruedInterestUsd(p, Date.now()) / liveSpot) * 1e8)
-                : 0;
-            if (estSats >= 330) {
-              autoRollPendingId = pendingDeltas.add({
-                deltas: { spending: estSats },
-                baseline: currentTierBalances(),
-                sticky: false,
-              });
-              renderPendingDeltas();
-            }
-          },
-        });
-        if (!rolled) {
-          // User started another transaction while checking LP — yield cleanly and retry next check
-          autoRollLastAttempt.delete(p.positionId);
-          continue;
-        }
-        autoRollStatus.delete(p.positionId);
-        autoRollLastAttempt.delete(p.positionId);
-        const rSym = curSym((rolled.currency || pCur).toUpperCase());
-        const paidSats = Number(rolled.lastRollUserSurplusSats || 0);
-        const detail =
-          paidSats > 0
-            ? `+${paidSats.toLocaleString()} sats yield paid to Available BTC`
-            : `term reset (${fmtTimeLeft(autoRollTermSecs(p))})`;
-        showToast(
-          `↻ Auto-rolled #${rolled.rollCount} at ${rSym}${rolled.openSpotUsd} — ${detail}${guard.selfOnly ? ` (${guard.note})` : ""}`,
-          6000
-        );
-        await refresh();
-      } catch (err) {
-        reportCaught(err, "checkAutoRolls");
-        if (err?.code === "already-preparing") continue;
-        const reason = describeAutoRollError(err);
-        console.warn(`[auto-roll] ${p.positionId} blocked (${reason.kind}):`, err?.message || err);
-        setAutoRollStatus(p, "blocked", reason.text);
-      } finally {
-        pendingDeltas.remove(autoRollPendingId);
-        renderPendingDeltas();
-      }
-    }
+    await resumeHalfDoneSteps(nowMs);
   } finally {
-    autoRollInFlight = false;
+    resumingSteps = false;
   }
 }
 let autoOnboardFailed = false;
@@ -6733,10 +6454,10 @@ function applyLpStatusPillUi({ selected, health = null, checking = false } = {})
     orderBookHasOffer,
     lpOnlineEntry: pk ? lpOnlineMap.get(pk) : null,
     checking,
-    fallbackText: noLiveOfferText({
-      answered: orderBook.relaysAnswered,
-      lastSeen: orderBook.getLastSeenLp(),
-    }),
+    fallbackText:
+      orderBook.getOffers().length && !takeableOffers().length
+        ? "No offer locks the long side now"
+        : noLiveOfferText({ answered: orderBook.relaysAnswered, lastSeen: orderBook.getLastSeenLp() }),
   });
   pill.textContent = res.text;
   pill.className = res.cls;
@@ -6993,9 +6714,7 @@ async function fetchQuoteUi() {
   if (amt <= 0) return;
   const selected = getSelectedLp();
   if (!selected.url && !selected.pubkey) {
-    $("quote-box").textContent = orderBook.relaysAnswered
-      ? `${noLiveOfferText({ answered: true, lastSeen: orderBook.getLastSeenLp() })}. Quotes appear as soon as an LP publishes again.`
-      : "Scanning Nostr relays for live LP offers…";
+    $("quote-box").textContent = noOfferText();
     return;
   }
   const cur = activeCurrency;
@@ -7193,7 +6912,7 @@ async function boot() {
         const sp = spots[cur] || spots.USD || 60000;
         const deltaFiat = Number(((deltaSats / 1e8) * sp).toFixed(2));
         if (deltaFiat >= 1) {
-          const selected = getSelectedLp({ unattended: true });
+          const selected = autoLockTarget({ currency: cur }, deltaFiat);
           autoStabilizeInFlightSats = deltaSats;
           pendingDeltas.remove("incoming-boarding");
           pendingDeltas.upsert("incoming-receive", {
@@ -7718,13 +7437,13 @@ async function boot() {
     if (available + released < leaving) throw new Error("This position does not release enough for the payment; choose a larger one");
     let needed = 0;
     for (const part of restToOpen(plan, plan.debit)) {
-      const q = await appWallet.checkedQuote(part, fiatReopenTarget(plan.from, part), plan.from.currency, "short");
+      const q = await appWallet.checkedQuote(part, autoLockTarget(plan.from, part), plan.from.currency, "short");
       needed += Number(q.userCollateralSats);
     }
     // _quoteForCoins may open 0.5% less; keep some of that for a price that moves meanwhile
     const missing = Math.ceil(needed * 0.997 - (available + released - leaving));
     if (missing > 0) {
-      throw new Error(`Spending has about ${missing} sats too few to lock the rest again (the LP's spread). Add bitcoin to Spending, or send the whole position`);
+      throw new Error(`Spending has about ${missing} sats too few to lock the rest again (the opening fee). Add bitcoin to Spending, or send the whole position`);
     }
 
     const result = await sendFromFiat({
@@ -8293,7 +8012,7 @@ async function boot() {
             for (const part of restToOpen(freshPlan.fiatPlan, freshPlan.fiatPlan.debit)) {
               const q = await appWallet.checkedQuote(
                 part,
-                fiatReopenTarget(freshPlan.fiatPlan.from, part),
+                autoLockTarget(freshPlan.fiatPlan.from, part),
                 freshPlan.fiatPlan.from.currency,
                 "short"
               );
@@ -8302,7 +8021,7 @@ async function boot() {
             const missing = Math.ceil(needed * 0.997 - (freshAvail + released - leaving));
             if (missing > 0) {
               throw new Error(
-                `Spending has about ${missing} sats too few to lock the rest again (the LP's spread). Lower the amount slightly or send Max`
+                `Spending has about ${missing} sats too few to lock the rest again (the opening fee). Lower the amount slightly or send Max`
               );
             }
             const maxClosedFiat = freshPlan.fiatPlan.close.reduce((sum, { positionId }) => {
@@ -9650,8 +9369,6 @@ async function boot() {
     renderOrderBook();
   };
 
-  $("lock-autoroll").checked = autoRollNewPositions();
-  $("lock-autoroll").onchange = (e) => setAutoRollNewPositions(e.target.checked);
   $("lock-autocover").checked = autoCoverNewPositions();
   $("lock-autocover").onchange = (e) => setAutoCoverNewPositions(e.target.checked);
   {
@@ -10437,14 +10154,10 @@ async function boot() {
         `⏳ <strong>Pending $${targetUsd.toFixed(2)} free Mutinynet USD backed by BTC…</strong> (2/2 locking into self-custody DLC)`;
     }
     try {
-      const lpTarget = {
-        url: "",
-        pubkey: res.lpPubHex,
-        preferNip17: true,
-        lpName: "LP-Home",
-      };
+      // just after the start the offers may not be in yet
+      const lpTarget = (await awaitCoverTarget({ currency: "USD" }, targetUsd)) || autoLockTarget({ currency: "USD" }, targetUsd);
       const welcomePos = await walletTx.run(`Locking $${targetUsd.toFixed(2)} welcome USD`, () =>
-        appWallet.openPosition(targetUsd, lpTarget, "LP-Home", "USD", "short")
+        appWallet.openPosition(targetUsd, lpTarget, lpTarget.lpName, "USD", "short")
       );
       autoStabilizeInFlightSats = 0;
       banner?.classList.add("hidden");
@@ -10532,16 +10245,13 @@ async function boot() {
     if (document.visibilityState === "visible") autoRefreshCoins();
   }, 30 * 60_000);
 
-  // Opt-in client-side Auto-Rollover (runs at 50% term elapsed while wallet is open)
-  // Runs in background tabs too (browsers throttle timers to ~1/min, which is enough):
-  // previously it only ran while the tab was visible, so a backgrounded wallet never rolled.
-  setTimeout(checkAutoRolls, 12_000);
+  setTimeout(checkHalfDoneSteps, 12_000);
   // Nostracle status on the position cards
   setTimeout(refreshNostracleReputation, 3_000);
   setInterval(() => {
     if (document.visibilityState === "visible") refreshNostracleReputation();
   }, 10 * 60_000);
-  setInterval(checkAutoRolls, 60_000);
+  setInterval(checkHalfDoneSteps, 60_000);
   setTimeout(checkCoverRenewals, 25_000);
   setInterval(checkCoverRenewals, 60_000);
   setInterval(secureSignedCoins, 60_000);
@@ -10576,7 +10286,7 @@ async function boot() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       tickInterest();
-      checkAutoRolls();
+      checkHalfDoneSteps();
       keepMyOrder(); // a phone stops the app while it is in the background
     } else {
       stopNearbyBroadcast();

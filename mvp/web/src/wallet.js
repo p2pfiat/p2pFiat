@@ -190,6 +190,8 @@ import {
 } from "./contract-check.js";
 import {
   LOCKED_NO_ROLL_TEXT,
+  NO_LOCK_TEXT,
+  UNLOCKED_NO_ROLL_TEXT,
   checkRenewedDelay,
   csvSequenceOf,
   lastDisputeDelaySecs,
@@ -1905,7 +1907,8 @@ export class BrowserP2pFiatWallet {
     const makerSide = side === "long" ? "long" : "short";
     const takerSide = makerSide === "long" ? "short" : "long";
     const cleanSpread = sanitizeP2pSpreadBps(spreadBps);
-    if (longLock && !lockedOrders) throw new Error("Orders that lock the long side are not available yet");
+    this._refuseUnlocked(longLock);
+    if (!lockedOrders) throw new Error("Orders that lock the long side are not available yet");
     if (!isP2pFeeBps(cleanSpread, { takerSide, longLock })) throw new Error("Only a long who is locked for the term can be paid an opening fee");
     if (!(Number(minNotional) > 0 && Number(minNotional) <= Number(notional))) throw new Error("The smallest part must be above 0 and at most the whole amount");
     const terms = { takerSide, notional: Number(notional), minNotional: Number(minNotional), spreadBps: cleanSpread, termSecs: Number(termSecs || 86_400), longLock: Boolean(longLock) };
@@ -2137,7 +2140,8 @@ export class BrowserP2pFiatWallet {
   /** After a reload: goes on with the order that this browser kept. Returns it, or null. */
   async resumeP2pOrder({ onOrderFilled = null, lockedOrders = LOCKED_P2P_ORDERS } = {}) {
     const ord = this.activeP2pOrder ? null : loadMyOrder(this.nostrKey?.pubHex, getArkUrl());
-    if (!ord || (ord.longLock && !lockedOrders)) return null;
+    if (ord && !ord.longLock) clearMyOrder(ord.id, getArkUrl()); // from before every long was locked
+    if (!ord?.longLock || !lockedOrders) return null;
     this._p2pQuotes = new Map();
     this._p2pPendingOpens = new Map();
     this.activeP2pOrder = { ...ord, kept: true, checkedAt: 0, onOrderFilled };
@@ -4301,6 +4305,7 @@ export class BrowserP2pFiatWallet {
     const cur = String(currency || "USD").toUpperCase();
     const posSide = side === "long" ? "long" : "short";
     const t = this._normalizeTarget(target);
+    this._refuseUnlocked(t.longLock);
     const [liveSpot, q] = await Promise.all([
       this._independentSpot({
         currency: cur,
@@ -5389,7 +5394,15 @@ export class BrowserP2pFiatWallet {
   }
 
   /**
-   * The long side is locked only when the quote says so, and then always. Such a term lasts longer
+   * The long side of every contract this wallet makes is locked until the end of its term, also when
+   * the long is this user (see NO_LOCK_TEXT).
+   */
+  _refuseUnlocked(longLock, why = NO_LOCK_TEXT) {
+    if (longLock !== true) throw new Error(why);
+  }
+
+  /**
+   * The contract locks the long side, as its quote says. Such a term lasts longer
    * than a coin on Arkade. When the LP does not renew it, only the user's own watchtower still
    * brings it onchain while the app is closed, so the contract must pay one.
    */
@@ -5397,6 +5410,7 @@ export class BrowserP2pFiatWallet {
     if (Boolean(q.longLock) !== Number(manifest?.manifest_version || 4) >= 9) {
       throw new Error(`LP contract ${q.longLock ? "does not lock" : "locks"} the long side, unlike its quote — refusing to sign`);
     }
+    this._refuseUnlocked(q.longLock);
     if (q.longLock) this._checkLockedBounty(manifest);
   }
 
@@ -5604,6 +5618,7 @@ export class BrowserP2pFiatWallet {
     if (hasLegacyDisputeLeaf(pos)) throw new Error(LEGACY_POSITION_TEXT);
     if (contractKeyState(pos) === "closed") throw new Error(KEY_CLOSED_TEXT);
     if (longLockOf(pos.disputeManifest)) throw new Error(LOCKED_NO_ROLL_TEXT);
+    this._refuseUnlocked(false, UNLOCKED_NO_ROLL_TEXT);
     const target = {
       url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
       pubkey: pos.lpPubkey || pos.lpPubHex || null,

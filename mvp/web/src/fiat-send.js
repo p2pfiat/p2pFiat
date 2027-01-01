@@ -41,6 +41,12 @@ export function canFundSend(p) {
   );
 }
 
+/** { lockSecs }: how much longer the long of `p` is locked, or nothing when it is not. */
+function lockLeft(p, nowSecs) {
+  const left = Number(longLockOf(p.disputeManifest)?.endsAt) - nowSecs;
+  return left > 0 ? { lockSecs: left } : {};
+}
+
 /**
  * Which positions to close to take `debit` off the wallet. `positions` are in order of preference
  * (the ones to give up first). The choice, within `currency` before any other:
@@ -53,7 +59,7 @@ export function canFundSend(p) {
  * may really leave (a swap fee that is not certain yet). `onBitcoin`: value of positions whose
  * contract is on Bitcoin, only to explain a shortage. The result is the record of the send.
  */
-export function planFiatSend({ positions, debit, currency, rate = () => 1, first = null, margin = 0, onBitcoin = 0, id = `send-${Date.now().toString(36)}` }) {
+export function planFiatSend({ positions, debit, currency, rate = () => 1, first = null, margin = 0, onBitcoin = 0, id = `send-${Date.now().toString(36)}`, nowSecs = Math.floor(Date.now() / 1000) }) {
   const want = cents(debit);
   if (!(want > 0)) throw new Error("Enter an amount to send");
   const all = (positions || []).map((p) => {
@@ -129,8 +135,9 @@ export function planFiatSend({ positions, debit, currency, rate = () => 1, first
       lpUrl: p.lpUrl || "",
       lpName: p.lpName || "",
       lpTransport: p.lpTransport || "",
-      // not a locked term again: the app does not take one by itself (see appMayTake)
-      termSecs: longLockOf(p.disputeManifest) ? 86_400 : Number(p.termSecs || 86_400),
+      termSecs: Number(p.termSecs || 86_400),
+      // the rest gets a lock for about the time that was left: a longer one costs more opening fee
+      ...lockLeft(p, nowSecs),
       autoRoll: p.autoRoll === true,
       autoCover: p.autoCover === true,
       oracleQuorum: p.oracleQuorum || null,

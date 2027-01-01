@@ -316,6 +316,8 @@ const startLp = () =>
     manifestV7: true, manifestV8: true,
   });
 const wallet = Object.create(W.BrowserP2pFiatWallet.prototype);
+// contracts from before every long was locked: they still have to close, renew and finish
+wallet._refuseUnlocked = () => {};
 const target = { pubkey: lpKey.pubHex, preferNip17: true, termSecs: DAY };
 test("start the LP", async () => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "lp-prepared-"));

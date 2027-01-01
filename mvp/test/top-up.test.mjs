@@ -132,6 +132,8 @@ const attach = async (extra) => {
   assert.fail("the LP has no price");
 };
 const wallet = Object.create(W.BrowserP2pFiatWallet.prototype);
+// contracts from before every long was locked: they still have to close, renew and finish
+wallet._refuseUnlocked = () => {};
 const target = { pubkey: lpKey.pubHex, preferNip17: true, termSecs: DAY };
 const callLp = async (_t, method, params) => {
   sent.push(method);

@@ -31,10 +31,11 @@ test("only open fiat positions that can be closed cooperatively pay for a send",
   }
 });
 
-test("the rest of a locked position is not asked back in its locked term", () => {
-  const locked = { termSecs: 91 * 86_400, disputeManifest: { manifest_version: 9, side: "short", ends_at: 1, long_exit_delay_secs: 1, user_pubkey_hex: "a", lp_pubkey_hex: "b" } };
-  assert.equal(plan([pos("a", 20, locked)], 5).from.termSecs, 86_400);
-  assert.equal(plan([pos("a", 20, { termSecs: 7 * 86_400 })], 5).from.termSecs, 7 * 86_400);
+test("the rest of a locked position is locked for about the time that was left", () => {
+  const lock = (ends_at) => ({ termSecs: 91 * 86_400, disputeManifest: { manifest_version: 9, side: "short", ends_at, long_exit_delay_secs: 1, user_pubkey_hex: "a", lp_pubkey_hex: "b" } });
+  const from = (extra) => plan([pos("a", 20, extra)], 5, { nowSecs: 1_000 }).from;
+  assert.equal(from(lock(1_000 + 20 * 86_400)).lockSecs, 20 * 86_400);
+  for (const none of [lock(1_000), lock(1), {}]) assert.ok(!("lockSecs" in from(none)), "nothing left, or never locked: the app chooses");
 });
 
 test("an exact position is preferred: nothing to open again", () => {

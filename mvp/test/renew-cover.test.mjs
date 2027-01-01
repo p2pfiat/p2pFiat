@@ -48,7 +48,7 @@ const pk = (c) => c.repeat(64);
 const quorum = (a, b) => ({ threshold: 2, oracles: [{ pubkey: pk(a) }, { pubkey: pk(b) }] });
 const approved = [{ pubkey: pk("a") }, { pubkey: pk("b") }];
 const offer = (offerKey, extra = {}) => ({
-  offerKey, makerType: "lp", canFill: true, pofVerified: true, spreadBps: 1, fundingRateBpsPerDay: 1, oracleQuorum: quorum("a", "b"), termSecs: 86_400, ...extra,
+  offerKey, makerType: "lp", canFill: true, pofVerified: true, spreadBps: 1, fundingRateBpsPerDay: 1, oracleQuorum: quorum("a", "b"), termSecs: 30 * 86_400, longLock: true, ...extra,
 });
 
 test("the offer: the best LP within the limits, with known oracles and proven funds", () => {
@@ -63,11 +63,20 @@ test("the offer: the best LP within the limits, with known oracles and proven fu
   assert.equal(pick([offer("x"), offer("y", { canFill: false })], { offerKey: "y" }), "x", "unless it is gone");
   assert.equal(pick([offer("x"), offer("y")], { offerKey: "x", failed: new Set(["x"]) }), "y", "or just failed");
   assert.equal(pick([offer("x")], { offerKey: "x", failed: new Set(["x"]) }), "x", "unless it is the only one");
-  // a locked long only for a position that had one, and then first
-  const locked = pos({ disputeManifest: { manifest_version: 9, side: "short" } });
-  assert.equal(pick([offer("l", { longLock: true }), offer("x")]), "x");
-  assert.equal(pick([offer("x"), offer("l", { longLock: true })], { pos: locked }), "l");
-  assert.equal(pick([offer("x")], { pos: locked }), "x");
+});
+
+test("the offer: always one that locks the long side, for the nearest term", () => {
+  const days = (d, extra = {}) => offer(`${d}`, { termSecs: d * 86_400, ...extra });
+  const pick = (p, offers = [days(270), days(90), days(30), days(7)]) => pickCoverOffer(offers, { pos: p, approved })?.offerKey ?? null;
+  const locked = (d) => pos({ termSecs: d * 86_400, disputeManifest: { manifest_version: 9, side: "short" } });
+  assert.equal(pick(pos()), "30", "one that was never locked gets about a month, whatever its term was");
+  assert.equal(pick({ currency: "USD" }), "30", "so does a new one");
+  assert.equal(pick(locked(90)), "90");
+  assert.equal(pick({ ...pos(), lockSecs: 12 * 86_400 }), "7", "the rest of a payment: about what was left");
+  for (const p of [pos(), locked(90)]) {
+    for (const longLock of [undefined, false, 1]) assert.equal(pick(p, [days(30, { longLock })]), null, "no lock, no position");
+  }
+  assert.equal(pick(locked(30), [days(30, { longLock: false }), days(270)]), "270");
 });
 
 test("an LP that gives no quote: the next one is asked, and each only once", async () => {
@@ -122,11 +131,12 @@ test("the user reads the price, the cover, the yield and the cost first", () => 
   assert.match(text, /down to about \$22,500, now \$30,0/);
   assert.match(text, /0.4 bps, now 1 bps/);
   assert.match(text, /about \$0.11 \(0.11%\)\./, "what is in the price and the opening fee: the user pays both");
-  assert.doesNotMatch(text, /not returned|locks it/);
+  assert.doesNotMatch(text, /not returned/);
+  assert.match(text, /The new other side is locked for 30 days; you can close at any time/);
   assert.match(coverConfirmText({ pos: pos(), offer: offer("x", { spreadBps: 0 }), ...show, quote: {} }), /Cost of opening: nothing\./);
   assert.match(coverConfirmText({ pos: pos(), amount: 79.84, offer: offer("x"), ...show }), /about \$79.84 is opened again, not \$100.00/);
   const locked = pos({ disputeManifest: { manifest_version: 9, side: "short" } });
-  assert.match(coverConfirmText({ pos: locked, offer: offer("x"), ...show }), /about \$0.02 \(0.02%\). An opening fee you paid before is not returned.*no offer locks it now/s);
+  assert.match(coverConfirmText({ pos: locked, offer: offer("x"), ...show }), /about \$0.02 \(0.02%\). An opening fee you paid before is not returned/);
 });
 
 test("only dearer offers: the best of them, for the user to accept", () => {
@@ -185,9 +195,6 @@ test("the user sees what a dearer offer costs, in money and in percent", () => {
   assert.match(text, /yield: -3.6% APR \(you pay about \$0.30 a month\), now 3.6% APR/);
   assert.match(text, /about \$0.80 \(0.8%\)/);
   assert.doesNotMatch(coverConfirmText({ pos: pos(), offer: dear, quote, spot: 45_000, ...show }), /more than usual/);
-  const locked = pos({ disputeManifest: { manifest_version: 9, side: "short" } });
-  assert.match(coverConfirmText({ pos: locked, offer: dear, quote, spot: 45_000, dearer: true, ...show }), /no offer locks it now\./);
-  assert.match(coverConfirmText({ pos: locked, offer: dear, quote, spot: 45_000, ...show }), /no offer locks it now at the usual cost\./);
 });
 
 /** A wallet in memory that notes what happened. */
@@ -298,15 +305,16 @@ test("the app stopped before the close: nothing happens later without the user",
 });
 
 test("one transaction only with the same long, for the whole amount and with the same lock", () => {
-  const own = offer("own", { pubkey: "LP" });
+  const own = offer("own", { pubkey: "LP", longLock: false });
   assert.equal(canTopUp(pos(), own, 100), true);
   assert.equal(canTopUp(pos(), own, 80), false, "a smaller position is a new one");
-  assert.equal(canTopUp(pos(), offer("other", { pubkey: "x" }), 100), false);
-  assert.equal(canTopUp(pos(), offer("unknown"), 100), false);
+  assert.equal(canTopUp(pos(), offer("other", { pubkey: "x", longLock: false }), 100), false);
+  assert.equal(canTopUp(pos(), offer("unknown", { longLock: false }), 100), false);
   assert.equal(canTopUp(pos({ lpPubkey: undefined, lpPubHex: "lp" }), own, 100), true);
   assert.equal(canTopUp(pos({ p2p: true }), own, 100), false);
   const locked = pos({ disputeManifest: { manifest_version: 9, side: "short", lp_pubkey_hex: pk("1"), user_pubkey_hex: pk("2"), long_exit_delay_secs: 9, ends_at: 9 } });
   assert.equal(canTopUp(locked, own, 100), false, "the lock would go");
+  assert.equal(canTopUp(pos(), offer("own", { pubkey: "lp" }), 100), false, "a lock is a new contract");
   assert.equal(canTopUp(locked, offer("own", { pubkey: "lp", longLock: true }), 100), true);
 });
 
@@ -315,7 +323,7 @@ test("at the same terms the long there is comes first, at worse ones not", () =>
   assert.equal(pick({}), "own");
   assert.equal(pick({ fundingRateBpsPerDay: 0.9 }), "best");
   assert.equal(pick({ spreadBps: 2 }), "best");
-  assert.equal(pick({ longLock: true }), "best");
+  assert.equal(pick({ termSecs: 60 * 86_400 }), "best", "for another term it is another offer");
 });
 
 test("without the other side's signature two steps follow, but never on top of a half-done one", async () => {
