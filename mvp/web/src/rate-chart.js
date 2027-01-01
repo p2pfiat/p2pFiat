@@ -84,12 +84,11 @@ export function createRateChart(host, { onChange = null, onRelease, onPoint = nu
     }
   }
 
-  new ResizeObserver(draw).observe(host);
   if (!onChange) {
     const point = host.querySelector("[data-point]");
     let pointedX = null;
     const showPoint = () => {
-      if (pointedX === null || !shown?.weeks.length) {
+      if (pointedX === null || !shown?.weeks.length || !host.clientWidth) {
         point.innerHTML = "";
         return onPoint?.(null);
       }
@@ -106,15 +105,23 @@ export function createRateChart(host, { onChange = null, onRelease, onPoint = nu
     };
     svg.addEventListener("pointerdown", pointAt);
     svg.addEventListener("pointermove", pointAt);
-    for (const end of ["pointerleave", "pointercancel"]) svg.addEventListener(end, () => pointAt(null));
+    // a finger leaves as soon as it is lifted: what it pointed at stays until the user taps elsewhere
+    svg.addEventListener("pointerleave", (e) => e.pointerType === "mouse" && pointAt(null));
+    svg.addEventListener("pointercancel", () => pointAt(null)); // it became a scroll
+    document.addEventListener("pointerdown", (e) => pointedX !== null && !svg.contains(e.target) && pointAt(null));
+    const redraw = () => {
+      draw();
+      showPoint();
+    };
+    new ResizeObserver(redraw).observe(host);
     return {
       render(state) {
         shown = state;
-        draw();
-        showPoint();
+        redraw();
       },
     };
   }
+  new ResizeObserver(draw).observe(host);
 
   let dragging = false;
   let grip = 0; // where the line was taken, so it does not jump

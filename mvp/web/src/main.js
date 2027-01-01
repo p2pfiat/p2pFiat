@@ -1775,13 +1775,15 @@ const renewSliderHtml = (attrs, pct) =>
 function renderSelectedOracles(selected) {
   const el = $("offer-oracles");
   if (!el) return;
-  const warning = selected.offer ? unknownOraclesHtml(selected.offer.oracleQuorum) : "";
+  const quorum = selected.offer?.oracleQuorum;
+  const warning = selected.offer ? unknownOraclesHtml(quorum) : "";
+  const advice = !reviewQuorum(quorum).valid
+    ? "The app refuses this offer. Choose another."
+    : selected.acceptOracles
+    ? "You picked this offer. In a dispute its oracles decide the payout."
+    : "Pick the offer under Compare Offers to accept them, or choose another.";
   el.hidden = !warning;
-  el.innerHTML = warning && `${warning}<br/>${
-    selected.acceptOracles
-      ? "You picked this offer. In a dispute its oracles decide the payout."
-      : "Pick the offer under Compare Offers to accept them, or choose another."
-  }`;
+  el.innerHTML = warning && `${warning}<br/>${advice}`;
 }
 
 function shortNpub(npub) {
@@ -2077,7 +2079,7 @@ let otherSideShown = false;
 let offerListHtml = "";
 let offerChart = null;
 let offerRates = { today: null, weeks: [] };
-let offerRatesAt = 0;
+let offerRatesNextAt = 0;
 let offerRatesLoading = false;
 let offerChartPoint = () => {};
 
@@ -2124,7 +2126,12 @@ function offerDetailHtml({ offer: o }, long) {
   const line = (name, value) => `<div class="order-line"><span>${name}</span><span>${value}</span></div>`;
   const entry = long ? Number(o.askPrice ?? o.askUsd) : Number(o.bidPrice ?? o.bidUsd);
   const user = o.makerType === "p2p";
-  const coins = !o.pofVerified ? "checking…" : o.verifiedLiquiditySats > 0 ? `✓ ${o.verifiedLiquiditySats.toLocaleString("en-US")} sats` : `<span class="accent-red">none found</span>`;
+  const sats = (n) => `${Number(n).toLocaleString("en-US")} sats`;
+  const coins = !o.pofVerified
+    ? "checking…"
+    : !(o.verifiedLiquiditySats > 0)
+    ? `<span class="accent-red">none found</span>`
+    : o.canFill ? `✓ ${sats(o.verifiedLiquiditySats)}` : `<span class="accent-red">too small, the largest is ${sats(o.maxVtxoSats)}</span>`;
   return (
     `<div class="ob-detail">` +
     line("Entry price", `${curSym()}${entry.toLocaleString("en-US")}`) +
@@ -2139,6 +2146,7 @@ function offerDetailHtml({ offer: o }, long) {
 function renderOfferChart(selected) {
   const offer = selected.offer;
   for (const id of ["ob-chart", "ob-chart-legend"]) $(id).hidden = !offer;
+  if (!offer) $("ob-rate-note").textContent = "";
   if (!offer || $("orderbook-drawer").classList.contains("hidden")) return;
   loadOfferRates().catch((e) => console.warn("[market rate]", e?.message || e));
   const days = Number(offer.termSecs || 86_400) / 86_400;
@@ -2168,21 +2176,20 @@ function renderOfferChart(selected) {
   });
 }
 
-/** Loads the market rates for Compare Offers, at most every 5 minutes. */
+/** Loads the market rates for Compare Offers: at most every 5 minutes, or 30 seconds after it failed. */
 async function loadOfferRates() {
-  if (Date.now() - offerRatesAt < 5 * 60_000) return;
-  offerRatesAt = Date.now();
+  if (offerRatesLoading || Date.now() < offerRatesNextAt) return;
   offerRatesLoading = true;
   const use = (r) => {
     offerRates = r;
     renderOfferChart(getSelectedLp());
   };
   try {
-    const rates = await loadMarketRates({ storage: localStorage, onToday: use });
-    offerRatesLoading = false;
-    use(rates);
+    offerRates = await loadMarketRates({ storage: localStorage, onToday: use });
   } finally {
+    offerRatesNextAt = Date.now() + (offerRates.today ? 5 * 60_000 : 30_000);
     offerRatesLoading = false;
+    renderOfferChart(getSelectedLp());
   }
 }
 
@@ -2247,7 +2254,7 @@ function renderOrderBook() {
     } else if ("otherSide" in btn.dataset) {
       otherSideShown = !otherSideShown;
       renderOrderBook();
-    } else {
+    } else if (btn.dataset.offerKey) {
       const clicked = offers.find((o) => offerKeyOf(o) === btn.dataset.offerKey);
       if (clicked && isOwnOrder(clicked)) showToast("This is your own live order, waiting for someone to take it");
       else pickOffer(btn.dataset.offerKey, clicked);

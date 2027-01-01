@@ -101,6 +101,17 @@ test("the web app shows the order to one side only", () => {
   assert.equal(pick.key, null);
 });
 
+test("orders that only the other side can take also come best first, for that side", () => {
+  const order = (side, id, bps, fee) => asOffer({ ...make({ side, fundingRateBpsPerDay: side === "long" ? -bps : bps, spreadBps: side === "long" ? fee : -fee }), id });
+  const book = new LocalOrderBook();
+  // long makers, for a short: the highest yield and the lowest fee is best; short makers, for a long, the reverse
+  const lockedOrders = [order("long", "s-bad", 1, 30), order("long", "s-good", 3, 10), order("short", "l-bad", 3, 10), order("short", "l-good", 1, 30)];
+  assert.ok(book.ingest(event({ lockedOrders })));
+  const ids = (side) => book.getOffers({ pair: "BTC-USD", side }).map((o) => o.orderId);
+  assert.deepEqual(ids("short"), ["s-good", "s-bad", "l-good", "l-bad"]);
+  assert.deepEqual(ids("long"), ["l-good", "l-bad", "s-good", "s-bad"]);
+});
+
 test("a cancelled offer leaves the book, and an older copy does not bring it back", () => {
   const book = new LocalOrderBook();
   const old = event({ lockedOrders: [asOffer(make())] }, NOW - 20);
