@@ -4,7 +4,7 @@
 // Pure and DOM-free so it can be unit-tested in Node.
 
 import { AUTO_LOCK_SECS } from "./long-lock.js";
-import { P2P_FEE_ASK_BPS, offerFeeBps, offerRateBps, sanitizeP2pSpreadBps } from "./p2p-close.js";
+import { P2P_FEE_ASK_BPS, isOrder, offerFeeBps, offerRateBps, sanitizeP2pSpreadBps } from "./p2p-close.js";
 
 const HEX_64 = /^[0-9a-f]{64}$/;
 
@@ -44,8 +44,8 @@ export function reviewQuorum(q, approved = []) {
   return { valid: true, allApproved: oracles.every((o) => o.approved), threshold: quorum.threshold, oracles };
 }
 
-/** Whether `offer` can be taken as `side`: an LP takes both, an order of another user only one. */
-export const offerFitsSide = (offer, side) => offer?.makerType !== "p2p" || offer.takerSide === side;
+/** Whether `offer` can be taken as `side`: an order, of a user or an LP, has one side; else an LP takes both. */
+export const offerFitsSide = (offer, side) => !isOrder(offer) || offer.takerSide === side;
 
 /**
  * What taking `offer` as `side` costs, in bps of the amount for a day; below 0 it pays. An LP states
@@ -75,7 +75,7 @@ export function nearestTerm(offers, termSecs) {
  */
 export function pickAutoOffer(offers, approved, side = "short") {
   // a high open fee of another user is for the user to pick
-  const open = offers.filter((o) => locksLong(o) && !(o.makerType === "p2p" && sanitizeP2pSpreadBps(o.spreadBps) > P2P_FEE_ASK_BPS));
+  const open = offers.filter((o) => locksLong(o) && offerFitsSide(o, side) && !(o.makerType === "p2p" && sanitizeP2pSpreadBps(o.spreadBps) > P2P_FEE_ASK_BPS));
   const known = open.filter((o) => reviewQuorum(o.oracleQuorum, approved).allApproved);
   const pool = known.length ? known : open;
   const able = pool.filter((o) => o.canFill !== false);

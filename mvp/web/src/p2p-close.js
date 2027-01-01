@@ -27,6 +27,8 @@ export function isP2pFeeBps(bps, { takerSide, longLock = false } = {}) {
   if (!Number.isInteger(bps) || Math.abs(bps) > MAX_P2P_SPREAD_BPS) return false;
   return bps >= 0 || (longLock === true && takerSide === "long");
 }
+/** An order, of a user or an LP, has one side and its own amounts; any other offer of an LP is for both sides. */
+export const isOrder = (offer) => offer?.makerType === "p2p" || Boolean(offer?.orderId);
 /**
  * The open fee that a taker who is `side` pays for this offer; below zero the taker gets it. An LP
  * takes both sides, so for a term that locks the long side its offer says what the short gives the

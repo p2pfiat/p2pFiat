@@ -92,8 +92,10 @@ import { OPEN_MODES, openChange, planStrictOpen, planUserPaidAnchor } from "../w
 import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { createLockedOffers } from "./lp-locked-offers.mjs";
+import { createOrderMarket } from "./lp-order-market.mjs";
+import { MAX_ORDERS, hasEnded, isOff, leftOf, lockedId, newOrder, offeredOrder, orderNow, switchOffer, tierId } from "./lp-orders.mjs";
 import { P2P_EXIT_RESERVE_BPS, offerFeeBps } from "../web/src/p2p-close.js";
-import { lockedQuoteFields, priceLockedP2pQuote } from "../web/src/p2p-open.js";
+import { LOCKED_TERM_DAYS, lockedQuoteFields, priceLockedP2pQuote } from "../web/src/p2p-open.js";
 import { ExitEsploraProvider } from "../web/src/exit-esplora.js";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
 import { KEY_CLOSED_TEXT, contractKeyState, movedSats, onScript, onServerKey, setServerKeys } from "../web/src/server-key.js";
@@ -674,10 +676,6 @@ export async function createLpServer({
     if (logStartup) console.log(`[LP boot ${step}] ${msg}`);
   };
   const tiers = resolveOfferTiers({ offerTiers, termSecs: defaultTermSecs, fundingRateBpsPerDay, spreadBps });
-  const findTierForTerm = (reqTermSecs) => {
-    const n = Number(reqTermSecs);
-    return tiers.find((t) => t.termSecs === n) || tiers[0];
-  };
   const offersLocks = manifestV9 && useV7Server;
   const store = new JsonStore(path.join(dataDir, "lp.json"), {
     lpKeyHex: null,
@@ -693,6 +691,27 @@ export async function createLpServer({
   // Changes of the operator (lp-admin commands) win over the configuration
   tiers.splice(0, tiers.length, ...applySettings(tiers, state.settings));
   const isPaused = () => store.read().settings?.paused === true;
+  /** The offers without a lock that the operator did not cancel. */
+  const offeredTiers = () => {
+    const { settings } = store.read();
+    return tiers.filter((t) => !isOff(settings, tierId(t.termSecs)));
+  };
+  /** The one for this term, or the first when the LP never had one for it. Throws when it was cancelled. */
+  const findTierForTerm = (reqTermSecs) => {
+    const n = Number(reqTermSecs);
+    const offered = offeredTiers();
+    const known = tiers.some((t) => t.termSecs === n);
+    const tier = known ? offered.find((t) => t.termSecs === n) : offered[0];
+    if (!tier) throw new RpcError(400, "this LP does not offer this term any more");
+    return tier;
+  };
+  /** The offers that lock the long side at the market rate, without those that the operator cancelled. */
+  const offeredLocks = async ({ refresh = false } = {}) => {
+    const { settings } = store.read();
+    const on = (list) => list.filter((t) => !isOff(settings, lockedId(t.termSecs)));
+    if (!offersLocks || !LOCKED_TERM_DAYS.some((days) => !isOff(settings, lockedId(days * 86_400)))) return [];
+    return on(refresh || !lockedOffers.current().length ? await lockedOffers.refresh() : lockedOffers.current());
+  };
   const refuseWhilePaused = () => {
     if (isPaused()) throw new RpcError(503, "This LP is not taking new positions at the moment");
   };
@@ -1175,6 +1194,55 @@ export async function createLpServer({
     return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
   };
   let latestOfferEvents = {};
+  const sentOffers = new Map(); // d tag -> { pair, currency, at, until } of each offer event since the start; `until`: when the last offer expires
+  let offersVersion = 0; // goes up when the operator changes what is offered
+
+  /**
+   * What was taken of the operator's orders: every position made from one, and every opening that the
+   * user signed. Not the proposals: an app asks for one while its user is still looking.
+   */
+  function takenOfOrders(data, except = "") {
+    const taken = new Map(); // an opening can be in two of these for a moment: by its id it counts once
+    for (const o of strictOpens.values()) if (o.started) taken.set(o.position.positionId, o.position);
+    for (const [id, rec] of Object.entries(data.pendingOpens || {})) taken.set(id, rec.position);
+    for (const p of Object.values(data.positions || {})) taken.set(p.positionId, p);
+    taken.delete(except);
+    return [...taken.values()].filter((t) => t?.orderId);
+  }
+  const ORDER_GONE = "this order is gone: it was taken, cancelled or has ended";
+  /** Right before the LP signs for a part of an order: is that part still there, and the order not over? */
+  function refuseIfTaken({ orderId, notional }, positionId) {
+    if (!orderId) return;
+    const data = store.read();
+    const order = (data.orders || []).find((o) => o.id === orderId);
+    if (!order || hasEnded(order, Math.floor(Date.now() / 1000)) || leftOf(order, takenOfOrders(data, positionId)) < notional) throw new RpcError(410, ORDER_GONE);
+  }
+  /** The operator's orders with what is left of each (see orderNow). */
+  async function ordersNow(spotOf) {
+    const data = store.read();
+    const taken = takenOfOrders(data);
+    const nowSecs = Math.floor(Date.now() / 1000);
+    return Promise.all(
+      (data.orders || []).map(async (order) => {
+        const spotPrice = spotOf(order.currency);
+        const lowest = spotPrice > 0 ? await lockedMinNotional(spotPrice, order.lockFeeBps) : 0;
+        return { order, ...orderNow(order, { taken, lowest, maxNotional, nowSecs }) };
+      })
+    );
+  }
+  const warmSpot = (currency) => {
+    const s = (currency === "EUR" ? spotCacheEur : spotCacheUsd).getNonBlocking();
+    return hasPrice(s) ? s.price : 0;
+  };
+  /** The operator's order for this quote, when it can (still) be taken like that; throws otherwise. */
+  async function takeableOrder({ orderId, side, currency, termSecs, notional }, spotPrice) {
+    const found = (await ordersNow(() => spotPrice)).find((o) => o.order.id === orderId);
+    if (!found || !["open", "too small"].includes(found.state)) throw new RpcError(410, ORDER_GONE);
+    const { order, min, max } = found;
+    if (offeredOrder(order, found).takerSide !== side || order.currency !== currency || order.termSecs !== termSecs) throw new RpcError(400, "this is not what the order offers");
+    if (found.state !== "open" || notional < min || notional > max) throw new RpcError(400, `this order can now be taken for ${min} to ${max} ${currency}`);
+    return order;
+  }
   let actualPort = enableHttp ? port : 0;
 
   // A slow or failing Arkade call must not stop the offers: publish with the last
@@ -1191,7 +1259,21 @@ export async function createLpServer({
     }
   }
 
+  /** The time of a new event for `dTag`: relays and apps keep the newest, by the second. */
+  const newerThanLast = (dTag) => {
+    const sent = sentOffers.get(dTag) || { at: 0, until: 0 };
+    sent.at = Math.max(Math.floor(Date.now() / 1000), sent.at + 1);
+    sentOffers.set(dTag, sent);
+    return sent.at;
+  };
+  /** Publish again after the operator changed what is offered. */
+  const offersChanged = () => {
+    offersVersion++;
+    buildAndPublishOffer().catch((err) => console.warn(`[LP offers] publish failed: ${err?.message || err}`));
+  };
+
   async function buildAndPublishOffer() {
+    const version = offersVersion;
     // paused: the last offers expire by themselves
     if (isPaused()) return { event: null, events: [], relayResult: { okRelays: [], failedRelays: [] }, paused: true };
     const [spotUsd, spotEur, bal] = await Promise.all([
@@ -1219,19 +1301,25 @@ export async function createLpServer({
     const offerTtlSecs = Math.max(300, Math.ceil((publishIntervalMs / 1000) * 2.5));
 
     const minUsdOffer = await effectiveMinNotional(spotsByCur.USD || spotsByCur.EUR || 0);
-    const lockedTerms = offersLocks ? await lockedOffers.refresh() : [];
+    const lockedTerms = await offeredLocks({ refresh: true });
+    const orders = offersLocks ? (await ordersNow((cur) => spotsByCur[cur])).filter((o) => o.state === "open") : [];
+    const latest = {};
+    const round = new Map(); // d tag -> { pair, currency }
     for (const pair of pairs) {
       const currency = pair.includes("-") ? pair.split("-")[1].toUpperCase() : "USD";
       const spotPrice = spotsByCur[currency];
       if (!spotPrice) continue;
       // the rail names the network, so wallets on another network do not show this offer
       const rail = `arkade-${String(info.network || "mutinynet").toLowerCase()}`;
-      // the terms that lock the long side go in one event together
-      for (const tier of [...tiers, ...(lockedTerms.length ? [{ lockedTerms }] : [])]) {
-        const { lockedTerms: locked, spreadBps: s = 0 } = tier;
+      // the terms that lock the long side go in one event together, and so do the operator's orders
+      const lockedOrders = orders.filter((o) => o.order.currency === currency).map((o) => offeredOrder(o.order, o));
+      for (const tier of [...offeredTiers(), ...(lockedTerms.length ? [{ lockedTerms }] : []), ...(lockedOrders.length ? [{ lockedOrders }] : [])]) {
+        const { lockedTerms: terms, lockedOrders: own, spreadBps: s = 0 } = tier;
+        const locked = terms || own;
         const bidPrice = Math.round(spotPrice * (1 - s / 10_000));
         const askPrice = Math.round(spotPrice * (1 + s / 10_000));
-        const dTag = `p2pfiat:v1:${pair}:${rail}${locked ? ":locked" : tier.termSecs === 86_400 ? "" : `:${tier.termSecs}s`}`;
+        const dTag = `p2pfiat:v1:${pair}:${rail}${own ? ":orders" : terms ? ":locked" : tier.termSecs === 86_400 ? "" : `:${tier.termSecs}s`}`;
+        round.set(dTag, { pair, currency });
         const event = createSignedOfferEvent(
           lpKey,
           {
@@ -1246,7 +1334,7 @@ export async function createLpServer({
             askPrice,
             bidUsd: bidPrice,
             askUsd: askPrice,
-            ...(locked ? { lockedTerms: locked } : { spreadBps: s, fundingRateBpsPerDay: tier.fundingRateBpsPerDay, termSecs: tier.termSecs }),
+            ...(own ? { lockedOrders: own } : terms ? { lockedTerms: terms } : { spreadBps: s, fundingRateBpsPerDay: tier.fundingRateBpsPerDay, termSecs: tier.termSecs }),
             // one minimum for all locked terms: that of the lowest opening fee, which is the highest
             minNotionalUsd: locked
               ? await lockedMinNotional(spotPrice, Math.min(...locked.map((t) => t.lockFeeBps)))
@@ -1271,15 +1359,26 @@ export async function createLpServer({
             ...(irohRoute ? { iroh: irohRoute } : {}),
             oracleQuorum,
           },
-          { ttlSecs: offerTtlSecs }
+          { ttlSecs: offerTtlSecs, createdAt: newerThanLast(dTag) }
         );
-        if (!latestOfferEvents[pair] || tier === tiers[0]) {
-          latestOfferEvents[pair] = event;
-        }
-        latestOfferEvents[`${pair}:${locked ? "locked" : tier.termSecs}`] = event;
+        latest[pair] ??= event;
+        latest[`${pair}:${own ? "orders" : terms ? "locked" : tier.termSecs}`] = event;
         events.push(event);
       }
     }
+    // the operator changed something while this was made: make it again
+    if (version !== offersVersion) return buildAndPublishOffer();
+    latestOfferEvents = latest;
+    // What is no longer offered is replaced by an event that says so. In every round, as long as the last
+    // offer could live: a relay may miss one.
+    const nowSecs = Math.floor(Date.now() / 1000);
+    for (const [dTag, sent] of sentOffers) {
+      if (round.has(dTag) || nowSecs >= sent.until || !spotsByCur[sent.currency]) continue;
+      const gone = { cancelled: true, lpName, pair: sent.pair, currency: sent.currency, rail: dTag.split(":")[3], dTag, spotPrice: spotsByCur[sent.currency], oracleQuorum };
+      events.push(createSignedOfferEvent(lpKey, gone, { ttlSecs: offerTtlSecs, createdAt: newerThanLast(dTag) }));
+    }
+    for (const [dTag, of] of round) Object.assign(sentOffers.get(dTag), of, { until: sentOffers.get(dTag).at + offerTtlSecs });
+    if (!events.length) return { event: null, events, relayResult: { okRelays: [], failedRelays: [] }, nothingOffered: true };
     if (relays.length > 0 && events.length > 0) {
       const res = nip17Peer
         ? await nip17Peer.publishEvents(events, { relays })
@@ -1769,8 +1868,8 @@ export async function createLpServer({
         pairs,
         spreadBps,
         fundingRateBpsPerDay,
-        offerTiers: tiers,
-        ...(offersLocks ? { lockedOffers: lockedOffers.current() } : {}),
+        offerTiers: offeredTiers(),
+        ...(offersLocks ? { lockedOffers: lockedOffers.current().filter((t) => !isOff(store.read().settings, lockedId(t.termSecs))) } : {}),
         oracleQuorum,
         relays,
         transports: [
@@ -1822,7 +1921,9 @@ export async function createLpServer({
     if (method === "offer") {
       if (Object.keys(latestOfferEvents).length === 0) await buildAndPublishOffer();
       const pair = body.pair || "BTC-USD";
-      return latestOfferEvents[pair] || Object.values(latestOfferEvents)[0];
+      const event = latestOfferEvents[pair] || Object.values(latestOfferEvents)[0];
+      if (!event) throw new RpcError(503, "this LP offers nothing at the moment");
+      return event;
     }
 
     if (method === "positions") {
@@ -1844,7 +1945,7 @@ export async function createLpServer({
       const side = String(body.side || "short").toLowerCase() === "long" ? "long" : "short";
       const pair = `BTC-${currency}`;
       const notional = Number(body.notional ?? body.notionalUsd);
-      const termSecs = Number(body.termSecs || tiers[0].termSecs);
+      const termSecs = Number(body.termSecs || (offeredTiers()[0] || tiers[0]).termSecs);
       if (!Number.isFinite(notional) || notional <= 0) {
         throw new RpcError(400, "notional must be > 0");
       }
@@ -1853,8 +1954,12 @@ export async function createLpServer({
       if (body.longLock === true && !longLock) throw new RpcError(400, "this LP offers no terms that lock the long side");
       // only for a term on offer: a lock at the rate of another term is not what the LP priced
       // (without relays nothing is published, so nothing else asked for the market rate yet)
-      const lockedNow = !longLock ? [] : lockedOffers.current().length ? lockedOffers.current() : await lockedOffers.refresh();
-      const lockedOffer = lockedNow.find((t) => t.termSecs === termSecs);
+      const orderId = body.orderId ? String(body.orderId) : null;
+      if (orderId && !longLock) throw new RpcError(400, "an order of this LP locks the long side");
+      let spot = orderId ? await requireSpot(currency) : null;
+      const lockedOffer = orderId
+        ? await takeableOrder({ orderId, side, currency, termSecs, notional }, spot.price)
+        : longLock && (await offeredLocks()).find((t) => t.termSecs === termSecs);
       if (longLock && !lockedOffer) throw new RpcError(400, "this LP does not offer this term");
       const tier = lockedOffer || findTierForTerm(termSecs);
       if (longLock) {
@@ -1865,7 +1970,7 @@ export async function createLpServer({
           throw new RpcError(400, "this term is too long to lock the long side");
         }
       }
-      const spot = await requireSpot(currency);
+      spot ??= await requireSpot(currency);
       const minUsd = lockedOffer ? await lockedMinNotional(spot.price, lockedOffer.lockFeeBps) : await effectiveMinNotional(spot.price);
       if (notional < minUsd) throw new RpcError(400, `at least ${minUsd} ${currency} per position`);
       // a locked term has the same price, fees and reserve as an order between users
@@ -1927,6 +2032,7 @@ export async function createLpServer({
             }
           : {}),
         ...(locked ? lockedQuoteFields(locked) : {}),
+        ...(orderId ? { orderId } : {}),
         lpPubkey: lpKey.pubHex,
         oracleQuorum,
         expiresAt: Math.floor(Date.now() / 1000) + QUOTE_TTL_SECS,
@@ -1948,6 +2054,7 @@ export async function createLpServer({
       if (Math.floor(Date.now() / 1000) > quote.expiresAt) {
         throw new RpcError(400, "quote expired");
       }
+      refuseIfTaken(quote);
 
       const userPubXOnly = hex.decode(body.userPubHex);
       const posQuorum = quote.oracleQuorum || oracleQuorum;
@@ -2173,6 +2280,7 @@ export async function createLpServer({
         openSpotUsd: pend.quote.spotPrice ?? pend.quote.spotUsd,
         spreadBps: pend.quote.spreadBps,
         termSecs: Number(pend.quote.termSecs || tiers[0].termSecs),
+        ...(pend.quote.orderId ? { orderId: pend.quote.orderId } : {}),
         fundingRateBpsPerDay: pend.quote.fundingRateBpsPerDay,
         oracleQuorum: pend.quote.oracleQuorum || oracleQuorum,
         userCollateralSats: pend.quote.userCollateralSats,
@@ -2213,6 +2321,7 @@ export async function createLpServer({
         lpOutpoint: pend.lpOutpoint,
         position,
       };
+      refuseIfTaken(position, body.positionId);
       opensInFlight.add(body.positionId);
       try {
         store.update((d) => void ((d.pendingOpens = d.pendingOpens || {})[body.positionId] = record));
@@ -2228,6 +2337,7 @@ export async function createLpServer({
           throw err;
         }
         pendingOpen.delete(body.positionId);
+        if (position.orderId) offersChanged(); // less is left
         return await completeOpen(body.positionId, record, sub);
       } finally {
         opensInFlight.delete(body.positionId);
@@ -2243,6 +2353,7 @@ export async function createLpServer({
       const quote = store.read().quotes[body.quoteId];
       if (!quote) throw new RpcError(404, "unknown quoteId");
       if (Math.floor(Date.now() / 1000) > quote.expiresAt) throw new RpcError(400, "quote expired");
+      refuseIfTaken(quote);
       const userTreeKey = String(body.userTreeKeyHex || "").toLowerCase();
       if (!/^0[23][0-9a-f]{64}$/.test(userTreeKey)) throw new RpcError(400, "userTreeKeyHex must be a compressed key");
       const userPubXOnly = hex.decode(body.userPubHex);
@@ -2381,6 +2492,7 @@ export async function createLpServer({
           openSpotUsd: quote.spotPrice ?? quote.spotUsd,
           spreadBps: quote.spreadBps,
           termSecs,
+          ...(quote.orderId ? { orderId: quote.orderId } : {}),
           fundingRateBpsPerDay: quote.fundingRateBpsPerDay,
           oracleQuorum: posQuorum,
           userCollateralSats: quote.userCollateralSats,
@@ -2475,6 +2587,7 @@ export async function createLpServer({
       } catch (err) {
         throw new RpcError(400, err.message);
       }
+      refuseIfTaken(o.position, o.position.positionId);
       o.started = true;
       const lpDeleteSigs = signScriptInputs(intent.deleteProof, lpKey);
       attachSigs(intent.proof, lpKey.pubXOnly, signScriptInputs(intent.proof, lpKey), "LP");
@@ -2508,6 +2621,7 @@ export async function createLpServer({
           ({ commitmentTxid }) => {
             finish();
             applyFinalized(o.outpoint.split(":")[0]);
+            if (o.position.orderId) offersChanged();
             console.log(
               `  LP open strict : ${o.position.positionId} (${o.position.currency} ${o.position.notional}, ${o.position.totalCollateralSats} sats) in batch ${commitmentTxid.slice(0, 14)}...`
             );
@@ -4150,6 +4264,22 @@ export async function createLpServer({
     feesInUse: forcedExits.feesInUse,
   });
   const startedAt = Math.floor(Date.now() / 1000);
+  const orderMarket = createOrderMarket({ relays: () => relays, network: info.network });
+  /** Everything this LP can offer, each with an id to cancel it by. */
+  const offersList = async () => {
+    const { settings } = store.read();
+    // every term, also without a rate now: a cancelled one must stay there to offer it again
+    const rates = new Map(lockedOffers.current().map((t) => [t.termSecs, t]));
+    const terms = !offersLocks ? [] : LOCKED_TERM_DAYS.map((days) => rates.get(days * 86_400) || { termSecs: days * 86_400, fundingRateBpsPerDay: null, lockFeeBps: null });
+    return {
+      orders: (await ordersNow(warmSpot)).map(({ order, left, state }) => ({ ...order, left, state })),
+      locked: terms.map((t) => ({ id: lockedId(t.termSecs), ...t, on: !isOff(settings, lockedId(t.termSecs)) })),
+      unlocked: tiers.map((t) => ({ id: tierId(t.termSecs), ...t, on: !isOff(settings, tierId(t.termSecs)) })),
+      canLock: offersLocks,
+      maxNotional,
+    };
+  };
+  const ownOfferIds = () => [...tiers.map((t) => tierId(t.termSecs)), ...(offersLocks ? LOCKED_TERM_DAYS.map((days) => lockedId(days * 86_400)) : [])];
   const adminChannel = serveAdmin(path.join(dataDir, "admin"), {
     ...forcedExits.commands,
     overview: async () => {
@@ -4171,7 +4301,8 @@ export async function createLpServer({
         list,
         positions: data.positions || {},
         relays: { connected: nip17Peer?.getConnectedRelays?.() || [], all: relays },
-        tiers,
+        offers: await offersList(),
+        tiers, // for a console from before `offers`
         pending: { finalizes: Object.keys(data.pendingFinalizes || {}).length, renewals: renewals.size, opens: opensInProgress(), renewingCoins: settling },
         netTraffic: netMonitor.snapshot(),
         bugReports: bugInbox?.snapshot() || null,
@@ -4206,8 +4337,47 @@ export async function createLpServer({
         d.settings = { ...d.settings, tiers: [...others, { termSecs: next.termSecs, fundingRateBpsPerDay: next.fundingRateBpsPerDay, spreadBps: next.spreadBps }] };
       });
       console.log(`  LP admin       : offer ${next.termSecs}s is now ${next.fundingRateBpsPerDay} bps/day, spread ${next.spreadBps} bps`);
-      buildAndPublishOffer().catch(() => {});
+      offersChanged();
       return next;
+    },
+    /** What the console's "Make Order" shows: the market rate, the offers of others, the price of now. */
+    orderMarket: async ({ currency = "USD" }) => {
+      if (!["USD", "EUR"].includes(currency)) throw new Error("currency must be USD or EUR");
+      const [market, spot] = await Promise.all([orderMarket(currency), requireSpot(currency)]);
+      return { currency, spot: spot.price, ownPubkey: lpKey.pubHex, ...market };
+    },
+    /** An order of the operator: others can take it, or parts of it, until it ends or is cancelled. */
+    makeOrder: async (params) => {
+      if (!offersLocks) throw new Error("this LP makes no contracts that lock the long side: start it with MANIFEST_V7=1 and MANIFEST_V9=1");
+      const order = newOrder(params, { id: `order-${crypto.randomBytes(5).toString("hex")}`, maxNotional, currencies: pairs.map((p) => p.split("-")[1]), nowSecs: Math.floor(Date.now() / 1000) });
+      store.update((d) => {
+        if ((d.orders || []).length >= MAX_ORDERS) throw new Error(`at most ${MAX_ORDERS} orders; cancel one first`);
+        d.orders = [...(d.orders || []), order];
+      });
+      console.log(`  LP admin       : order ${order.id}: ${order.side} ${order.notional} ${order.currency}, ${order.termSecs / 86_400} days, ${order.fundingRateBpsPerDay} bps/day, opening fee ${order.lockFeeBps} bps`);
+      offersChanged();
+      return order;
+    },
+    /** Stop offering this: an order, or an offer that the LP makes by itself. Positions stay as they are. */
+    cancelOffer: async ({ id }) => {
+      const { orders = [] } = store.read();
+      const isOrder = orders.some((o) => o.id === id);
+      if (!isOrder && !ownOfferIds().includes(id)) throw new Error("there is no such offer");
+      store.update((d) => {
+        if (isOrder) d.orders = (d.orders || []).filter((o) => o.id !== id);
+        else d.settings = switchOffer(d.settings, id, false);
+      });
+      console.log(`  LP admin       : offer ${id} cancelled`);
+      offersChanged();
+      return { id };
+    },
+    /** Offer it again. A cancelled order is gone: make a new one. */
+    offerAgain: async ({ id }) => {
+      if (!ownOfferIds().includes(id)) throw new Error("there is no such offer");
+      store.update((d) => void (d.settings = switchOffer(d.settings, id, true)));
+      console.log(`  LP admin       : offer ${id} is back`);
+      offersChanged();
+      return { id };
     },
     /** The LP's money on Bitcoin, and what moving a chosen amount of it to Arkade would cost. */
     bitcoin: () => lpBitcoin.summary(),

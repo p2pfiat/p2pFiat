@@ -5,7 +5,8 @@
 
 import { rateAt } from "./market-curve.js";
 import { amountForOrder } from "./order-parts.js";
-import { MAX_P2P_SPREAD_BPS, offerFeeBps, priceP2pQuote } from "./p2p-close.js";
+import { offerFitsSide } from "./oracle-choice.js";
+import { MAX_P2P_SPREAD_BPS, isOrder, offerFeeBps, priceP2pQuote } from "./p2p-close.js";
 
 const DAY = 86_400;
 const MAX_APR = 100; // more than this is no serious order
@@ -35,15 +36,15 @@ const usable = (offers, takerSide) =>
  */
 export function isFunded(offer, { amount, spot }) {
   const coin = offer.pofVerified ? offer.maxVtxoSats : offer.availableLiquiditySats;
-  if (offer.makerType !== "p2p") return !(coin < (amount / spot) * 1e8);
+  if (!isOrder(offer)) return !(coin < (amount / spot) * 1e8);
   const [notional, at] = [amountForOrder(offer, amount), Number(offer.spotPrice) || spot];
   // priced as the maker did when he posted it: the coin may be exactly enough
-  return notional > 0 && !(coin < priceP2pQuote({ side: offer.takerSide, notional, spotPrice: at, spreadBps: offer.spreadBps }).lpCollateralSats);
+  return notional > 0 && !(coin < priceP2pQuote({ side: offer.takerSide, notional, spotPrice: at, spreadBps: offerFeeBps(offer, offer.takerSide) }).lpCollateralSats);
 }
 
 /**
  * Splits the order book for someone who wants to be `side`: what he can take now, and what competes
- * with his own order for the same counterparties. An LP takes both sides, so it is in both lists.
+ * with his own order for the same counterparties. An LP's offer for both sides is in both lists.
  * `longLock`: he chose a term in which the long cannot close. Such an order only competes with others
  * that lock the long: without the lock it is something else, worth less to a short and more to a long.
  * `guides`: the LPs' offers without a lock, the least bad thing to go by while no locked order competes.
@@ -60,9 +61,9 @@ export function splitOffers(offers, { side, days, longLock = false, ownPubkey = 
   };
   return {
     takeable: usable(others, side)
-      .filter((o) => (o.offer.makerType !== "p2p" || o.offer.takerSide === side) && fits(o))
+      .filter((o) => offerFitsSide(o.offer, side) && fits(o))
       .sort((a, b) => (side === "short" ? takerApr(b, "short") - takerApr(a, "short") : takerApr(a, "long") - takerApr(b, "long"))),
-    competing: usable(others, takerOf(side)).filter((o) => Boolean(o.offer.longLock) === longLock && (o.offer.makerType !== "p2p" || o.offer.makerSide === side)),
+    competing: usable(others, takerOf(side)).filter((o) => Boolean(o.offer.longLock) === longLock && offerFitsSide(o.offer, takerOf(side))),
     guides: !longLock ? [] : usable(others, takerOf(side)).filter((o) => o.offer.makerType !== "p2p" && !o.offer.longLock).map((o) => ({ ...o, feeBps: 0 })),
   };
 }

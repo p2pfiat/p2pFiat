@@ -534,7 +534,7 @@
             Source: <a id="p2p-rate-source" class="tx-link" target="_blank" rel="noopener noreferrer">Deribit, BTC futures ↗</a><span id="p2p-rate-note"></span>
           </div>
           <div class="order-legend order-note">
-            <span><i class="mark take"></i>You can take now</span>
+            <span id="p2p-legend-take"><i class="mark take"></i>You can take now</span>
             <span><i class="mark compete"></i><span id="p2p-rivals"></span></span>
           </div>
           <div id="p2p-fee-box" class="order-slider" hidden>
@@ -575,8 +575,8 @@
               <strong id="p2p-expiry-value" class="order-value"></strong>
             </div>
             <input id="p2p-expiry-input" type="range" min="0" max="6" step="1" value="0" />
-            <div class="order-line order-note"><span>15 minutes</span><span>7 days</span></div>
-            <div class="order-note">
+            <div class="order-line order-note"><span id="p2p-expiry-from">15 minutes</span><span id="p2p-expiry-to">7 days</span></div>
+            <div id="p2p-expiry-note" class="order-note">
               Keep the app open: only then others can take your order, at the BTC price of that moment.
               Do you want orders day and night? <a id="p2p-lp-link" class="tx-link" target="_blank" rel="noopener noreferrer">Run your own LP ↗</a>
             </div>
