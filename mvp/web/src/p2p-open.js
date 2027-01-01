@@ -228,8 +228,3 @@ export function openFeeText(offer, notionalFiat, symbol = "$", side = offer?.tak
   if (!(bps > P2P_FEE_ASK_BPS)) return null;
   return `${offer.makerType === "p2p" ? "This order" : "This offer"} has an open fee of ${(bps / 100).toFixed(2)}% (about ${symbol}${((Number(notionalFiat) * bps) / 10_000).toFixed(2)}). You pay it to the other side at the start and do not get it back, also when either side closes early.\n\nGo on?`;
 }
-
-/** Asked before a long is locked for a term. `termSecs` from now. */
-export function lockLongText(termSecs, nowMs = Date.now()) {
-  return `You will be long and locked until about ${new Date(nowMs + Number(termSecs) * 1000).toLocaleString()}: you cannot close before that. In rare cases it takes up to a month longer. The other side can close at any time.\n\nGo on?`;
-}
