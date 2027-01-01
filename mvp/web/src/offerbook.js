@@ -603,11 +603,13 @@ export class LocalOrderBook {
     }
 
     const fits = (o) => !side || offerFitsSide(o, side);
+    // an order that only the other side can take costs what it costs that side
+    const cost = (o) => takerCostBps(o, fits(o) ? side : o.takerSide);
     list.sort((a, b) => {
       if (fits(a) !== fits(b)) return fits(a) ? -1 : 1;
       if (a.canFill !== b.canFill) return a.canFill ? -1 : 1;
       if (a.pofVerified !== b.pofVerified) return a.pofVerified ? -1 : 1;
-      const costDiff = takerCostBps(a, side) - takerCostBps(b, side);
+      const costDiff = cost(a) - cost(b);
       if (costDiff !== 0) return costDiff;
       const liqDiff = b.effectiveLiquiditySats - a.effectiveLiquiditySats;
       if (liqDiff !== 0) return liqDiff;
