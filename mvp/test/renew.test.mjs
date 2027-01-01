@@ -1382,7 +1382,7 @@ test("the bounty names the backup watchtowers, in the refund and the v8 manifest
 
 const LOCK_TERM = 28 * DAY;
 /** Open a v9 contract through the real wallet and LP, offchain. */
-async function openLocked(side, { change, quote = {}, days = 6.5, lpDays = days } = {}) {
+async function openLocked(side, { change, quote = {}, shown = {}, days = 6.5, lpDays = days } = {}) {
   const long = side === "long";
   const q = strictQuote({
     side, termSecs: LOCK_TERM, longLock: true, manifestV7: true, openingFeeBps: 10, feePayerRole: "user", exitReserveSats: 400, oracleFeeSats: 0,
@@ -1396,7 +1396,7 @@ async function openLocked(side, { change, quote = {}, days = 6.5, lpDays = days 
     wallet: { getVtxos: async () => [userCoin] },
     _coins: { isReserved: () => false, reserve: () => {}, release: () => {}, pick: ([c]) => c },
     _pickOpenCoin: async () => userCoin,
-    checkedQuote: async () => q,
+    checkedQuote: async () => ({ ...q, ...shown }),
     ...asInApp,
   });
   const realCoins = lp.wallet.getVtxos;
@@ -1537,6 +1537,32 @@ test("v9: an LP that changes the lock gets no signature, at the opening and at a
       await assert.rejects(renew(pos, { change }), /refusing to sign/, `${side} ${longExitDelaySecs}`);
       unchanged(pos);
     }
+  }
+});
+
+test("v9: an LP that shows a lock and makes a sound contract without it, or with a shorter one, gets no signature", async () => {
+  for (const side of ["long", "short"]) {
+    // `quote` is what the LP goes by, `shown` what the user was told
+    for (const [quote, shown, why] of [
+      [{ termSecs: LOCK_TERM - 7 * DAY }, { termSecs: LOCK_TERM }, /end of term/],
+      [{ longLock: undefined, termSecs: DAY }, { longLock: true }, /does not lock the long side/],
+    ]) {
+      await assert.rejects(openLocked(side, { quote, shown }), why, side);
+      assert.ok(sent.includes("open/propose") && !sent.includes("open/finalize"));
+    }
+  }
+  // the same for an open straight into a batch
+  const fees = { manifestV7: true, openingFeeBps: 10, feePayerRole: "user", exitReserveSats: 400, oracleFeeSats: 0, wipeoutThresholdBps: 1_000 };
+  for (const [quote, shown, why] of [
+    [{ termSecs: LOCK_TERM - 7 * DAY, longLock: true }, { termSecs: LOCK_TERM }, /end of term/],
+    [{}, { longLock: true }, /does not lock the long side/],
+  ]) {
+    const q = { ...strictQuote({ ...fees, ...quote }), ...shown };
+    const coin = plainCoin(user, 30_000, { days: 3 });
+    plainCoin(lpKey, 50_000, { days: 3 });
+    await assert.rejects(openStrict(q, coin), why);
+    assert.ok(sent.includes("open/strict/propose") && !sent.includes("open/strict/forfeit"), String(sent));
+    assert.equal(ark.coins.get(`${coin.txid}:0`).isSpent, false);
   }
 });
 

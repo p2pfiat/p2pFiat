@@ -35,7 +35,7 @@ globalThis.fetch = async () => new Response("{}", { status: 503 });
 
 import { hex } from "@scure/base";
 import * as btc from "@scure/btc-signer";
-import { VtxoScript } from "@arkade-os/sdk";
+import { CSVMultisigTapscript, VtxoScript } from "@arkade-os/sdk";
 import { randomEvenKey, schnorrSign } from "../src/crypto.mjs";
 import { buildDefaultArkScript } from "../src/contract.mjs";
 import { checkQuote, manifestSigValid, quoteFeesExpected, refundDelaySecs, refundSigValid } from "../web/src/contract-check.js";
@@ -957,6 +957,36 @@ test("the taker signs nothing when the maker's app changes the contract", async 
       forge = (m, p) => ((signed ||= m === "open/finalize"), p);
       await assert.rejects(take(), undefined, name);
       assert.equal(signed, false, name);
+      nothingHappened();
+    }
+  }
+});
+
+test("another user's app that lies about the lock gets no signature, however well its contract fits together", async () => {
+  // it shows a locked order and quote, and makes a sound contract of its own of something else
+  const hiddenWayOut = (r, longPub) => {
+    const way = CSVMultisigTapscript.encode({ pubkeys: [hex.decode(longPub)], timelock: { type: "seconds", value: 512n } });
+    const tree = new VtxoScript([...VtxoScript.decode(hex.decode(r.contractTapTreeHex)).scripts, way.script]);
+    return { ...r, contractTapTreeHex: hex.encode(tree.encode()), contractPkScriptHex: hex.encode(tree.pkScript) };
+  };
+  const lies = {
+    "a lock that ends weeks earlier": [(q) => (q.termSecs = 7 * DAY), (r) => r, /end of term/],
+    "a contract without a lock": [(q) => delete q.longLock, (r) => r, /does not lock the long side/],
+    "one more way out, for the long alone": [() => {}, hiddenWayOut, /wrong contract/],
+  };
+  for (const makerSide of ["long", "short"]) {
+    for (const [name, [inQuote, inReply, why]] of Object.entries(lies)) {
+      fresh();
+      await post({ side: makerSide, fundingRateBpsPerDay: 0 });
+      wallets.maker._refuseUnlocked = () => {}; // its code is not ours to trust
+      const asked = [];
+      forge = (m, p) => (asked.push(m), p);
+      tamper = (m, r) => {
+        if (m === "quote") inQuote(wallets.maker._p2pQuotes.get(r.quoteId));
+        return m === "open/propose" ? inReply(r, keys[makerSide === "long" ? "maker" : "taker"].pubHex) : r;
+      };
+      await assert.rejects(take(), why, `${makerSide}: ${name}`);
+      assert.ok(asked.includes("open/propose") && !asked.includes("open/finalize"), name);
       nothingHappened();
     }
   }
