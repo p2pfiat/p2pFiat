@@ -2807,7 +2807,8 @@ function renderPositions() {
         isLong && isOpen ? longPnl(p, pSpot, nowSecs) : { fiat: 0, pct: 0 };
       const longPnlSign = longPnlFiat >= 0 ? "+" : "-";
       const keyClosed = isOpen && contractKeyState(p, nowSecs) === "closed"; // Arkade signs no more for it
-      const unlocked = isOpen && !isLong && !longLockOf(p.disputeManifest);
+      const otherLock = isOpen && !isLong ? longLockOf(p.disputeManifest) : null;
+      const unlocked = isOpen && !isLong && !otherLock;
       const wtStatusHtml = configuredWt
         ? watchtowerConfirmed(p, configuredWt)
           ? isOpen && !p.onchain && tooDeepForWatchtower(contractCoins[p.vtxoTxid])
@@ -3011,6 +3012,7 @@ function renderPositions() {
                </div>
              </div>
              ${drawerHtml}
+             ${otherLock ? `<div class="muted">🔒 ${otherLock.endsAt > nowSecs ? `The other side is locked until ${new Date(otherLock.endsAt * 1000).toLocaleString()}; you can close at any time.` : "The term has ended: the other side can close too."}</div>` : ""}
              ${unlocked ? `<div class="autoroll-status warn">⚠ This position is from before the other side was always locked: it can close at any time. Close it and lock the amount again to have it locked for the term.</div>` : ""}`
         : "";
       return `
@@ -5650,7 +5652,7 @@ function fiatSendWallet(btn, needSats = 0) {
     open: async ({ notional, minNotional, currency, from, tag }) => {
       if (btn) btn.textContent = `Locking the other ${fmtFiat(notional, currency)}…`;
       const limits = from.limits || RENEW_COVER_LIMITS;
-      const target = from.cover ? await awaitCoverTarget(from, notional, { offerKey: from.offerKey, limits }) : autoLockTarget(from, notional);
+      const target = from.cover ? await awaitCoverTarget(from, notional, { offerKey: from.offerKey, limits }) : (await awaitCoverTarget(from, notional)) || autoLockTarget(from, notional);
       if (!target) {
         const dear = coverTarget(from, notional, { limits, dearer: true });
         throw new Error(dear ? `${dearerText(dear.offer, notional, currency)}. Tap Finish now to decide` : `No live LP offer available to open ${fmtFiat(notional, currency)} again`);
