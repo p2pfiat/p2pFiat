@@ -203,6 +203,7 @@ export function reconcilePendingPosition(
     delete promoted.pendingSince;
     delete promoted.awaitingFinalize;
     delete promoted.openRefused;
+    delete promoted.peerCkB64;
     return { action: "promote", position: promoted };
   }
   const ageSecs = nowSecs - Number(pendingPos.pendingSince || pendingPos.openedAt || nowSecs);
@@ -242,7 +243,7 @@ const IN_FLIGHT = ["pendingRenew", "pendingClose", "pendingPayout", "pendingDisp
 const APP_FIELDS = [
   "autoRoll", "autoCover", "renewLeftPct", "agreedRateBps", "lastRolledAt", "spentCoins", "onchain", "l1Exit", "autoExit", "checkpointInFlight",
   "pendingClose", "pendingDispute", "lastDisputeTxHex", "disputeBroadcastTxid", "awaitingFinalize", "inputOutpoint",
-  "refusedCloseTxid", "latePayout",
+  "refusedCloseTxid", "latePayout", "peerCkB64",
 ];
 
 /**

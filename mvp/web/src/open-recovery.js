@@ -51,7 +51,7 @@ export const FINALIZE_GRACE_MS = 20_000;
 export function isOpenOutcomeUnknown(err) {
   return (
     Boolean(err?.code) ||
-    /timeout|timed out|finalize pending|\b50[234]\b|relay|failed to fetch|load failed|network/i.test(String(err?.message || err || ""))
+    /timeout|timed out|finalize pending|\b50[234]\b|relay|failed to fetch|load failed|network|request failed/i.test(String(err?.message || err || ""))
   );
 }
 

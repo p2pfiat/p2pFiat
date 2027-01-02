@@ -89,7 +89,11 @@ for (const name of ["taker", "maker"]) {
     userArkScript: script,
     arkProvider: ark,
     indexerProvider: ark,
-    wallet: { getVtxos: async () => [...ark.coins.values()].filter((c) => c.owner === name && !c.isSpent) },
+    wallet: {
+      getVtxos: async () => [...ark.coins.values()].filter((c) => c.owner === name && !c.isSpent),
+      makeGetPendingTxIntentSignature: async () => ({}),
+    },
+    _openRetryMs: 1,
     _coins: createCoinReservations(),
     _spotGuard: async () => spot,
     _approvedOracles: () => buildQuorumForPreset(W.getQuorumPreset()).oracles.map((o) => ({ pubkey: o.pubkey })),
@@ -117,6 +121,8 @@ const records = (name) => JSON.parse(stores[name].get(LS_POSITIONS) || "{}");
 function fresh({ sats = 200_000, life = { taker: 6 * DAY, maker: 5 * DAY } } = {}) {
   ark.coins.clear();
   ark.finalized = [];
+  ark.held.clear();
+  ark.pending.clear();
   ark.fault = {};
   registered.length = wrapped.length = published.length = 0;
   tamper = (_m, r) => r;
@@ -667,8 +673,8 @@ test("Arkade has the open but its answer is lost: that part is never offered aga
   assert.equal((await take({}, 30)).status, "open", "the taker's app finds it on Arkade");
   ark.fault = {};
   const [lost] = Object.values(records("maker"));
-  assert.deepEqual([lost.status, lost.openRefused], ["pending", undefined]);
-  assert.deepEqual(await as("maker", (w) => w.leftOfOrder(w.activeP2pOrder)), { left: 20, busy: true });
+  assert.deepEqual([lost.status, lost.openRefused], ["open", undefined], "and so does the maker's");
+  assert.deepEqual(await as("maker", (w) => w.leftOfOrder(w.activeP2pOrder)), { left: 20, busy: false });
   await assert.rejects(take({}, 30), /Only 20 USD/);
 });
 
@@ -1037,6 +1043,113 @@ test("an open that got lost on the way is found again by the maker's app, or dro
   stores.maker.set(LS_POSITIONS, JSON.stringify({ [refused.positionId]: { ...refused, pendingSince: refused.pendingSince - 700 } }));
   await as("maker", (w) => w.reconcilePendingPositions());
   assert.deepEqual(records("maker"), {});
+});
+
+/** An open that Arkade took while both apps lost their connection to it, and the maker's record before it was finished. */
+async function stuckOpen({ told = true } = {}) {
+  fresh();
+  await post();
+  if (!told) {
+    // the maker's app is closed before its signature gets to the taker
+    forge = (m, p) => {
+      if (m === "open/checkpoint") throw new Error("not delivered");
+      return p;
+    };
+  }
+  ark.fault = { finalize: true, holdUntilFinalize: true };
+  await assert.rejects(take());
+  ark.fault = {};
+  const [m] = Object.values(records("maker"));
+  const [t] = Object.values(records("taker"));
+  assert.deepEqual([m.status, t.status], ["pending", "pending"]);
+  assert.equal(await as("maker", (w) => w.liveP2pOrder()), null, "the order is gone by now");
+  return m.positionId;
+}
+const recover = (name, id) => as(name, (w) => w.recoverStuckLock(id));
+/** Nobody answers `name`. */
+async function alone(name, fn) {
+  const w = wallets[name];
+  const call = w.callLp;
+  w.callLp = async () => {
+    throw new Error("NIP-17 RPC timeout");
+  };
+  try {
+    return await fn();
+  } finally {
+    w.callLp = call;
+  }
+}
+
+test("an open that got stuck halfway is finished by either app alone", async () => {
+  for (const name of ["maker", "taker"]) {
+    const id = await stuckOpen();
+    assert.equal((await alone(name, () => recover(name, id))).status, "recovered", name);
+    const pos = records(name)[id];
+    assert.deepEqual([pos.status, pos.peerCkB64, pos.pendingSince], ["open", undefined, undefined]);
+    // the other one finds it on Arkade
+    await as(other(name), (w) => w.reconcilePendingPositions());
+    const theirs = records(other(name))[id];
+    assert.deepEqual([theirs.status, theirs.peerCkB64], ["open", undefined]);
+  }
+});
+
+test("without the other side's signature the app asks the other app, also when the order is gone", async () => {
+  for (const name of ["maker", "taker"]) {
+    const id = await stuckOpen({ told: false });
+    // a position of before the apps kept that signature
+    stores.maker.set(LS_POSITIONS, JSON.stringify({ [id]: { ...records("maker")[id], peerCkB64: undefined } }));
+    assert.equal(records("taker")[id].peerCkB64, undefined);
+    await assert.rejects(alone(name, () => recover(name, id)), /timeout/);
+    assert.equal((await recover(name, id)).status, "recovered", name);
+    assert.deepEqual([records("maker")[id].status, records("taker")[id].status], ["open", "open"]);
+  }
+});
+
+test("a stranger cannot finish or change someone's open, and a wrong signature is not kept", async () => {
+  const id = await stuckOpen({ told: false });
+  const { vtxoTxid: arkTxid } = records("maker")[id];
+  const [pend] = await ark.getPendingTxs();
+  const body = { positionId: id, arkTxid, finalArkTxB64: pend.finalArkTx, checkpointsB64: pend.signedCheckpointTxs };
+  const ask = (method, params, from) => as("maker", (w) => w._handleP2pMakerRpc(method, params, from));
+  const stranger = randomEvenKey().pubHex;
+  for (const from of [stranger, "", undefined]) {
+    await assert.rejects(ask("finalize/recover", body, from), /No P2P position with you/);
+    await assert.rejects(ask("open/checkpoint", { positionId: id, signedCkB64: pend.signedCheckpointTxs[0] }, from), /No P2P position with you/);
+  }
+  await assert.rejects(ask("finalize/recover", { ...body, positionId: "constructor" }, nostr.taker.pubHex), /No P2P position with you/);
+  await assert.rejects(ask("finalize/recover", { ...body, arkTxid: "ab".repeat(32) }, nostr.taker.pubHex), /not the transaction of this position/);
+  const before = records("maker")[id].peerCkB64;
+  await assert.rejects(ask("open/checkpoint", { positionId: id, signedCkB64: pend.signedCheckpointTxs[1] }, nostr.taker.pubHex), /not signed by the other side/);
+  assert.equal(records("maker")[id].peerCkB64, before);
+  assert.equal(records("maker")[id].status, "pending");
+});
+
+test("a connection that drops for a moment does not stop an open", async () => {
+  // the open never gets to Arkade; it does, but its answer is lost; finishing it fails
+  for (const where of ["before", "submit", "finalize"]) {
+    fresh();
+    await post();
+    const { submitTx, finalizeTx } = ark;
+    let fails = 2;
+    const lost = () => new Error("arkade request failed");
+    ark.fault = { holdUntilFinalize: true };
+    if (where === "finalize") ark.finalizeTx = async (...a) => { if (fails-- > 0) throw lost(); return finalizeTx(...a); };
+    else
+      ark.submitTx = async (...a) => {
+        if (fails-- <= 0) return submitTx(...a);
+        if (where === "submit") await submitTx(...a);
+        throw lost();
+      };
+    try {
+      const pos = await take();
+      assert.equal(pos.status, "open", where);
+      const m = records("maker")[pos.positionId];
+      assert.deepEqual([m.status, m.peerCkB64, m.pendingSince], ["open", undefined, undefined], where);
+      assert.equal(records("taker")[pos.positionId].peerCkB64, undefined);
+    } finally {
+      Object.assign(ark, { submitTx, finalizeTx });
+    }
+  }
 });
 
 test("only an order of another user can name a second watchtower", async () => {
