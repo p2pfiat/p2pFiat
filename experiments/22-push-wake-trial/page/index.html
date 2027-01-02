@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>p2pFiat push test</title>
+    <link rel="icon" href="./icon.jpg" />
+    <link rel="apple-touch-icon" href="./icon.jpg" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <style>
+      body { margin: 0; background: #0b0f17; color: #e6ebf2; font: 17px/1.5 system-ui, sans-serif; }
+      main { max-width: 30rem; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
+      h1 { font-size: 1.4rem; }
+      input, button { box-sizing: border-box; width: 100%; min-height: 48px; font: inherit; border-radius: 10px; }
+      input { padding: 0 0.9rem; border: 1px solid #3a4558; background: #141b27; color: inherit; }
+      button { margin-top: 0.9rem; border: 0; background: #f2a33c; color: #14100a; font-weight: 600; }
+      button:disabled { opacity: 0.5; }
+      #status { min-height: 3rem; }
+      li { font-variant-numeric: tabular-nums; }
+      .small { color: #9aa7ba; font-size: 0.9rem; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>p2pFiat push test</h1>
+      <p>This tests whether a notification reaches your phone while it sleeps. It uses no money and no p2pFiat wallet.</p>
+      <div id="setup">
+        <label for="name">Name of this phone</label>
+        <input id="name" maxlength="30" placeholder="iPhone" autocomplete="off" />
+        <button id="start">Turn on notifications and start</button>
+      </div>
+      <p id="status" role="status"></p>
+      <h2 style="font-size: 1.1rem">Arrived here</h2>
+      <ul id="log"><li class="small">Nothing yet</li></ul>
+      <button id="stop" hidden>Stop the test on this phone</button>
+      <p class="small">Your phone sends its notification address and these times, encrypted, to the computer that runs the test.</p>
+    </main>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>
