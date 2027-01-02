@@ -199,7 +199,7 @@ import { positionSummary, showToFiat, simpleViewHint } from "./simple-view.js";
 import { createOfferPick } from "./offer-pick.js";
 import { orderRange, rangeText } from "./order-parts.js";
 import { locksLong, offerFitsSide, pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
-import { makerAnswers, makersToAsk } from "./maker-answers.js";
+import { NO_RELAY_WAIT_MS, makerAnswers, makersToAsk } from "./maker-answers.js";
 import { collectScanInputs } from "./position-scan.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
 import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
@@ -1710,9 +1710,14 @@ function askMakers(offers) {
     withTimeout(appWallet.fetchLpHealth(offerTarget(offer)), GUARD_SOURCE_TIMEOUT_MS, "the other side")
       .then(() => true, (err) => (lpHealthFailureVerdict(err) === "unknown" ? null : false))
       .then((online) => {
-        makersAsked.delete(key);
-        if (online !== null) lpOnlineMap.set(key, { online, checkedAt: Date.now() });
-        renderOrderBook();
+        const done = () => {
+          makersAsked.delete(key);
+          renderOrderBook(); // asks again who is due
+        };
+        // without a relay the question fails at once: wait, or this goes round and round
+        if (online === null) return void setTimeout(done, NO_RELAY_WAIT_MS);
+        lpOnlineMap.set(key, { online, checkedAt: Date.now() });
+        done();
       });
   }
 }
@@ -3191,7 +3196,7 @@ function renderPositions() {
                       ? ""
                       : recSt?.inFlight
                       ? `<br/><button class="btn small primary" disabled>Recovering automatically…</button>`
-                      : `<br/><button class="btn small primary" data-recover="${escapeHtml(p.positionId)}">Recover lock</button> <span class="muted">signs your part again and asks the LP to finish it</span>` +
+                      : `<br/><button class="btn small primary" data-recover="${escapeHtml(p.positionId)}">Recover lock</button> <span class="muted">signs your part again and finishes it${p.peerCkB64 ? "" : p.p2p ? "; the other user's app must be open for this" : " together with the LP"}</span>` +
                         (recSt?.lastError ? `<div class="muted">Auto-recovery failed: ${escapeHtml(plainError(recSt.lastError))}</div>` : "");
                     return (
                       `<span class="accent-red">⏳ ${p.awaitingFinalize ? "Waiting for Arkade to finalize this lock — your coin is held by a submitted transaction" : "Waiting for Arkade confirmation"}. Not active yet and not counted in your balances.</span>` +

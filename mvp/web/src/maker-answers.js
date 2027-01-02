@@ -6,6 +6,8 @@
 export const ANSWER_COUNTS_MS = 5 * 60_000;
 /** A maker is asked again after this. */
 export const ASK_AGAIN_MS = 60_000;
+/** When no relay could be reached, nothing is known about the maker: it is asked again after this. */
+export const NO_RELAY_WAIT_MS = 15_000;
 /** At most so many makers are asked at once. */
 export const MAX_ASKED = 8;
 

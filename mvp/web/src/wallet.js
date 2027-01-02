@@ -349,6 +349,10 @@ const RENEW_ASK_MS = 45_000;
 const LEAVING_MS = 10 * 60_000;
 /** A P2P maker finishes an open only within this: the price is fixed from the proposal on. */
 const P2P_OPEN_TTL_MS = 30_000;
+/** When that app loses its connection to Arkade meanwhile: how often it tries, and how long after the proposal it may still send the open. */
+const P2P_OPEN_TRIES = 5;
+const P2P_OPEN_RETRY_MS = 3_000;
+const P2P_OPEN_RESEND_MS = 60_000;
 
 const LS_FINAL_ARK_TXS = "p2pfiat_final_ark_txs_v1"; // the last ark txs with all signatures
 const LS_KEY = "p2pfiat_user_privkey_hex";
@@ -1871,10 +1875,12 @@ export class BrowserP2pFiatWallet {
     return peer.ensureConnected();
   }
 
-  /** Ensure NIP-17 peer stays connected whenever this wallet holds an open P2P contract (so peer can close early). */
+  /** Ensure NIP-17 peer stays connected whenever this wallet holds a P2P contract (so peer can close early, or finish the open). */
   ensureP2pCloseListener() {
     if (!this.nostrKey?.privHex) return;
-    const hasOpenP2p = Object.values(loadPositions()).some((p) => p?.status === "open" && isP2pPosition(p));
+    const hasOpenP2p = Object.values(loadPositions()).some(
+      (p) => (p?.status === "open" || p?.status === "pending") && isP2pPosition(p)
+    );
     if (hasOpenP2p || this.activeP2pOrder) {
       this.getNip17Peer().connect().catch(() => {});
     }
@@ -2227,6 +2233,13 @@ export class BrowserP2pFiatWallet {
     }
     if (method === "close_l1/finalize") {
       return this._handleP2pL1CloseFinalize(params, senderPubkey);
+    }
+    // about a contract that both already signed: also when the order is gone, which it is by then
+    if (method === "open/checkpoint") {
+      return this._keepPeerCheckpoint(params, senderPubkey);
+    }
+    if (method === "finalize/recover") {
+      return this._finishOpenForPeer(params, senderPubkey);
     }
     if (method === "renew/wanted") {
       return this._handleP2pRenewWanted(params, senderPubkey);
@@ -2717,10 +2730,16 @@ export class BrowserP2pFiatWallet {
             status: "pending",
             pendingSince: fill.at,
             inputOutpoint: { txid: pend.reservedCoin.txid, vout: Number(pend.reservedCoin.vout) },
+            peerCkB64: params.signedUserCkB64, // with it this app can finish the open alone
           };
           savePositions(map);
           tellApp(this.onMyOrderChanged);
-          await this._sendP2pOpen(pend, signedArkTx, takerCkSigned).catch((err) => {
+          // and the taker's app with this one, should this app be closed while Arkade works on it
+          this.callLp({ pubkey: pend.senderPubkey, preferNip17: true }, "open/checkpoint", {
+            positionId: makerPos.positionId,
+            signedCkB64: pend.makerCkSignedB64,
+          }).catch(() => {}); // an older app does not know it
+          await this._sendP2pOpenUntilDone(pend, signedArkTx, takerCkSigned, makerPos.positionId).catch((err) => {
             const map = loadPositions();
             if (err?.openRefused && map[makerPos.positionId]) map[makerPos.positionId].openRefused = true; // dropped later, unless Arkade has it
             savePositions(map);
@@ -2755,6 +2774,138 @@ export class BrowserP2pFiatWallet {
     }
 
     throw new Error(`Unsupported P2P method: ${method}`);
+  }
+
+  /**
+   * `_sendP2pOpen`, also over a connection that drops: Arkade may have taken the open while its answer
+   * got lost (a phone that pauses the app), and holds both coins until it is finished.
+   */
+  async _sendP2pOpenUntilDone(pend, signedArkTx, takerCkSigned, positionId) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        // the price was agreed a moment ago: later this app only finishes what Arkade already has
+        if (attempt > 1 && Date.now() - pend.at > P2P_OPEN_RESEND_MS) return await this.recoverStuckLock(positionId);
+        return await this._sendP2pOpen(pend, signedArkTx, takerCkSigned);
+      } catch (err) {
+        if (attempt === 1 && err?.openRefused) throw err;
+        // a second try is also refused when Arkade took the first one
+        const failed = Object.assign(new Error(err?.message || String(err)), { code: err?.code });
+        const done = await this.recoverStuckLock(positionId).catch(() => null);
+        if (done) return done;
+        if (attempt >= P2P_OPEN_TRIES) throw failed;
+        await new Promise((r) => setTimeout(r, this._openRetryMs ?? P2P_OPEN_RETRY_MS));
+      }
+    }
+  }
+
+  /** The position a P2P contract of `senderPubkey` has here, by its id or its Arkade transaction; else an error. */
+  _positionOfPeer({ positionId, arkTxid }, senderPubkey) {
+    const low = (x) => String(x || "").trim().toLowerCase();
+    const map = loadPositions();
+    const pos = positionId
+      ? Object.hasOwn(map, positionId) ? map[positionId] : null
+      : Object.values(map).find((p) => arkTxid && low(p?.vtxoTxid) === low(arkTxid));
+    if (!pos || !isP2pPosition(pos) || !low(senderPubkey) || low(pos.lpPubkey) !== low(senderPubkey)) {
+      throw new Error("No P2P position with you for this transaction");
+    }
+    if (arkTxid && low(pos.vtxoTxid) !== low(arkTxid)) throw new Error("That is not the transaction of this position");
+    return pos;
+  }
+
+  /** The other contract key of a position, whichever side this wallet is on. */
+  _peerKeyOf(pos) {
+    const mine = this.userKey.pubHex.toLowerCase();
+    return [pos.userPubHex, pos.lpPubHex].map((k) => String(k || "").toLowerCase()).find((k) => k && k !== mine) || "";
+  }
+
+  /** The maker's signature on its own checkpoint: with it `recoverStuckLock` needs nobody else. */
+  _keepPeerCheckpoint(params, senderPubkey) {
+    const pos = this._positionOfPeer(params, senderPubkey);
+    if (pos.status !== "pending") return { kept: false };
+    const ck = Transaction.fromPSBT(base64.decode(String(params.signedCkB64 || "")));
+    if (ck.inputsLength !== 1 || !hasValidSignatureFrom(ck, hex.decode(this._peerKeyOf(pos)))) {
+      throw new Error("The checkpoint is not signed by the other side");
+    }
+    const map = loadPositions();
+    map[pos.positionId] = { ...map[pos.positionId], peerCkB64: base64.encode(ck.toPSBT()) };
+    savePositions(map);
+    return { kept: true };
+  }
+
+  /**
+   * The other side of an open that Arkade holds but that was never finished asks this app for its
+   * signature, as it asks an LP (`finalize/recover`). Both already signed exactly this transaction.
+   */
+  async _finishOpenForPeer(params, senderPubkey) {
+    if (!params.arkTxid) throw new Error("The transaction is missing");
+    const pos = this._positionOfPeer(params, senderPubkey);
+    const arkTxid = String(pos.vtxoTxid).toLowerCase();
+    const vout = Number(pos.vtxoVout || 0);
+    if (!(await this._outpointExists(arkTxid, vout))) {
+      if (pos.status !== "pending" && pos.status !== "open") throw new Error("This position is closed");
+      const { arkTx, checkpoints } = parsePendingTx({
+        arkTxid,
+        finalArkTxB64: params.finalArkTxB64,
+        checkpointsB64: params.checkpointsB64,
+      });
+      this._checkPendingOpen(arkTx);
+      const signed = this._signOwnCheckpoint(checkpoints, params.checkpointsB64);
+      await this._finalizeOnce(arkTxid, signed, vout);
+    }
+    await this.reconcilePendingPositions();
+    return { positionId: pos.positionId, arkTxid, status: loadPositions()[pos.positionId]?.status };
+  }
+
+  /** Both this wallet and Arkade signed the transaction that Arkade holds, or this throws. */
+  _checkPendingOpen(arkTx) {
+    if (!hasValidSignatureFrom(arkTx, this.userKey.pubXOnly)) {
+      throw new Error("Pending transaction does not carry a valid signature from this wallet");
+    }
+    if (
+      this.serverXOnly &&
+      ![this.serverXOnly, ...deprecatedServerXOnlyKeys(this.info)].some((k) => hasValidSignatureFrom(arkTx, k))
+    ) {
+      throw new Error("Pending transaction lacks a valid Arkade server signature");
+    }
+  }
+
+  /** The checkpoints with this wallet's signature on its own one. */
+  _signOwnCheckpoint(checkpoints, checkpointsB64) {
+    const mine = ownCheckpointIndex(checkpoints, hex.encode(this.userArkScript.pkScript));
+    if (mine < 0) throw new Error("The pending transaction has no checkpoint for this wallet's coin");
+    const signed = [...checkpointsB64];
+    signed[mine] = signCheckpoint(checkpoints[mine], {
+      privHex: this.userKey.privHex,
+      leafScript: this.userArkScript.forfeit()[1].slice(0, -1),
+    });
+    return signed;
+  }
+
+  /** Finalizes; an error does not count when the coin is there, e.g. because the other side was first. */
+  async _finalizeOnce(arkTxid, checkpointsB64, vout = 0) {
+    try {
+      await this.arkProvider.finalizeTx(arkTxid, checkpointsB64);
+    } catch (err) {
+      if (!(await this._outpointExists(arkTxid, vout).catch(() => false))) throw err;
+    }
+  }
+
+  /**
+   * All checkpoints signed, with the signature of the other side that this app kept (`peerCkB64`), or
+   * null when it has none that fits.
+   */
+  _withPeerCheckpoint(pos, checkpoints, signedB64) {
+    if (!pos.peerCkB64) return null;
+    try {
+      const peerCk = Transaction.fromPSBT(base64.decode(pos.peerCkB64));
+      const i = checkpoints.findIndex((ck) => ck.id === peerCk.id);
+      if (i < 0 || checkpoints.length !== 2) return null;
+      const both = combineTapscriptSigs(Transaction.fromPSBT(base64.decode(signedB64[i])), peerCk);
+      if (!hasValidSignatureFrom(both, hex.decode(this._peerKeyOf(pos)))) return null;
+      return signedB64.map((b64, j) => (j === i ? base64.encode(both.toPSBT()) : b64));
+    } catch {
+      return null;
+    }
   }
 
   /** Hands the open that both users signed to Arkade and completes it. */
@@ -3460,8 +3611,8 @@ export class BrowserP2pFiatWallet {
 
   /**
    * Finish a lock that Arkade has as submitted but never finalized: fetch the pending tx with a
-   * proof over our locked coin, sign our own checkpoint, and ask the LP to sign its checkpoint
-   * and finalize. Both parties already signed the ark tx itself when the lock was made.
+   * proof over our locked coin, sign our own checkpoint, and finalize with the other side's signature
+   * when this app has it, else ask the LP or the other user to sign its checkpoint and finalize. Both parties already signed the ark tx itself when the lock was made.
    */
   async recoverStuckLock(positionId) {
     const map = loadPositions();
@@ -3474,6 +3625,8 @@ export class BrowserP2pFiatWallet {
         m[positionId] = { ...m[positionId], status: "open" };
         delete m[positionId].awaitingFinalize;
         delete m[positionId].pendingSince;
+        delete m[positionId].openRefused;
+        delete m[positionId].peerCkB64;
         savePositions(m);
       }
     };
@@ -3502,22 +3655,20 @@ export class BrowserP2pFiatWallet {
       finalArkTxB64: pend.finalArkTx,
       checkpointsB64: pend.signedCheckpointTxs,
     });
-    if (!hasValidSignatureFrom(arkTx, this.userKey.pubXOnly)) {
-      throw new Error("Pending transaction does not carry a valid signature from this wallet");
+    this._checkPendingOpen(arkTx);
+    const signed = this._signOwnCheckpoint(checkpoints, pend.signedCheckpointTxs);
+    const vout = Number(pos.vtxoVout || 0);
+
+    // with the other user's signature kept here, this app needs nobody
+    const complete = this._withPeerCheckpoint(pos, checkpoints, signed);
+    if (complete) {
+      await this._finalizeOnce(arkTxid, complete, vout);
+      if (!(await this._outpointExists(arkTxid, vout))) {
+        throw new Error("Finished, but the contract coin is not visible on Arkade yet; try again in a minute");
+      }
+      markOpen();
+      return { status: "recovered" };
     }
-    if (
-      this.serverXOnly &&
-      ![this.serverXOnly, ...deprecatedServerXOnlyKeys(this.info)].some((k) => hasValidSignatureFrom(arkTx, k))
-    ) {
-      throw new Error("Pending transaction lacks a valid Arkade server signature");
-    }
-    const mine = ownCheckpointIndex(checkpoints, hex.encode(this.userArkScript.pkScript));
-    if (mine < 0) throw new Error("The pending transaction has no checkpoint for this wallet's coin");
-    const signed = [...pend.signedCheckpointTxs];
-    signed[mine] = signCheckpoint(checkpoints[mine], {
-      privHex: this.userKey.privHex,
-      leafScript: forfeit[1].slice(0, -1),
-    });
 
     const target = {
       url: pos.lpUrl || (pos.lpTransport === "nostr-nip17" ? "" : getLpUrl()),
@@ -3530,8 +3681,8 @@ export class BrowserP2pFiatWallet {
       finalArkTxB64: pend.finalArkTx,
       checkpointsB64: signed,
     });
-    if (!(await this._outpointExists(arkTxid, Number(pos.vtxoVout || 0)))) {
-      throw new Error("The LP finalized, but the contract coin is not visible on Arkade yet; try again in a minute");
+    if (!(await this._outpointExists(arkTxid, vout))) {
+      throw new Error("The other side finalized, but the contract coin is not visible on Arkade yet; try again in a minute");
     }
     markOpen();
     return { status: "recovered" };
@@ -4980,7 +5131,10 @@ export class BrowserP2pFiatWallet {
     const { pendingSince, inputOutpoint, ...agreed } = pendingPos;
     pos = { ...pos, ...agreed, status: live ? "open" : "pending" };
     if (live) forgetSignedCoin(inputOutpoint); // the open spent it
-    if (pos.status === "pending") Object.assign(pos, { pendingSince, inputOutpoint });
+    if (pos.status === "pending") {
+      const { peerCkB64 } = loadPositions()[pos.positionId] || {}; // came in meanwhile
+      Object.assign(pos, { pendingSince, inputOutpoint, ...(peerCkB64 ? { peerCkB64 } : {}) });
+    }
     pos.lpUrl = t.url || "";
     pos.lpPubkey = t.pubkey || q.lpPubkey || pos.lpPubHex || null;
     pos.lpName = lpName || t.lpName || q.lpName || "LP";
@@ -8541,8 +8695,8 @@ export const ARK_ACTIONS = [
   "closePosition",
 ];
 
-// How browsers word a request that never reached the server (Chrome, Firefox, Safari, Node)
-const NO_CONNECTION_RE = /failed to fetch|networkerror|load failed|fetch failed|network request failed/i;
+// How browsers word a request that never reached the server (Chrome, Firefox, Safari, Node), and the Arkade SDK
+const NO_CONNECTION_RE = /failed to fetch|networkerror|load failed|fetch failed|network request failed|\b(arkade|indexer) request failed/i;
 
 /**
  * Before an Arkade action, check the server again if the wallet knows it as offline; after one
