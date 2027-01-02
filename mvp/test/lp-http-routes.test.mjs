@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { LP_HTTP_ROUTES } from "../src/lp.mjs";
 
 const GET = new Set(["health", "offer", "positions"]);
-const BETWEEN_USERS = new Set(["renew/wanted"]); // one user's app asks another's; an LP never gets it
+const BETWEEN_USERS = new Set(["renew/wanted", "renew/ready"]); // one user's app asks another's; an LP never gets it
 
 test("each RPC the app sends to an LP has an HTTP route", () => {
   const src = fs.readdirSync(new URL("../web/src/", import.meta.url))
