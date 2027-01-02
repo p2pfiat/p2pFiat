@@ -153,6 +153,9 @@ function ownsArkKey({ arkPubkey, arkProof }, makerPubHex) {
   }
 }
 
+/** The key of the address with the coins behind an offer. */
+const coinKeyOf = (offer) => offer.arkPubkey || offer.pubkey;
+
 /** The offers that one event can hold. */
 export const MAX_ORDERS_PER_EVENT = 24;
 /** The id of an order: says nothing about who made it. */
@@ -506,15 +509,21 @@ export class LocalOrderBook {
     return undefined;
   }
 
+  /** What Arkade said of the coins behind this offer, or null: not asked yet, or not proven to be the maker's. */
+  _coinsOf(offer) {
+    return (offer.coinsProven && this.verifications.get(coinKeyOf(offer))) || null;
+  }
+
   /** An order with `mostNow`: what it can be taken for with the largest coin of its maker. */
   _withMost(offer) {
     if (!offer.takerSide) return offer;
-    const ver = this.verifications.get(offer.pubkey);
+    const ver = this._coinsOf(offer);
     return { ...offer, mostNow: mostForCoin(offer, ver ? ver.maxVtxoSats : offer.availableLiquiditySats) };
   }
 
-  setVerification(pubkey, record) {
-    this.verifications.set(pubkey, {
+  /** `arkPubkey`: the key of the address that holds the coins. */
+  setVerification(arkPubkey, record) {
+    this.verifications.set(arkPubkey, {
       verifiedLiquiditySats: Number(record.verifiedLiquiditySats || 0),
       maxVtxoSats: Number(record.maxVtxoSats || 0),
       vtxoCount: Number(record.vtxoCount || 0),
@@ -532,12 +541,13 @@ export class LocalOrderBook {
   }) {
     this.pruneExpired();
     const nowMs = Date.now();
-    const checkedPubs = new Set();
+    const checkedKeys = new Set();
     const toCheck = [];
     for (const offer of this.offers.values()) {
-      if (!offer.coinsProven || checkedPubs.has(offer.pubkey)) continue;
-      checkedPubs.add(offer.pubkey);
-      const existing = this.verifications.get(offer.pubkey);
+      const coinKey = coinKeyOf(offer);
+      if (!offer.coinsProven || checkedKeys.has(coinKey)) continue;
+      checkedKeys.add(coinKey);
+      const existing = this.verifications.get(coinKey);
       if (!force && existing && nowMs - existing.verifiedAt < cacheTtlMs) continue;
       toCheck.push(offer);
     }
@@ -547,11 +557,8 @@ export class LocalOrderBook {
     await Promise.all(
       toCheck.map(async (offer) => {
         try {
-          const arkPub = offer.arkPubkey && /^[0-9a-f]{64}$/i.test(offer.arkPubkey)
-            ? offer.arkPubkey
-            : offer.pubkey;
           const script = new DefaultVtxo.Script({
-            pubKey: hex.decode(arkPub),
+            pubKey: hex.decode(coinKeyOf(offer)),
             serverPubKey: serverXOnly,
             csvTimelock: { type: "seconds", value: exitDelaySecs },
           });
@@ -567,7 +574,7 @@ export class LocalOrderBook {
             total += val;
             if (val > maxVtxo) maxVtxo = val;
           }
-          this.setVerification(offer.pubkey, {
+          this.setVerification(coinKeyOf(offer), {
             verifiedLiquiditySats: total,
             maxVtxoSats: maxVtxo,
             vtxoCount: vtxos.length,
@@ -602,7 +609,7 @@ export class LocalOrderBook {
     for (const rawOffer of [...this.offers.values()].filter((o) => !o.cancelled).flatMap(offersPerTerm)) {
       if (pair && rawOffer.pair !== pair) continue;
       if (this.network && offerNetwork(rawOffer) !== this.network) continue;
-      const ver = this.verifications.get(rawOffer.pubkey) || null;
+      const ver = this._coinsOf(rawOffer);
       const pofVerified = ver !== null;
       const verifiedLiquiditySats = ver ? ver.verifiedLiquiditySats : null;
       const maxVtxoSats = ver ? ver.maxVtxoSats : null;

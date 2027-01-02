@@ -59,6 +59,23 @@ test("coins at an address that is not proven are not looked up", async () => {
   assert.deepEqual(ob.getOffers().map((o) => [o.pubkey === maker.pubHex, o.pofVerified]), [[true, true], [false, false]], "proven coins come first");
 });
 
+test("an offer never gets the coins of another address of its maker", () => {
+  const ob = book(event({ arkKey: ark }));
+  ob.setVerification(ark.pubHex, { verifiedLiquiditySats: 334_656, maxVtxoSats: 334_656, vtxoCount: 1 });
+  const seen = (ev) => {
+    if (ev) assert.equal(ob.ingest(ev, NOW), true);
+    const o = first(ob);
+    return [o.pofVerified, ob.getOffers({ nowSecs: NOW, verifiedOnly: true }).length, o.mostNow];
+  };
+  assert.deepEqual(seen(), [true, 1, 100]);
+  const later = { createdAt: NOW + 1, availableLiquiditySats: 50_000 };
+  const unproven = signedOffer(maker, { ...JSON.parse(event(later).content), arkPubkey: other.pubHex, arkProof: undefined }, { createdAt: NOW + 1, dTag: event().tags[0][1] });
+  const claimed = seen(unproven);
+  assert.deepEqual(claimed.slice(0, 2), [false, 0], "no proof: as if nothing was looked up");
+  assert.ok(claimed[2] < 25, "only what it claims itself");
+  assert.deepEqual(seen(event({ ...later, createdAt: NOW + 2, arkKey: other })).slice(0, 2), [false, 0], "proven, but not looked up yet");
+});
+
 test("an offer is for what the largest coin of the maker covers, not for all coins together", () => {
   const o = first(book(event(), 147_998));
   assert.ok(o.mostNow > 66 && o.mostNow < 69, String(o.mostNow));

@@ -2160,7 +2160,7 @@ function offerDetailHtml({ offer: o, answers }, long) {
     ? `<span class="accent-red">not proven</span>`
     : !o.pofVerified
     ? "checking…"
-    : o.mostNow > 0 ? "✓ seen on Arkade" : `<span class="accent-red">${o.verifiedLiquiditySats > 0 ? "too small now" : "none found"}</span>`;
+    : (o.mostNow ?? o.canFill) ? "✓ seen on Arkade" : `<span class="accent-red">${o.verifiedLiquiditySats > 0 ? "too small now" : "none found"}</span>`;
   return (
     `<div class="ob-detail">` +
     line("Entry price", `${curSym()}${entry.toLocaleString("en-US")}`) +
