@@ -1,0 +1,10 @@
+{
+  "name": "p2pFiat push test",
+  "short_name": "Push test",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": [{ "src": "./icon.jpg", "sizes": "400x400", "type": "image/jpeg" }]
+}
