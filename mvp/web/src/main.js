@@ -5745,7 +5745,7 @@ async function awaitCoverTarget(pos, notional, opts = {}) {
   }
 }
 
-const dearerText = (offer, amount, cur) => dearerCoverText({ offer, amount, fmt: (v) => fmtFiat(v, cur), rate: fmtYield });
+const dearerText = (offer, amount, cur, limits) => dearerCoverText({ offer, amount, limits, fmt: (v) => fmtFiat(v, cur), rate: fmtYield });
 
 /**
  * Before the user's own try to open again what was closed for a renewal: when all offers cost more than
@@ -5757,7 +5757,7 @@ function agreeToDearerCover(record) {
   if (loadPositions()[from.positionId]?.status === "open" || coverTarget(from, parts[0], { limits })) return true;
   const target = coverTarget(from, parts[0], { limits, dearer: true });
   if (!target) return true;
-  if (!confirm(`Open ${fmtFiat(parts[0], from.currency)} again?\n\n${dearerText(target.offer, parts[0], from.currency)}.\n\nIf you do not take it, this amount stays in bitcoin and the app keeps looking for a better offer.`)) return false;
+  if (!confirm(`Open ${fmtFiat(parts[0], from.currency)} again?\n\n${dearerText(target.offer, parts[0], from.currency, limits)}.\n\nIf you do not take it, this amount stays in bitcoin and the app keeps looking for a better offer.`)) return false;
   saveFiatSend(fiatOwner(), { ...record, from: { ...from, limits: target.limits, offerKey: offerKeyOf(target.offer) } });
   return true;
 }
@@ -5827,7 +5827,7 @@ function fiatSendWallet(btn, needSats = 0) {
       const target = from.cover ? await awaitCoverTarget(from, notional, { offerKey: from.offerKey, limits }) : (await awaitCoverTarget(from, notional)) || autoLockTarget(from, notional);
       if (!target) {
         const dear = coverTarget(from, notional, { limits, dearer: true });
-        throw new Error(dear ? `${dearerText(dear.offer, notional, currency)}. Tap Finish now to decide` : `No live LP offer available to open ${fmtFiat(notional, currency)} again`);
+        throw new Error(dear ? `${dearerText(dear.offer, notional, currency, limits)}. Tap Finish now to decide` : `No live LP offer available to open ${fmtFiat(notional, currency)} again`);
       }
       const maxSats = from.cover ? await releasedForCover(from.positionId) : Infinity;
       const progress = startTxStatus();
@@ -6088,7 +6088,7 @@ async function renewCoverOf(id, { autoSpot = 0, term = false } = {}) {
       if (usual) return usual;
       const dearer = () => coverTarget(p, value, { limits: usualLimits, dearer: true });
       const dear = dearer();
-      if (dear && autoSpot) throw Object.assign(new Error(dearerText(dear.offer, value, cur)), { coverDearer: true });
+      if (dear && autoSpot) throw Object.assign(new Error(dearerText(dear.offer, value, cur, usualLimits)), { coverDearer: true });
       const found = dear && (await first(async () => dearer()));
       if (!found) throw failure;
       return found;

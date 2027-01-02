@@ -104,10 +104,27 @@ function yieldText({ rateBps, amount, fmt, rate }) {
   return `${rate(rateBps)}${month > 0 ? ` (you pay ${month < 0.01 ? `less than ${fmt(0.01)}` : `about ${fmt(month)}`} a month)` : ""}`;
 }
 
-/** Why the app does not take `offer` by itself. */
-export const dearerCoverText = ({ offer, amount, fmt, rate }) =>
-  `The best offer now costs more than the app accepts by itself: opening ${costText({ feeBps: coverCostBps(offer), amount, fmt })}, ` +
-  `yield ${yieldText({ rateBps: Number(offer.fundingRateBpsPerDay), amount, fmt, rate })}`;
+const pct = (bps) => `${Number((bps / 100).toFixed(2))}%`;
+/**
+ * Why an offer for a new term is too dear for the app, or "" when that is not what `limits` are about.
+ * With the numbers: a yield "a year" does not show that an opening fee is more than one term earns.
+ */
+function dearTerm({ feeBps, rateBps, termSecs, limits }) {
+  if (!limits?.withinYield) return "";
+  const earned = (rateBps * Number(termSecs)) / 86_400;
+  const own = "that the app accepts by itself";
+  const why = feeBps > earned ? "than it yields" : feeBps > limits.maxFeeBps ? `than the ${pct(limits.maxFeeBps)} ${own}` : "than the app accepts by itself";
+  return `costs more ${why}: opening ${pct(feeBps)}, yield over its ${Math.round(Number(termSecs) / 86_400)} days ${pct(earned)}`;
+}
+
+/** Why the app does not take `offer` by itself; `limits`: what it is held against. */
+export function dearerCoverText({ offer, amount, fmt, rate, limits = RENEW_COVER_LIMITS }) {
+  const feeBps = coverCostBps(offer);
+  const rateBps = Number(offer.fundingRateBpsPerDay);
+  const term = dearTerm({ feeBps, rateBps, termSecs: offer.termSecs, limits });
+  if (term) return `The best offer now ${term} (${rate(rateBps)})`;
+  return `The best offer now costs more than the app accepts by itself: opening ${costText({ feeBps, amount, fmt })}, yield ${yieldText({ rateBps, amount, fmt, rate })}`;
+}
 
 /** How long the long of the new position should be locked: `pos.lockSecs`, or as long as it was, or about a month. */
 const wantedLockSecs = (pos) => Number(pos?.lockSecs) || (longLockOf(pos?.disputeManifest) && Number(pos.termSecs)) || AUTO_LOCK_SECS;
@@ -303,17 +320,21 @@ export async function resumeCover(record, wallet) {
 export function coverConfirmText({ pos, amount = Number(pos.notional ?? pos.notionalUsd), offer, quote, spot, fmt, rate, sym = "$", oneStep = false, dearer = false, term = false }) {
   const notional = Number(pos.notional ?? pos.notionalUsd);
   const feeBps = quoteCostBps(quote, offer);
+  const rateBps = Number(quote.fundingRateBpsPerDay ?? 3);
+  // from what will be in the contract, as for the position there is now: with a few dollars the sats
+  // that Arkade needs at least count
+  const covered = coverPrice({ ...quote, side: "short", notional: amount }, spot)?.price ?? spot / 2;
   const down = (price) => `${sym}${Math.round(price).toLocaleString("en-US")}`;
   return [
     term ? `Lock ${fmt(notional)} for a new term?` : `Renew the protection of ${fmt(notional)}?`,
     "",
     ...(dearer
-      ? [`⚠ This costs more than usual: there is no offer now ${term ? `with an opening fee of at most ${TERM_LIMITS.maxFeeBps / 100}% that its yield pays back` : `with an opening fee of at most ${RENEW_COVER_LIMITS.maxFeeBps / 100}% and a yield of 0% or more`}. If you do not take it, nothing changes: your position stays as it is.`, ""]
+      ? [`⚠ ${term ? `The best offer now ${dearTerm({ feeBps, rateBps, termSecs: offer.termSecs, limits: TERM_LIMITS })}` : `This costs more than usual: there is no offer now with an opening fee of at most ${pct(RENEW_COVER_LIMITS.maxFeeBps)} and a yield of 0% or more`}. If you do not take it, nothing changes: your position stays as it is.`, ""]
       : []),
     `• Your position is closed and opened again at about ${down(spot)}.`,
     ...(amount < notional ? [`• What it releases is worth less than before: about ${fmt(amount)} is opened again, not ${fmt(notional)}.`] : []),
-    `• Covered down to about ${down(spot / 2)}, now ${down(coverPrice(pos, spot).price)}.`,
-    `• Your yield: ${yieldText({ rateBps: Number(quote.fundingRateBpsPerDay ?? 3), amount, fmt, rate })}, now ${rate(Number(pos.fundingRateBpsPerDay ?? 3))}.`,
+    `• Covered down to about ${down(covered)}, now ${down(coverPrice(pos, spot).price)}.`,
+    `• Your yield: ${yieldText({ rateBps, amount, fmt, rate })}, now ${rate(Number(pos.fundingRateBpsPerDay ?? 3))}.`,
     `• Cost of opening: ${costText({ feeBps, amount, fmt })}${longLockOf(pos.disputeManifest) ? ". An opening fee you paid before is not returned" : ""}.`,
     `• The new other side is locked for ${Math.round(Number(offer.termSecs) / 86_400)} days; you can close at any time.`,
     ...(oneStep ? ["• First tried in one transaction, so that your amount is never in bitcoin. If the other side does not sign along, in two steps:"] : []),
