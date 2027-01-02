@@ -683,6 +683,52 @@ test("a close that Arkade refuses leaves nothing behind", async () => {
   closedOnBothSides(pos);
 });
 
+test("another close does not take the place of one that Arkade has or may have", async () => {
+  const pos = openP2p();
+  const lose = { change: (m, r) => { if (m === "close/finalize") throw silent(); return r; } };
+  await assert.rejects(close("taker", pos, lose), (e) => e.code === "CHECKPOINT_IN_FLIGHT");
+  const kept = rec("maker", pos.id).peerClose;
+  const old = (ms) => put("maker", { ...rec("maker", pos.id), peerClose: { ...rec("maker", pos.id).peerClose, at: Date.now() - ms } });
+  const proposeAgain = () => as("maker", (w) => w._handleP2pMakerRpc("close/propose", { positionId: pos.id }, nostr.taker));
+  for (const ms of [0, 2 * 60_000]) {
+    old(ms);
+    await assert.rejects(proposeAgain(), /earlier close/);
+    assert.equal(rec("maker", pos.id).peerClose.arkTxid, kept.arkTxid);
+  }
+  // still on its way, when Arkade shows the coin as free: a proposal from before does not get past it either
+  const other = openP2p();
+  const submitTx = ark.submitTx;
+  let arrived, go;
+  const there = new Promise((r) => (arrived = r));
+  const wait = new Promise((r) => (go = r));
+  ark.submitTx = async (...a) => { arrived(); await wait; return submitTx(...a); };
+  const closing = close("taker", other);
+  await there;
+  const first = rec("maker", other.id).peerClose.arkTxid;
+  put("maker", { ...rec("maker", other.id), peerClose: { ...rec("maker", other.id).peerClose, at: Date.now() - 80_000 } });
+  await assert.rejects(as("maker", (w) => w._handleP2pMakerRpc("close/propose", { positionId: other.id }, nostr.taker)), /earlier close/);
+  assert.equal(rec("maker", other.id).peerClose.arkTxid, first);
+  ark.submitTx = submitTx;
+  go();
+  await closing;
+  closedOnBothSides(other);
+});
+
+test("a try in a confirmed batch is not replaced", async () => {
+  const pos = openP2p();
+  let refused;
+  let renewId;
+  await renew(pos, { body: (m, p) => ((renewId = p.renewId || renewId), p), change: (m, r) => {
+    if (m === "renew/coin") {
+      const ask = { positionId: pos.id, vtxoTxid: pos.vtxoTxid, userTreeKeyHex: `02${taker.pubHex}`, replaces: renewId };
+      refused = as("maker", (w) => w._handleP2pMakerRpc("renew/propose", ask, nostr.taker)).then(() => "taken", (e) => e.message);
+    }
+    return r;
+  } });
+  assert.match(await refused, /being renewed/);
+  renewedOnBothSides(pos);
+});
+
 test("a close that never reached Arkade is not sent later at its old price", async () => {
   const pos = openP2p();
   const submitTx = ark.submitTx;

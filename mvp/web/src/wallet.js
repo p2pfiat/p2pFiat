@@ -356,6 +356,7 @@ const P2P_OPEN_TTL_MS = 30_000;
 /** When that app loses its connection to Arkade meanwhile: how often it tries, and how long after the proposal it may still send the open. */
 const P2P_OPEN_TRIES = 5;
 const P2P_OPEN_RETRY_MS = 3_000;
+const PEER_CLOSE_SETTLE_MS = 60_000; // so long a close sent to Arkade may still arrive there
 const P2P_OPEN_RESEND_MS = 60_000;
 
 const LS_FINAL_ARK_TXS = "p2pfiat_final_ark_txs_v1"; // the last ark txs with all signatures
@@ -3192,6 +3193,7 @@ export class BrowserP2pFiatWallet {
     });
     this._refuseWhileRenewing(pos);
     this._refuseLockedPeer(pos, peerArkPubHex);
+    await this._assertNoOtherPeerClose(pos);
 
     const peerSpotUsd = await this._independentSpot(pos);
     const closeSpotUsd = peerSpotUsd;
@@ -3302,7 +3304,7 @@ export class BrowserP2pFiatWallet {
 
   async _submitPeerClose(params, signedArkTx, senderPubkey) {
     const id = params.positionId;
-    const pos = loadPositions()[id];
+    let pos = loadPositions()[id];
     if (pos) this._refuseWhileRenewing(pos);
     if (pos?.status === "open" && pos.peerClose?.arkTxid === signedArkTx.id && pos.peerClose.vtxoTxid === pos.vtxoTxid) {
       const { peerArkPubHex } = authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex: this.userKey.pubHex });
@@ -3311,6 +3313,12 @@ export class BrowserP2pFiatWallet {
       if (exitUnderway(pos)) throw new Error("This contract's coin is being moved to Bitcoin");
       await this._refuseStalePeerClose(pos);
       return this._peerCloseReply(id);
+    }
+    if (pos?.peerClose) {
+      authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex: this.userKey.pubHex });
+      await this._assertNoOtherPeerClose(pos, signedArkTx.id);
+      pos = loadPositions()[id];
+      if (pos) this._refuseWhileRenewing(pos);
     }
     const pend = this._p2pPendingCloses?.get(id);
     verifyP2pCloseFinalize({ pend, pos, senderPubkey, signedTxid: signedArkTx.id });
@@ -3336,6 +3344,22 @@ export class BrowserP2pFiatWallet {
       at: Date.now(),
     });
     return this._peerCloseReply(id);
+  }
+
+  /**
+   * A close that Arkade has, or may have, is the only record of how this coin was spent: another one may not
+   * take its place. One that never got there is forgotten.
+   */
+  async _assertNoOtherPeerClose(pos, arkTxid = "") {
+    const closing = pos.peerClose;
+    if (!closing || closing.vtxoTxid !== pos.vtxoTxid || closing.arkTxid === arkTxid) return;
+    const sending = () => [...(this._peerCloseRuns?.keys() || [])].some((k) => k.startsWith(`${pos.positionId}:${closing.arkTxid}:`));
+    // Arkade takes up to 25 s for it, and shows the coin as free until then
+    const recent = Date.now() - closing.at < PEER_CLOSE_SETTLE_MS;
+    if (sending() || recent || (await this._contractCoinSpent(pos).catch(() => true)) || sending()) {
+      throw new Error("An earlier close of this position is not finished yet; try again in a minute");
+    }
+    if (loadPositions()[pos.positionId]?.peerClose?.arkTxid === closing.arkTxid) this._setPeerClose(pos.positionId, null);
   }
 
   _setPeerClose(positionId, record) {

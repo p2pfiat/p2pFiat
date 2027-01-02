@@ -109,7 +109,7 @@ export function createRenewAnswerer(deps) {
   async function proposeFor(pos, body, sender, payout) {
     // this app was not heard for a moment, so the other side did not confirm the batch: it starts over
     const before = renewals.get(body.replaces);
-    if (before?.started && before.sender === low(sender) && before.pos.positionId === pos.positionId && !before.forfeited) await before.giveUp();
+    if (before?.started && before.sender === low(sender) && before.pos.positionId === pos.positionId && !before.committed) await before.giveUp();
     if (startedFor(pos.positionId)) throw new Error("This position is being renewed; try again in a few minutes");
     if (low(body.vtxoTxid) !== low(pos.vtxoTxid)) throw new Error("The position's coin is another one here");
     const theirTreeKey = low(body.userTreeKeyHex);
@@ -236,8 +236,10 @@ export function createRenewAnswerer(deps) {
       for (const d of [s.coin, s.forfeit, s.signed]) d.reject(error);
       last.set(id, { stage: "again" });
       await registering.promise.catch(() => {});
+      const withdraw = registered;
+      registered = false; // withdrawn here, not again when the batch stops
       abort.abort();
-      if (registered) await withdrawIntent(ark, intent); // or Arkade would refuse the next one
+      if (withdraw) await withdrawIntent(ark, intent); // or Arkade would refuse the next one
     };
     const finish = (error = null) => {
       if (!renewals.delete(body.renewId)) return;
@@ -257,6 +259,8 @@ export function createRenewAnswerer(deps) {
         recover: s.recover,
         ...(s.outputs ? { outputs: s.outputs } : {}),
         onCoin: async (outpoint, outpoints, expiresAt) => {
+          if (!renewals.has(body.renewId)) throw new Error("This renewal was given up");
+          s.committed = true; // in a batch that the other side confirmed: no new try takes its place
           if (s.payout) {
             // kept before this app signs the batch tree; its own coin tells later whether it happened
             const [txid, vout] = outpoints[1].split(":");
@@ -311,6 +315,7 @@ export function createRenewAnswerer(deps) {
   async function coin(body, sender) {
     const s = agreed(body, sender);
     if (s.payout) throw new Error("A payout has no new contract coin");
+    s.committed = true; // asked from within the batch
     const papers = await within(s.coin.promise, BATCH_WAIT_MS, "the batch");
     if (body.outpoint !== s.outpoint) throw new Error("This app sees another new coin");
     return papers;
