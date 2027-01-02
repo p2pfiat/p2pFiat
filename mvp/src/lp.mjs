@@ -1369,7 +1369,7 @@ export async function createLpServer({
       };
       for (const [i, [name, list]] of Object.entries(slots).entries()) {
         if (!list.length) continue;
-        const shared = { pair, network: rail.slice("arkade-".length), spotPrice, oracleQuorum, arkPubkey: lpKey.pubHex, nip17Relays: [...liveNip17Relays], slot: i + 1 };
+        const shared = { pair, network: rail.slice("arkade-".length), spotPrice, oracleQuorum, nip17Relays: [...liveNip17Relays], slot: i + 1 };
         const dTag = `p2pfiat:v1:${pair}:${rail}:orders${i ? `:${i + 1}` : ""}`;
         round.set(dTag, { pair, currency, shared });
         const event = buildOrdersEvent(lpKey, { ...shared, orders: list, availableLiquiditySats: Number(bal.available || 0), ttlSecs: offerTtlSecs, createdAt: newerThanLast(dTag) });

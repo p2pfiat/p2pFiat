@@ -42,6 +42,7 @@ Any self-custodial wallet or institutional Liquidity Provider (LP) can publish s
   "v": 1,
   "lpPubkey": "<64 hex>",
   "arkPubkey": "<64 hex>",
+  "arkProof": "<128 hex>",
   "network": "mutinynet",
   "pair": "BTC-USD",
   "currency": "USD",
@@ -58,6 +59,7 @@ Any self-custodial wallet or institutional Liquidity Provider (LP) can publish s
 
 - `lpPubkey` **MUST** match `event.pubkey`. It is the maker's key, whoever the maker is.
 - `arkPubkey`: the key of the maker's Arkade address, for the proof of funds (section 5).
+- `arkProof`: the BIP-340 signature of `arkPubkey` over `sha256("p2pfiat-ark-key:v1:" + lpPubkey)`. It proves that the address is the maker's own. Without it the app does not look at the coins of another key than `lpPubkey`, and shows them as "not proven".
 - `spotPrice`: the maker's reference price. The contract gets the price of the maker's quote, not this one.
 - `lockedOrders`: 1 to 24 offers. Each is for one side; a maker who offers both sides lists two. An app refuses the whole event when one of them is wrong.
   - `id`: the taker names it in the quote (`orderId`). It stays the same while the offer stands.
@@ -65,7 +67,7 @@ Any self-custodial wallet or institutional Liquidity Provider (LP) can publish s
   - `termSecs`: 1 to 3 weeks (7, 14 or 21 days) or 1 to 9 months, each a twelfth of 365 days in whole days: 30, 61, 91, 122, 152, 183, 213, 243 or 274 days. The long side cannot close before the end, the short side always can (contract version 9). For the short that is how long they are protected at least, for the long how long they are locked at most.
   - `fundingRateBpsPerDay`: what the **long pays the short**, in basis points a day, whoever of them is the maker. Below zero the short pays.
   - `lockFeeBps`: a whole number from 0 to 500, the opening fee that the **short gives the long**. It is in the entry price of both: `spot * (1 - lockFeeBps / 10000)`.
-  - `minNotional` to `maxNotional`, in the currency of the pair: an offer can be taken in parts. What is left is the new maximum, and it is never more than one coin of the maker covers.
+  - `minNotional` to `maxNotional`, in the currency of the pair: an offer can be taken in parts. What is left is the new maximum. One coin of the maker fills an open, so the app shows, and takes, no more than the largest one covers (section 5).
 - An event with `"cancelled": true` and no `lockedOrders` takes the maker's offers out of the order book.
 - A maker publishes again well before the event expires, with the current price.
 - The app refuses a quote with another fee, or a worse rate, than the offer.
@@ -111,17 +113,18 @@ For a requested `notionalUsd`:
 
 ## 5. Arkade VTXO Proof-of-Funds (v1.1)
 
-Because `event.sig` is a BIP-340 Schnorr signature by `event.pubkey === content.lpPubkey`, every offer already proves live control of the LP's secp256k1 key.
+`event.sig` proves control of `lpPubkey`, and `arkProof` that `arkPubkey` belongs to the same maker (not needed when both keys are the same).
 
 Under `proofMode: "arkade-default-vtxo"` (default for Arkade rails), any client can cryptographically verify the LP's real spendable liquidity with **zero trust in the LP's self-reported number**:
 
 1. Deterministically derive the LP's standard Arkade VTXO script:
-   `DefaultVtxo.Script(event.pubkey, arkServerXOnlyPubkey, unilateralExitDelay)`
+   `DefaultVtxo.Script(arkPubkey, arkServerXOnlyPubkey, unilateralExitDelay)`
 2. Query the Arkade Indexer:
    `getVtxos({ scripts: [hex(pkScript)], spendableOnly: true })`
 3. Compute:
    - `verifiedLiquiditySats = sum(v.value)` (total spendable VTXOs)
    - `maxVtxoSats = max(v.value)` (largest single spendable VTXO available for atomic 2-input funding)
+4. An offer can be taken for at most what `maxVtxoSats` covers, the exit reserve included. All offers of a maker share the same coins, so the order book shows that amount and not a number of sats.
 
 ### PoF-Aware Ranking
 When selecting the best LP for a requested `notionalUsd` (`requiredSats`):
