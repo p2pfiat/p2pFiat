@@ -104,6 +104,7 @@ import {
   authorizeP2pCloseRequest,
   computeP2pCloseSplit,
   verifyP2pCloseFinalize,
+  P2P_CLOSE_TTL_MS,
 } from "./p2p-close.js";
 import { BEING_FILLED, ORDER_REFRESH_SECS, ORDER_SHOWN_SECS, clearAllMyOrders, clearMyOrder, fillAlone, loadFills, loadMyOrder, saveFills, saveMyOrder } from "./my-order.js";
 import { orderLeft, partsNow, pricePart, smallestPart } from "./order-parts.js";
@@ -204,17 +205,20 @@ import {
   RENEW_TIMEOUT_MS,
   attachSigs,
   buildBatchIntent,
+  buildPendingLookup,
   buildRenewIntent,
   followBatch,
   estimateRenewIntentFeeSats,
   followRenewBatch,
   newTreeKey,
+  psbtB64,
   renewBlocked,
   signScriptInputs,
   validateRenewFeePayer,
   withdrawIntent,
 } from "./renew.js";
 import { createRenewAnswerer } from "./renew-answer.js";
+import { PEER_BATCH_CALL, PEER_CALL, PEER_READY_CALL, PEER_RENEW_TRIES, PEER_SUBMIT_CALL, isPeerSilent } from "./peer-wait.js";
 import { LS_ACTIVITY, loadActivity, recordPositions, saveActivity } from "./activity.js";
 import {
   buildContractScript,
@@ -1666,8 +1670,8 @@ export class BrowserP2pFiatWallet {
     } catch {}
     const late = lateStep(pos, spend.txid, Array.isArray(kept) ? kept : []);
     if (!late) return false;
-    const fl = pos.checkpointInFlight;
-    const entry = { outpoint: `${late.arkTxid}:0`, txid: late.arkTxid, vout: 0, value: late.payoutSats, chain: late.chain, psbtsByTxid: late.psbtsByTxid, cachedAt: Date.now() };
+    const { step: fl, vout } = late;
+    const entry = { outpoint: `${late.arkTxid}:${vout}`, txid: late.arkTxid, vout, value: late.payoutSats, chain: late.chain, psbtsByTxid: late.psbtsByTxid, cachedAt: Date.now() };
     const map = loadPositions();
     if (late.kind === "roll") {
       this.unrollStore?.upsertPosition({ ...entry, kind: "position", positionId: pos.positionId });
@@ -1699,7 +1703,7 @@ export class BrowserP2pFiatWallet {
       closeSpotUsd: fl.agreedSpot,
       ...(pos.pendingClose?.closeTxid === fl.arkTxid ? pos.pendingClose : {}),
       closeTxid: fl.arkTxid,
-      userPayoutSats: Number(Transaction.fromPSBT(base64.decode(fl.signedArkTxB64)).getOutput(0).amount),
+      userPayoutSats: Number(Transaction.fromPSBT(base64.decode(fl.signedArkTxB64)).getOutput(fl.vout || 0).amount),
       closedAt,
     });
   }
@@ -3226,13 +3230,6 @@ export class BrowserP2pFiatWallet {
       checkpointTapscript
     );
     const ck = checkpoints[0];
-    const ckHash = tapscriptSighash(
-      ck,
-      0,
-      [contractScript.pkScript],
-      [BigInt(pos.totalCollateralSats)],
-      settleScript
-    );
     const arkHash = tapscriptSighash(
       arkTx,
       0,
@@ -3241,7 +3238,6 @@ export class BrowserP2pFiatWallet {
       settleScript
     );
     const responderArkSig = schnorrSign(this.userKey, arkHash);
-    const responderCkSig = schnorrSign(this.userKey, ckHash);
     const ckUnsignedB64 = base64.encode(ck.toPSBT());
 
     const arkTxB64 = base64.encode(arkTx.toPSBT());
@@ -3255,7 +3251,6 @@ export class BrowserP2pFiatWallet {
       arkTxB64,
       ckUnsignedB64,
       responderArkSig,
-      responderCkSig,
       settleLeafHash,
       closeSpotUsd,
       accruedInterestUsd,
@@ -3276,128 +3271,237 @@ export class BrowserP2pFiatWallet {
     };
   }
 
+  /**
+   * The other side of a P2P position closes it. Step 1 brings its signature on the close: this app sends the
+   * close to Arkade and answers with Arkade's signatures and its own last one, so that the other app can
+   * finish it alone. All of it is kept with the position (`peerClose`): a phone that is put away, or an
+   * answer that gets lost, must not leave the contract locked by a close that nobody can finish.
+   */
   async _handleP2pCloseFinalize(params = {}, senderPubkey = "") {
-    const map = loadPositions();
-    const pos = map[params.positionId];
-    if (pos) this._refuseWhileRenewing(pos);
-    const deprecatedServerPubkeys = deprecatedServerXOnlyKeys(this.info);
-    const finishClosed = async (arkTxid, finalCk, meta) => {
-      await this.arkProvider.finalizeTx(arkTxid, [base64.encode(finalCk.toPSBT())]);
-      const closed = {
-        ...pos,
-        status: "closed",
-        closedAt: Math.floor(Date.now() / 1000),
-        closeSpotUsd: meta.closeSpotUsd,
-        accruedInterestUsd: meta.accruedInterestUsd,
-        closeTxid: arkTxid,
-        userPayoutSats: meta.responderPayoutSats,
-        lpPayoutSats: meta.requesterPayoutSats,
-      };
-      map[pos.positionId] = closed;
-      savePositions(map);
-      this.onP2pPositionClosed?.(closed);
-      return { ok: true, txid: arkTxid, finalArkTxB64: meta.finalArkTxB64 };
-    };
-
-    if (params.signedCkB64 && params.arkTxid && !params.signedArkTxB64) {
-      const cp = this._p2pPendingCloseCks?.get(params.positionId);
-      if (!cp) throw new Error("Unknown or expired P2P close checkpoint");
-      if (Date.now() - cp.createdAtMs > 90_000) {
-        this._p2pPendingCloseCks.delete(params.positionId);
-        throw new Error("P2P close checkpoint expired");
-      }
-      if (String(senderPubkey || "").trim().toLowerCase() !== cp.senderPubkey) {
-        throw new Error("Unauthorized P2P close checkpoint sender");
-      }
-      if (String(params.arkTxid).toLowerCase() !== cp.arkTxid) {
-        throw new Error("P2P close checkpoint arkTxid mismatch");
-      }
-      if (!pos || pos.status !== "open" || pos.vtxoTxid !== cp.vtxoTxid) {
-        throw new Error("Position changed since P2P close checkpoint");
-      }
-      const requesterCkSigned = Transaction.fromPSBT(base64.decode(String(params.signedCkB64)));
-      const localCk = Transaction.fromPSBT(base64.decode(cp.ckUnsignedB64));
-      if (requesterCkSigned.id !== localCk.id) {
-        throw new Error("Signed close checkpoint does not match proposed checkpoint");
-      }
-      verifyTapscriptSignatures(requesterCkSigned, 0, [cp.peerArkPubHex]);
-      this._p2pPendingCloseCks.delete(params.positionId);
-      const serverCk = Transaction.fromPSBT(base64.decode(cp.serverCkB64));
-      attachTapscriptSig(requesterCkSigned, 0, this.userKey.pubXOnly, cp.settleLeafHash, cp.responderCkSig);
-      const finalCk = combineTapscriptSigs(requesterCkSigned, serverCk);
-      return finishClosed(cp.arkTxid, finalCk, cp);
+    const id = params.positionId;
+    if (params.arkTxid && !params.signedArkTxB64) {
+      const pos = this._positionOfPeer({ positionId: id }, senderPubkey);
+      const closing = pos.peerClose;
+      if (pos.status === "closed" && String(pos.closeTxid).toLowerCase() === String(params.arkTxid).toLowerCase()) return { ok: true, txid: pos.closeTxid };
+      if (!closing) throw new Error("Unknown or expired P2P close checkpoint");
+      if (String(params.arkTxid).toLowerCase() !== closing.arkTxid) throw new Error("P2P close checkpoint arkTxid mismatch");
+      // The other app finished it, or asks this one to (an app from before it could)
+      if (!params.finished && !(await this._txFinal(closing.arkTxid).catch(() => false))) await this._finishPeerClose(pos, params.signedCkB64);
+      const closed = await this._settlePeerClose(id);
+      if (!closed) throw new Error("Arkade does not show this close yet");
+      return { ok: true, txid: closing.arkTxid, finalArkTxB64: closing.finalArkTxB64 };
     }
 
     const signedArkTx = Transaction.fromPSBT(base64.decode(String(params.signedArkTxB64 || "")));
-    const pend = this._p2pPendingCloses?.get(params.positionId);
-    const twoStep = Boolean(params.twoStep && !params.signedCkB64);
+    const running = (this._peerCloseRuns ??= new Map());
+    const key = `${id}:${signedArkTx.id}:${String(senderPubkey || "").trim().toLowerCase()}`;
+    // asked again while Arkade is still at it: the same answer
+    if (!running.has(key)) running.set(key, this._submitPeerClose(params, signedArkTx, senderPubkey).finally(() => running.delete(key)));
+    return running.get(key);
+  }
 
-    verifyP2pCloseFinalize({
-      pend,
-      pos,
-      senderPubkey,
-      signedTxid: signedArkTx.id,
-    });
-    const localCk = Transaction.fromPSBT(base64.decode(pend.ckUnsignedB64));
-    let requesterCkSigned = null;
-    if (!twoStep) {
-      requesterCkSigned = Transaction.fromPSBT(base64.decode(String(params.signedCkB64 || "")));
-      if (requesterCkSigned.id !== localCk.id) {
-        throw new Error("Signed close checkpoint does not match proposed checkpoint");
-      }
-      verifyTapscriptSignatures(requesterCkSigned, 0, [pend.peerArkPubHex]);
+  async _submitPeerClose(params, signedArkTx, senderPubkey) {
+    const id = params.positionId;
+    const pos = loadPositions()[id];
+    if (pos) this._refuseWhileRenewing(pos);
+    if (pos?.status === "open" && pos.peerClose?.arkTxid === signedArkTx.id && pos.peerClose.vtxoTxid === pos.vtxoTxid) {
+      const { peerArkPubHex } = authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex: this.userKey.pubHex });
+      verifyTapscriptSignatures(signedArkTx, 0, [peerArkPubHex]);
+      if (!params.twoStep) throw new Error("This close is being finished already");
+      if (exitUnderway(pos)) throw new Error("This contract's coin is being moved to Bitcoin");
+      await this._refuseStalePeerClose(pos);
+      return this._peerCloseReply(id);
     }
+    const pend = this._p2pPendingCloses?.get(id);
+    verifyP2pCloseFinalize({ pend, pos, senderPubkey, signedTxid: signedArkTx.id });
+    if (!params.twoStep) throw new Error("This app closes in two steps: refresh the other app");
+    // this app may have begun something else with the coin since it proposed
+    authorizeP2pCloseRequest({ pos, senderPubkey, myArkPubHex: this.userKey.pubHex });
     verifyTapscriptSignatures(signedArkTx, 0, [pend.peerArkPubHex]);
-
-    this._p2pPendingCloses.delete(params.positionId);
+    this._p2pPendingCloses.delete(id);
     attachTapscriptSig(signedArkTx, 0, this.userKey.pubXOnly, pend.settleLeafHash, pend.responderArkSig);
-
-    const sub = await this.arkProvider.submitTx(base64.encode(signedArkTx.toPSBT()), [pend.ckUnsignedB64]);
-    const localArkTx = Transaction.fromPSBT(base64.decode(pend.arkTxB64));
-    this._verifyAndStoreFinalArkTx({
-      finalArkTxB64: sub.finalArkTx,
-      reportedArkTxid: sub.arkTxid,
-      localArkTx,
-      localCheckpoints: [localCk],
-      requiredSignersByInput: [[pend.peerArkPubHex, this.userKey.pubHex]],
+    // kept before Arkade gets it
+    this._setPeerClose(id, {
+      arkTxid: signedArkTx.id,
+      vtxoTxid: pos.vtxoTxid,
+      signedArkTxB64: base64.encode(signedArkTx.toPSBT()),
+      arkTxB64: pend.arkTxB64,
+      ckUnsignedB64: pend.ckUnsignedB64,
+      peerArkPubHex: pend.peerArkPubHex,
+      lookupSigs: this._peerLookupSigs(pos, pend.peerArkPubHex, params.lookupSigs),
+      closeSpotUsd: pend.closeSpotUsd,
+      accruedInterestUsd: pend.accruedInterestUsd,
+      requesterPayoutSats: pend.requesterPayoutSats,
+      responderPayoutSats: pend.responderPayoutSats,
+      at: Date.now(),
     });
-    const { serverCk } = verifyServerSignedCheckpoint({
-      serverCkB64: sub.signedCheckpointTxs?.[0],
-      localCk,
-      serverXOnly: this.serverXOnly,
-      deprecatedServerPubkeys,
-    });
+    return this._peerCloseReply(id);
+  }
 
-    if (twoStep) {
-      if (!this._p2pPendingCloseCks) this._p2pPendingCloseCks = new Map();
-      this._p2pPendingCloseCks.set(pos.positionId, {
-        positionId: pos.positionId,
-        senderPubkey: pend.senderPubkey,
-        peerArkPubHex: pend.peerArkPubHex,
-        vtxoTxid: pend.vtxoTxid,
-        arkTxid: String(sub.arkTxid).toLowerCase(),
-        finalArkTxB64: sub.finalArkTx,
-        serverCkB64: sub.signedCheckpointTxs[0],
-        ckUnsignedB64: pend.ckUnsignedB64,
-        responderCkSig: pend.responderCkSig,
-        settleLeafHash: pend.settleLeafHash,
-        closeSpotUsd: pend.closeSpotUsd,
-        accruedInterestUsd: pend.accruedInterestUsd,
-        requesterPayoutSats: pend.requesterPayoutSats,
-        responderPayoutSats: pend.responderPayoutSats,
-        createdAtMs: Date.now(),
-      });
-      return {
-        step: "checkpoint",
-        arkTxid: sub.arkTxid,
-        finalArkTxB64: sub.finalArkTx,
-        serverCkB64: sub.signedCheckpointTxs[0],
-      };
+  _setPeerClose(positionId, record) {
+    const map = loadPositions();
+    if (!map[positionId]) throw new Error("This position is not in this app any more");
+    const { peerClose: _old, ...rest } = map[positionId];
+    map[positionId] = record ? { ...rest, peerClose: record } : rest;
+    savePositions(map);
+  }
+
+  /** The other side's signatures on the question to Arkade what it holds for the contract coin, or null. */
+  _peerLookupSigs(pos, peerArkPubHex, sigs) {
+    try {
+      attachSigs(buildPendingLookup(pos).proof, hex.decode(peerArkPubHex), sigs, "other side");
+      return sigs;
+    } catch {
+      return null; // an app from before this
     }
+  }
 
-    attachTapscriptSig(requesterCkSigned, 0, this.userKey.pubXOnly, pend.settleLeafHash, pend.responderCkSig);
-    const finalCk = combineTapscriptSigs(requesterCkSigned, serverCk);
-    return finishClosed(sub.arkTxid, finalCk, { ...pend, finalArkTxB64: sub.finalArkTx });
+  /** As a late finish with an LP: after a while the other side does not get it at a price that has moved. */
+  async _refuseStalePeerClose(pos) {
+    if (Date.now() - Number(pos.peerClose.at || 0) <= STALE_FINISH_AFTER_MS) return;
+    const refusal = staleFinishRefusal({
+      party: "user",
+      userSide: pos.side === "long" ? "long" : "short",
+      agreedSpot: pos.peerClose.closeSpotUsd,
+      nowSpot: await this._independentSpot(pos),
+      maxLossBps: loadStaleFinishMaxLossBps(),
+      what: "close",
+    });
+    if (refusal) throw new Error(`The other side does not finish this close any more: ${refusal}`);
+  }
+
+  /** What step 1 of the close in `peerClose` is answered with; asks Arkade when its answer is not here yet. */
+  async _peerCloseReply(positionId) {
+    const closing = loadPositions()[positionId].peerClose;
+    const localCk = Transaction.fromPSBT(base64.decode(closing.ckUnsignedB64));
+    if (!closing.serverCkB64) {
+      const sub = await this._submitOrFind(positionId, closing);
+      this._verifyAndStoreFinalArkTx({
+        finalArkTxB64: sub.finalArkTx,
+        reportedArkTxid: sub.arkTxid,
+        localArkTx: Transaction.fromPSBT(base64.decode(closing.arkTxB64)),
+        localCheckpoints: [localCk],
+        requiredSignersByInput: [[closing.peerArkPubHex, this.userKey.pubHex]],
+      });
+      const serverCkB64 = sub.signedCheckpointTxs?.[0];
+      verifyServerSignedCheckpoint({
+        serverCkB64,
+        localCk,
+        serverXOnly: this.serverXOnly,
+        deprecatedServerPubkeys: deprecatedServerXOnlyKeys(this.info),
+      });
+      Object.assign(closing, { finalArkTxB64: sub.finalArkTx, serverCkB64 });
+      this._setPeerClose(positionId, closing);
+    }
+    // Only now: with the close itself signed by all, this signature can lead to nothing else
+    const pos = loadPositions()[positionId];
+    return {
+      step: "checkpoint",
+      arkTxid: closing.arkTxid,
+      finalArkTxB64: closing.finalArkTxB64,
+      serverCkB64: closing.serverCkB64,
+      peerCkSigHex: hex.encode(schnorrSign(this.userKey, this._contractCkHash(pos, localCk))),
+    };
+  }
+
+  /**
+   * Sends the close to Arkade. Its answer takes 15 to 25 seconds and can get lost (a phone that pauses the
+   * app), and then Arkade refuses the same close: with the signatures of both sides it says what it holds.
+   * It is sent only while its price counts: later this app finishes what Arkade has, and no more.
+   */
+  async _submitOrFind(positionId, closing) {
+    const pos = loadPositions()[positionId];
+    const find = async () => {
+      if (!closing.lookupSigs) return null;
+      const { message, proof } = buildPendingLookup(pos);
+      attachSigs(proof, hex.decode(closing.peerArkPubHex), closing.lookupSigs, "other side");
+      attachSigs(proof, this.userKey.pubXOnly, signScriptInputs(proof, this.userKey), "own key");
+      const held = await this.arkProvider.getPendingTxs({ message, proof: psbtB64(proof) });
+      return (held || []).find((t) => String(t.arkTxid).toLowerCase() === closing.arkTxid) || null;
+    };
+    for (let attempt = 1; ; attempt++) {
+      const late = Date.now() - closing.at > P2P_CLOSE_TTL_MS;
+      try {
+        if (late) throw new Error("P2P close proposal expired");
+        return await this.arkProvider.submitTx(closing.signedArkTxB64, [closing.ckUnsignedB64]);
+      } catch (err) {
+        const held = await find().catch((why) => {
+          console.warn("[close] Arkade does not say whether it has this close:", why?.message || why);
+          return null;
+        });
+        if (held) return held;
+        // Arkade itself says no, and the coin is still there: this close never happened
+        if ((late || (isArkError(err) && !isArkError(err, "INTERNAL_ERROR"))) && !(await this._contractCoinSpent(pos).catch(() => true))) {
+          this._setPeerClose(positionId, null);
+          throw err;
+        }
+        if (attempt >= P2P_OPEN_TRIES) throw err;
+        await new Promise((r) => setTimeout(r, this._openRetryMs ?? P2P_OPEN_RETRY_MS));
+      }
+    }
+  }
+
+  _contractCkHash(pos, ck) {
+    return tapscriptSighash(ck, 0, [hex.decode(pos.contractPkScriptHex)], [BigInt(pos.totalCollateralSats)], hex.decode(pos.settleScriptHex));
+  }
+
+  /** The close with the last signature of an app that leaves the finish to this one. */
+  async _finishPeerClose(pos, signedCkB64) {
+    const closing = pos.peerClose;
+    if (exitUnderway(pos)) throw new Error("This contract's coin is being moved to Bitcoin");
+    if (!closing.serverCkB64) throw new Error("Arkade has not answered this close yet; try again in a minute");
+    await this._refuseStalePeerClose(pos);
+    const ck = Transaction.fromPSBT(base64.decode(String(signedCkB64 || "")));
+    if (ck.id !== Transaction.fromPSBT(base64.decode(closing.ckUnsignedB64)).id) {
+      throw new Error("Signed close checkpoint does not match proposed checkpoint");
+    }
+    verifyTapscriptSignatures(ck, 0, [closing.peerArkPubHex]);
+    attachTapscriptSig(ck, 0, this.userKey.pubXOnly, tapLeafHash(hex.decode(pos.settleScriptHex)), schnorrSign(this.userKey, this._contractCkHash(pos, ck)));
+    const finalCk = combineTapscriptSigs(ck, Transaction.fromPSBT(base64.decode(closing.serverCkB64)));
+    try {
+      await this.arkProvider.finalizeTx(closing.arkTxid, [base64.encode(finalCk.toPSBT())]);
+    } catch (err) {
+      if (!(await this._txFinal(closing.arkTxid).catch(() => false))) throw err;
+    }
+  }
+
+  /** The position as closed by the other side, once Arkade shows that; else null. */
+  async _settlePeerClose(positionId) {
+    const closing = loadPositions()[positionId]?.peerClose;
+    if (!closing) return null;
+    for (const waitMs of [0, 1_000, 3_000]) {
+      if (waitMs) await new Promise((r) => setTimeout(r, waitMs));
+      if (!(await this._txFinal(closing.arkTxid).catch(() => false))) continue;
+      const map = loadPositions();
+      const pos = map[positionId];
+      if (pos?.status !== "open") return pos?.status === "closed" ? pos : null; // done meanwhile
+      const { peerClose: _done, ...rest } = pos;
+      const closed = {
+        ...rest,
+        status: "closed",
+        closedAt: Math.floor(Date.now() / 1000),
+        closeSpotUsd: closing.closeSpotUsd,
+        accruedInterestUsd: closing.accruedInterestUsd,
+        closeTxid: closing.arkTxid,
+        userPayoutSats: closing.responderPayoutSats, // each app's record calls its own share the user's
+        lpPayoutSats: closing.requesterPayoutSats,
+      };
+      map[positionId] = closed;
+      savePositions(map);
+      this.onP2pPositionClosed?.(closed);
+      return closed;
+    }
+    return null;
+  }
+
+  /** Closes by the other side that went through without this app hearing it. */
+  async settlePeerCloses() {
+    let closed = 0;
+    for (const p of Object.values(loadPositions())) {
+      if (p?.status !== "open" || !p.peerClose) continue;
+      if (await this._txFinal(p.peerClose.arkTxid).catch(() => false)) closed += (await this._settlePeerClose(p.positionId)) ? 1 : 0;
+    }
+    return closed;
   }
 
   _normalizeTarget(targetOrUrl) {
@@ -3444,12 +3548,13 @@ export class BrowserP2pFiatWallet {
     return reply;
   }
 
-  async _callLp(targetOrUrl, method, params = {}, { onCommitted = null } = {}) {
+  async _callLp(targetOrUrl, method, params = {}, { onCommitted = null, timeoutMs = undefined, retryDelaysMs = null } = {}) {
     const t = this._normalizeTarget(targetOrUrl);
     const useNip17First = t.preferNip17 || (!t.url && Boolean(t.pubkey));
-    const nip17Opts = onCommitted
-      ? [undefined, { onProgress: (stage) => stage === "committed" && tellApp(onCommitted) }]
-      : [];
+    const nip17Opts = [
+      timeoutMs,
+      { retryDelaysMs, onProgress: onCommitted ? (stage) => stage === "committed" && tellApp(onCommitted) : null },
+    ];
     if (useNip17First) {
       if (!t.pubkey) throw new Error("Missing LP pubkey for NIP-17 P2P transport");
       const peer = this.getNip17Peer();
@@ -3977,6 +4082,7 @@ export class BrowserP2pFiatWallet {
     onCommitted = null,
   }) {
     const isFinal = () => this._outpointExists(arkTx.id, 0).catch(() => false);
+    const peer = isP2pPosition(loadPositions()[idParams.positionId]);
     const step1Params = { ...idParams, signedArkTxB64: base64.encode(arkTx.toPSBT()), ...step1Extras, twoStep: true };
     let step1 = null;
     let firstErr = null;
@@ -3986,7 +4092,7 @@ export class BrowserP2pFiatWallet {
         if (await isFinal()) return { reply: null };
       }
       try {
-        step1 = await this.callLp(target, method, step1Params);
+        step1 = await this.callLp(target, method, step1Params, peer ? PEER_SUBMIT_CALL : {});
         break;
       } catch (err) {
         firstErr = firstErr || err;
@@ -4041,6 +4147,15 @@ export class BrowserP2pFiatWallet {
     if (flight?.arkTxid === arkTx.id) this._setCheckpointInFlight(idParams.positionId, { ...flight, finalArkTxB64: step1.finalArkTxB64 });
     attachTapscriptSig(ck, 0, this.userKey.pubXOnly, settleLeafHash, schnorrSign(this.userKey, ckHash));
     tellApp(onLastSignature);
+    // another user's app gives its last signature with step 1: from here on this wallet needs nobody
+    const signedCks = peer && flight?.arkTxid === arkTx.id ? this._withPeerCloseSig(ck, { step1, ckHash, settleLeafHash, partyKeys }) : null;
+    if (signedCks) {
+      this._setCheckpointInFlight(idParams.positionId, { ...flight, finalArkTxB64: step1.finalArkTxB64, signedCks });
+      await this._finishSignedStep(arkTx.id, signedCks, delaysMs);
+      tellApp(onCommitted);
+      await this._tellLpFinished(target, method, idParams.positionId, arkTx.id);
+      return { reply: null };
+    }
     try {
       const reply = await this._sendCheckpointStep(
         target,
@@ -4052,6 +4167,20 @@ export class BrowserP2pFiatWallet {
     } catch (err) {
       if (await isFinal()) return { reply: null };
       throw err;
+    }
+  }
+
+  /** The checkpoint of a close with every signature on it, or null when the other side's is missing or wrong. */
+  _withPeerCloseSig(ck, { step1, ckHash, settleLeafHash, partyKeys }) {
+    try {
+      const peerKey = hex.decode(partyKeys.find((k) => k !== this.userKey.pubHex.toLowerCase()));
+      const sig = hex.decode(String(step1.peerCkSigHex || ""));
+      if (!schnorr.verify(sig, ckHash, peerKey)) return null;
+      const both = Transaction.fromPSBT(ck.toPSBT());
+      attachTapscriptSig(both, 0, peerKey, settleLeafHash, sig);
+      return [base64.encode(combineTapscriptSigs(both, Transaction.fromPSBT(base64.decode(step1.serverCkB64))).toPSBT())];
+    } catch {
+      return null;
     }
   }
 
@@ -6163,8 +6292,17 @@ export class BrowserP2pFiatWallet {
     this._renewing ??= new Set();
     this._renewing.add(positionId);
     try {
-      const maker = isP2pMaker(loadPositions()[positionId], this.userKey.pubHex);
-      return await (maker ? this._askToRenew(positionId, opts, progress) : this._renewPosition(positionId, opts, progress));
+      const pos = loadPositions()[positionId];
+      if (isP2pMaker(pos, this.userKey.pubHex)) return await this._askToRenew(positionId, opts, progress);
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await this._renewPosition(positionId, opts, progress);
+        } catch (err) {
+          // not confirmed, so it is no failed batch to Arkade: with the other side back, the next one can do
+          if (!err?.peerMissed || attempt >= PEER_RENEW_TRIES) throw err;
+          tellApp(opts.onStatus, `The other side's app was away for a moment; trying the next batch. ${KEEP_OPEN_TEXT}`);
+        }
+      }
     } catch (err) {
       err.beforeBatch = !progress.inBatch; // Arkade never saw it
       throw err;
@@ -6198,7 +6336,7 @@ export class BrowserP2pFiatWallet {
       answerer.forget(positionId);
       status("Asking the other side's app to renew this contract…");
       const target = { url: "", pubkey: pos.lpPubkey, preferNip17: true, relays: Array.isArray(relays) ? relays : [] };
-      const r = await this.callLp(target, "renew/wanted", { positionId });
+      const r = await this.callLp(target, "renew/wanted", { positionId }, PEER_CALL);
       if (r?.ok !== true) throw new Error(`The other side's app does not renew now: ${String(r?.why || "no reason given").slice(0, 160)}`);
       status("Waiting for the other side's app to start the renewal…");
     }
@@ -6221,7 +6359,7 @@ export class BrowserP2pFiatWallet {
       }
       const waited = Date.now() - askedAt;
       if (!progress.inBatch && waited > RENEW_ASK_MS) throw new Error("The other side's app did not start the renewal");
-      if (waited > RENEW_ASK_MS + RENEW_TIMEOUT_MS + 60_000) throw new Error("No batch finished in time");
+      if (waited > RENEW_ASK_MS + 2 * RENEW_TIMEOUT_MS) throw new Error("No batch finished in time");
     }
   }
 
@@ -6281,6 +6419,7 @@ export class BrowserP2pFiatWallet {
         leafScriptHex: hex.encode(this.userArkScript.forfeit()[1].slice(0, -1)),
       };
     }
+    const peer = isP2pPosition(pos);
     const treeKey = await newTreeKey();
     status(`Asking ${isP2pPosition(pos) ? "the other side's app" : "the LP"} to renew this contract…`);
     const prop = await this.callLp(target, "renew/propose", {
@@ -6292,7 +6431,8 @@ export class BrowserP2pFiatWallet {
       watchtowerPubHex: getWatchtowerPubkey() || undefined,
       watchtowerBackupPubs: getWatchtowerBackups(),
       ...(feeRec ? { userFeeInput: feeRec, userChangeScriptHex: changeScriptHex } : {}),
-    });
+      ...(progress.missed ? { replaces: progress.missed } : {}), // the try before this one
+    }, peer ? PEER_CALL : {});
     if (recover && prop.recover !== true) throw new Error("This LP cannot recover swept contracts yet");
     if (!recover && prop.recover === true) throw new Error("The LP sees another state of the contract coin; try again in a minute");
     const next = this._renewedContract(pos, prop.longExitDelaySecs, lpPubHex);
@@ -6335,6 +6475,7 @@ export class BrowserP2pFiatWallet {
     const abort = new AbortController();
     let renewed = null; // the fields of the new coin, once that is known and checked
     let handedOver = false;
+    let confirmed = false;
     const handOver = async (forfeitTx, extraForfeits = []) => {
       // kept before the old coin is signed away, so a closed tab cannot lose the new one
       const map = loadPositions();
@@ -6348,7 +6489,7 @@ export class BrowserP2pFiatWallet {
         userExtraForfeitSigs: feeRec ? extraForfeits.map((tx) => signScriptInputs(tx, this.userKey)) : undefined,
         userManifestSigHex: renewed.disputeManifest.user_manifest_sig_hex,
         userRefundSigHex: renewed.exitSuite?.refund?.user_sig || undefined,
-      });
+      }, peer ? PEER_BATCH_CALL : {});
       status("Waiting for Arkade to finish the batch…");
     };
     // the stream must be open before the LP registers the intent
@@ -6360,13 +6501,22 @@ export class BrowserP2pFiatWallet {
       cosigners,
       intentId,
       confirm: true, // a wallet that is gone by now keeps the contract out of the batch
+      // and so does another user's app: a batch that fails for its signature would count with Arkade
+      beforeConfirm: async () => {
+        if (peer && prop.asksReady) {
+          await this.callLp(target, "renew/ready", { renewId: prop.renewId }, PEER_READY_CALL).catch((err) => {
+            throw Object.assign(err, { peerMissed: true }); // also when that app was loaded again and forgot it
+          });
+        }
+        confirmed = true;
+      },
       abort,
       recover,
       ...(outputs ? { outputs } : {}),
       extraInputs,
       onCoin: async (outpoint, _all, coinExpiresAt) => {
         status("In the batch: checking and signing the new coin…");
-        const papers = await this.callLp(target, "renew/coin", { renewId: prop.renewId, outpoint });
+        const papers = await this.callLp(target, "renew/coin", { renewId: prop.renewId, outpoint }, peer ? PEER_BATCH_CALL : {});
         renewed = this._renewedCoin(pos, outpoint, papers, { next, lpPubHex, coinExpiresAt, makerWatchtower });
         if (recover) await handOver(null); // before this wallet signs the batch tree
       },
@@ -6381,12 +6531,17 @@ export class BrowserP2pFiatWallet {
         renewId: prop.renewId,
         userProofSigs: signScriptInputs(intent.proof, this.userKey),
         userDeleteSigs,
-      });
+      }, peer ? PEER_CALL : {});
       resolveId(start.intentId);
       await done;
     } catch (err) {
       rejectId(err);
       abort.abort();
+      if (peer && prop.asksReady && !confirmed && (err?.peerMissed || isPeerSilent(err))) {
+        err.peerMissed = true;
+        progress.missed = prop.renewId;
+        progress.inBatch = false; // Arkade never built a batch with it
+      }
       if (start) {
         // free the old coin, in case the LP does not
         try {
@@ -6827,8 +6982,9 @@ export class BrowserP2pFiatWallet {
     if (ready && (maxDriftPct != null || ready.vtxoTxid !== pos.vtxoTxid || !this._stillPriced("close", ready.prop.closeSpotUsd, nowSpot))) {
       ready = null;
     }
-    status("Asking the LP for its close price…");
-    const proposeOnce = () => this.callLp(target, "close/propose", { positionId });
+    status(isP2pPosition(pos) ? "Asking the other side's app for its close price…" : "Asking the LP for its close price…");
+    const peer = isP2pPosition(pos);
+    const proposeOnce = () => this.callLp(target, "close/propose", { positionId }, peer ? PEER_CALL : {});
     const proposeWithRetry = async () => {
       for (let i = 1; ; i++) {
         try {
@@ -6938,6 +7094,8 @@ export class BrowserP2pFiatWallet {
       String(pos.lpPubHex || pos.lpPubkey || "").toLowerCase(),
     ].filter(Boolean);
 
+    // lets the other user's app ask Arkade for this close when it loses the answer
+    const step1Extras = peer ? { lookupSigs: signScriptInputs(buildPendingLookup(pos).proof, this.userKey) } : {};
     // Saved before step 1: if the reply or step 2 is lost, resumeCheckpointInFlight finishes it
     this._setCheckpointInFlight(
       positionId,
@@ -6950,6 +7108,7 @@ export class BrowserP2pFiatWallet {
         ckB64: base64.encode(ck.toPSBT()),
         partyKeys,
         agreedSpot: Number(prop.closeSpotUsd),
+        step1Extras,
         nowSecs: Math.floor(Date.now() / 1000),
       })
     );
@@ -6959,12 +7118,13 @@ export class BrowserP2pFiatWallet {
         target,
         method: "close/finalize",
         idParams: { positionId },
+        step1Extras,
         arkTx,
         ck,
         ckHash,
         settleLeafHash,
         partyKeys,
-        onLastSignature: () => status(`Arkade has signed; sending your last signature to the LP. ${KEEP_OPEN_TEXT}`),
+        onLastSignature: () => status(`Arkade has signed; ${peer ? "finishing the close" : "sending your last signature to the LP"}. ${KEEP_OPEN_TEXT}`),
         onCommitted: safe,
       });
     } catch (err) {

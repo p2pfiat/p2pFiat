@@ -304,7 +304,7 @@ const REPLIES_KEPT = 256;
  * That user may have the app open twice (two tabs, two devices): each copy answers, and only one has it.
  */
 const NOT_HERE = new RegExp(
-  "^(no active p2p order|unknown pending p2p open|unknown or expired p2p|unknown positionid" +
+  "^(no active p2p order|unknown pending p2p open|unknown or expired (?:p2p|renewal)|unknown positionid" +
     "|unknown or already finalized p2p close|signed close transaction does not match proposed|p2p close checkpoint arktxid mismatch)",
   "i"
 );
