@@ -5,7 +5,7 @@ import {
   DEFAULT_RENEW_LEFT, RENEW_LEFT_STEPS, TERM_RETRY, lastRenewLeft, mayRenewTerm, renewLeftNewPositions, renewLeftOf, renewMomentText, setRenewLeftNewPositions,
   termEndOf, termNeedsUser, termOver, termRenewAt, termRenewalDue, termRenewalText, yieldAfterFees, yieldAfterFeesText,
 } from "../web/src/term-renewal.js";
-import { RENEW_COVER_LIMITS, TERM_LIMITS, coverConfirmText, coverRecord, limitsFor, pickCoverOffer, pickDearerOffer, quotedTermLimits } from "../web/src/renew-cover.js";
+import { RENEW_COVER_LIMITS, TERM_LIMITS, coverConfirmText, coverRecord, dearerCoverText, limitsFor, pickCoverOffer, pickDearerOffer, quotedTermLimits } from "../web/src/renew-cover.js";
 import { planFiatSend } from "../web/src/fiat-send.js";
 
 const DAY = 86_400;
@@ -149,5 +149,24 @@ test("the card: silent until it is time, then what the app does and what the use
 test("a tap shows what a new term comes to before anything happens", () => {
   const args = { pos: pos(), offer: offer("x"), quote: { spreadBps: 16, fundingRateBpsPerDay: 1.1 }, spot: 60_000, fmt: (v) => `$${v}`, rate: (r) => `${r} bps`, term: true };
   assert.match(coverConfirmText(args), /^Lock \$100 for a new term\?[\s\S]*Cost of opening: about \$0\.16 \(0\.16%\)[\s\S]*locked for 30 days/);
-  assert.match(coverConfirmText({ ...args, dearer: true }), /no offer now with an opening fee of at most 2% that its yield pays back/);
+  const dear = (quote) => coverConfirmText({ ...args, dearer: true, quote });
+  assert.match(dear({ spreadBps: 40, fundingRateBpsPerDay: 1.1 }), /⚠ The best offer now costs more than it yields: opening 0\.4%, yield over its 30 days 0\.33%\. If you do not take it, nothing changes/);
+  assert.match(dear({ spreadBps: 250, fundingRateBpsPerDay: 20 }), /costs more than the 2% that the app accepts by itself: opening 2\.5%, yield over its 30 days 6%/);
+  // a quote better than its offer
+  assert.match(dear({ spreadBps: 10, fundingRateBpsPerDay: 1.1 }), /costs more than the app accepts by itself: opening 0\.1%/);
+});
+
+test("the card says why an offer for a new term is too dear", () => {
+  const show = { amount: 100, fmt: (v) => `$${v}`, rate: (r) => `${r} bps`, limits: TERM_LIMITS };
+  const text = (extra, more = {}) => dearerCoverText({ ...show, offer: offer("x", extra), ...more });
+  assert.equal(text({ termSecs: 7 * DAY, spreadBps: 30, fundingRateBpsPerDay: 1.12 }), "The best offer now costs more than it yields: opening 0.3%, yield over its 7 days 0.08% (1.12 bps)");
+  assert.equal(text({ termSecs: 7 * DAY, spreadBps: 250, fundingRateBpsPerDay: 50 }), "The best offer now costs more than the 2% that the app accepts by itself: opening 2.5%, yield over its 7 days 3.5% (50 bps)");
+  assert.match(text({ spreadBps: 0, fundingRateBpsPerDay: -1 }), /more than it yields: opening 0%, yield over its 30 days -0\.3%/);
+  // opening again after the close: held against the quote of before
+  const limits = quotedTermLimits({ spreadBps: 16, fundingRateBpsPerDay: 3 }, offer("x"));
+  assert.match(text({ spreadBps: 60, fundingRateBpsPerDay: 3 }, { limits }), /more than the 0\.5% that the app accepts by itself: opening 0\.6%/);
+  // limits that are not about the yield: as after a fall
+  assert.match(text({ spreadBps: 60 }, { limits: RENEW_COVER_LIMITS }), /^The best offer now costs more than the app accepts by itself: opening about/);
+  // the card cuts a text after 160 characters
+  assert.ok(text({ termSecs: 180 * DAY, spreadBps: 250, fundingRateBpsPerDay: 50.25 }).length <= 160);
 });

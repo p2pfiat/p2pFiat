@@ -133,6 +133,11 @@ test("the user reads the price, the cover, the yield and the cost first", () => 
   const text = coverConfirmText({ pos: pos(), offer: offer("x", { lpName: "LP X", spreadBps: 10, fundingRateBpsPerDay: 0.5 }), ...show });
   assert.match(text, /about \$45,000, with LP X/);
   assert.match(text, /down to about \$22,500, now \$30,0/);
+  // with the numbers of the contract, as for the one there is: what Arkade needs at least counts for a dollar
+  const sats = Math.round((1 / 45_000) * 1e8);
+  const small = { ...quote, userCollateralSats: sats + 44, lpCollateralSats: sats + 44, totalCollateralSats: 2 * sats + 88, exitReserveSats: 44 };
+  const same = pos({ notional: 1, totalCollateralSats: small.totalCollateralSats, exitReserveSats: 44 });
+  assert.match(coverConfirmText({ pos: same, offer: offer("x"), ...show, quote: small }), /down to about (\$24,4\d\d), now \1/);
   assert.match(text, /0.4 bps, now 1 bps/);
   assert.match(text, /about \$0.11 \(0.11%\)\./, "what is in the price and the opening fee: the user pays both");
   assert.doesNotMatch(text, /not returned/);
