@@ -362,7 +362,7 @@ export async function scanForContractCoins({
 }
 
 /**
- * Counterparties and quorums worth trying: every LP and P2P maker in the offer book, every
+ * Counterparties and quorums worth trying: every maker in the offer book, every
  * counterparty and quorum of a position this browser still knows (open or closed), keys the
  * user typed, and the quorums built from the Nostracle pool.
  */
@@ -370,7 +370,7 @@ export function collectScanInputs({ offers = [], positions = [], extraPubkeys = 
   const counterparties = [];
   const quorums = [];
   for (const o of offers) {
-    if (o?.pubkey) counterparties.push({ pubkey: o.pubkey, name: o.lpName || "", kind: o.makerType === "p2p" ? "p2p" : "lp" });
+    if (o?.pubkey) counterparties.push({ pubkey: o.pubkey, name: "", kind: "lp" });
     if (o?.oracleQuorum) quorums.push(o.oracleQuorum);
   }
   for (const p of positions) {

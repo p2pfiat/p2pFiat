@@ -207,7 +207,7 @@ export function lockedOpenPapers({
 
 /**
  * What the amount field must say to take `notional` of the order `offer`: a long is entered in sats.
- * Null for an LP's offer for both sides, or without a price to turn it into sats.
+ * Null for an offer for both sides, or without a price to turn it into sats.
  */
 export function orderAmountInput(offer, notional) {
   if (!isOrder(offer) || !(notional > 0)) return null;
@@ -216,12 +216,9 @@ export function orderAmountInput(offer, notional) {
   return sats > 0 && Number.isFinite(sats) ? String(sats) : null;
 }
 
-/** Whether this is an LP's offer for a term that locks the long side: priced as an order of a user. */
-export const isLpLockedOffer = (offer) => offer?.longLock === true && offer.makerType !== "p2p";
-
 /** Asked before a user who is `side` takes an offer with such a fee, or null. `offer`: as the order book has it. */
 export function openFeeText(offer, notionalFiat, symbol = "$", side = offer?.takerSide) {
-  const bps = offer?.makerType === "p2p" || isLpLockedOffer(offer) ? sanitizeP2pSpreadBps(offerFeeBps(offer, side)) : 0;
+  const bps = offer?.longLock === true ? sanitizeP2pSpreadBps(offerFeeBps(offer, side)) : 0;
   if (!(bps > P2P_FEE_ASK_BPS)) return null;
-  return `${offer.makerType === "p2p" ? "This order" : "This offer"} has an open fee of ${(bps / 100).toFixed(2)}% (about ${symbol}${((Number(notionalFiat) * bps) / 10_000).toFixed(2)}). You pay it to the other side at the start and do not get it back, also when either side closes early.\n\nGo on?`;
+  return `This offer has an open fee of ${(bps / 100).toFixed(2)}% (about ${symbol}${((Number(notionalFiat) * bps) / 10_000).toFixed(2)}). You pay it to the other side at the start and do not get it back, also when either side closes early.\n\nGo on?`;
 }

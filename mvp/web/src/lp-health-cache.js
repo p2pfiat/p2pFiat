@@ -131,19 +131,19 @@ export function resolveLpStatusPill({
   orderBookHasOffer = false,
   lpOnlineEntry = null,
   checking = false,
-  fallbackText = "No LP yet",
+  fallbackText = "No offer yet",
 } = {}) {
   if (!selected?.url && !selected?.pubkey) {
     return { text: fallbackText, cls: "pill muted-pill", online: null };
   }
-  const name = selected.lpName || "LP";
-  const nip17 = selected.preferNip17 ? " (NIP-17)" : "";
+  // the same words for every maker: who it is does not matter, whether it answers does
+  const name = "Other side";
 
   if (health && health.ok !== false) {
     const sats = Number(health.arkBalance?.available || 0).toLocaleString();
     const warming = !health.spotUsd && !health.spotEur ? " · spot warming…" : "";
     return {
-      text: `${health.lpName || name}${nip17}: ${sats} sats${warming}`,
+      text: `${name} online: ${sats} sats${warming}`,
       cls: "pill ok",
       online: true,
     };
@@ -151,7 +151,7 @@ export function resolveLpStatusPill({
 
   if (lpOnlineEntry?.online === true) {
     return {
-      text: `${name}${nip17} online`,
+      text: `${name} online`,
       cls: "pill ok",
       online: true,
     };
@@ -169,7 +169,7 @@ export function resolveLpStatusPill({
 
   if (orderBookHasOffer) {
     return {
-      text: `${name}${checking ? " (checking…)" : " (live offer)"}`,
+      text: `${name}: ${checking ? "checking…" : "live offer"}`,
       cls: "pill ok",
       online: true,
     };
@@ -184,7 +184,7 @@ export function resolveLpStatusPill({
   }
 
   return {
-    text: `${name} checking…`,
+    text: `${name}: checking…`,
     cls: "pill muted-pill",
     online: null,
   };

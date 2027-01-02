@@ -6,6 +6,9 @@
 import { RATE_LIMITS, aprToBpsPerDay } from "../web/src/make-order.js";
 import { isP2pFeeBps } from "../web/src/p2p-close.js";
 import { isLockedTerm } from "../web/src/p2p-open.js";
+import { orderIdOf } from "../web/src/offerbook.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { hex } from "@scure/base";
 
 const DAY = 86_400;
 export const MAX_ORDERS = 20;
@@ -76,7 +79,7 @@ export function orderNow(order, { taken, lowest, maxNotional, nowSecs }) {
   return { left, min, max, state };
 }
 
-/** The order in the LP's event, for the app of a taker. */
+/** The order in the event for the order book. */
 export const offeredOrder = (order, { min, max }) => ({
   id: order.id,
   takerSide: order.side === "short" ? "long" : "short",
@@ -93,6 +96,21 @@ export const offeredOrder = (order, { min, max }) => ({
 export const tierId = (termSecs) => `term-${termSecs}`;
 /** An offer at the market rate that locks the long side. */
 export const lockedId = (termSecs) => `locked-${termSecs}`;
+
+/**
+ * That offer in the order book: an order for each side, as a user would make them. The ids stay the same
+ * from one event to the next, also after a restart. `range`: { min, max }, the amounts it can be taken for.
+ */
+export const offeredTerm = (term, lpPubHex, range) =>
+  ["short", "long"].map((takerSide) => ({
+    id: orderIdOf(hex.encode(sha256(new TextEncoder().encode(`${lpPubHex}:${term.termSecs}:${takerSide}`)))),
+    takerSide,
+    termSecs: term.termSecs,
+    fundingRateBpsPerDay: term.fundingRateBpsPerDay,
+    lockFeeBps: term.lockFeeBps,
+    minNotional: range.min,
+    maxNotional: range.max,
+  }));
 
 export const isOff = (settings, id) => Array.isArray(settings?.off) && settings.off.includes(id);
 

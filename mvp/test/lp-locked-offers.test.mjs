@@ -3,10 +3,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { randomEvenKey } from "../src/crypto.mjs";
 import { createLockedOffers, lockedOffersFrom } from "../src/lp-locked-offers.mjs";
-import { createSignedOfferEvent, verifyOfferEvent as verifyOld } from "../src/offerbook.mjs";
+import { offeredTerm } from "../src/lp-orders.mjs";
+import { verifyOfferEvent as verifyOld } from "../src/offerbook.mjs";
+import { signedOffer } from "./fixtures/events.mjs";
 import { checkQuote } from "../web/src/contract-check.js";
 import { nearestRivals, splitOffers, suggestLocked } from "../web/src/make-order.js";
-import { LocalOrderBook, verifyOfferEvent } from "../web/src/offerbook.js";
+import { LocalOrderBook, buildOrdersEvent, verifyOfferEvent } from "../web/src/offerbook.js";
 import { locksLong, pickAutoOffer, takerCostBps } from "../web/src/oracle-choice.js";
 import { offerFeeBps } from "../web/src/p2p-close.js";
 import { LOCKED_TERM_DAYS, isLockedTerm, lockedQuoteFields, openFeeText, priceLockedP2pQuote } from "../web/src/p2p-open.js";
@@ -17,12 +19,12 @@ const NOW = 1_800_000_000;
 const SPOT = 60_000;
 const CURVE = [[20, 3], [90, 5], [270, 8]];
 const key = randomEvenKey();
-const event = (over = {}) =>
-  createSignedOfferEvent(
-    key,
-    { lpName: "LP", pair: "BTC-USD", dTag: "p2pfiat:v1:BTC-USD:arkade-mutinynet:locked", spotPrice: SPOT, availableLiquiditySats: 400_000, manifestV7: true, lockedTerms: lockedOffersFrom(CURVE), ...over },
-    { createdAt: NOW, ttlSecs: 300 }
-  );
+const RANGE = { min: 1, max: 100 };
+const event = (terms = lockedOffersFrom(CURVE)) =>
+  buildOrdersEvent(key, { spotPrice: SPOT, availableLiquiditySats: 400_000, orders: terms.flatMap((t) => offeredTerm(t, key.pubHex, RANGE)), createdAt: NOW });
+/** As an LP of before January 2027 sent it. */
+const oldEvent = (over = {}) =>
+  signedOffer(key, { lpName: "LP", rail: "arkade-mutinynet", spotPrice: SPOT, availableLiquiditySats: 400_000, minNotionalUsd: 1, maxNotionalUsd: 100, longLock: true, lockedTerms: lockedOffersFrom(CURVE), ...over }, { createdAt: NOW, dTag: "p2pfiat:v1:BTC-USD:arkade-mutinynet:locked" });
 const book = (...events) => {
   const ob = new LocalOrderBook();
   for (const e of events) assert.equal(ob.ingest(e, NOW), true);
@@ -30,7 +32,7 @@ const book = (...events) => {
   return ob;
 };
 const offers = (ob = book(event()), opts = {}) => ob.getOffers({ nowSecs: NOW, ...opts });
-const term = (days, list = offers()) => list.find((o) => o.termSecs === days * DAY);
+const term = (days, side = "short", list = offers()) => list.find((o) => o.termSecs === days * DAY && o.takerSide === side);
 
 test("the LP offers every term of a user's order, at the market rate and with half of the yield as opening fee", () => {
   const list = lockedOffersFrom(CURVE);
@@ -71,20 +73,29 @@ test("the market rate is refreshed now and then, and an old one is not offered",
   assert.equal((await locked.refresh()).length, 12);
 });
 
-test("one event becomes one offer per term; an app that does not know it leaves it out", () => {
+test("one event becomes an offer per term for each side; an app that does not know it leaves it out", () => {
   const list = offers();
-  assert.equal(list.length, 12);
-  assert.equal(new Set(list.map((o) => o.offerKey)).size, 12);
-  assert.ok(list.every((o) => o.longLock && o.spreadBps === 0 && o.lockedTerms === undefined && o.canFill));
+  assert.equal(list.length, 24);
+  assert.equal(new Set(list.map((o) => o.offerKey)).size, 24);
+  assert.ok(list.every((o) => o.longLock && o.spreadBps === 0 && o.orders === undefined && o.canFill));
+  assert.deepEqual(offers().map((o) => o.orderId), list.map((o) => o.orderId), "the ids stay the same");
   assert.equal(term(91).bidPrice, Math.round(SPOT * (1 - term(91).lockFeeBps / 10_000)));
   assert.equal(verifyOld(event(), NOW), null);
 });
 
+test("the terms of an older LP read the same, but it knows no ids", () => {
+  const plain = (list) => list.map(({ takerSide, makerSide, termSecs, fundingRateBpsPerDay, lockFeeBps, minNotionalUsd, maxNotionalUsd, askPrice, longLock }) => ({ takerSide, makerSide, termSecs, fundingRateBpsPerDay, lockFeeBps, minNotionalUsd, maxNotionalUsd, askPrice, longLock }));
+  const old = offers(book(oldEvent()));
+  assert.deepEqual(plain(old), plain(offers()));
+  assert.ok(old.every((o) => o.orderId === undefined && o.lpName === undefined));
+  assert.equal(new Set(old.map((o) => o.offerKey)).size, 24);
+});
+
 test("an event with bad terms is refused whole", () => {
   const [a, b] = lockedOffersFrom(CURVE);
-  assert.ok(verifyOfferEvent(event({ lockedTerms: [a, b] }), NOW));
+  assert.ok(verifyOfferEvent(oldEvent({ lockedTerms: [a, b] }), NOW));
   const bad = [[], "x", [a, a], [{ ...a, lockFeeBps: -1 }], [{ ...a, lockFeeBps: 501 }], [{ ...a, lockFeeBps: 1.5 }], [{ ...a, fundingRateBpsPerDay: "3" }], [{ ...a, termSecs: 0 }], [null], Array.from({ length: 25 }, (_, i) => ({ ...a, termSecs: i + 1 }))];
-  for (const lockedTerms of bad) assert.equal(verifyOfferEvent(event({ lockedTerms }), NOW), null, JSON.stringify(lockedTerms).slice(0, 80));
+  for (const lockedTerms of bad) assert.equal(verifyOfferEvent(oldEvent({ lockedTerms }), NOW), null, JSON.stringify(lockedTerms).slice(0, 80));
 });
 
 test("the short gives the fee and the long gets it, whoever takes the offer", () => {
@@ -92,7 +103,6 @@ test("the short gives the fee and the long gets it, whoever takes the offer", ()
   assert.ok(o.lockFeeBps > 50);
   assert.equal(offerFeeBps(o, "short"), o.lockFeeBps);
   assert.equal(offerFeeBps(o, "long"), -o.lockFeeBps);
-  assert.equal(offerFeeBps({ makerType: "p2p", spreadBps: -20, lockFeeBps: 400 }, "long"), -20, "an order of a user states it itself");
   assert.equal(offerFeeBps({ spreadBps: 5 }, "long"), 5);
   const perDay = o.lockFeeBps / 91;
   assert.ok(Math.abs(takerCostBps(o, "short") - (perDay - o.fundingRateBpsPerDay)) < 1e-9);
@@ -106,7 +116,7 @@ test("the price in the order book is not moved by the opening fee", () => {
   assert.equal(p.medianMidUsd, SPOT);
   assert.equal(p.spreadMinBps, null, "a locked term has no spread");
   // of an LP that also has a free term, that one counts, whichever the order book shows first
-  const free = event({ dTag: "free", lockedTerms: undefined, spreadBps: 10, fundingRateBpsPerDay: 1, termSecs: DAY, bidPrice: 59_940, askPrice: 60_060 });
+  const free = signedOffer(key, { spotPrice: SPOT, availableLiquiditySats: 400_000, spreadBps: 10, fundingRateBpsPerDay: 1, termSecs: DAY, bidPrice: 59_940, askPrice: 60_060 }, { createdAt: NOW, dTag: "free" });
   for (const verified of [true, false]) {
     const ob = book(event(), free);
     if (!verified) ob.verifications.clear();

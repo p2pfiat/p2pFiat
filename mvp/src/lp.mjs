@@ -93,8 +93,9 @@ import { results } from "./lp-result.mjs";
 import { applySettings, checkOffer } from "./lp-settings.mjs";
 import { createLockedOffers } from "./lp-locked-offers.mjs";
 import { createOrderMarket } from "./lp-order-market.mjs";
-import { MAX_ORDERS, hasEnded, isOff, leftOf, lockedId, newOrder, offeredOrder, orderNow, switchOffer, tierId } from "./lp-orders.mjs";
-import { P2P_EXIT_RESERVE_BPS, offerFeeBps } from "../web/src/p2p-close.js";
+import { MAX_ORDERS, hasEnded, isOff, leftOf, lockedId, newOrder, offeredOrder, offeredTerm, orderNow, switchOffer, tierId } from "./lp-orders.mjs";
+import { buildOrdersEvent, orderIdOf } from "../web/src/offerbook.js";
+import { offerFeeBps } from "../web/src/p2p-close.js";
 import { LOCKED_TERM_DAYS, lockedQuoteFields, priceLockedP2pQuote } from "../web/src/p2p-open.js";
 import { ExitEsploraProvider } from "../web/src/exit-esplora.js";
 import { DISPUTE_RPC_TIMEOUT_MS } from "../web/src/dispute-exit.js";
@@ -1311,14 +1312,11 @@ export async function createLpServer({
       if (!spotPrice) continue;
       // the rail names the network, so wallets on another network do not show this offer
       const rail = `arkade-${String(info.network || "mutinynet").toLowerCase()}`;
-      // the terms that lock the long side go in one event together, and so do the operator's orders
-      const lockedOrders = orders.filter((o) => o.order.currency === currency).map((o) => offeredOrder(o.order, o));
-      for (const tier of [...offeredTiers(), ...(lockedTerms.length ? [{ lockedTerms }] : []), ...(lockedOrders.length ? [{ lockedOrders }] : [])]) {
-        const { lockedTerms: terms, lockedOrders: own, spreadBps: s = 0 } = tier;
-        const locked = terms || own;
+      for (const tier of offeredTiers()) {
+        const s = tier.spreadBps;
         const bidPrice = Math.round(spotPrice * (1 - s / 10_000));
         const askPrice = Math.round(spotPrice * (1 + s / 10_000));
-        const dTag = `p2pfiat:v1:${pair}:${rail}${own ? ":orders" : terms ? ":locked" : tier.termSecs === 86_400 ? "" : `:${tier.termSecs}s`}`;
+        const dTag = `p2pfiat:v1:${pair}:${rail}${tier.termSecs === 86_400 ? "" : `:${tier.termSecs}s`}`;
         round.set(dTag, { pair, currency });
         const event = createSignedOfferEvent(
           lpKey,
@@ -1334,22 +1332,18 @@ export async function createLpServer({
             askPrice,
             bidUsd: bidPrice,
             askUsd: askPrice,
-            ...(own ? { lockedOrders: own } : terms ? { lockedTerms: terms } : { spreadBps: s, fundingRateBpsPerDay: tier.fundingRateBpsPerDay, termSecs: tier.termSecs }),
-            // one minimum for all locked terms: that of the lowest opening fee, which is the highest
-            minNotionalUsd: locked
-              ? await lockedMinNotional(spotPrice, Math.min(...locked.map((t) => t.lockFeeBps)))
-              : dynamicMinNotional
-                ? await effectiveMinNotional(spotPrice)
-                : minUsdOffer,
+            spreadBps: s,
+            fundingRateBpsPerDay: tier.fundingRateBpsPerDay,
+            termSecs: tier.termSecs,
+            minNotionalUsd: dynamicMinNotional ? await effectiveMinNotional(spotPrice) : minUsdOffer,
             maxNotionalUsd: maxNotional,
             manifestV7: useV7Server,
             ...(useV7Server
               ? {
-                  // a locked term has the fees and reserve of an order between users
-                  openingFeeBps: locked ? 0 : activeOpeningFeeBps,
-                  exitReserveBps: locked ? P2P_EXIT_RESERVE_BPS : activeExitReserveBps,
-                  oracleFeeSats: locked ? 0 : activeOracleFeeSats,
-                  wipeoutThresholdBps: locked ? DEFAULT_WIPEOUT_THRESHOLD_BPS : activeWipeoutBps,
+                  openingFeeBps: activeOpeningFeeBps,
+                  exitReserveBps: activeExitReserveBps,
+                  oracleFeeSats: activeOracleFeeSats,
+                  wipeoutThresholdBps: activeWipeoutBps,
                 }
               : {}),
             availableLiquiditySats: Number(bal.available || 0),
@@ -1362,7 +1356,25 @@ export async function createLpServer({
           { ttlSecs: offerTtlSecs, createdAt: newerThanLast(dTag) }
         );
         latest[pair] ??= event;
-        latest[`${pair}:${own ? "orders" : terms ? "locked" : tier.termSecs}`] = event;
+        latest[`${pair}:${tier.termSecs}`] = event;
+        events.push(event);
+      }
+      // What locks the long side goes out as the order of any user does: the terms in one event, the
+      // operator's own orders in a second one
+      // one minimum for all locked terms: that of the lowest opening fee, which is the highest
+      const range = lockedTerms.length ? { min: await lockedMinNotional(spotPrice, Math.min(...lockedTerms.map((t) => t.lockFeeBps))), max: maxNotional } : null;
+      const slots = {
+        locked: range && range.min <= range.max ? lockedTerms.flatMap((t) => offeredTerm(t, lpKey.pubHex, range)) : [],
+        orders: orders.filter((o) => o.order.currency === currency).map((o) => offeredOrder(o.order, o)),
+      };
+      for (const [i, [name, list]] of Object.entries(slots).entries()) {
+        if (!list.length) continue;
+        const shared = { pair, network: rail.slice("arkade-".length), spotPrice, oracleQuorum, arkPubkey: lpKey.pubHex, nip17Relays: [...liveNip17Relays], slot: i + 1 };
+        const dTag = `p2pfiat:v1:${pair}:${rail}:orders${i ? `:${i + 1}` : ""}`;
+        round.set(dTag, { pair, currency, shared });
+        const event = buildOrdersEvent(lpKey, { ...shared, orders: list, availableLiquiditySats: Number(bal.available || 0), ttlSecs: offerTtlSecs, createdAt: newerThanLast(dTag) });
+        latest[pair] ??= event;
+        latest[`${pair}:${name}`] = event;
         events.push(event);
       }
     }
@@ -1374,6 +1386,10 @@ export async function createLpServer({
     const nowSecs = Math.floor(Date.now() / 1000);
     for (const [dTag, sent] of sentOffers) {
       if (round.has(dTag) || nowSecs >= sent.until || !spotsByCur[sent.currency]) continue;
+      if (sent.shared) {
+        events.push(buildOrdersEvent(lpKey, { ...sent.shared, spotPrice: spotsByCur[sent.currency], ttlSecs: offerTtlSecs, createdAt: newerThanLast(dTag) }));
+        continue;
+      }
       const gone = { cancelled: true, lpName, pair: sent.pair, currency: sent.currency, rail: dTag.split(":")[3], dTag, spotPrice: spotsByCur[sent.currency], oracleQuorum };
       events.push(createSignedOfferEvent(lpKey, gone, { ttlSecs: offerTtlSecs, createdAt: newerThanLast(dTag) }));
     }
@@ -1876,6 +1892,7 @@ export async function createLpServer({
           ...(enableHttp ? ["http"] : []),
           ...(relays.length > 0 ? ["nostr-nip17"] : []),
         ],
+        ...(irohServer?.route() ? { iroh: irohServer.route() } : {}),
         network: info.network,
         arkUrl: ARK_URL,
         offchainDisputeV5: useV5Server,
@@ -1954,8 +1971,11 @@ export async function createLpServer({
       if (body.longLock === true && !longLock) throw new RpcError(400, "this LP offers no terms that lock the long side");
       // only for a term on offer: a lock at the rate of another term is not what the LP priced
       // (without relays nothing is published, so nothing else asked for the market rate yet)
-      const orderId = body.orderId ? String(body.orderId) : null;
-      if (orderId && !longLock) throw new RpcError(400, "an order of this LP locks the long side");
+      const askedId = body.orderId ? String(body.orderId) : null;
+      if (askedId && !longLock) throw new RpcError(400, "an order of this LP locks the long side");
+      // a term that is always on offer, or an order of the operator, of which there is only so much
+      const isTerm = askedId && offeredTerm({ termSecs }, lpKey.pubHex, {}).some((o) => o.id === askedId && o.takerSide === side);
+      const orderId = isTerm ? null : askedId;
       let spot = orderId ? await requireSpot(currency) : null;
       const lockedOffer = orderId
         ? await takeableOrder({ orderId, side, currency, termSecs, notional }, spot.price)
@@ -4349,7 +4369,7 @@ export async function createLpServer({
     /** An order of the operator: others can take it, or parts of it, until it ends or is cancelled. */
     makeOrder: async (params) => {
       if (!offersLocks) throw new Error("this LP makes no contracts that lock the long side: start it with MANIFEST_V7=1 and MANIFEST_V9=1");
-      const order = newOrder(params, { id: `order-${crypto.randomBytes(5).toString("hex")}`, maxNotional, currencies: pairs.map((p) => p.split("-")[1]), nowSecs: Math.floor(Date.now() / 1000) });
+      const order = newOrder(params, { id: orderIdOf(crypto.randomBytes(5).toString("hex")), maxNotional, currencies: pairs.map((p) => p.split("-")[1]), nowSecs: Math.floor(Date.now() / 1000) });
       store.update((d) => {
         if ((d.orders || []).length >= MAX_ORDERS) throw new Error(`at most ${MAX_ORDERS} orders; cancel one first`);
         d.orders = [...(d.orders || []), order];

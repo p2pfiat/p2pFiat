@@ -1,10 +1,10 @@
-// Which oracles an offer uses, and whether the user accepts them. The LP (or P2P maker) chooses;
+// Which oracles an offer uses, and whether the user accepts them. Its maker chooses;
 // the user sees them in the offer and takes it or leaves it. The contract must then use exactly
 // the oracles of the offer that was taken.
 // Pure and DOM-free so it can be unit-tested in Node.
 
 import { AUTO_LOCK_SECS } from "./long-lock.js";
-import { P2P_FEE_ASK_BPS, isOrder, offerFeeBps, offerRateBps, sanitizeP2pSpreadBps } from "./p2p-close.js";
+import { P2P_FEE_ASK_BPS, isOrder, offerFeeBps, offerRateBps } from "./p2p-close.js";
 
 const HEX_64 = /^[0-9a-f]{64}$/;
 
@@ -44,17 +44,16 @@ export function reviewQuorum(q, approved = []) {
   return { valid: true, allApproved: oracles.every((o) => o.approved), threshold: quorum.threshold, oracles };
 }
 
-/** Whether `offer` can be taken as `side`: an order, of a user or an LP, has one side; else an LP takes both. */
+/** Whether `offer` can be taken as `side`: an order has one side, an offer without a lock is for both. */
 export const offerFitsSide = (offer, side) => !isOrder(offer) || offer.takerSide === side;
 
 /**
- * What taking `offer` as `side` costs, in bps of the amount for a day; below 0 it pays. An LP states
- * the rate the stable side gets, another user the rate they get themselves. The opening fee of a
- * locked term counts per day of that term.
+ * What taking `offer` as `side` costs, in bps of the amount for a day; below 0 it pays. The opening fee
+ * of a locked term counts per day of that term.
  */
 export function takerCostBps(offer, side) {
   const fee = offerFeeBps(offer, side);
-  const paid = 0 - offerRateBps(offer.fundingRateBpsPerDay, { p2p: offer.makerType === "p2p", side });
+  const paid = 0 - offerRateBps(offer.fundingRateBpsPerDay, side);
   return paid + (offer.longLock ? fee / Math.max(1, (Number(offer.termSecs) || 0) / 86_400) : fee);
 }
 
@@ -71,15 +70,22 @@ export function nearestTerm(offers, termSecs) {
 /**
  * The offer to use for `side` when the user picked none, from `offers` (best first): one whose oracles
  * are all approved, when there is one. The stable side gets a term of about a month; a long, who is the
- * one locked, the shortest there is.
+ * one locked, the shortest there is. An offer whose maker did not answer (`answers` false), or with a fee
+ * that the user is asked about, only when there is no other.
  */
-export function pickAutoOffer(offers, approved, side = "short") {
-  // a high open fee of another user is for the user to pick
-  const open = offers.filter((o) => locksLong(o) && offerFitsSide(o, side) && !(o.makerType === "p2p" && sanitizeP2pSpreadBps(o.spreadBps) > P2P_FEE_ASK_BPS));
-  const known = open.filter((o) => reviewQuorum(o.oracleQuorum, approved).allApproved);
-  const pool = known.length ? known : open;
-  const able = pool.filter((o) => o.canFill !== false);
-  return nearestTerm(able.length ? able : pool, side === "long" ? 0 : AUTO_LOCK_SECS)[0] || null;
+export function pickAutoOffer(offers, approved, side = "short", { answers = () => null } = {}) {
+  let pool = offers.filter((o) => locksLong(o) && offerFitsSide(o, side));
+  const prefer = [
+    (o) => reviewQuorum(o.oracleQuorum, approved).allApproved,
+    (o) => o.canFill !== false,
+    (o) => answers(o) !== false,
+    (o) => offerFeeBps(o, side) <= P2P_FEE_ASK_BPS,
+  ];
+  for (const good of prefer) {
+    const left = pool.filter(good);
+    if (left.length) pool = left;
+  }
+  return nearestTerm(pool, side === "long" ? 0 : AUTO_LOCK_SECS)[0] || null;
 }
 
 /**

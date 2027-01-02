@@ -92,12 +92,12 @@ test("guard peers exclude the position's own LP by pubkey and by URL", () => {
     { pubkey: "gg", endpointUrl: "https://lp-g.example", lpName: "G" },
   ];
   const peers = peerSpotTargets(offers, { pubkey: "aa", url: "https://lp-a.example" });
-  assert.deepEqual(peers.map((t) => t.lpName), ["B", "E", "F"]); // capped at 3
+  assert.deepEqual(peers.map((t) => t.pubkey), ["bb", "ee", "ff"]); // capped at 3
   assert.ok(peers.every((t) => t.pubkey.toLowerCase() !== "aa"));
   // own LP known only by URL (no pubkey on the position): its second endpoint "B again" is excluded too
   assert.deepEqual(
-    peerSpotTargets(offers, { url: "https://lp-b.example/" }, 10).map((t) => t.lpName),
-    ["A", "E", "F", "G"] // "A under another key" shares lp-a's URL, so it is a duplicate of A
+    peerSpotTargets(offers, { url: "https://lp-b.example/" }, 10).map((t) => t.pubkey),
+    ["AA", "ee", "ff", "gg"] // "A under another key" shares lp-a's URL, so it is a duplicate of A
   );
   assert.deepEqual(peerSpotTargets(null, {}), []);
 });

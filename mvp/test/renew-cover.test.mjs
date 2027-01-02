@@ -48,13 +48,13 @@ const pk = (c) => c.repeat(64);
 const quorum = (a, b) => ({ threshold: 2, oracles: [{ pubkey: pk(a) }, { pubkey: pk(b) }] });
 const approved = [{ pubkey: pk("a") }, { pubkey: pk("b") }];
 const offer = (offerKey, extra = {}) => ({
-  offerKey, makerType: "lp", canFill: true, pofVerified: true, spreadBps: 1, fundingRateBpsPerDay: 1, oracleQuorum: quorum("a", "b"), termSecs: 30 * 86_400, longLock: true, ...extra,
+  offerKey, canFill: true, pofVerified: true, spreadBps: 1, fundingRateBpsPerDay: 1, oracleQuorum: quorum("a", "b"), termSecs: 30 * 86_400, longLock: true, ...extra,
 });
 
 test("the offer: the best LP within the limits, with known oracles and proven funds", () => {
   const pick = (offers, opts = {}) => pickCoverOffer(offers, { pos: pos(), approved, ...opts })?.offerKey ?? null;
   const bad = [
-    offer("user", { makerType: "p2p" }), offer("empty", { canFill: false }), offer("unproven", { pofVerified: false }),
+    offer("other side", { takerSide: "long" }), offer("empty", { canFill: false }), offer("unproven", { pofVerified: false }),
     offer("dear", { spreadBps: 51 }), offer("negative", { fundingRateBpsPerDay: -0.1 }), offer("oracles", { oracleQuorum: quorum("a", "c") }),
   ];
   assert.equal(pick(bad), null);
@@ -130,8 +130,8 @@ test("opens the whole amount again, or what is left when the price fell through 
 test("the user reads the price, the cover, the yield and the cost first", () => {
   const quote = { fundingRateBpsPerDay: 0.4, openingFeeBps: 1 };
   const show = { fmt: (v) => `$${v.toFixed(2)}`, rate: (b) => `${b} bps`, spot: 45_000, quote };
-  const text = coverConfirmText({ pos: pos(), offer: offer("x", { lpName: "LP X", spreadBps: 10, fundingRateBpsPerDay: 0.5 }), ...show });
-  assert.match(text, /about \$45,000, with LP X/);
+  const text = coverConfirmText({ pos: pos(), offer: offer("x", { spreadBps: 10, fundingRateBpsPerDay: 0.5 }), ...show });
+  assert.match(text, /about \$45,000\./);
   assert.match(text, /down to about \$22,500, now \$30,0/);
   assert.match(text, /0.4 bps, now 1 bps/);
   assert.match(text, /about \$0.11 \(0.11%\)\./, "what is in the price and the opening fee: the user pays both");
@@ -159,7 +159,7 @@ test("only dearer offers: the best of them, for the user to accept", () => {
   assert.equal(pick([offer("cheap")]), null);
   assert.equal(pick([offer("fee", { spreadBps: 501 }), offer("rate", { fundingRateBpsPerDay: -31 }), offer("none", { fundingRateBpsPerDay: NaN })]), null);
   // the other checks stay
-  for (const extra of [{ makerType: "p2p" }, { canFill: false }, { pofVerified: false }, { oracleQuorum: quorum("a", "c") }]) {
+  for (const extra of [{ takerSide: "long" }, { canFill: false }, { pofVerified: false }, { oracleQuorum: quorum("a", "c") }]) {
     assert.equal(pick([offer("x", { spreadBps: 80, ...extra })]), null, JSON.stringify(extra));
   }
   // beyond what the user agreed to before

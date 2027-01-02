@@ -71,7 +71,8 @@ export function computeEventId(evt) {
 }
 
 /**
- * Create & BIP-340 Schnorr-sign a Nostr `kind: 38384` LP Offer event.
+ * Create & BIP-340 Schnorr-sign a Nostr `kind: 38384` event for an LP offer without a lock. The app takes
+ * no such offer; what it takes is sent as everybody sends it (`buildOrdersEvent` in the web app).
  */
 export function createSignedOfferEvent(
   lpKey,
@@ -127,14 +128,10 @@ export function createSignedOfferEvent(
     proofMode: offerPayload.proofMode || "arkade-default-vtxo",
     updatedAt: now,
   };
-  // One event for all terms that lock the long side, and one for the operator's own orders. They have
-  // no rate, fee or term of their own, so that an app that does not know them leaves them out instead of
-  // showing something else.
-  // The same for `cancelled`: what takes the place of an offer that the LP no longer makes.
-  const { lockedTerms, lockedOrders, cancelled } = offerPayload;
-  if (lockedTerms || lockedOrders || cancelled) {
+  // what takes the place of an offer that the LP no longer makes: no rate, fee or term
+  if (offerPayload.cancelled) {
     for (const k of ["spreadBps", "fundingRateBpsPerDay", "termSecs"]) delete contentObj[k];
-    Object.assign(contentObj, cancelled ? { cancelled: true } : { longLock: true, ...(lockedOrders ? { lockedOrders } : { lockedTerms }) });
+    contentObj.cancelled = true;
   }
 
   const tags = [
