@@ -8,6 +8,7 @@
 import { containsMarkup } from "./markup.js";
 import { MAX_P2P_SPREAD_BPS } from "./p2p-close.js";
 import { offerFitsSide, takerCostBps } from "./oracle-choice.js";
+import { mostForCoin } from "./order-parts.js";
 import { parseIrohRoute, rememberIrohRoute } from "./iroh-transport.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -140,6 +141,18 @@ export function computeEventId(evt) {
   return hex.encode(sha256(enc.encode(serialized)));
 }
 
+/** What the key of an Arkade address signs to say that its coins are those of this maker. */
+const arkKeyMessage = (makerPubHex) => sha256(enc.encode(`p2pfiat-ark-key:v1:${makerPubHex}`));
+/** Whether the coins at `arkPubkey` are the maker's own: anybody can name the address of someone else. */
+function ownsArkKey({ arkPubkey, arkProof }, makerPubHex) {
+  if (!arkPubkey || arkPubkey === makerPubHex) return true; // the event itself is signed with that key
+  try {
+    return schnorr.verify(hex.decode(arkProof), arkKeyMessage(makerPubHex), hex.decode(arkPubkey));
+  } catch {
+    return false;
+  }
+}
+
 /** The offers that one event can hold. */
 export const MAX_ORDERS_PER_EVENT = 24;
 /** The id of an order: says nothing about who made it. */
@@ -150,7 +163,8 @@ export const orderIdOf = (hexChars) => `order-${String(hexChars).slice(0, 10)}`;
  * app and an LP: `orders` is a list of { id, takerSide, termSecs, fundingRateBpsPerDay (what the long pays
  * the short), lockFeeBps (what the short gives the long at the start), minNotional, maxNotional }, each for
  * one side and with the long locked for the term. There is no name or kind of maker in it. Without
- * `orders` it takes the place of an earlier one that no longer holds.
+ * `orders` it takes the place of an earlier one that no longer holds. `arkKey`: the key of the maker's
+ * Arkade address, which signs that its coins are the maker's.
  */
 export function buildOrdersEvent(
   nostrKey,
@@ -160,7 +174,7 @@ export function buildOrdersEvent(
     spotPrice,
     orders = [],
     availableLiquiditySats = 0,
-    arkPubkey = "",
+    arkKey = nostrKey,
     nip17Relays = [],
     oracleQuorum = DEFAULT_NOSTRACLE_QUORUM,
     slot = 1, // a maker with more than fits in one event uses a second one
@@ -171,7 +185,8 @@ export function buildOrdersEvent(
   const content = {
     v: 1,
     lpPubkey: nostrKey.pubHex,
-    arkPubkey: arkPubkey || nostrKey.pubHex,
+    arkPubkey: arkKey.pubHex,
+    arkProof: hex.encode(schnorr.sign(arkKeyMessage(nostrKey.pubHex), hex.decode(arkKey.privHex))),
     network,
     pair,
     currency: pair.split("-")[1],
@@ -342,7 +357,7 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
     if (!Number.isFinite(spotVal) || spotVal <= 0) return null;
     if (!Number.isFinite(content.availableLiquiditySats) || content.availableLiquiditySats < 0) return null;
     // who made it, and under which name, is not for the order book
-    const { makerType, makerSide, takerSide, lpName, lockedTerms, lockedOrders, orders: _, ...rest } = content;
+    const { makerType, makerSide, takerSide, lpName, lockedTerms, lockedOrders, orders: _, arkProof, ...rest } = content;
     // no longer offered: kept out of the lists, and older copies of it out of the book
     const cancelled = lockedTerms === undefined && lockedOrders === undefined && (content.cancelled === true || (makerType === "p2p" && content.availableLiquiditySats === 0));
     let orders = null;
@@ -364,6 +379,7 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
 
     return {
       ...rest,
+      coinsProven: ownsArkKey(content, event.pubkey),
       cancelled,
       ...(orders ? { orders } : {}),
       iroh,
@@ -485,9 +501,16 @@ export class LocalOrderBook {
     for (const offer of this.offers.values()) {
       if (offer.cancelled || !String(offerKey).startsWith(offer.offerKey)) continue;
       const found = offersPerTerm(offer).find((o) => o.offerKey === offerKey);
-      if (found) return found;
+      if (found) return this._withMost(found);
     }
     return undefined;
+  }
+
+  /** An order with `mostNow`: what it can be taken for with the largest coin of its maker. */
+  _withMost(offer) {
+    if (!offer.takerSide) return offer;
+    const ver = this.verifications.get(offer.pubkey);
+    return { ...offer, mostNow: mostForCoin(offer, ver ? ver.maxVtxoSats : offer.availableLiquiditySats) };
   }
 
   setVerification(pubkey, record) {
@@ -512,7 +535,7 @@ export class LocalOrderBook {
     const checkedPubs = new Set();
     const toCheck = [];
     for (const offer of this.offers.values()) {
-      if (checkedPubs.has(offer.pubkey)) continue;
+      if (!offer.coinsProven || checkedPubs.has(offer.pubkey)) continue;
       checkedPubs.add(offer.pubkey);
       const existing = this.verifications.get(offer.pubkey);
       if (!force && existing && nowMs - existing.verifiedAt < cacheTtlMs) continue;
@@ -600,7 +623,10 @@ export class LocalOrderBook {
         notional > 0 && spotRef > 0
           ? Math.max(1_000, Math.round((notional / spotRef) * 1e8))
           : minSats;
-      const canFill = pofVerified
+      const { mostNow } = this._withMost(rawOffer);
+      const canFill = mostNow !== undefined
+        ? mostNow > 0 && notional <= mostNow
+        : pofVerified
         ? verifiedLiquiditySats > 0 && maxVtxoSats >= requiredSats
         : rawOffer.availableLiquiditySats >= requiredSats;
 
@@ -611,6 +637,7 @@ export class LocalOrderBook {
         maxVtxoSats,
         vtxoCount,
         effectiveLiquiditySats,
+        ...(mostNow !== undefined ? { mostNow } : {}),
         canFill,
       });
     }

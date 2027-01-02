@@ -1997,7 +1997,7 @@ export class BrowserP2pFiatWallet {
       spotPrice: ord.spotPrice,
       orders: cancel ? [] : [order],
       availableLiquiditySats: availableSats,
-      arkPubkey: this.userKey.pubHex,
+      arkKey: this.userKey,
       nip17Relays: getNostrRelays(),
       oracleQuorum: ord.oracleQuorum,
       ttlSecs: cancel ? ORDER_SHOWN_SECS : Math.max(60, Math.min(ORDER_SHOWN_SECS, ord.expiresAt - now)),

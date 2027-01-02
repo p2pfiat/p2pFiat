@@ -2155,12 +2155,12 @@ function offerTableHtml(offers, side, selectedKey) {
 function offerDetailHtml({ offer: o, answers }, long) {
   const line = (name, value) => `<div class="order-line"><span>${name}</span><span>${value}</span></div>`;
   const entry = long ? Number(o.askPrice ?? o.askUsd) : Number(o.bidPrice ?? o.bidUsd);
-  const sats = (n) => `${Number(n).toLocaleString("en-US")} sats`;
-  const coins = !o.pofVerified
+  // not how many: all offers of a maker share the same coins, and "Amount" is what they are enough for
+  const coins = !o.coinsProven
+    ? `<span class="accent-red">not proven</span>`
+    : !o.pofVerified
     ? "checking…"
-    : !(o.verifiedLiquiditySats > 0)
-    ? `<span class="accent-red">none found</span>`
-    : o.canFill ? `✓ ${sats(o.verifiedLiquiditySats)}` : `<span class="accent-red">too small, the largest is ${sats(o.maxVtxoSats)}</span>`;
+    : o.mostNow > 0 ? "✓ seen on Arkade" : `<span class="accent-red">${o.verifiedLiquiditySats > 0 ? "too small now" : "none found"}</span>`;
   return (
     `<div class="ob-detail">` +
     line("Entry price", `${curSym()}${entry.toLocaleString("en-US")}`) +

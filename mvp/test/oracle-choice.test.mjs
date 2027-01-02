@@ -82,7 +82,7 @@ test("an order fits only the side it asks for, an offer without a lock both", ()
 test("the offers are sorted by what they cost the side the user wants", () => {
   const book = new LocalOrderBook();
   const add = (id, o) =>
-    book.offers.set(id, { id, pubkey: id, pair: "BTC-USD", spreadBps: 0, termSecs: 86_400, availableLiquiditySats: 1e6, expiresAt: 9e9, createdAt: 1, ...o });
+    book.offers.set(id, { id, pubkey: id, pair: "BTC-USD", spreadBps: 0, termSecs: 86_400, availableLiquiditySats: 1e6, spotPrice: 50_000, minNotionalUsd: 1, maxNotionalUsd: 100, expiresAt: 9e9, createdAt: 1, ...o });
   const order = (side) => book.getOffers({ side, nowSecs: 1 }).map((o) => o.id);
   // every offer states what the stable side gets
   add("lp-2", { fundingRateBpsPerDay: 2 });
