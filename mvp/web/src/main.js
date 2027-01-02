@@ -3166,7 +3166,7 @@ function renderPositions() {
                       ? ""
                       : recSt?.inFlight
                       ? `<br/><button class="btn small primary" disabled>Recovering automatically…</button>`
-                      : `<br/><button class="btn small primary" data-recover="${escapeHtml(p.positionId)}">Recover lock</button> <span class="muted">signs your part again and asks the LP to finish it</span>` +
+                      : `<br/><button class="btn small primary" data-recover="${escapeHtml(p.positionId)}">Recover lock</button> <span class="muted">signs your part again and finishes it${p.peerCkB64 ? "" : p.p2p ? "; the other user's app must be open for this" : " together with the LP"}</span>` +
                         (recSt?.lastError ? `<div class="muted">Auto-recovery failed: ${escapeHtml(plainError(recSt.lastError))}</div>` : "");
                     return (
                       `<span class="accent-red">⏳ ${p.awaitingFinalize ? "Waiting for Arkade to finalize this lock — your coin is held by a submitted transaction" : "Waiting for Arkade confirmation"}. Not active yet and not counted in your balances.</span>` +

@@ -42,6 +42,7 @@ export class FakeArk {
     this.fault = {};
     this.calls = [];
     this.held = new Map();
+    this.pending = new Map(); // submitted, not finalized: what getPendingTxs gives
     this.finalized = [];
   }
   emit(...events) {
@@ -78,14 +79,13 @@ export class FakeArk {
       attachTapscriptSig(ark, i, key.pubXOnly, tapLeafHash(leaf), schnorrSign(key, sh));
     }
     const spent = cks.map((b64) => [...this.coins.values()].find((x) => x.txid === low(decode(b64).getInput(0).txid)));
-    for (const c of spent) c.isSpent = true;
+    for (const c of spent) Object.assign(c, { isSpent: true, arkTxId: ark.id });
     const expiresAt = spent.map((c) => c.expiresAt).sort((x, y) => x - y)[0]; // with the first of them
     const made = { txid: ark.id, vout: 0, value: Number(ark.getOutput(0).amount), isSpent: false, expiresAt };
     // like Arkade: with holdUntilFinalize the new coin exists only once the tx is finalized
     if (this.fault.holdUntilFinalize) this.held.set(ark.id, made);
     else this.coins.set(`${ark.id}:0`, made);
-    if (this.fault.submitReply) throw new TypeError("Failed to fetch"); // Arkade has it, the answer is lost
-    return {
+    const reply = {
       arkTxid: ark.id,
       finalArkTx: base64.encode(ark.toPSBT()),
       signedCheckpointTxs: cks.map((b64) => {
@@ -99,9 +99,21 @@ export class FakeArk {
         return base64.encode(ck.toPSBT());
       }),
     };
+    this.pending.set(ark.id, reply);
+    if (this.fault.submitReply) throw new TypeError("Failed to fetch"); // Arkade has it, the answer is lost
+    return reply;
   };
-  finalizeTx = async (arkTxid) => {
+  getPendingTxs = async () => {
     if (this.fault.finalize) throw new Error("connection lost");
+    return [...this.pending.values()];
+  };
+  finalizeTx = async (arkTxid, cks) => {
+    if (this.fault.finalize) throw new Error("connection lost");
+    for (const ck of (cks || []).map(decode)) {
+      const leaf = ck.getInput(0).tapLeafScript[0][1].slice(0, -1);
+      sdk.verifyTapscriptSignatures(ck, 0, [...this.expectedPubsForInput(ck, 0), this.signerFor(leaf).pubHex]);
+    }
+    this.pending.delete(arkTxid);
     this.finalized.push(arkTxid);
     const made = this.held.get(arkTxid);
     if (made) {
