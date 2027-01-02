@@ -73,7 +73,7 @@ import {
   yieldAfterFeesText,
 } from "./term-renewal.js";
 import { AUTO_LOCK_SECS, longLockOf, ownExitDelaySecs, ownLockedUntil } from "./long-lock.js";
-import { isLpLockedOffer, lockedTermText, openFeeText } from "./p2p-open.js";
+import { lockedTermText, openFeeText } from "./p2p-open.js";
 import {
   BrowserP2pFiatWallet,
   ARK_SERVER_PRESETS,
@@ -199,6 +199,7 @@ import { positionSummary, showToFiat, simpleViewHint } from "./simple-view.js";
 import { createOfferPick } from "./offer-pick.js";
 import { orderRange, rangeText } from "./order-parts.js";
 import { locksLong, offerFitsSide, pickAutoOffer, reviewQuorum, sameQuorum } from "./oracle-choice.js";
+import { NO_RELAY_WAIT_MS, makerAnswers, makersToAsk } from "./maker-answers.js";
 import { collectScanInputs } from "./position-scan.js";
 import { axisLabels, layoutLabels, payoffScale } from "./long-payoff.js";
 import { createRelayPool, MIN_WORKING_RELAYS } from "./relay-pool.js";
@@ -826,7 +827,7 @@ function openPrepareKey(lp) {
 function prepareOpenSoon({ chosen = true } = {}) {
   const lp = getSelectedLp();
   const amt = getActiveTradeNotionalFiat();
-  if (!(amt > 0) || !lp.pubkey || lp.offer?.makerType === "p2p" || !preparedAllowed() || !lockFormShown()) {
+  if (!(amt > 0) || !lp.pubkey || !preparedAllowed() || !lockFormShown()) {
     openPreparer.clear();
     return;
   }
@@ -1695,7 +1696,39 @@ function getActiveTradeNotionalFiat() {
 }
 
 /** Whether `o` is the live order of this wallet, which it cannot take itself. */
-const isOwnOrder = (o) => o.makerType === "p2p" && o.pubkey === appWallet?.nostrKey?.pubHex;
+const isOwnOrder = (o) => o.pubkey === appWallet?.nostrKey?.pubHex;
+
+/** Whether the maker of this offer answers: true, false, or null when not known. */
+const answersNow = (o) => makerAnswers(o, lpOnlineMap);
+const makersAsked = new Set();
+/** Asks the makers of these offers whether they are there, while Compare Offers is open. */
+function askMakers(offers) {
+  if (!appWallet || $("orderbook-drawer").classList.contains("hidden") || document.hidden) return;
+  for (const offer of makersToAsk(offers, { known: lpOnlineMap, asking: makersAsked, ownPubkey: appWallet.nostrKey?.pubHex })) {
+    const key = offer.pubkey.toLowerCase();
+    makersAsked.add(key);
+    withTimeout(appWallet.fetchLpHealth(offerTarget(offer)), GUARD_SOURCE_TIMEOUT_MS, "the other side")
+      .then(() => true, (err) => (lpHealthFailureVerdict(err) === "unknown" ? null : false))
+      .then((online) => {
+        const done = () => {
+          makersAsked.delete(key);
+          renderOrderBook(); // asks again who is due
+        };
+        // without a relay the question fails at once: wait, or this goes round and round
+        if (online === null) return void setTimeout(done, NO_RELAY_WAIT_MS);
+        lpOnlineMap.set(key, { online, checkedAt: Date.now() });
+        done();
+      });
+  }
+}
+
+/** How to reach the maker of an offer. */
+const offerTarget = (o) => ({
+  url: o.endpointUrl || "",
+  pubkey: o.pubkey,
+  preferNip17: !o.endpointUrl,
+  relays: Array.isArray(o.nip17Relays) ? o.nip17Relays : [],
+});
 
 /** The offers that can be taken: with the long side locked. The others only guide the rate of an order. */
 const takeableOffers = (query) => orderBook.getOffers(query).filter(locksLong);
@@ -1707,19 +1740,16 @@ function getSelectedLp() {
     (o) => offerFitsSide(o, activeSide) && !isOwnOrder(o)
   );
   const picked = offerPick.key ? offers.find((o) => offerKeyOf(o) === offerPick.key) : null;
-  const chosen = picked || pickAutoOffer(offers, getEffectiveNostraclePool(), activeSide);
+  const chosen = picked || pickAutoOffer(offers, getEffectiveNostraclePool(), activeSide, { answers: answersNow });
   if (!chosen) return { url: "", lpName: "", pubkey: null };
   return {
     // picking an offer accepts the oracles shown at that moment, not what it says later
     acceptOracles: Boolean(picked) && sameQuorum(offerPick.quorum, picked.oracleQuorum),
-    url: chosen.endpointUrl || "",
-    lpName: chosen.lpName || chosen.pubkey.slice(0, 10),
-    pubkey: chosen.pubkey,
+    ...offerTarget(chosen),
+    lpName: "", // its quote has one, for the position
     offerKey: offerKeyOf(chosen),
     termSecs: Number(chosen.termSecs || 86_400),
     longLock: chosen.longLock === true,
-    preferNip17: !chosen.endpointUrl,
-    relays: Array.isArray(chosen.nip17Relays) ? chosen.nip17Relays : [],
     offer: chosen,
   };
 }
@@ -2048,7 +2078,7 @@ function renderNostracles() {
 let makeOrderForm = null;
 
 /**
- * The user picks this offer of the order book. An order (of another user or an LP) sets the side and amount too:
+ * The user picks this offer of the order book. An order sets the side and amount too:
  * `wanted` when it can be taken for that, else the nearest amount.
  */
 function pickOffer(offerKey, offer, wanted = getActiveTradeNotionalFiat()) {
@@ -2071,7 +2101,7 @@ function noOfferText(pair = activePair()) {
   if (!orderBook.relaysAnswered) return "Scanning Nostr relays for live offers…";
   if (takeableOffers({ pair }).length) return "No offer takes this side and amount now. Try another amount, or make an order yourself.";
   if (orderBook.getOffers({ pair }).length) return "No offer locks the long side until the end of a term now, and the app takes no other. You can make an order yourself.";
-  return `${noLiveOfferText({ answered: true, lastSeen: orderBook.getLastSeenLp() })}. Quotes appear as soon as an LP publishes again.`;
+  return `${noLiveOfferText({ answered: true, lastSeen: orderBook.getLastSeenLp() })}. Quotes appear as soon as someone publishes again.`;
 }
 
 const openTerms = new Set(); // "side:term" of which Compare Offers lists every offer
@@ -2093,17 +2123,17 @@ function offerTableHtml(offers, side, selectedKey) {
     const o = r.offer;
     const term = lockedTermText(o.termSecs) || fmtTermShort(o.termSecs);
     const fee = `${(((long ? -1 : 1) * r.feeBps) / 100 + 0).toFixed(2)}%`;
-    const sub = r.own ? "Your order" : !r.funded ? "No coins for this now" : rest > 0 ? `+${rest} more` : "";
+    const sub = r.own ? "Your order" : !r.funded ? "No coins for this now" : r.answers === false ? "No answer now" : rest > 0 ? `+${rest} more` : "";
     const label = `${term}: ${long ? "interest" : "yield"} ${apr1(r.apr)} a year, ${long ? "you get" : "fee"} ${fee}, net ${apr1(r.net)} a year`;
     return (
-      `<button type="button" class="ob-row${inUse(r) ? " selected" : ""}${r.own || !r.funded ? " off" : ""}" data-offer-key="${escapeHtml(offerKeyOf(o))}" aria-pressed="${inUse(r)}" aria-label="${escapeHtml(label)}${sub ? `, ${sub}` : ""}">` +
-      `<span>${term}${sub ? `<small>${sub}</small>` : ""}</span><span>${apr1(r.apr)}</span><span class="fee">${fee}</span><span class="net">${apr1(r.net)}</span></button>` +
+      `<button type="button" class="ob-row${inUse(r) ? " selected" : ""}${r.own || !r.funded || r.answers === false ? " off" : ""}" data-offer-key="${escapeHtml(offerKeyOf(o))}" aria-pressed="${inUse(r)}" aria-label="${escapeHtml(label)}${r.answers && !r.own ? ", the other side is online" : ""}${sub ? `, ${sub}` : ""}">` +
+      `<span>${r.answers && !r.own ? `<i class="ob-live"></i>` : ""}${term}${sub ? `<small>${sub}</small>` : ""}</span><span>${apr1(r.apr)}</span><span class="fee">${fee}</span><span class="net">${apr1(r.net)}</span></button>` +
       // picking an offer accepts its oracles, so unknown ones show before that
       (r.oraclesOk ? "" : `<div class="ob-warn">${unknownOraclesHtml(o.oracleQuorum)}</div>`) +
       (inUse(r) ? offerDetailHtml(r, long) : "")
     );
   };
-  const groups = offersByTerm(offers, { side, approved: getEffectiveNostraclePool(), ownPubkey: appWallet?.nostrKey?.pubHex });
+  const groups = offersByTerm(offers, { side, approved: getEffectiveNostraclePool(), ownPubkey: appWallet?.nostrKey?.pubHex, answers: answersNow });
   return (
     `<div class="ob-head"><span>Term</span><span>${long ? "Interest" : "Yield"}</span><span>${long ? "You get" : "Fee"}</span><span>${long ? "Net cost" : "Net yield"}</span></div>` +
     groups
@@ -2122,10 +2152,9 @@ function offerTableHtml(offers, side, selectedKey) {
 }
 
 /** What else there is to know of the offer in use. */
-function offerDetailHtml({ offer: o }, long) {
+function offerDetailHtml({ offer: o, answers }, long) {
   const line = (name, value) => `<div class="order-line"><span>${name}</span><span>${value}</span></div>`;
   const entry = long ? Number(o.askPrice ?? o.askUsd) : Number(o.bidPrice ?? o.bidUsd);
-  const user = o.makerType === "p2p";
   const sats = (n) => `${Number(n).toLocaleString("en-US")} sats`;
   const coins = !o.pofVerified
     ? "checking…"
@@ -2136,7 +2165,7 @@ function offerDetailHtml({ offer: o }, long) {
     `<div class="ob-detail">` +
     line("Entry price", `${curSym()}${entry.toLocaleString("en-US")}`) +
     line("Amount", rangeText(orderRange(o), (x) => fmtFiat(x))) +
-    line("Offered by", user ? `a user, for ${fmtTimeLeft(o.expiresAt - Math.floor(Date.now() / 1000))} more` : "an LP") +
+    line("Other side", answers === null ? "checking…" : answers ? "online" : `<span class="accent-red">does not answer now</span>`) +
     line("Coins behind it", coins) +
     `</div>`
   );
@@ -2208,7 +2237,7 @@ function renderOrderBook() {
   if (fits !== pickFits) {
     pickFits = fits;
     const range = !fits && offerPick.isOrder && orderRange(orderBook.get(offerPick.key));
-    if (range) showToast(`The order you picked takes ${rangeText(range, (x) => fmtFiat(x))} now; for your amount the app uses ${selected.lpName}`, 6000);
+    if (range) showToast(`The order you picked takes ${rangeText(range, (x) => fmtFiat(x))} now; for your amount the app uses another offer`, 6000);
     fetchQuoteUi();
   }
   renderNostracles(selected.offer?.oracleQuorum);
@@ -2226,8 +2255,9 @@ function renderOrderBook() {
     obToggle.textContent = `${isOpen ? "Hide" : "Compare"} Offers (${mine.length || "none"}) ${isOpen ? "▴" : "▾"}`;
   }
   renderOfferChart(selected);
+  askMakers([...mine, ...(otherSideShown ? others : [])]);
   $("ob-note").textContent = mine.length
-    ? `Yearly rates. Net: after the ${long ? "fee you get" : "fee"}, when held for the whole term. 🔒 ${long ? "You cannot close before the end of the term; the other side can." : "The long side cannot close before the end of the term; you can."}`
+    ? `Yearly rates. Net: after the ${long ? "fee you get" : "fee"}, when held for the whole term. 🔒 ${long ? "You cannot close before the end of the term; the other side can." : "The long side cannot close before the end of the term; you can."} ● The other side is online now.`
     : "";
 
   const otherSide = long ? "short" : "long";
@@ -5696,11 +5726,8 @@ function coverTarget(pos, notional, { offerKey = null, limits = RENEW_COVER_LIMI
   );
   return (
     offer && {
-      url: offer.endpointUrl || "",
-      pubkey: offer.pubkey,
-      lpName: offer.lpName || "LP",
-      preferNip17: !offer.endpointUrl,
-      relays: Array.isArray(offer.nip17Relays) ? offer.nip17Relays : [],
+      ...offerTarget(offer),
+      lpName: "", // as above
       termSecs: Number(offer.termSecs || 86_400),
       longLock: offer.longLock === true,
       limits: dearer ? agreedCoverLimits(offer) : limitsFor(offer, limits),
@@ -5735,7 +5762,7 @@ function agreeToDearerCover(record) {
   if (loadPositions()[from.positionId]?.status === "open" || coverTarget(from, parts[0], { limits })) return true;
   const target = coverTarget(from, parts[0], { limits, dearer: true });
   if (!target) return true;
-  if (!confirm(`Open ${fmtFiat(parts[0], from.currency)} again with ${target.lpName}?\n\n${dearerText(target.offer, parts[0], from.currency, limits)}.\n\nIf you do not take it, this amount stays in bitcoin and the app keeps looking for a better offer.`)) return false;
+  if (!confirm(`Open ${fmtFiat(parts[0], from.currency)} again?\n\n${dearerText(target.offer, parts[0], from.currency, limits)}.\n\nIf you do not take it, this amount stays in bitcoin and the app keeps looking for a better offer.`)) return false;
   saveFiatSend(fiatOwner(), { ...record, from: { ...from, limits: target.limits, offerKey: offerKeyOf(target.offer) } });
   return true;
 }
@@ -6793,7 +6820,7 @@ async function refreshSelectedLpHealth({ force = false } = {}) {
               renderPositions();
               tickInterest();
               showToast(
-                `↻ Recovered ${syncRes.recoveredCount} open position${syncRes.recoveredCount === 1 ? "" : "s"} from ${health.lpName || selected.lpName}`,
+                `↻ Recovered ${syncRes.recoveredCount} open position${syncRes.recoveredCount === 1 ? "" : "s"} from ${health.lpName || "the other side"}`,
                 6000
               );
             }
@@ -6812,8 +6839,13 @@ async function refreshSelectedLpHealth({ force = false } = {}) {
       } else {
         const prevOnline = pk ? lpOnlineMap.get(pk)?.online : undefined;
         if (pk) lpOnlineMap.set(pk, { online: false, checkedAt: Date.now() });
-        if (stillSelected()) applyLpStatusPillUi({ selected, health: null, checking: false });
+        const was = stillSelected();
+        if (was) applyLpStatusPillUi({ selected, health: null, checking: false });
         if (prevOnline !== false) renderPositions();
+        renderOrderBook();
+        // the app now uses another offer, if there is one whose maker may answer
+        const next = was ? getSelectedLp() : {};
+        if (next.pubkey && next.pubkey !== selected.pubkey && answersNow(next.offer) !== false) fetchQuoteUi();
       }
     } finally {
       lpHealthInFlight.delete(key);
@@ -6973,7 +7005,7 @@ async function fetchQuoteUi() {
   const cur = activeCurrency;
   const side = activeSide;
   const sym = curSym(cur);
-  $("quote-box").textContent = `Fetching live ${side === "long" ? "2× Long BTC" : cur} quote from ${selected.lpName}…`;
+  $("quote-box").textContent = `Fetching live ${side === "long" ? "2× Long BTC" : cur} quote…`;
   try {
     const q = await appWallet.requestQuote(amt, selected, cur, side);
     if (reqSeq !== quoteReqSeq) return;
@@ -6988,9 +7020,9 @@ async function fetchQuoteUi() {
         ? ` · <strong>2× Leverage</strong> · Liq: <strong>${sym}${liquidationPriceOf(q, sp).toLocaleString()}</strong>`
         : "";
     const notionalFiat = Number(q.notional ?? q.notionalUsd ?? (side === "long" ? (amt / 1e8) * sp : amt));
-    // of another user's order or a locked term: the fee it shows, which the open is checked against
+    // the fee that the offer shows, which the open is checked against
     const p2pPrice =
-      selected.offer?.makerType === "p2p" || isLpLockedOffer(selected.offer)
+      selected.offer?.longLock === true
         ? priceP2pQuote({ side, notional: notionalFiat, spotPrice: sp, spreadBps: offerFeeBps(selected.offer, side) })
         : null;
     const effEntry = Number(p2pPrice?.effectiveSpot ?? q.effectiveSpotUsd ?? sp);
@@ -7019,7 +7051,7 @@ async function fetchQuoteUi() {
       $("spot-pill").textContent = `BTC ${sym}${sp.toLocaleString()}`;
     }
     const mismatchBanner = exceededWarning
-      ? `<br/><span class="accent-red">⚠ <strong>Price warning:</strong> LP ${sym}${sp.toLocaleString()} vs wallet ${sym}${walletSpot.toLocaleString()} (${driftCost.diffPct.toFixed(2)}% &gt; ${warnLimitPct}% threshold · ~${fmtSmallFiat(driftCost?.impliedCostFiat || 0)} impact)</span> <button type="button" class="link-btn" id="quote-open-price-settings">⚙ Change ${warnLimitPct}% in Settings</button>`
+      ? `<br/><span class="accent-red">⚠ <strong>Price warning:</strong> offer ${sym}${sp.toLocaleString()} vs wallet ${sym}${walletSpot.toLocaleString()} (${driftCost.diffPct.toFixed(2)}% &gt; ${warnLimitPct}% threshold · ~${fmtSmallFiat(driftCost?.impliedCostFiat || 0)} impact)</span> <button type="button" class="link-btn" id="quote-open-price-settings">⚙ Change ${warnLimitPct}% in Settings</button>`
       : "";
     const termSecs = Number(q.termSecs ?? selected.termSecs ?? 86400);
     const termLabel = (q.longLock && lockedTermText(termSecs)) || fmtTermShort(termSecs);
@@ -7048,17 +7080,17 @@ async function fetchQuoteUi() {
           .join("")}</div>`
       : "";
     $("quote-box").innerHTML = `
-      LP: <strong>${escapeHtml(q.lpName || selected.lpName)}</strong> · Entry: <strong>${sym}${effEntry.toLocaleString()}</strong> · Term: <strong>${termLabel}</strong>${liqLine}<br/>
+      Entry: <strong>${sym}${effEntry.toLocaleString()}</strong> · Term: <strong>${termLabel}</strong>${liqLine}<br/>
       ${q.longLock ? `<span class="warn">🔒 ${side === "long" ? `You cannot close this long for ${termLabel}; the other side can close at any time.` : `The other side is locked for ${termLabel}; you can close at any time.`}</span><br/>` : ""}
       ${spreadBps < 0 ? "Opening fee you get" : "Entry fee"}: <strong>${fmtSmallFiat(Math.abs(entryFeeFiat))}</strong> (${spreadPct}%) · <span class="${funding >= 0 ? "accent-green" : "accent-red"}"><strong>${fmtYield(funding)}</strong></span><br/>
       ${termLabel} ${side === "long" ? "funding" : "yield"}: <strong class="${termYieldFiat >= 0 ? "accent-green" : "accent-red"}">${termYieldFiat >= 0 ? "+" : ""}${fmtSmallFiat(termYieldFiat)}</strong> · ${netHint}<br/>
-      <span class="muted">Your margin: ${q.userCollateralSats.toLocaleString()} sats · LP matches: ${q.lpCollateralSats.toLocaleString()} sats</span>${v7FeeHtml}${mismatchBanner}
+      <span class="muted">Your margin: ${q.userCollateralSats.toLocaleString()} sats · Other side: ${q.lpCollateralSats.toLocaleString()} sats</span>${v7FeeHtml}${mismatchBanner}
     `;
     $("quote-open-price-settings")?.addEventListener("click", openPriceNegotiationSettings);
   } catch (e) {
     reportCaught(e, "fmtSmallFiat");
     if (reqSeq !== quoteReqSeq) return;
-    $("quote-box").textContent = `Quote error (${selected.lpName}): ${plainError(e.message)}`;
+    $("quote-box").textContent = `Quote error: ${plainError(e.message)}`;
   }
 }
 
@@ -7175,7 +7207,7 @@ async function boot() {
           });
           renderCachedBalancesToDom();
           renderPendingDeltas();
-          banner.innerHTML = `⏳ Received <strong>+${deltaSats.toLocaleString()} sats</strong> — auto-locking <strong>${fmtFiat(deltaFiat, cur)} backed by BTC</strong> via ${selected.lpName}…`;
+          banner.innerHTML = `⏳ Received <strong>+${deltaSats.toLocaleString()} sats</strong> — auto-locking <strong>${fmtFiat(deltaFiat, cur)} backed by BTC</strong>…`;
           // the banner shows each step of the open, at least every 10 s with the time elapsed
           const progress = closeProgress(
             (text) => {

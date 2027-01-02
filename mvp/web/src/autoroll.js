@@ -101,7 +101,7 @@ export function peerSpotTargets(offers, own = {}, max = GUARD_MAX_PEER_LPS) {
     if (seenKeys.has(key) || seenUrls.has(url)) continue;
     seenKeys.add(key);
     seenUrls.add(url);
-    out.push({ url: o.endpointUrl, pubkey: o.pubkey, lpName: o.lpName || key.slice(0, 10) });
+    out.push({ url: o.endpointUrl, pubkey: o.pubkey, lpName: key.slice(0, 10) });
   }
   return out;
 }

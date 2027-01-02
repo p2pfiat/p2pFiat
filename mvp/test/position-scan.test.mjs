@@ -248,7 +248,7 @@ test("collectScanInputs takes counterparties and quorums from offers, positions 
   const { counterparties, quorums } = collectScanInputs({
     offers: [
       { pubkey: LP, lpName: "LP-Home", oracleQuorum: QUORUM },
-      { pubkey: PEER, makerType: "p2p" },
+      { pubkey: PEER },
     ],
     positions: [{ lpPubHex: LP, userPubHex: ME, oracleQuorum: QUORUM, p2p: false }],
     extraPubkeys: [key(30)],
@@ -258,7 +258,7 @@ test("collectScanInputs takes counterparties and quorums from offers, positions 
     counterparties.map((c) => [c.pubkey, c.kind]),
     [
       [LP, "lp"],
-      [PEER, "p2p"],
+      [PEER, "lp"],
       [LP, "lp"],
       [ME, "lp"],
       [key(30), "manual"],

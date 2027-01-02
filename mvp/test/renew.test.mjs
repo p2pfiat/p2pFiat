@@ -1593,11 +1593,14 @@ test("v9: the LP quotes a lock only for a term it offers and can lock, and only 
     const event = await on.handleRpc("offer", { pair: "BTC-USD:locked" });
     const book = new LocalOrderBook();
     book.ingest(event);
-    const offer = book.getOffers().find((o) => o.termSecs === 28 * DAY);
-    assert.deepEqual([offer.lockFeeBps, offer.openingFeeBps, offer.exitReserveBps, offer.oracleFeeSats], [120, 0, 200, 0]);
+    const offerTo = (side) => book.getOffers().find((o) => o.termSecs === 28 * DAY && o.takerSide === side);
+    assert.equal(offerTo("short").lockFeeBps, 120);
     for (const side of ["short", "long"]) {
       const s = side === "long" ? -1 : 1;
-      const q = await ask(on, 28, { side });
+      const offer = offerTo(side);
+      const q = await ask(on, 28, { side, orderId: offer.orderId });
+      assert.equal(q.orderId, undefined, "a term is always on offer: nothing of it is used up");
+      await assert.rejects(ask(on, 28, { side: side === "long" ? "short" : "long", orderId: offer.orderId }), /order is gone/);
       assert.deepEqual([q.longLock, q.spreadBps, q.fundingRateBpsPerDay, q.openingFeeBps, q.effectiveSpotUsd], [true, s * 120, s * 2, 0, 59_280]);
       checkQuote(q, { notional: 10, side, currency: "USD", termSecs: 28 * DAY, longLock: true, p2pFeeBps: s * 120, rateBps: s * 2 });
       const w = Object.assign(Object.create(wallet), { callLp: async () => q, _independentSpot: async () => 60_000, _approvedOracles: () => offer.oracleQuorum.oracles });
@@ -1607,6 +1610,7 @@ test("v9: the LP quotes a lock only for a term it offers and can lock, and only 
       await assert.rejects(w.checkedQuote(10, { ...target, offer: { ...offer, lockFeeBps: 110 } }, "USD", side), /open fee/);
       await assert.rejects(w.checkedQuote(10, { ...target, offer: { ...offer, fundingRateBpsPerDay: 2 + s * 0.5 } }, "USD", side), /wrong rate/);
     }
+    const offer = offerTo("short");
     // a contract that pays no watchtower is not offered, nor quoted when asked for
     assert.ok(offer.minNotionalUsd > 1 && offer.minNotionalUsd < 1.5, `${offer.minNotionalUsd}`);
     for (const side of ["short", "long"]) {
@@ -1624,7 +1628,7 @@ test("v9: the LP quotes a lock only for a term it offers and can lock, and only 
     locks.push(...all);
     const free = await ask(on, 28, { longLock: undefined });
     assert.deepEqual([free.longLock, free.fundingRateBpsPerDay, free.spreadBps], [undefined, 1, 5], "never unasked");
-    assert.ok(!(await off.handleRpc("offer", { pair: "BTC-USD:locked" })).content.includes("lockedTerms"));
+    assert.ok(!(await off.handleRpc("offer", { pair: "BTC-USD:locked" })).content.includes("longLock"));
     await assert.rejects(ask(on, 27), /does not offer this term/);
     await assert.rejects(ask(on, 340), /too long to lock/);
     await ask(on, 340, { longLock: undefined });
@@ -1700,7 +1704,7 @@ test("an order of the operator: shown, quoted in parts, and cancelled like the o
     server.store.update((d) => void (d.positions = {}));
 
     // everything can be cancelled; the apps drop it, and it stays cancelled after a restart
-    assert.equal((await publish()).length, 4);
+    assert.equal((await publish()).length, 5, "the locked term once for each side");
     for (const id of [order.id, `locked-${30 * DAY}`, `term-${DAY}`]) await ask("cancelOffer", { id });
     await assert.rejects(ask("cancelOffer", { id: order.id }), /no such offer/);
     await assert.rejects(ask("cancelOffer", { id: "term-5" }), /no such offer/);

@@ -41,7 +41,7 @@ import {
   buildQuorumForPreset,
   DEFAULT_QUORUM_PRESET,
   isQuorumPresetAvailable,
-  buildP2pOrderEvent,
+  buildOrdersEvent, orderIdOf,
   publishOfferEvent,
 } from "./offerbook.js";
 import {
@@ -50,7 +50,7 @@ import {
   nip44Encrypt,
   nip44Decrypt,
 } from "./nip17.js";
-import { irohDirectFor } from "./iroh-transport.js";
+import { irohDirectFor, rememberIrohRoute } from "./iroh-transport.js";
 import { BACKUP_RELAYS } from "./relay-pool.js";
 import { computeKormirOutcomePoint, fetchSlotAttestationProofs, oraclesAnswering } from "./nostracle-client.js";
 import {
@@ -1914,6 +1914,7 @@ export class BrowserP2pFiatWallet {
     const cleanSpread = sanitizeP2pSpreadBps(spreadBps);
     this._refuseUnlocked(longLock);
     if (!isP2pFeeBps(cleanSpread, { takerSide, longLock })) throw new Error("Only a long who is locked for the term can be paid an opening fee");
+    if (longLock && takerSide === "long" && cleanSpread > 0) throw new Error("The opening fee goes from the short side to the long");
     if (!(Number(minNotional) > 0 && Number(minNotional) <= Number(notional))) throw new Error("The smallest part must be above 0 and at most the whole amount");
     const terms = { takerSide, notional: Number(notional), minNotional: Number(minNotional), spreadBps: cleanSpread, termSecs: Number(termSecs || 86_400), longLock: Boolean(longLock) };
     const priced = pricePart(terms, terms.notional, spotPrice);
@@ -1931,10 +1932,11 @@ export class BrowserP2pFiatWallet {
     }
 
     const quorum = buildQuorumForPreset(getQuorumPreset());
-    const lpName = displayName ? `${displayName} (P2P)` : "P2P Peer";
+    const lpName = displayName ? `${displayName} (P2P)` : "P2P Peer"; // only for who takes it: it is not in the order book
     const nowSecs = Math.floor(Date.now() / 1000);
     const ord = {
       ...terms,
+      offerId: orderIdOf(hex.encode(crypto.getRandomValues(new Uint8Array(5)))),
       pair,
       currency: cur,
       makerSide,
@@ -1978,24 +1980,28 @@ export class BrowserP2pFiatWallet {
 
   /** What the relays get: the order for a short while, or (`cancel`) the word that it is gone. */
   _orderEvent(ord, { availableSats = 0, cancel = false } = {}) {
-    const event = buildP2pOrderEvent(this.nostrKey, {
-      pair: ord.pair,
-      currency: ord.currency,
-      makerSide: ord.makerSide,
-      notional: ord.parts?.max ?? ord.notional,
+    const now = Math.floor(Date.now() / 1000);
+    const sign = ord.makerSide === "long" ? -1 : 1; // the order book has the rate that the short gets
+    const order = {
+      id: ord.offerId,
+      takerSide: ord.takerSide,
+      termSecs: ord.termSecs,
+      fundingRateBpsPerDay: sign * ord.makerFundingBps + 0,
+      lockFeeBps: -sign * ord.spreadBps + 0, // and the fee that the short gives
       minNotional: ord.parts?.min ?? smallestPart(ord),
+      maxNotional: ord.parts?.max ?? ord.notional,
+    };
+    const event = buildOrdersEvent(this.nostrKey, {
+      pair: ord.pair,
+      network: this.info?.network,
       spotPrice: ord.spotPrice,
-      spreadBps: ord.spreadBps,
-      fundingRateBpsPerDay: ord.makerFundingBps,
+      orders: cancel ? [] : [order],
       availableLiquiditySats: availableSats,
       arkPubkey: this.userKey.pubHex,
-      lpName: ord.lpName,
-      termSecs: ord.termSecs,
-      longLock: ord.longLock,
-      expirySecs: Math.min(ORDER_SHOWN_SECS, ord.expiresAt - Math.floor(Date.now() / 1000)),
+      nip17Relays: getNostrRelays(),
       oracleQuorum: ord.oracleQuorum,
-      cancel,
-      after: ord.sentAt || 0,
+      ttlSecs: cancel ? ORDER_SHOWN_SECS : Math.max(60, Math.min(ORDER_SHOWN_SECS, ord.expiresAt - now)),
+      createdAt: Math.max(now, (ord.sentAt || 0) + 1),
     });
     ord.sentAt = event.created_at;
     return event;
@@ -2148,7 +2154,8 @@ export class BrowserP2pFiatWallet {
     if (!ord?.longLock) return null;
     this._p2pQuotes = new Map();
     this._p2pPendingOpens = new Map();
-    this.activeP2pOrder = { ...ord, kept: true, checkedAt: 0, onOrderFilled };
+    // an order from before January 2027 has no id of its own
+    this.activeP2pOrder = { offerId: orderIdOf(ord.id), ...ord, kept: true, checkedAt: 0, onOrderFilled };
     if (Date.now() / 1000 > ord.expiresAt) return this.liveP2pOrder(); // drops it
     await this.getNip17Peer().connect();
     await this.keepP2pOrder();
@@ -2289,6 +2296,7 @@ export class BrowserP2pFiatWallet {
     };
 
     if (method === "quote") {
+      if (params.orderId && params.orderId !== ord.offerId) throw new Error("This order is gone: it was taken, cancelled or replaced");
       this._refuseUnlocked(ord.longLock);
       notWhileFilling();
       const reqSide = String(params.side || ord.takerSide).toLowerCase() === "long" ? "long" : "short";
@@ -3408,16 +3416,12 @@ export class BrowserP2pFiatWallet {
         acceptOracles: Boolean(targetOrUrl.acceptOracles),
         ...(Number.isFinite(termSecs) && termSecs > 0 ? { termSecs } : {}),
         ...(targetOrUrl.longLock === true ? { longLock: true } : {}),
-        // one of the LP's own orders, which it must know to quote it
+        // the order of the maker, who may have several
         ...(targetOrUrl.offer?.orderId || targetOrUrl.orderId ? { orderId: targetOrUrl.offer?.orderId || targetOrUrl.orderId } : {}),
         ...(targetOrUrl.limits ? { limits: targetOrUrl.limits } : {}), // see checkQuote
-        // an order of another user, by the offer the user saw: a quote cannot make it one
-        ...(targetOrUrl.offer?.makerType === "p2p" || targetOrUrl.p2p === true
-          ? { p2p: true, p2pFeeBps: sanitizeP2pSpreadBps(targetOrUrl.offer ? targetOrUrl.offer.spreadBps : targetOrUrl.p2pFeeBps) }
-          : targetOrUrl.longLock === true // of an LP: what the short gives the long
-            ? { lockFeeBps: Number((targetOrUrl.offer || targetOrUrl).lockFeeBps || 0) }
-            : {}),
-        // the rate of the offer, from the side that the offer states it from (see offerRateBps)
+        // what the short gives the long
+        ...(targetOrUrl.longLock === true ? { lockFeeBps: Number((targetOrUrl.offer || targetOrUrl).lockFeeBps || 0) } : {}),
+        // the rate of the offer: what the short gets (see offerRateBps)
         ...(Number.isFinite(targetOrUrl.offer?.fundingRateBpsPerDay ?? targetOrUrl.fundingRateBpsPerDay)
           ? { fundingRateBpsPerDay: targetOrUrl.offer?.fundingRateBpsPerDay ?? targetOrUrl.fundingRateBpsPerDay }
           : {}),
@@ -3473,7 +3477,10 @@ export class BrowserP2pFiatWallet {
   }
 
   async fetchLpHealth(target = getLpUrl()) {
-    return this.callLp(target, "health");
+    const health = await this.callLp(target, "health");
+    // its iroh lane, if it has one: the order book does not say so
+    if (health?.iroh && target?.pubkey) rememberIrohRoute(target.pubkey, health.iroh, Math.floor(Date.now() / 1000));
+    return health;
   }
 
   /**
@@ -4503,13 +4510,10 @@ export class BrowserP2pFiatWallet {
       termSecs: t.termSecs,
       longLock: Boolean(t.longLock),
       // the fee the user saw in the order or the locked term, no other
-      p2pFeeBps: t.p2p ? t.p2pFeeBps : t.longLock ? offerFeeBps(t, posSide) : null,
-      rateBps: t.longLock && t.fundingRateBpsPerDay !== undefined ? offerRateBps(t.fundingRateBpsPerDay, { p2p: Boolean(t.p2p), side: posSide }) : null,
+      p2pFeeBps: t.longLock ? offerFeeBps(t, posSide) : null,
+      rateBps: t.longLock && t.fundingRateBpsPerDay !== undefined ? offerRateBps(t.fundingRateBpsPerDay, posSide) : null,
       limits: t.limits || null,
     });
-    if (!t.p2p && (q.makerType === "p2p" || String(q.quoteId).startsWith("p2pq-"))) {
-      throw new Error("The quote says it comes from another user, but the offer you picked does not — refusing to sign");
-    }
     checkQuoteOracles({
       quoteQuorum: q.oracleQuorum,
       offerQuorum: t.offerQuorum,
@@ -4900,7 +4904,7 @@ export class BrowserP2pFiatWallet {
     const isV6 = manifestVer >= 6;
     const isV5 = manifestVer >= 5;
     // between two users the other side's watchtower guards the coin too (see p2p-open.js)
-    const makerWatchtower = t.p2p && t.longLock && manifestVer >= 9 ? q.makerWatchtowerPubHex : null;
+    const makerWatchtower = q.makerType === "p2p" && t.longLock && manifestVer >= 9 ? q.makerWatchtowerPubHex : null;
     this._checkLockAgreed(q, prop.disputeManifest);
     const { contractScript, settleClosure, exitClosure, disputeClosure } = this._buildContract(
       this.userKey.pubXOnly,
@@ -5026,7 +5030,7 @@ export class BrowserP2pFiatWallet {
       arkTxId: arkTx.id,
       userPubHex: this.userKey.pubHex,
       target: t,
-      lpName,
+      lpName: lpName || q.lpName || "LP",
       preSignedManifest,
     });
     // What a forced exit needs of the contract comes from this wallet's own copy: the other side may
@@ -5340,7 +5344,7 @@ export class BrowserP2pFiatWallet {
           arkTxId: txid,
           userPubHex: this.userKey.pubHex,
           target: t,
-          lpName,
+          lpName: lpName || q.lpName || "LP",
           preSignedManifest: papers.disputeManifest,
         });
         // while it is unspent the batch did not take it, and the record may be dropped

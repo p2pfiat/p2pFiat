@@ -4,10 +4,9 @@ import assert from "node:assert/strict";
 import { offerLines } from "../src/lp-admin.mjs";
 import { createOrderMarket } from "../src/lp-order-market.mjs";
 import { isOff, leftOf, newOrder, offeredOrder, orderNow, switchOffer } from "../src/lp-orders.mjs";
-import { createSignedOfferEvent } from "../src/offerbook.mjs";
 import { randomEvenKey } from "../src/crypto.mjs";
 import { splitOffers } from "../web/src/make-order.js";
-import { LocalOrderBook } from "../web/src/offerbook.js";
+import { LocalOrderBook, buildOrdersEvent } from "../web/src/offerbook.js";
 import { isOrder } from "../web/src/p2p-close.js";
 import { createOfferPick } from "../web/src/offer-pick.js";
 import { offerFitsSide, pickAutoOffer } from "../web/src/oracle-choice.js";
@@ -65,8 +64,7 @@ test("switching an offer off and on", () => {
 });
 
 const lp = randomEvenKey();
-const event = (extra, at = NOW) =>
-  createSignedOfferEvent(lp, { lpName: "LP", dTag: "p2pfiat:v1:BTC-USD:arkade-mutinynet:orders", spotPrice: 100_000, availableLiquiditySats: 1_000_000, ...extra }, { ttlSecs: 300, createdAt: at });
+const event = ({ lockedOrders: orders = [] }, at = NOW) => buildOrdersEvent(lp, { spotPrice: 100_000, availableLiquiditySats: 1_000_000, orders, createdAt: at });
 const asOffer = (o, now = { min: 10, max: 50 }) => offeredOrder(o, now);
 
 test("the web app shows the order to one side only", () => {
@@ -118,14 +116,14 @@ test("a cancelled offer leaves the book, and an older copy does not bring it bac
   const later = event({ lockedOrders: [asOffer(make())] }, NOW - 10);
   book.ingest(old);
   assert.equal(book.getOffers({}).length, 1);
-  assert.ok(book.ingest(event({ cancelled: true })));
+  assert.ok(book.ingest(event({})));
   book.ingest(later);
   assert.equal(book.getOffers({}).length, 0);
 });
 
 test("a bad list of orders is not an offer", () => {
   const o = asOffer(make());
-  for (const list of [[], [{ ...o, takerSide: "both" }], [{ ...o, id: "a b" }], [o, o], [{ ...o, minNotional: 60 }], [{ ...o, lockFeeBps: -1 }], [{ ...o, maxNotional: "50" }]]) {
+  for (const list of [[{ ...o, takerSide: "both" }], [{ ...o, id: "a b" }], [o, o], [{ ...o, minNotional: 60 }], [{ ...o, lockFeeBps: -1 }], [{ ...o, maxNotional: "50" }]]) {
     assert.equal(new LocalOrderBook().ingest(event({ lockedOrders: list })), false, JSON.stringify(list));
   }
 });

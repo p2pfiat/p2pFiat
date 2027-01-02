@@ -8,7 +8,7 @@ Any self-custodial wallet or institutional Liquidity Provider (LP) can publish s
 ## 1. Event Kind & Replaceability
 
 - **Nostr Kind:** `38384` (NIP-33 Parameterized Replaceable Event, ephemeral/short-lived via NIP-40 `expiration`).
-- Because `kind: 38384` is parameterized-replaceable on `(pubkey, kind, d-tag)`, a relay only stores the **latest** quote per LP + pair + rail, preventing unbounded historical quote spam.
+- Because `kind: 38384` is parameterized-replaceable on `(pubkey, kind, d-tag)`, a relay only stores the **latest** event per maker + pair + rail, preventing unbounded historical quote spam.
 - Relays SHOULD drop events whose NIP-40 `expiration` timestamp has passed; clients MUST reject expired events regardless of relay behavior.
 
 ---
@@ -17,70 +17,71 @@ Any self-custodial wallet or institutional Liquidity Provider (LP) can publish s
 
 ```json
 [
-  ["d", "p2pfiat:v1:BTC-USD:arkade-mutinynet"],
+  ["d", "p2pfiat:v1:BTC-USD:arkade-mutinynet:orders"],
   ["t", "p2pfiat-offer"],
   ["pair", "BTC-USD"],
-  ["rail", "arkade-mutinynet"],
-  ["side", "lp-long"],
-  ["expiration", "1764028920"]
+  ["expiration", "1764029100"]
 ]
 ```
 
 | Tag | Purpose |
 | :--- | :--- |
-| `d` | NIP-33 replaceable key (`p2pfiat:v1:<PAIR>:<RAIL>`) so each LP maintains one active offer slot per pair/rail. |
-| `t` | Topic filter (`p2pfiat-offer` by default; test suites may append/use isolated tags). |
-| `pair` | Quoted asset pair (`BTC-USD`). |
-| `rail` | Settlement rail (`arkade-mutinynet`, `arkade-mainnet`, etc.). |
-| `side` | LP contract role (`lp-long` = LP matches user USD-peg hedge / takes BTC upside+downside). |
-| `expiration` | Unix timestamp (seconds) after which the quote MUST be ignored (typically `created_at + 120`). |
+| `d` | NIP-33 replaceable key. A maker with more offers than fit in one event uses a second one, ending in `:orders:2`. |
+| `t` | Topic filter (`p2pfiat-offer`). |
+| `pair` | `BTC-USD` or `BTC-EUR`. |
+| `expiration` | Unix timestamp (seconds) after which the event MUST be ignored: `created_at + 300`. |
 
 ---
 
 ## 3. Content Schema (JSON)
 
-`event.content` is a JSON-encoded object:
+**Everybody sends the same event**: a user's web app and the LP software. Nothing in it says which of the two made it, and there is no name in it. Both use one function for it, `buildOrdersEvent` in `web/src/offerbook.js`.
 
 ```json
 {
-  "version": "p2pfiat-offer/v1",
-  "lpName": "Alpha-LP",
-  "lpPubkey": "<64-char-xonly-hex>",
+  "v": 1,
+  "lpPubkey": "<64 hex>",
+  "arkPubkey": "<64 hex>",
+  "network": "mutinynet",
   "pair": "BTC-USD",
-  "rail": "arkade-mutinynet",
-  "spotUsd": 96500,
-  "bidUsd": 96403,
-  "askUsd": 96597,
-  "spreadBps": 10,
-  "fundingRateBpsPerDay": 10,
-  "minNotionalUsd": 1,
-  "maxNotionalUsd": 50,
-  "availableLiquiditySats": 48000,
-  "termSecs": 86400,
-  "endpointUrl": "http://127.0.0.1:3456",
-  "oracleMode": "spot-median-v1",
-  "proofMode": "arkade-default-vtxo",
-  "updatedAt": 1764028800
+  "currency": "USD",
+  "spotPrice": 96500,
+  "availableLiquiditySats": 480000,
+  "nip17Relays": ["wss://…"],
+  "oracleQuorum": { "threshold": 2, "oracles": [{ "pubkey": "<64 hex>" }] },
+  "longLock": true,
+  "lockedOrders": [
+    { "id": "order-1f0c9a2b7d", "takerSide": "short", "termSecs": 7862400, "fundingRateBpsPerDay": 1.01, "lockFeeBps": 40, "minNotional": 5, "maxNotional": 100 }
+  ]
 }
 ```
 
-### Field Notes
-- `lpPubkey` **MUST** match `event.pubkey` (64-char lowercase x-only secp256k1 hex). Prevents an LP from impersonating another pubkey inside the JSON payload.
-- `spotUsd`: LP's current reference BTC/USD spot price.
-- `bidUsd` / `askUsd`: implied two-way quote around `spotUsd` given `spreadBps` (`bid = round(spot * (1 - spreadBps / 10000))`, `ask = round(spot * (1 + spreadBps / 10000))`).
-- `spreadBps`: execution spread charged by the LP (non-negative bps).
-  In an order of a user (`makerType: "p2p"`) it is the open fee, a whole number up to 500 that the taker pays to the maker. It is part of the entry price: `spot * (1 + spreadBps / 10000)` for a taker who goes long, `spot * (1 - spreadBps / 10000)` for one who goes short. **Below zero** (down to -500) the maker pays the taker. Only an order with `longLock: true` and `takerSide: "long"` can have that; clients ignore any other. So the short pays the long for being locked, whoever placed the order.
-- An order of a user (`makerType: "p2p"`) lives as an LP's offer does: it expires after 5 minutes at most, the maker's app publishes it again every 2 minutes with the current price while the order is open, and the contract gets the price of the maker's quote, not the one in this event. `availableLiquiditySats: 0` takes it out of the order book.
-- An order of a user can be taken in parts, as an LP's offer: for any amount from `minNotionalUsd` to `maxNotionalUsd` (in the currency of the pair). After each part the maker's app publishes the order again with what is left as the new maximum, and takes it out of the order book when less than the smallest part is left. The maximum is also never more than the maker's largest coin covers, as one coin fills one part. When both are the same amount, the event also has `exactNotional`. The maker's app fills one part at a time; meanwhile it answers `This order is being filled right now`, and the taker's app asks again.
-- `longLock`: `true` when the term locks the long side: it cannot close before the end, the short side always can (contract version 9). An order of a user with it has a `termSecs` of 1 to 3 weeks (7, 14 or 21 days) or 1 to 9 months, each a twelfth of 365 days in whole days: 30, 61, 91, 122, 152, 183, 213, 243 or 274 days. For the short that is how long they are protected at least, for the long how long they are locked at most.
-- `lockedTerms`: only in an LP's offer. One event (`d` tag ending in `:locked`) for all terms that lock the long side: a list of at most 24 `{ termSecs, fundingRateBpsPerDay, lockFeeBps }`, each a separate offer that a taker of either side can take. `lockFeeBps` (a whole number, 0 to 500) is the opening fee that the **short gives the long**, whoever of them is the LP. It is in the entry price of both: `spot * (1 - lockFeeBps / 10000)`. Such an event has `longLock: true` and no `spreadBps`, `fundingRateBpsPerDay` or `termSecs` of its own, so an app that does not know it leaves it out. The quote, price, fees and exit reserve (2% on each side) are those of a locked order of a user; the app refuses a quote with another fee, or a worse rate, than the offer.
-- `fundingRateBpsPerDay`: **signed** daily interest rate from the USD-stable user's perspective (`> 0` = user **earns** yield in contango/bull markets, e.g. `+3 bps/day ≈ +10.95% APR`; `< 0` = user pays funding in backwardation).
-- `endpointUrl`: Optional HTTP/HTTPS negotiation endpoint (`POST /quote`, `POST /open/propose`, `POST /open/finalize`, `POST /close/propose`, `POST /close/finalize`). May be empty (`""`) for serverless P2P LPs.
-- `transports`: Array of supported negotiation transports, e.g. `["http", "nostr-nip17"]` or `["nostr-nip17", "iroh"]` (serverless P2P over Nostr Gift-Wrapped DMs).
-- `iroh` (optional): `{ "endpointId": "<64 hex>", "relayUrl": "https://…" }`, a faster lane for the same NIP-17 gift wraps over an [iroh](https://github.com/n0-computer/iroh) relay. Relay only: neither side learns the other's IP address. Wallets fall back to Nostr with the same request id; see `web/iroh-wasm/README.md`.
+- `lpPubkey` **MUST** match `event.pubkey`. It is the maker's key, whoever the maker is.
+- `arkPubkey`: the key of the maker's Arkade address, for the proof of funds (section 5).
+- `spotPrice`: the maker's reference price. The contract gets the price of the maker's quote, not this one.
+- `lockedOrders`: 1 to 24 offers. Each is for one side; a maker who offers both sides lists two. An app refuses the whole event when one of them is wrong.
+  - `id`: the taker names it in the quote (`orderId`). It stays the same while the offer stands.
+  - `takerSide`: what the taker gets, `short` (stable) or `long` (2× long BTC).
+  - `termSecs`: 1 to 3 weeks (7, 14 or 21 days) or 1 to 9 months, each a twelfth of 365 days in whole days: 30, 61, 91, 122, 152, 183, 213, 243 or 274 days. The long side cannot close before the end, the short side always can (contract version 9). For the short that is how long they are protected at least, for the long how long they are locked at most.
+  - `fundingRateBpsPerDay`: what the **long pays the short**, in basis points a day, whoever of them is the maker. Below zero the short pays.
+  - `lockFeeBps`: a whole number from 0 to 500, the opening fee that the **short gives the long**. It is in the entry price of both: `spot * (1 - lockFeeBps / 10000)`.
+  - `minNotional` to `maxNotional`, in the currency of the pair: an offer can be taken in parts. What is left is the new maximum, and it is never more than one coin of the maker covers.
+- An event with `"cancelled": true` and no `lockedOrders` takes the maker's offers out of the order book.
+- A maker publishes again well before the event expires, with the current price.
+- The app refuses a quote with another fee, or a worse rate, than the offer.
+
+### Does the maker answer?
+The order book shows one thing about a maker: whether they answer now. While it is open, the app asks them `health` over NIP-17, at most once a minute. Everybody's software answers that. An optional `iroh` in the answer, `{ "endpointId": "<64 hex>", "relayUrl": "https://…" }`, is a faster lane for the same gift wraps over an [iroh](https://github.com/n0-computer/iroh) relay. Relay only: neither side learns the other's IP address. Wallets fall back to Nostr with the same request id; see `web/iroh-wasm/README.md`.
+
+### Older forms
+Until January 2027 an LP and a user sent different events. Apps still read them, and turn them into the offers above without an `id`:
+- an LP's `lockedTerms`, `{ termSecs, fundingRateBpsPerDay, lockFeeBps }`, each for both sides;
+- a user's order, `makerType: "p2p"` with `longLock: true`: one offer, its `fundingRateBpsPerDay` and `spreadBps` seen from the maker. One without `longLock` is left out.
+
+An LP that still offers terms without a lock sends each as before, with its own `spreadBps`, `fundingRateBpsPerDay` and `termSecs`. The web app does not take those.
 
 ### NIP-17 Encrypted P2P Negotiation (`transport: "nostr-nip17"`)
-When an LP has no public HTTP server (or the wallet prefers private P2P transport), all trade RPC calls (`health`, `quote`, `open/propose`, `open/finalize`, `roll/propose`, `roll/finalize`, `close/propose`, `close/finalize`) are sent as JSON inside a **NIP-17 / NIP-59 Gift Wrap** (`kind: 14` rumor → `kind: 13` seal → `kind: 1059` ephemeral gift wrap, NIP-44 v2 ChaCha20 + HMAC-SHA256):
+All trade RPC calls (`health`, `quote`, `open/propose`, `open/finalize`, `roll/propose`, `roll/finalize`, `close/propose`, `close/finalize`) are sent as JSON inside a **NIP-17 / NIP-59 Gift Wrap** (`kind: 14` rumor → `kind: 13` seal → `kind: 1059` ephemeral gift wrap, NIP-44 v2 ChaCha20 + HMAC-SHA256):
 - Request: `{ "type": "p2pfiat-rpc-req", "reqId": "r-...", "method": "quote", "params": { "notionalUsd": 5 } }`
 - Response: `{ "type": "p2pfiat-rpc-res", "reqId": "r-...", "ok": true, "result": { ... } }`
 
@@ -98,13 +99,13 @@ Before admitting an event into its `LocalOrderBook`, every client **MUST** verif
 2. Canonical NIP-01 `id === sha256(utf8(JSON.stringify([0, pubkey, created_at, kind, tags, content])))`.
 3. Valid BIP-340 Schnorr signature (`schnorr.verify(sig, id, pubkey)`).
 4. Valid NIP-40 `["expiration", "<ts>"]` tag with `Number(ts) > nowSecs`.
-5. `content.lpPubkey === event.pubkey` and finite positive `spotUsd`, `availableLiquiditySats`, non-negative `spreadBps`, `fundingRateBpsPerDay` (or valid `lockedTerms` in their place).
+5. `content.lpPubkey === event.pubkey`, a finite positive `spotPrice`, and valid `lockedOrders`.
 6. Monotonicity: if an offer for `event.pubkey` already exists, ignore events with `created_at <= existing.createdAt`.
 
 ### Best-Offer Selection
 For a requested `notionalUsd`:
-1. Filter active verified offers where `minNotionalUsd <= notionalUsd <= maxNotionalUsd` and `availableLiquiditySats >= requiredLpSats`.
-2. Rank ascending by what the offer costs the taker: `spreadBps` plus the rate the taker pays, in bps per day (tie-breaker: higher `availableLiquiditySats`, then newer `createdAt`). An LP's `fundingRateBpsPerDay` is what the stable side gets, so a stable taker subtracts it and a long taker adds it. In an order of another user it is what the maker gets, so the taker always adds it. For an offer with `longLock`, the opening fee is first divided by the days of its term; for one of `lockedTerms` a short pays it and a long gets it.
+1. Filter active verified offers where `minNotional <= notional <= maxNotional` and `availableLiquiditySats >= requiredLpSats`.
+2. Rank ascending by what the offer costs the taker, in bps per day: the rate (a long pays it, a short gets it) and the opening fee divided by the days of the term (a short pays it, a long gets it). Tie-breaker: higher `availableLiquiditySats`, then newer `createdAt`.
 
 ---
 

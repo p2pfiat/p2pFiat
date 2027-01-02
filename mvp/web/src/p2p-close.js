@@ -27,24 +27,22 @@ export function isP2pFeeBps(bps, { takerSide, longLock = false } = {}) {
   if (!Number.isInteger(bps) || Math.abs(bps) > MAX_P2P_SPREAD_BPS) return false;
   return bps >= 0 || (longLock === true && takerSide === "long");
 }
-/** An order, of a user or an LP, has one side and its own amounts; any other offer of an LP is for both sides. */
-export const isOrder = (offer) => offer?.makerType === "p2p" || Boolean(offer?.orderId);
+/** An order has one side and its own amounts; an offer without a lock is for both sides. */
+export const isOrder = (offer) => offer?.takerSide === "short" || offer?.takerSide === "long";
 /**
- * The open fee that a taker who is `side` pays for this offer; below zero the taker gets it. An LP
- * takes both sides, so for a term that locks the long side its offer says what the short gives the
- * long (`lockFeeBps`).
+ * The open fee that a taker who is `side` pays for this offer; below zero the taker gets it. An order
+ * says what the short gives the long (`lockFeeBps`), whoever made it.
  */
 export function offerFeeBps(offer, side) {
   const fee = Number(offer?.spreadBps || 0);
-  if (offer?.makerType === "p2p") return fee;
   const lockFee = Number(offer?.lockFeeBps || 0);
   return fee + (side === "long" ? -lockFee : lockFee) + 0;
 }
 /**
- * What a taker who is `side` gets per day from an offer that states `bps`; below zero they pay it. An LP
- * states what the short side gets, another user what they get themselves.
+ * What a taker who is `side` gets per day from an offer that states `bps`, which is what the short gets;
+ * below zero they pay it.
  */
-export const offerRateBps = (bps, { p2p, side }) => (p2p || side === "long" ? 0 - Number(bps) : Number(bps));
+export const offerRateBps = (bps, side) => (side === "long" ? 0 - Number(bps) : Number(bps));
 /** An order with a higher open fee than this (0.5%) is only taken after the user agreed to the fee. */
 export const P2P_FEE_ASK_BPS = 50;
 

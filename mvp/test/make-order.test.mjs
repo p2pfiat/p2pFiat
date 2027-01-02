@@ -26,11 +26,10 @@ import {
 const DAY = 86_400;
 const MARKET = [[30, 3.5], [90, 3.7], [180, 3.9]];
 const near = (a, b, tol = 0.02) => assert.ok(Math.abs(a - b) <= tol, `${a} is not about ${b}`);
-const lp = (apr, { days = 7, spread = 0, ...x } = {}) => ({ makerType: "lp", pubkey: "lp", fundingRateBpsPerDay: (apr * 100) / 365, spreadBps: spread, termSecs: days * DAY, canFill: true, ...x });
-// an order states the rate from the maker's side: a long who pays 3% says -3%
+const lp = (apr, { days = 7, spread = 0, ...x } = {}) => ({ pubkey: "lp", fundingRateBpsPerDay: (apr * 100) / 365, spreadBps: spread, termSecs: days * DAY, canFill: true, ...x });
 const user = (makerSide, apr, { days = 7, spread = 0, ...x } = {}) => ({
-  makerType: "p2p", pubkey: "user", makerSide, takerSide: makerSide === "long" ? "short" : "long",
-  fundingRateBpsPerDay: ((makerSide === "long" ? -apr : apr) * 100) / 365, spreadBps: spread, termSecs: days * DAY, canFill: true, ...x,
+  pubkey: "user", makerSide, takerSide: makerSide === "long" ? "short" : "long",
+  fundingRateBpsPerDay: (apr * 100) / 365, lockFeeBps: makerSide === "long" ? spread : -spread, termSecs: days * DAY, canFill: true, ...x,
 });
 
 test("rates: APR to and from basis points a day", () => {
@@ -186,7 +185,7 @@ test("the opening fee is a part of the yield, from the short to the long, whoeve
 test("only orders that lock the long compete with one that does", () => {
   assert.equal(rivals("short", [lp(3), user("short", 3, { days: 90 }), locked("short", 3, 40)]).length, 1);
   const { competing } = splitOffers([lp(3), locked("short", 3, 40)], { side: "short", days: 30 });
-  assert.deepEqual(competing.map((o) => o.offer.makerType), ["lp"]);
+  assert.deepEqual(competing.map((o) => o.offer.pubkey), ["lp"]);
 });
 
 test("without a locked rival the LPs' short offers are the guide for the rate, not for the fee", () => {
@@ -203,7 +202,6 @@ test("without a locked rival the LPs' short offers are the guide for the rate, n
     // an absurd one is no rival, so the guides stay
     assert.equal(by(side, [...short, locked(side, 60, 30)]).guided, true);
   }
-  assert.deepEqual(by("short", [user("short", 3, { days: 1 })]), { rivals: [], guided: false }, "only an LP");
   assert.deepEqual(by("short", [lp(40, { days: 1 })]), { rivals: [], guided: false }, "nor a rate far from the market");
   assert.deepEqual(splitOffers(short, { side: "short", days: 1 }).guides, [], "an order without a lock has real rivals");
 });

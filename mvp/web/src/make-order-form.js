@@ -106,7 +106,7 @@ export function createMakeOrderForm({ lockedTerms = true, market, loadRates, onT
   function look() {
     const m = market();
     const amt = amount();
-    // an LP's offer only counts when it takes this amount; an order of a user is shown with the amounts it takes
+    // an offer without a lock only counts when it takes this amount; an order is shown with the amounts it takes
     const offers = m.offers.filter(
       (o) => isFunded(o, { amount: amt, spot: m.spot }) && (isOrder(o) || !(amt > 0) || !(amt < o.minNotionalUsd || amt > o.maxNotionalUsd)),
     );
@@ -152,7 +152,7 @@ export function createMakeOrderForm({ lockedTerms = true, market, loadRates, onT
     row.className = "take-row";
     const text = document.createElement("span");
     const takes = isOrder(offer) ? rangeText(orderRange(offer), (x) => money(x, v.symbol)) : "any amount";
-    text.textContent = `${offer.lpName || "LP"} · ${lockText(offer)}${termText(d, offer.longLock)} · ${takes}`;
+    text.textContent = `${lockText(offer)}${termText(d, offer.longLock)} · ${takes}`;
     const sub = document.createElement("small");
     sub.textContent = `${pct(apr)} APR, ${fee ? `${feeText(fee)} → ${pct(takerApr({ apr, days: d, feeBps: fee }, side))} APR after the fee` : "no open fee"}`;
     text.append(sub);
@@ -225,7 +225,7 @@ export function createMakeOrderForm({ lockedTerms = true, market, loadRates, onT
     const short = side === "short";
     const T = termText(v.terms.days, lockedTerms);
     const mkt = rateAt(rates.today, v.terms.days);
-    const title = (o) => `${o.offer.lpName || "LP"}, ${lockText(o.offer)}${termText(o.days, o.offer.longLock)}: ${pct(o.apr)} APR${o.feeBps ? `, ${o.offer.longLock ? "opening" : "open"} fee ${pct(Math.abs(o.feeBps) / 100, 2)}` : ""}`;
+    const title = (o) => `${lockText(o.offer)}${termText(o.days, o.offer.longLock)}: ${pct(o.apr)} APR${o.feeBps ? `, ${o.offer.longLock ? "opening" : "open"} fee ${pct(Math.abs(o.feeBps) / 100, 2)}` : ""}`;
 
     $("p2p-side-short").textContent = `I want ${v.currency} yield`;
     for (const s of ["short", "long"]) {

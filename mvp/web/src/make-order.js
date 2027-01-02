@@ -17,11 +17,8 @@ export const aprToBpsPerDay = (apr) => Math.round((apr * 10_000) / 365) / 100;
 export const bpsPerDayToApr = (bps) => (Number(bps) * 365) / 100;
 export const roundRate = (apr) => Math.round(apr * 10) / 10 + 0; // + 0: no "-0.0"
 
-/** What the long pays the short under this offer, as APR. An order states the maker's own side. */
-export function offerApr(offer) {
-  const apr = bpsPerDayToApr(offer.fundingRateBpsPerDay);
-  return offer.makerType === "p2p" && offer.makerSide === "long" ? 0 - apr : apr;
-}
+/** What the long pays the short under this offer, as APR. */
+export const offerApr = (offer) => bpsPerDayToApr(offer.fundingRateBpsPerDay);
 
 /** The offers in a usable form: { offer, apr, days, feeBps }, the fee for a taker who is `takerSide`. */
 const usable = (offers, takerSide) =>
@@ -44,10 +41,10 @@ export function isFunded(offer, { amount, spot }) {
 
 /**
  * Splits the order book for someone who wants to be `side`: what he can take now, and what competes
- * with his own order for the same counterparties. An LP's offer for both sides is in both lists.
+ * with his own order for the same counterparties. An offer for both sides is in both lists.
  * `longLock`: he chose a term in which the long cannot close. Such an order only competes with others
  * that lock the long: without the lock it is something else, worth less to a short and more to a long.
- * `guides`: the LPs' offers without a lock, the least bad thing to go by while no locked order competes.
+ * `guides`: the offers without a lock, the least bad thing to go by while no locked order competes.
  * Their spread is no opening fee, so it is left out.
  */
 export function splitOffers(offers, { side, days, longLock = false, ownPubkey = "" }) {
@@ -64,7 +61,7 @@ export function splitOffers(offers, { side, days, longLock = false, ownPubkey = 
       .filter((o) => offerFitsSide(o.offer, side) && fits(o))
       .sort((a, b) => (side === "short" ? takerApr(b, "short") - takerApr(a, "short") : takerApr(a, "long") - takerApr(b, "long"))),
     competing: usable(others, takerOf(side)).filter((o) => Boolean(o.offer.longLock) === longLock && offerFitsSide(o.offer, takerOf(side))),
-    guides: !longLock ? [] : usable(others, takerOf(side)).filter((o) => o.offer.makerType !== "p2p" && !o.offer.longLock).map((o) => ({ ...o, feeBps: 0 })),
+    guides: !longLock ? [] : usable(others, takerOf(side)).filter((o) => !o.offer.longLock).map((o) => ({ ...o, feeBps: 0 })),
   };
 }
 

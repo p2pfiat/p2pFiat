@@ -68,7 +68,7 @@ test("resolveLpStatusPill shows online on /health (even before spot ready) or li
   });
   assert.equal(warming.online, true);
   assert.equal(warming.cls, "pill ok");
-  assert.match(warming.text, /LP-Home \(NIP-17\): 50[.,]000 sats · spot warming/);
+  assert.match(warming.text, /^Other side online: 50[.,]000 sats · spot warming/);
 
   // Live orderbook offer while /health still in flight -> already pill ok
   const fromOffer = resolveLpStatusPill({

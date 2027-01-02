@@ -11,15 +11,14 @@ const DAY = 86_400;
 /** At most this many offers of one term are listed. */
 export const MAX_PER_TERM = 20;
 
-const isUserOrder = (offer) => offer.makerType === "p2p";
-
 /**
  * The offers for a taker who is `side`, by term, shortest first: [{ termSecs, rows }]. A row has the rate
  * per year, the fee that he pays (below zero: gets) and the rate after that fee. `offers` come best first;
- * in a term those stay ahead that have coins behind them and whose oracles are all in `approved`. The
- * user's own order, which he cannot take, comes last.
+ * in a term those stay ahead that have coins behind them, whose maker did not fail to answer (`answers`:
+ * true, false, or null when not known) and whose oracles are all in `approved`. The user's own order,
+ * which he cannot take, comes last.
  */
-export function offersByTerm(offers, { side, approved = [], ownPubkey = "" }) {
+export function offersByTerm(offers, { side, approved = [], ownPubkey = "", answers = () => null }) {
   const groups = new Map();
   for (const offer of offers) {
     const termSecs = Number(offer.termSecs || DAY);
@@ -29,13 +28,14 @@ export function offersByTerm(offers, { side, approved = [], ownPubkey = "" }) {
       apr,
       feeBps,
       net: takerApr({ apr, days: termSecs / DAY, feeBps }, side),
-      own: Boolean(ownPubkey) && isUserOrder(offer) && offer.pubkey === ownPubkey,
+      own: Boolean(ownPubkey) && offer.pubkey === ownPubkey,
       funded: offer.canFill !== false,
+      answers: answers(offer),
       oraclesOk: reviewQuorum(offer.oracleQuorum, approved).allApproved,
     };
     groups.set(termSecs, [...(groups.get(termSecs) || []), row]);
   }
-  const last = (r) => (r.own ? 4 : 0) + (r.funded ? 0 : 2) + (r.oraclesOk ? 0 : 1);
+  const last = (r) => (r.own ? 8 : 0) + (r.funded ? 0 : 4) + (r.answers === false ? 2 : 0) + (r.oraclesOk ? 0 : 1);
   return [...groups].sort(([a], [b]) => a - b).map(([termSecs, rows]) => ({ termSecs, rows: rows.sort((a, b) => last(a) - last(b)) }));
 }
 

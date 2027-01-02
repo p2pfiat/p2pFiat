@@ -23,19 +23,19 @@ const offer = (lpName) => ({
 
 // before any relay answered
 assert.equal(noLiveOfferText({ answered: false }), "Scanning Nostr relays…");
-assert.equal(noLiveOfferText({ answered: true }), "No LP offers on Nostr relays");
+assert.equal(noLiveOfferText({ answered: true }), "No offers on Nostr relays");
 
 // an offer published 21 minutes ago with the LP's 2-minute expiry: not tradeable, but seen
 const book = new LocalOrderBook();
 const stale = createSignedOfferEvent(lp, offer("LP-Home"), { createdAt: now - 21 * 60, ttlSecs: 120 });
 assert.equal(book.ingest(stale, now), false, "expired offer is not tradeable");
 assert.equal(book.getOffers().length, 0);
-assert.deepEqual(book.getLastSeenLp(), { lpName: "LP-Home", createdAt: now - 21 * 60 });
+assert.deepEqual(book.getLastSeenLp(), { createdAt: now - 21 * 60 });
 assert.equal(
   noLiveOfferText({ answered: true, lastSeen: book.getLastSeenLp(), nowSecs: now }),
-  "No live LP offers on Nostr relays — LP-Home last seen 21 min ago"
+  "No live offers on Nostr relays — the last one was seen 21 min ago"
 );
-assert.match(noLiveOfferText({ answered: true, lastSeen: { lpName: "X", createdAt: now - 5 * 3600 }, nowSecs: now }), /last seen 5 h ago$/);
+assert.match(noLiveOfferText({ answered: true, lastSeen: { createdAt: now - 5 * 3600 }, nowSecs: now }), /seen 5 h ago$/);
 
 // a tampered expired offer does not count as "seen"
 const forged = { ...stale, content: stale.content.replace("LP-Home", "LP-Evil") };
@@ -49,7 +49,7 @@ assert.equal(book.ingest(live, now), true);
 assert.equal(book.getOffers().length, 1);
 assert.equal(book.getLastSeenLp().createdAt, now - 10);
 
-console.log("[PASS] no live LP offers: clear status with last-seen LP; signatures still checked");
+console.log("[PASS] no live LP offers: clear status with when the last was seen; signatures still checked");
 
 // A maintenance note goes away once the LP published an offer after it.
 {

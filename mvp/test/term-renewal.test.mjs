@@ -20,7 +20,7 @@ const pk = (c) => c.repeat(64);
 const quorum = { threshold: 2, oracles: [{ pubkey: pk("a") }, { pubkey: pk("b") }] };
 /** 30 days at 1.1 bps a day earn 33 bps. */
 const offer = (offerKey, extra = {}) => ({
-  offerKey, makerType: "lp", canFill: true, pofVerified: true, spreadBps: 16, fundingRateBpsPerDay: 1.1, oracleQuorum: quorum, termSecs: 30 * DAY, longLock: true, ...extra,
+  offerKey, canFill: true, pofVerified: true, spreadBps: 16, fundingRateBpsPerDay: 1.1, oracleQuorum: quorum, termSecs: 30 * DAY, longLock: true, ...extra,
 });
 
 test("the choice for new positions is kept, from 50% to 1% of the term, or never", () => {

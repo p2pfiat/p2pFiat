@@ -6,7 +6,7 @@
  */
 
 import { containsMarkup } from "./markup.js";
-import { MAX_P2P_SPREAD_BPS, isP2pFeeBps, sanitizeP2pSpreadBps } from "./p2p-close.js";
+import { MAX_P2P_SPREAD_BPS } from "./p2p-close.js";
 import { offerFitsSide, takerCostBps } from "./oracle-choice.js";
 import { parseIrohRoute, rememberIrohRoute } from "./iroh-transport.js";
 import { schnorr } from "@noble/curves/secp256k1.js";
@@ -140,78 +140,63 @@ export function computeEventId(evt) {
   return hex.encode(sha256(enc.encode(serialized)));
 }
 
+/** The offers that one event can hold. */
+export const MAX_ORDERS_PER_EVENT = 24;
+/** The id of an order: says nothing about who made it. */
+export const orderIdOf = (hexChars) => `order-${String(hexChars).slice(0, 10)}`;
+
 /**
- * Build & sign a browser-native P2P Maker Order (`kind: 38384`) for the Nostr Order Book.
- * Setting `cancel: true` publishes a 0-liquidity replacement to clear the order from relays.
+ * Build & sign the event for the order book. Everybody who offers something sends this same one, a user's
+ * app and an LP: `orders` is a list of { id, takerSide, termSecs, fundingRateBpsPerDay (what the long pays
+ * the short), lockFeeBps (what the short gives the long at the start), minNotional, maxNotional }, each for
+ * one side and with the long locked for the term. There is no name or kind of maker in it. Without
+ * `orders` it takes the place of an earlier one that no longer holds.
  */
-export function buildP2pOrderEvent(
+export function buildOrdersEvent(
   nostrKey,
   {
     pair = "BTC-USD",
-    currency = "USD",
-    makerSide = "short",
-    notional = 5, // what is left of the order
-    minNotional = notional, // the smallest part of it that can be taken
-    spotPrice = 60000,
-    spreadBps = 0,
-    fundingRateBpsPerDay = 3,
+    network = "mutinynet",
+    spotPrice,
+    orders = [],
     availableLiquiditySats = 0,
     arkPubkey = "",
-    lpName = "P2P Peer",
-    termSecs = 86_400,
-    longLock = false, // the long side cannot leave before the end of the term (contract v9)
-    expirySecs = 900,
+    nip17Relays = [],
     oracleQuorum = DEFAULT_NOSTRACLE_QUORUM,
-    cancel = false,
-    after = 0, // `created_at` of the event this one replaces: relays keep the newest
+    slot = 1, // a maker with more than fits in one event uses a second one
+    ttlSecs = 300,
+    createdAt = Math.floor(Date.now() / 1000), // relays keep the newest
   }
 ) {
-  const now = Math.max(Math.floor(Date.now() / 1000), after + 1);
-  const expiresAt = cancel ? now + 30 : now + Math.max(60, Number(expirySecs || 900));
-  const takerSide = makerSide === "long" ? "short" : "long";
-  const cleanSpread = sanitizeP2pSpreadBps(spreadBps);
-  const bidPrice = Math.round(Number(spotPrice) * (1 - cleanSpread / 10_000));
-  const askPrice = Math.round(Number(spotPrice) * (1 + cleanSpread / 10_000));
-  const contentObj = {
+  const content = {
     v: 1,
-    makerType: "p2p",
-    makerSide,
-    takerSide,
     lpPubkey: nostrKey.pubHex,
     arkPubkey: arkPubkey || nostrKey.pubHex,
-    lpName: lpName || "P2P Peer",
-    network: "mutinynet",
+    network,
     pair,
-    currency,
+    currency: pair.split("-")[1],
     spotPrice: Number(spotPrice),
-    spotUsd: Number(spotPrice),
-    bidPrice,
-    askPrice,
-    bidUsd: bidPrice,
-    askUsd: askPrice,
-    spreadBps: cleanSpread,
-    fundingRateBpsPerDay: Number(fundingRateBpsPerDay),
-    minNotionalUsd: Number(minNotional),
-    maxNotionalUsd: Number(notional),
-    ...(Number(minNotional) === Number(notional) ? { exactNotional: Number(notional) } : {}),
-    termSecs: Math.max(3600, Number(termSecs || 86_400)),
-    ...(longLock ? { longLock: true } : {}),
-    availableLiquiditySats: cancel ? 0 : Math.floor(Number(availableLiquiditySats || 0)),
-    endpointUrl: "",
-    transports: ["nostr-nip17"],
-    oracleQuorum,
+    availableLiquiditySats: orders.length ? Math.floor(Number(availableLiquiditySats || 0)) : 0,
+    nip17Relays,
+    oracleQuorum: { threshold: oracleQuorum.threshold, oracles: oracleQuorum.oracles.map(({ pubkey }) => ({ pubkey })) },
+    ...(orders.length
+      ? {
+          longLock: true,
+          lockedOrders: orders.map(({ id, takerSide, termSecs, fundingRateBpsPerDay, lockFeeBps, minNotional, maxNotional }) => ({ id, takerSide, termSecs, fundingRateBpsPerDay, lockFeeBps, minNotional, maxNotional })),
+        }
+      : { cancelled: true }),
   };
   const unsigned = {
     pubkey: nostrKey.pubHex,
-    created_at: now,
+    created_at: createdAt,
     kind: OFFER_KIND,
     tags: [
-      ["d", `p2pfiat-offer-p2p-${pair}`],
+      ["d", `p2pfiat:v1:${pair}:arkade-${network}:orders${slot > 1 ? `:${slot}` : ""}`],
       ["t", "p2pfiat-offer"],
       ["pair", pair],
-      ["expiration", String(expiresAt)],
+      ["expiration", String(createdAt + ttlSecs)],
     ],
-    content: JSON.stringify(contentObj),
+    content: JSON.stringify(content),
   };
   const id = computeEventId(unsigned);
   const sig = hex.encode(schnorr.sign(hex.decode(id), hex.decode(nostrKey.privHex)));
@@ -260,8 +245,7 @@ export async function publishOfferEvent(signedEvent, relays = DEFAULT_RELAYS, ti
   };
 }
 
-const MAX_LOCKED_TERMS = 24;
-/** Each a rate, an opening fee and a length of its own. */
+/** A rate, an opening fee and a length. */
 const validTerm = (t) =>
   Number.isInteger(t?.termSecs) &&
   t.termSecs > 0 &&
@@ -269,7 +253,7 @@ const validTerm = (t) =>
   Number.isInteger(t.lockFeeBps) &&
   t.lockFeeBps >= 0 &&
   t.lockFeeBps <= MAX_P2P_SPREAD_BPS;
-/** One of the LP's own orders: also an id, one side for the taker, and the amounts it can be taken for. */
+/** An order: also an id, one side for the taker, and the amounts it can be taken for. */
 const validOrder = (o) =>
   validTerm(o) &&
   /^[a-z0-9-]{1,40}$/.test(typeof o.id === "string" ? o.id : "") &&
@@ -278,22 +262,52 @@ const validOrder = (o) =>
   o.minNotional > 0 &&
   o.maxNotional >= o.minNotional;
 const validList = (list, valid, key) =>
-  Array.isArray(list) && list.length > 0 && list.length <= MAX_LOCKED_TERMS && list.every(valid) && new Set(list.map((x) => x[key])).size === list.length;
-/** An LP's event with locked terms (for either side) or with its own orders. */
-const validLocked = ({ lockedTerms, lockedOrders }) =>
-  lockedOrders === undefined ? validList(lockedTerms, validTerm, "termSecs") : lockedTerms === undefined && validList(lockedOrders, validOrder, "id");
+  Array.isArray(list) && list.length > 0 && list.length <= MAX_ORDERS_PER_EVENT && list.every(valid) && new Set(list.map((x) => x[key])).size === list.length;
 
-/** An LP's event with locked terms, or with orders, as one offer for each; any other offer as it is. */
+/** Whether an app or LP of before January 2027 made this: those still said who made an offer, in two other forms. */
+const isOldForm = (c) => c.lockedTerms !== undefined || c.makerType === "p2p";
+/** Such an offer as orders, or null when it is not valid. Without an id: its maker knows none. */
+function ordersOfOldForm(c) {
+  const sides = [c.minNotionalUsd, c.maxNotionalUsd];
+  const list =
+    c.makerType === "p2p"
+      ? [{
+          takerSide: c.takerSide,
+          termSecs: c.termSecs,
+          // a user's order said what the maker gets, and what the taker pays at the start
+          fundingRateBpsPerDay: (c.makerSide === "long" ? -1 : 1) * c.fundingRateBpsPerDay + 0,
+          lockFeeBps: (c.takerSide === "long" ? -1 : 1) * c.spreadBps + 0,
+        }]
+      : validList(c.lockedTerms, validTerm, "termSecs") && c.lockedOrders === undefined
+        ? c.lockedTerms.flatMap((t) => ["short", "long"].map((takerSide) => ({ ...t, takerSide })))
+        : [];
+  if (c.makerType === "p2p" && (c.longLock !== true || !["long,short", "short,long"].includes(`${c.makerSide},${c.takerSide}`))) return null;
+  const orders = list.map((o) => ({ ...o, minNotional: sides[0], maxNotional: sides[1] }));
+  return orders.length && orders.every((o) => validOrder({ ...o, id: "x" })) ? orders : null;
+}
+
+/** The orders in an event, each as an offer of its own; an offer that is not an order as it is. */
 export function offersPerTerm(offer) {
-  const { lockedTerms, lockedOrders, ...rest } = offer;
-  const list = lockedTerms || lockedOrders;
-  if (!list) return [offer];
-  return list.map(({ id, takerSide, termSecs, fundingRateBpsPerDay, lockFeeBps, minNotional, maxNotional }) => {
+  const { orders, ...rest } = offer;
+  if (!orders) return [offer];
+  return orders.map(({ id, takerSide, termSecs, fundingRateBpsPerDay, lockFeeBps, minNotional, maxNotional }) => {
     // the fee lowers the entry price of both sides: the long gets it, the short gives it
     const entry = Math.round(offer.spotPrice * (1 - lockFeeBps / 10_000));
-    const prices = { bidPrice: entry, askPrice: entry, bidUsd: entry, askUsd: entry };
-    const order = lockedOrders && { orderId: id, takerSide, makerSide: takerSide === "long" ? "short" : "long", minNotionalUsd: minNotional, maxNotionalUsd: maxNotional };
-    return { ...rest, ...prices, ...order, termSecs, fundingRateBpsPerDay, lockFeeBps, spreadBps: 0, longLock: true, offerKey: `${offer.offerKey}:${id ?? termSecs}` };
+    return {
+      ...rest,
+      bidPrice: entry, askPrice: entry, bidUsd: entry, askUsd: entry,
+      ...(id ? { orderId: id } : {}),
+      takerSide,
+      makerSide: takerSide === "long" ? "short" : "long",
+      minNotionalUsd: minNotional,
+      maxNotionalUsd: maxNotional,
+      termSecs,
+      fundingRateBpsPerDay,
+      lockFeeBps,
+      spreadBps: 0,
+      longLock: true,
+      offerKey: `${offer.offerKey}:${id ?? `${termSecs}:${takerSide}`}`,
+    };
   });
 }
 
@@ -327,15 +341,16 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
     const spotVal = Number(content.spotPrice ?? content.spotUsd);
     if (!Number.isFinite(spotVal) || spotVal <= 0) return null;
     if (!Number.isFinite(content.availableLiquiditySats) || content.availableLiquiditySats < 0) return null;
-    const perTerm = content.lockedTerms !== undefined || content.lockedOrders !== undefined;
-    if (perTerm && (content.makerType === "p2p" || !validLocked(content))) return null;
-    // an LP that no longer makes this offer: kept out of the lists, and older copies of it out of the book
-    const cancelled = content.cancelled === true && content.makerType !== "p2p" && !perTerm;
-    if (!perTerm && !cancelled && !Number.isFinite(content.spreadBps)) return null;
-    // an order has a maker on one side and a taker on the other
-    if (content.makerType === "p2p" && !["long,short", "short,long"].includes(`${content.makerSide},${content.takerSide}`)) return null;
-    if (content.makerType === "p2p" ? !isP2pFeeBps(content.spreadBps, content) : content.spreadBps < 0) return null;
-    if (!perTerm && !cancelled && !Number.isFinite(content.fundingRateBpsPerDay)) return null;
+    // who made it, and under which name, is not for the order book
+    const { makerType, makerSide, takerSide, lpName, lockedTerms, lockedOrders, orders: _, ...rest } = content;
+    // no longer offered: kept out of the lists, and older copies of it out of the book
+    const cancelled = lockedTerms === undefined && lockedOrders === undefined && (content.cancelled === true || (makerType === "p2p" && content.availableLiquiditySats === 0));
+    let orders = null;
+    if (!cancelled && (isOldForm(content) || lockedOrders !== undefined)) {
+      orders = isOldForm(content) ? ordersOfOldForm(content) : validList(lockedOrders, validOrder, "id") ? lockedOrders : null;
+      if (!orders) return null;
+    }
+    if (!orders && !cancelled && !(content.spreadBps >= 0 && Number.isFinite(content.spreadBps) && Number.isFinite(content.fundingRateBpsPerDay))) return null;
 
     const pair = content.pair || "BTC-USD";
     const currency = content.currency || (pair.includes("-") ? pair.split("-")[1] : "USD");
@@ -348,7 +363,9 @@ export function verifyOfferEvent(event, nowSecs = Math.floor(Date.now() / 1000))
     if (iroh) rememberIrohRoute(event.pubkey, iroh, event.created_at);
 
     return {
-      ...content,
+      ...rest,
+      cancelled,
+      ...(orders ? { orders } : {}),
       iroh,
       pair,
       currency,
@@ -393,10 +410,10 @@ function weightedMedian(items) {
  */
 export function noLiveOfferText({ answered = false, lastSeen = null, nowSecs = Math.floor(Date.now() / 1000) } = {}) {
   if (!answered) return "Scanning Nostr relays…";
-  if (!lastSeen) return "No LP offers on Nostr relays";
+  if (!lastSeen) return "No offers on Nostr relays";
   const mins = Math.max(0, Math.round((nowSecs - Number(lastSeen.createdAt)) / 60));
   const ago = mins < 1 ? "just now" : mins < 120 ? `${mins} min ago` : `${Math.round(mins / 60)} h ago`;
-  return `No live LP offers on Nostr relays — ${lastSeen.lpName || "last LP"} last seen ${ago}`;
+  return `No live offers on Nostr relays — the last one was seen ${ago}`;
 }
 
 /**
@@ -415,7 +432,7 @@ export class LocalOrderBook {
   constructor() {
     this.offers = new Map();
     this.verifications = new Map();
-    // Every validly signed offer seen, expired or not: { lpName, createdAt } per LP pubkey.
+    // Every validly signed offer seen, expired or not: { createdAt } per maker's pubkey.
     this.lastSeen = new Map();
     // True once at least one relay finished sending its stored offers (EOSE).
     this.relaysAnswered = false;
@@ -440,7 +457,7 @@ export class LocalOrderBook {
     if (!offer?.pubkey) return;
     const prev = this.lastSeen.get(offer.pubkey);
     if (!prev || offer.createdAt > prev.createdAt) {
-      this.lastSeen.set(offer.pubkey, { lpName: offer.lpName || offer.pubkey.slice(0, 8), createdAt: offer.createdAt });
+      this.lastSeen.set(offer.pubkey, { createdAt: offer.createdAt });
     }
   }
 
@@ -449,19 +466,15 @@ export class LocalOrderBook {
     if (!offer) {
       // Expired offers are not tradeable, but still tell when that LP was last online.
       const stale = verifyOfferEvent(event, 0);
-      if (stale && stale.makerType !== "p2p") this._noteSeen(stale);
+      if (stale) this._noteSeen(stale);
       return false;
     }
-    if (offer.makerType !== "p2p") this._noteSeen(offer);
+    this._noteSeen(offer);
     const key = offer.offerKey || `${offer.pubkey}:${offer.dTag || offer.pair}`;
     const prev = this.offers.get(key);
     if (prev) {
       if (offer.createdAt < prev.createdAt) return false;
       if (offer.createdAt === prev.createdAt && offer.eventId === prev.eventId) return false;
-    }
-    if (offer.makerType === "p2p" && Number(offer.availableLiquiditySats || 0) <= 0) {
-      this.offers.delete(key);
-      return true;
     }
     this.offers.set(key, offer);
     return true;
@@ -684,14 +697,9 @@ export class LocalOrderBook {
         }
         const bid = Number.isFinite(o.bidPrice ?? o.bidUsd) ? (o.bidPrice ?? o.bidUsd) : spot;
         const ask = Number.isFinite(o.askPrice ?? o.askUsd) ? (o.askPrice ?? o.askUsd) : spot;
-        if (o.makerType === "p2p") {
-          if (o.makerSide === "short") shortItems.push({ value: spot, weight: w });
-          else longItems.push({ value: spot, weight: w });
-        } else {
-          // Two-sided LP quotes both short (bid) and long (ask)
-          shortItems.push({ value: bid, weight: w });
-          longItems.push({ value: ask, weight: w });
-        }
+        // an offer without a lock is for both sides: short (bid) and long (ask)
+        shortItems.push({ value: bid, weight: w });
+        longItems.push({ value: ask, weight: w });
       }
       const shortMed = robustWeightedMedian(shortItems);
       const longMed = robustWeightedMedian(longItems);

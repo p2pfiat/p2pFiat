@@ -8,7 +8,7 @@ const pk = (n) => String(n).padStart(64, "0");
 const approved = [1, 2, 3].map((n) => ({ pubkey: pk(n), name: `N${n}` }));
 const quorum = (...ns) => ({ threshold: 2, oracles: ns.map((n) => ({ pubkey: pk(n) })) });
 const lp = (o = {}) => ({ pubkey: pk(50), termSecs: 73 * DAY, fundingRateBpsPerDay: 1, lockFeeBps: 40, longLock: true, canFill: true, oracleQuorum: quorum(1, 2, 3), ...o });
-const user = (o = {}) => ({ ...lp(), pubkey: pk(60), makerType: "p2p", makerSide: "long", takerSide: "short", lockFeeBps: undefined, spreadBps: 40, fundingRateBpsPerDay: -1, ...o });
+const user = (o = {}) => ({ ...lp(), pubkey: pk(60), ...o });
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} is not ${b}`);
 
 test("terms come shortest first, each with its offers in the order they have", () => {
@@ -30,10 +30,11 @@ test("the net rate has the fee in it, for each side its own way", () => {
   near(long.net, 1.65);
 });
 
-test("an order of a user reads the same as an offer of an LP with the same terms", () => {
-  const pick = ({ apr, feeBps, net }) => ({ apr, feeBps, net });
-  const of = (o) => pick(offersByTerm([o], { side: "short", approved })[0].rows[0]);
-  assert.deepEqual(of(user()), of(lp()));
+test("a maker who does not answer comes after one who does, or may", () => {
+  const list = [lp({ id: "silent" }), lp({ id: "unknown" }), lp({ id: "empty", canFill: false }), lp({ id: "online" })];
+  const answers = (o) => ({ silent: false, online: true })[o.id] ?? null;
+  const [{ rows }] = offersByTerm(list, { side: "short", approved, answers });
+  assert.deepEqual(rows.map((r) => [r.offer.id, r.answers]), [["unknown", null], ["online", true], ["silent", false], ["empty", null]]);
 });
 
 test("a term never starts with an offer that is worse to take", () => {

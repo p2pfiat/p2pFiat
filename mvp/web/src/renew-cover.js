@@ -131,9 +131,8 @@ const wantedLockSecs = (pos) => Number(pos?.lockSecs) || (longLockOf(pos?.disput
 
 /**
  * The offer that the app takes by itself for the stable side, to open `pos` again or to open a new one,
- * from `offers` (best first for that side), or null. Only an LP: an order of another user has an amount
- * of its own. Its oracles must be on the user's list, its funds proven and its long side locked; the term
- * is the nearest to what `pos` wants. Offers in `failed` (keys) come last.
+ * from `offers` (best first for that side, and all for the amount), or null. Its oracles must be on the
+ * user's list, its funds proven and its long side locked; the term is the nearest to what `pos` wants. Offers in `failed` (keys) come last.
  */
 export function pickCoverOffer(
   offers,
@@ -141,7 +140,6 @@ export function pickCoverOffer(
 ) {
   const all = (offers || []).filter(
     (o) =>
-      o.makerType !== "p2p" &&
       locksLong(o) &&
       offerFitsSide(o, "short") &&
       o.canFill &&
@@ -199,7 +197,6 @@ const sameLong = (pos, offer) => Boolean(offer?.pubkey) && low(offer.pubkey) ===
 export function canTopUp(pos, offer, amount) {
   return (
     !pos.p2p &&
-    offer.makerType !== "p2p" &&
     !offer.longLock &&
     !longLockOf(pos.disputeManifest) &&
     sameLong(pos, offer) &&
@@ -334,7 +331,7 @@ export function coverConfirmText({ pos, amount = Number(pos.notional ?? pos.noti
     ...(dearer
       ? [`⚠ ${term ? `The best offer now ${dearTerm({ feeBps, rateBps, termSecs: offer.termSecs, limits: TERM_LIMITS })}` : `This costs more than usual: there is no offer now with an opening fee of at most ${pct(RENEW_COVER_LIMITS.maxFeeBps)} and a yield of 0% or more`}. If you do not take it, nothing changes: your position stays as it is.`, ""]
       : []),
-    `• Your position is closed and opened again at about ${down(spot)}, with ${offer.lpName || "LP"} on the other side.`,
+    `• Your position is closed and opened again at about ${down(spot)}.`,
     ...(amount < notional ? [`• What it releases is worth less than before: about ${fmt(amount)} is opened again, not ${fmt(notional)}.`] : []),
     `• Covered down to about ${down(covered)}, now ${down(coverPrice(pos, spot).price)}.`,
     `• Your yield: ${yieldText({ rateBps, amount, fmt, rate })}, now ${rate(Number(pos.fundingRateBpsPerDay ?? 3))}.`,
