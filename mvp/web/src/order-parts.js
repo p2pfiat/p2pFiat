@@ -3,15 +3,18 @@
 
 import { fillState } from "./my-order.js";
 import { lockedOrderRefusal, paysWatchtower, priceLockedP2pQuote } from "./p2p-open.js";
-import { priceP2pQuote } from "./p2p-close.js";
+import { offerFeeBps, priceP2pQuote } from "./p2p-close.js";
 
 const cents = (x) => Math.floor(Number(x) * 100 + 1e-6) / 100;
 
-/** What an order in the order book can be taken for, { min, max }, or null. Older apps only name one amount. */
+/**
+ * What an order in the order book can be taken for, { min, max }, or null. Older apps only name one amount.
+ * `mostNow`, when known: no more than the maker has a coin for. Without any coin it is what the maker asks.
+ */
 export function orderRange(offer) {
   const exact = Number(offer?.exactNotional || 0);
   const [min, max] = exact > 0 ? [exact, exact] : [Number(offer?.minNotionalUsd), Number(offer?.maxNotionalUsd)];
-  return min > 0 && max >= min && Number.isFinite(max) ? { min, max } : null;
+  return min > 0 && max >= min && Number.isFinite(max) ? { min, max: offer.mostNow > 0 ? Math.min(max, offer.mostNow) : max } : null;
 }
 
 /** How the range of an order reads: "exactly $5.00" or "$2.00 to $50.00". */
@@ -52,6 +55,21 @@ export function orderLeft(order, fills, positions, nowSecs) {
 /** What both sides put in for `notional` of the order. */
 export const pricePart = (order, notional, spotPrice) =>
   (order.longLock ? priceLockedP2pQuote : priceP2pQuote)({ side: order.takerSide, notional, spotPrice, spreadBps: order.spreadBps || 0 });
+
+/**
+ * The most that an offer of the order book can be taken for with one coin of `coinSats` of its maker, as one
+ * coin fills an open; 0 when that is less than its smallest amount. When the coin is the limit there is a
+ * little room: the BTC price may be lower at the open.
+ */
+export function mostForCoin(offer, coinSats) {
+  const r = orderRange({ ...offer, mostNow: undefined });
+  const spot = Number(offer.spotPrice);
+  if (!r || !(coinSats > 0) || !(spot > 0)) return 0;
+  const order = { takerSide: offer.takerSide, longLock: offer.longLock, spreadBps: offerFeeBps(offer, offer.takerSide) };
+  const need = pricePart(order, r.max, spot).lpCollateralSats;
+  const most = need <= coinSats ? r.max : cents((r.max * coinSats * 0.99) / need);
+  return most >= r.min ? most : 0;
+}
 
 /**
  * The smallest amount that anyone can take of such an order at this price, whatever its maker chose: a
