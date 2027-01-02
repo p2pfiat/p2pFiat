@@ -16,22 +16,34 @@ const DUST_SATS = 330;
 const parse = (b64) =>
   Transaction.fromPSBT(base64.decode(String(b64)), { allowUnknown: true, allowUnknownInputs: true, allowUnknownOutputs: true });
 
+/** A close that the other user of a P2P contract asked for (`peerClose`), as such a step. This wallet's payout is its second output. */
+function peerStep(pos) {
+  const c = pos?.peerClose;
+  return c ? { kind: "close", arkTxid: c.arkTxid, ckB64: c.ckUnsignedB64, signedArkTxB64: c.signedArkTxB64, finalArkTxB64: c.finalArkTxB64, agreedSpot: c.closeSpotUsd, vout: 1 } : null;
+}
+
 /**
  * The half-done step of `pos` when `spendTxid`, which spent its contract, is the checkpoint of that
  * step; else null. `finalTxs`: the fully signed ark txs this wallet kept, for a record that does not
- * have its own. Returns { kind, topUp, arkTxid, ckTxid, payoutSats, payoutScriptHex, chain, psbtsByTxid }.
+ * have its own. Returns { step, vout, kind, topUp, arkTxid, ckTxid, payoutSats, payoutScriptHex, chain, psbtsByTxid }.
  */
 export function lateStep(pos, spendTxid, finalTxs = []) {
-  const fl = pos?.checkpointInFlight;
+  return lateStepOf(pos, pos?.checkpointInFlight, spendTxid, finalTxs) || lateStepOf(pos, peerStep(pos), spendTxid, finalTxs);
+}
+
+function lateStepOf(pos, fl, spendTxid, finalTxs) {
   if (!fl?.arkTxid || !fl.ckB64 || (fl.kind === "roll" && !fl.rolled)) return null;
   try {
     const ckTxid = parse(fl.ckB64).id;
     if (ckTxid !== String(spendTxid || "").toLowerCase()) return null;
-    const out = parse(fl.signedArkTxB64).getOutput(0);
+    const vout = fl.vout || 0;
+    const out = parse(fl.signedArkTxB64).getOutput(vout);
     const psbtsByTxid = {};
     const signed = fl.finalArkTxB64 || (finalTxs || []).find((t) => t?.arkTxid === fl.arkTxid)?.finalArkTxB64;
     if (signed && parse(signed).id === fl.arkTxid) psbtsByTxid[fl.arkTxid] = signed;
     return {
+      step: fl,
+      vout,
       kind: fl.kind,
       topUp: Boolean(fl.lpCkB64),
       arkTxid: fl.arkTxid,
@@ -62,7 +74,7 @@ export function lateRolledPosition(rolled, late, nowMs = Date.now()) {
 /** What a late close still has to bring to Bitcoin, or null when that is not a coin at one of `userScripts` (hex). */
 export function latePayoutOf(late, userScripts) {
   if (!userScripts.includes(late.payoutScriptHex) || late.payoutSats < DUST_SATS) return null;
-  return { outpoint: `${late.arkTxid}:0`, ckTxid: late.ckTxid, sats: late.payoutSats, state: "unrolling", at: 0 };
+  return { outpoint: `${late.arkTxid}:${late.vout || 0}`, ckTxid: late.ckTxid, sats: late.payoutSats, state: "unrolling", at: 0 };
 }
 
 const LATE_DONE = ["onchain", "lost"];

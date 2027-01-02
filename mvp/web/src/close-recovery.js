@@ -62,7 +62,7 @@ export function pendingCloseRecord({ closeTxid, userPayoutSats, closeSpotUsd, ac
 
 /** The position as closed, from a close this wallet signed or one proven on Arkade. */
 export function closedPositionFrom(pos, { closeTxid, userPayoutSats, closeSpotUsd, accruedInterestUsd, closedAt }) {
-  const { pendingClose: _drop, checkpointInFlight: _flight, ...rest } = pos;
+  const { pendingClose: _drop, checkpointInFlight: _flight, peerClose: _peer, ...rest } = pos;
   const total = Number(pos.totalCollateralSats || 0);
   const user = Number(userPayoutSats);
   return {

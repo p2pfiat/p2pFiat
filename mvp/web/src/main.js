@@ -6949,6 +6949,7 @@ async function refresh() {
       renderStuckTxs();
     }
     await appWallet.settleRenewals().catch(() => 0);
+    await appWallet.settlePeerCloses().catch(() => 0);
     await appWallet.releaseClosedCoins().catch(() => 0);
     const pendingRes = await appWallet.reconcilePendingPositions().catch(() => ({ promotedCount: 0 }));
     if (pendingRes?.promotedCount > 0) {

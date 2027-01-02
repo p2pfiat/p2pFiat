@@ -21,6 +21,7 @@ import { buildDefaultArkScript } from "../src/contract.mjs";
 import { manifestSigValid, payoutScriptHex, refundSigValid } from "../web/src/contract-check.js";
 import { renewedPapers, watchtowerKeyOf } from "../web/src/contract-papers.js";
 import { longExitDelaySecs, longLockOf } from "../web/src/long-lock.js";
+import { lateStep } from "../web/src/late-step.js";
 import { buildContractScript } from "../web/src/position-scan.js";
 import { setServerKeys } from "../web/src/server-key.js";
 import * as W from "../web/src/wallet.js";
@@ -211,7 +212,7 @@ test("the maker's app asks the taker's app to renew, and then answers it", async
   const said = [];
   const r = await run("maker", (w) => w.renewPosition(pos.id, { onStatus: (s) => said.push(s) }));
   assert.equal(r.vtxoTxid, renewedOnBothSides(pos)[1].vtxoTxid);
-  assert.deepEqual(sent, ["maker:renew/wanted", "taker:renew/propose", "taker:renew/start", "taker:renew/coin", "taker:renew/forfeit"]);
+  assert.deepEqual(sent, ["maker:renew/wanted", "taker:renew/propose", "taker:renew/start", "taker:renew/ready", "taker:renew/coin", "taker:renew/forfeit"]);
   assert.match(said[0], /Asking the other side/);
 
   const other = openP2p();
@@ -557,6 +558,257 @@ test("an app from before this answers with an error, and nothing changes", async
   delete wallets.maker._handleP2pMakerRpc;
   assert.equal(wallets.maker._handleP2pMakerRpc, answer);
   unchanged(pos);
+});
+
+// ---------------------------------------------------------------- the other app is there only for a moment
+const silent = () => Object.assign(new Error("NIP-17 RPC timeout for x"), {});
+const reload = (name) => Object.assign(wallets[name], { _answerer: undefined, _p2pPendingCloses: undefined, _peerCloseRuns: undefined });
+const close = (name, pos, opts) => run(name, (w) => w.closePosition(pos.id), { fault: { holdUntilFinalize: true }, ...opts });
+for (const w of Object.values(wallets)) Object.assign(w, { checkpointStepRetryMs: [1, 1], _openRetryMs: 1, closeConfirmIntervalMs: 1 });
+function closedOnBothSides(pos) {
+  const [t, m] = [rec("taker", pos.id), rec("maker", pos.id)];
+  for (const p of [t, m]) {
+    assert.equal(p.status, "closed");
+    assert.equal(p.peerClose, undefined);
+    assert.equal(p.checkpointInFlight, undefined);
+  }
+  assert.equal(t.closeTxid, m.closeTxid);
+  assert.equal(t.userPayoutSats, m.lpPayoutSats);
+  assert.equal(t.userPayoutSats + m.userPayoutSats, 22_222);
+  assert.deepEqual(ark.finalized.filter((id) => id === t.closeTxid).length, 1);
+}
+
+test("a close needs the other app for two answers, whoever asks", async () => {
+  for (const name of ["taker", "maker"]) {
+    const pos = openP2p({ version: 7 });
+    let steps = 0;
+    await close(name, pos, { body: (m, p) => {
+      if (m === "close/finalize" && ++steps > 1) throw silent(); // gone right after its answer to step 1
+      return p;
+    } });
+    assert.deepEqual(sent.slice(0, 2), [`${name}:close/propose`, `${name}:close/finalize`]);
+    assert.equal(rec(name, pos.id).status, "closed");
+    const other = name === "taker" ? "maker" : "taker";
+    assert.equal(rec(other, pos.id).status, "open");
+    reload(other); // it finds the close itself when it is back
+    assert.equal(await as(other, (w) => w.settlePeerCloses()), 1);
+    closedOnBothSides(pos);
+    // and when it stays, it hears it at once
+    const both = openP2p();
+    await close(name, both);
+    closedOnBothSides(both);
+  }
+});
+
+test("the other app loses Arkade's answer to a close, and asks for it", async () => {
+  const pos = openP2p();
+  const before = ark.submits;
+  await close("taker", pos, { fault: { holdUntilFinalize: true, submitReply: true, onceRefusesSpent: true } });
+  closedOnBothSides(pos);
+  assert.equal(ark.submits - before, 1);
+});
+
+test("an answer to step 1 that gets lost is given again, also by an app that was loaded again", async () => {
+  const pos = openP2p();
+  let lost = 0;
+  const before = ark.submits;
+  await close("taker", pos, { change: (m, r) => {
+    if (m === "close/finalize" && !lost++) {
+      reload("maker");
+      throw silent();
+    }
+    return r;
+  } });
+  closedOnBothSides(pos);
+  assert.equal(ark.submits - before, 1);
+
+  // away for longer: the close stays recorded, and is finished later
+  const later = openP2p();
+  const all = { change: (m, r) => { if (m === "close/finalize") throw silent(); return r; } };
+  await assert.rejects(close("taker", later, all), (e) => e.code === "CHECKPOINT_IN_FLIGHT");
+  reload("maker");
+  assert.equal(await run("taker", (w) => w.resumeCheckpointInFlight(later.id)), "finished");
+  closedOnBothSides(later);
+});
+
+test("a close is not given again to a stranger, nor late at a price that has moved against this user", async () => {
+  const pos = openP2p(); // the taker is short, the maker long
+  await assert.rejects(close("taker", pos, { change: (m, r) => { if (m === "close/finalize") throw silent(); return r; } }), (e) => e.code === "CHECKPOINT_IN_FLIGHT");
+  const again = (from = nostr.taker) =>
+    as("maker", (w) => w._handleP2pMakerRpc("close/finalize", { positionId: pos.id, signedArkTxB64: rec("taker", pos.id).checkpointInFlight.signedArkTxB64, twoStep: true }, from));
+  await assert.rejects(again(randomEvenKey().pubHex), /Unauthorized/);
+  await assert.rejects(as("maker", (w) => w._handleP2pMakerRpc("close/finalize", { positionId: pos.id, arkTxid: rec("maker", pos.id).peerClose.arkTxid, finished: true }, randomEvenKey().pubHex)), /No P2P position with you/);
+  // saying that it is finished does not make it so
+  const wait = globalThis.setTimeout;
+  globalThis.setTimeout = (f, ms, ...a) => wait(f, ms >= 1_000 && ms <= 3_000 ? 1 : ms, ...a);
+  try {
+    await assert.rejects(as("maker", (w) => w._handleP2pMakerRpc("close/finalize", { positionId: pos.id, arkTxid: rec("maker", pos.id).peerClose.arkTxid, finished: true }, nostr.taker)), /does not show this close/);
+  } finally {
+    globalThis.setTimeout = wait;
+  }
+  assert.equal(rec("maker", pos.id).status, "open");
+  assert.ok((await again()).peerCkSigHex);
+  put("maker", { ...rec("maker", pos.id), peerClose: { ...rec("maker", pos.id).peerClose, at: Date.now() - 11 * 60_000 } });
+  const guard = wallets.maker._spotGuard;
+  try {
+    wallets.maker._spotGuard = async () => SPOT * 1.05; // at the old price the short gets too many sats
+    await assert.rejects(again(), /does not finish this close any more/);
+    wallets.maker._spotGuard = async () => SPOT * 0.95;
+    assert.ok((await again()).peerCkSigHex);
+  } finally {
+    wallets.maker._spotGuard = guard;
+  }
+});
+
+test("a wrong last signature is not used, and an app from before this still closes", async () => {
+  for (const sig of ["11".repeat(64), undefined]) {
+    const pos = openP2p();
+    await close("taker", pos, { change: (m, r) => (r?.step === "checkpoint" ? { ...r, peerCkSigHex: sig } : r) });
+    assert.deepEqual(sent, ["taker:close/propose", "taker:close/finalize", "taker:close/finalize"]);
+    closedOnBothSides(pos);
+  }
+  // one that gives no signature for the question to Arkade
+  const old = openP2p();
+  await close("taker", old, { body: (_m, { lookupSigs, ...p }) => p });
+  closedOnBothSides(old);
+});
+
+test("a close that Arkade refuses leaves nothing behind", async () => {
+  const pos = openP2p();
+  await assert.rejects(close("taker", pos, { fault: { submit: true } }), /refused/);
+  unchanged(pos);
+  assert.equal(rec("maker", pos.id).peerClose, undefined);
+  assert.equal(rec("taker", pos.id).checkpointInFlight, undefined);
+  await close("taker", pos);
+  closedOnBothSides(pos);
+});
+
+test("another close does not take the place of one that Arkade has or may have", async () => {
+  const pos = openP2p();
+  const lose = { change: (m, r) => { if (m === "close/finalize") throw silent(); return r; } };
+  await assert.rejects(close("taker", pos, lose), (e) => e.code === "CHECKPOINT_IN_FLIGHT");
+  const kept = rec("maker", pos.id).peerClose;
+  const old = (ms) => put("maker", { ...rec("maker", pos.id), peerClose: { ...rec("maker", pos.id).peerClose, at: Date.now() - ms } });
+  const proposeAgain = () => as("maker", (w) => w._handleP2pMakerRpc("close/propose", { positionId: pos.id }, nostr.taker));
+  for (const ms of [0, 2 * 60_000]) {
+    old(ms);
+    await assert.rejects(proposeAgain(), /earlier close/);
+    assert.equal(rec("maker", pos.id).peerClose.arkTxid, kept.arkTxid);
+  }
+  // still on its way, when Arkade shows the coin as free: a proposal from before does not get past it either
+  const other = openP2p();
+  const submitTx = ark.submitTx;
+  let arrived, go;
+  const there = new Promise((r) => (arrived = r));
+  const wait = new Promise((r) => (go = r));
+  ark.submitTx = async (...a) => { arrived(); await wait; return submitTx(...a); };
+  const closing = close("taker", other);
+  await there;
+  const first = rec("maker", other.id).peerClose.arkTxid;
+  put("maker", { ...rec("maker", other.id), peerClose: { ...rec("maker", other.id).peerClose, at: Date.now() - 80_000 } });
+  await assert.rejects(as("maker", (w) => w._handleP2pMakerRpc("close/propose", { positionId: other.id }, nostr.taker)), /earlier close/);
+  assert.equal(rec("maker", other.id).peerClose.arkTxid, first);
+  ark.submitTx = submitTx;
+  go();
+  await closing;
+  closedOnBothSides(other);
+});
+
+test("a try in a confirmed batch is not replaced", async () => {
+  const pos = openP2p();
+  let refused;
+  let renewId;
+  await renew(pos, { body: (m, p) => ((renewId = p.renewId || renewId), p), change: (m, r) => {
+    if (m === "renew/coin") {
+      const ask = { positionId: pos.id, vtxoTxid: pos.vtxoTxid, userTreeKeyHex: `02${taker.pubHex}`, replaces: renewId };
+      refused = as("maker", (w) => w._handleP2pMakerRpc("renew/propose", ask, nostr.taker)).then(() => "taken", (e) => e.message);
+    }
+    return r;
+  } });
+  assert.match(await refused, /being renewed/);
+  renewedOnBothSides(pos);
+});
+
+test("a close that never reached Arkade is not sent later at its old price", async () => {
+  const pos = openP2p();
+  const submitTx = ark.submitTx;
+  let step1;
+  ark.submitTx = async () => { throw new TypeError("Failed to fetch"); };
+  try {
+    await assert.rejects(close("taker", pos, { body: (m, p) => (m === "close/finalize" && (step1 = p), p) }), /Failed to fetch/);
+  } finally {
+    ark.submitTx = submitTx;
+  }
+  unchanged(pos);
+  put("maker", { ...rec("maker", pos.id), peerClose: { ...rec("maker", pos.id).peerClose, at: Date.now() - 2 * 60_000 } });
+  const before = ark.submits;
+  const again = () => as("maker", (w) => w._handleP2pMakerRpc("close/finalize", step1, nostr.taker));
+  await assert.rejects(again(), /expired/);
+  assert.equal(ark.submits, before);
+  assert.equal(rec("maker", pos.id).peerClose, undefined, "and it is forgotten");
+  await assert.rejects(again(), /Unknown or already finalized/);
+  await close("taker", pos); // at the price of now it can
+  closedOnBothSides(pos);
+});
+
+test("a close that the other side finishes on Bitcoin pays this app's own output", async () => {
+  const pos = openP2p();
+  await close("taker", pos, { body: (m, p) => { if (p.finished) throw silent(); return p; } });
+  const mine = rec("maker", pos.id);
+  const ckTxid = btc.Transaction.fromPSBT(Buffer.from(mine.peerClose.ckUnsignedB64, "base64"), { allowUnknown: true, allowUnknownInputs: true, allowUnknownOutputs: true }).id;
+  const late = lateStep(mine, ckTxid);
+  assert.equal(late.vout, 1);
+  assert.equal(late.payoutSats, mine.peerClose.responderPayoutSats);
+  assert.equal(late.payoutScriptHex, hex.encode(wallets.maker.userArkScript.pkScript));
+  assert.ok(late.psbtsByTxid[late.arkTxid], "with all signatures");
+  assert.equal(lateStep(mine, "ab".repeat(32)), null);
+});
+
+test("a renewal waits for a batch in which the other app answers", async () => {
+  for (const lost of ["renew/ready", "renew/start"]) {
+    const pos = openP2p({ version: 9 });
+    let times = 0;
+    const said = [];
+    await run("taker", (w) => w.renewPosition(pos.id, { onStatus: (s) => said.push(s) }), {
+      change: (m, r) => {
+        if (m === lost && !times++) throw silent();
+        return r;
+      },
+    });
+    renewedOnBothSides(pos);
+    assert.equal(ark.calls.filter((c) => c === "register").length, 2, lost);
+    assert.ok(ark.calls.indexOf("delete") < ark.calls.lastIndexOf("register"), "the first try is withdrawn before the next");
+    assert.ok(said.some((s) => /away for a moment/.test(s)));
+  }
+  // the other app was loaded again and knows nothing of the first try
+  const pos = openP2p();
+  let once = 0;
+  await run("taker", (w) => w.renewPosition(pos.id), { body: (m, p) => (m === "renew/ready" && !once++ && reload("maker"), p) });
+  renewedOnBothSides(pos);
+});
+
+test("without the other app no batch is confirmed, and that counts as no failed batch", async () => {
+  const pos = openP2p();
+  await assert.rejects(renew(pos, { body: (m, p) => { if (m === "renew/ready") throw silent(); return p; } }), (e) => e.beforeBatch === true);
+  assert.equal(ark.calls.filter((c) => c === "register").length, 3);
+  assert.ok(!ark.calls.includes("tree"));
+  unchanged(pos);
+  await renew(openP2p());
+});
+
+test("only an unfinished try of the same user can be replaced", async () => {
+  const pos = openP2p();
+  let refused;
+  await renew(pos, { body: (m, p) => {
+    if (m === "renew/forfeit") {
+      const ask = { positionId: pos.id, vtxoTxid: pos.vtxoTxid, userTreeKeyHex: `02${taker.pubHex}`, replaces: p.renewId };
+      // just after the forfeit arrives the old coin is signed away
+      refused = new Promise((res) => setTimeout(() => res(as("maker", (w) => w._handleP2pMakerRpc("renew/propose", ask, nostr.taker)).then(() => "taken", (e) => e.message)), 0));
+    }
+    return p;
+  } });
+  assert.match(await refused, /being renewed|another one here|still being checked/);
+  renewedOnBothSides(pos);
 });
 
 // ---------------------------------------------------------------- on Bitcoin

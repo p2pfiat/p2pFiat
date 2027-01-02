@@ -310,6 +310,15 @@ export function buildRenewIntent(pos, { cosigners, expireAt, outputs = null, ext
   });
 }
 
+/**
+ * The unsigned question to Arkade which unfinished transaction holds the contract coin. Arkade answers only
+ * to who can spend it, so to both sides together; it gives nobody a right to the coin.
+ */
+export function buildPendingLookup(pos) {
+  const message = { type: "get-pending-tx", expire_at: 0 };
+  return { message, proof: Intent.create(message, [coinInput(pos)], []) };
+}
+
 /** The contract coin of a position as an input record ({ txid, vout, value, tapTreeHex, leafScriptHex }). */
 export function coinRecord(pos) {
   return {
@@ -493,7 +502,8 @@ export async function newTreeKey() {
 
 /**
  * Follow the batch. Open it before the intent is registered, then give `intentId` as a promise.
- *  - `confirm`: this side tells Arkade the intent is ready (one side does);
+ *  - `confirm`: this side tells Arkade the intent is ready (one side does), after `beforeConfirm()`:
+ *    when that throws, the contract stays out of the batch, which costs nothing;
  *  - `onCoin(outpoint)`: the new coin is known; may be async, the tree is signed meanwhile;
  *  - `onForfeit(tx, outpoint, extraForfeits)`: everything is checked; sign and hand over the forfeit(s);
  *  - `outputs`: as for `buildRenewIntent`; with more than one, `onCoin` gets all outpoints; its
@@ -526,6 +536,7 @@ export async function followBatch({
   cosigners,
   intentId,
   confirm = false,
+  beforeConfirm = null,
   recover = false,
   outputs,
   onCoin,
@@ -551,7 +562,10 @@ export async function followBatch({
         event.batchExpiry,
         resolveBatchExpiryPolicy(network, { advertisedVtxoTreeExpiry: info.vtxoTreeExpiry })
       );
-      if (confirm) await arkProvider.confirmRegistration(id);
+      if (confirm) {
+        await beforeConfirm?.();
+        await arkProvider.confirmRegistration(id);
+      }
       lifeSecs = timelock.type === "seconds" ? Number(timelock.value) : null;
       sweepRoot = tapLeafHash(CSVMultisigTapscript.encode({ timelock, pubkeys: [sweepKey] }).script);
       batchId = event.id;

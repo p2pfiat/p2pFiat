@@ -27,7 +27,7 @@ import {
 import { KEY_CLOSED_TEXT, contractKeyState } from "./server-key.js";
 
 /** A proposal that is not started within this time is dropped. */
-const PROPOSAL_MS = 60_000;
+const PROPOSAL_MS = 90_000;
 /** How long an answer waits for the batch, and a recovery for the other side's signature. */
 const BATCH_WAIT_MS = 15_000;
 const SIGNATURE_WAIT_MS = 25_000;
@@ -107,6 +107,9 @@ export function createRenewAnswerer(deps) {
   }
 
   async function proposeFor(pos, body, sender, payout) {
+    // this app was not heard for a moment, so the other side did not confirm the batch: it starts over
+    const before = renewals.get(body.replaces);
+    if (before?.started && before.sender === low(sender) && before.pos.positionId === pos.positionId && !before.committed) await before.giveUp();
     if (startedFor(pos.positionId)) throw new Error("This position is being renewed; try again in a few minutes");
     if (low(body.vtxoTxid) !== low(pos.vtxoTxid)) throw new Error("The position's coin is another one here");
     const theirTreeKey = low(body.userTreeKeyHex);
@@ -193,6 +196,7 @@ export function createRenewAnswerer(deps) {
       lpTreeKeyHex: treeKey.pubHex,
       expireAt,
       recover,
+      asksReady: true, // this app answers `renew/ready`, and `replaces` in a next proposal
       // v9: the other app checks it against its own clock and builds the same contract
       ...(!payout && longLockOf(next.disputeManifest) ? { longExitDelaySecs: next.disputeManifest.long_exit_delay_secs } : {}),
       ...(!payout && makerWatchtower ? { makerWatchtowerPubHex: makerWatchtower } : {}),
@@ -225,6 +229,18 @@ export function createRenewAnswerer(deps) {
     const intentId = deferred();
     const abort = new AbortController();
     let registered = false;
+    const registering = deferred(); // settles once Arkade has answered
+    s.giveUp = async () => {
+      if (!renewals.delete(body.renewId)) return;
+      const error = new Error("The other side starts this renewal again");
+      for (const d of [s.coin, s.forfeit, s.signed]) d.reject(error);
+      last.set(id, { stage: "again" });
+      await registering.promise.catch(() => {});
+      const withdraw = registered;
+      registered = false; // withdrawn here, not again when the batch stops
+      abort.abort();
+      if (withdraw) await withdrawIntent(ark, intent); // or Arkade would refuse the next one
+    };
     const finish = (error = null) => {
       if (!renewals.delete(body.renewId)) return;
       if (error) for (const d of [s.coin, s.forfeit, s.signed]) d.reject(error);
@@ -243,6 +259,8 @@ export function createRenewAnswerer(deps) {
         recover: s.recover,
         ...(s.outputs ? { outputs: s.outputs } : {}),
         onCoin: async (outpoint, outpoints, expiresAt) => {
+          if (!renewals.has(body.renewId)) throw new Error("This renewal was given up");
+          s.committed = true; // in a batch that the other side confirmed: no new try takes its place
           if (s.payout) {
             // kept before this app signs the batch tree; its own coin tells later whether it happened
             const [txid, vout] = outpoints[1].split(":");
@@ -282,7 +300,9 @@ export function createRenewAnswerer(deps) {
       );
       intentId.resolve(await ark.registerIntent({ message: intent.message, proof: psbtB64(intent.proof) }));
       registered = true;
+      registering.resolve();
     } catch (err) {
+      registering.resolve();
       const refused = new Error(`Arkade refused the renewal: ${err?.message || err}`);
       intentId.reject(refused);
       abort.abort();
@@ -295,6 +315,7 @@ export function createRenewAnswerer(deps) {
   async function coin(body, sender) {
     const s = agreed(body, sender);
     if (s.payout) throw new Error("A payout has no new contract coin");
+    s.committed = true; // asked from within the batch
     const papers = await within(s.coin.promise, BATCH_WAIT_MS, "the batch");
     if (body.outpoint !== s.outpoint) throw new Error("This app sees another new coin");
     return papers;
@@ -344,10 +365,17 @@ export function createRenewAnswerer(deps) {
     return { submitted: true };
   }
 
+  /** Asked just before the other app confirms the batch: this app follows it and can sign. */
+  async function ready(body, sender) {
+    agreed(body, sender); // an exit that was asked for meanwhile waits for this batch
+    return { ready: true };
+  }
+
   const methods = {
     "renew/propose": (body, sender) => propose(body, sender, false),
     "recover/propose": (body, sender) => propose(body, sender, true),
     "renew/start": start,
+    "renew/ready": ready,
     "renew/coin": coin,
     "renew/forfeit": forfeit,
   };
@@ -357,7 +385,7 @@ export function createRenewAnswerer(deps) {
     answer: (method, body, sender) => methods[method](body || {}, sender),
     /** True from the moment both sides signed the intent until the batch ended. */
     busy: startedFor,
-    /** How the last renewal of a position stands here: { stage: "proposed" | "refused" | "running" | "done" | "failed", why }. */
+    /** How the last renewal of a position stands here: { stage: "proposed" | "refused" | "running" | "again" | "done" | "failed", why }. */
     stage: (positionId) => last.get(positionId) || null,
     forget: (positionId) => void last.delete(positionId),
   };

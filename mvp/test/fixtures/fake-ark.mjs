@@ -44,6 +44,7 @@ export class FakeArk {
     this.held = new Map();
     this.pending = new Map(); // submitted, not finalized: what getPendingTxs gives
     this.finalized = [];
+    this.submits = 0;
   }
   emit(...events) {
     for (const s of this.streams) for (const e of events) s.push(structuredClone(e));
@@ -66,6 +67,8 @@ export class FakeArk {
   submitTx = async (tx, cks) => {
     if (this.fault.submit) throw new ArkError(5, "refused", this.fault.submit === true ? "INVALID_ARK_TX" : this.fault.submit);
     const ark = decode(tx);
+    this.submits++;
+    if (this.fault.onceRefusesSpent && this.pending.has(ark.id)) throw new ArkError(5, "already spent", "VTXO_ALREADY_SPENT");
     for (let i = 0; i < ark.inputsLength; i++) {
       sdk.verifyTapscriptSignatures(ark, i, this.expectedPubsForInput(ark, i));
     }
@@ -103,8 +106,13 @@ export class FakeArk {
     if (this.fault.submitReply) throw new TypeError("Failed to fetch"); // Arkade has it, the answer is lost
     return reply;
   };
-  getPendingTxs = async () => {
+  getPendingTxs = async (intent) => {
     if (this.fault.finalize) throw new Error("connection lost");
+    // a question about a contract coin needs all its signatures, as an intent does
+    const tx = intent?.proof ? decode(intent.proof) : null;
+    for (let i = 0; i < (tx?.inputsLength || 0); i++) {
+      sdk.verifyTapscriptSignatures(tx, i, this.expectedPubsForInput(tx, i), [], [btc.SigHash.ALL]);
+    }
     return [...this.pending.values()];
   };
   finalizeTx = async (arkTxid, cks) => {

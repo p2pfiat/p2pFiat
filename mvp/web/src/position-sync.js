@@ -243,7 +243,7 @@ const IN_FLIGHT = ["pendingRenew", "pendingClose", "pendingPayout", "pendingDisp
 const APP_FIELDS = [
   "autoRoll", "autoCover", "renewLeftPct", "agreedRateBps", "lastRolledAt", "spentCoins", "onchain", "l1Exit", "autoExit", "checkpointInFlight",
   "pendingClose", "pendingDispute", "lastDisputeTxHex", "disputeBroadcastTxid", "awaitingFinalize", "inputOutpoint",
-  "refusedCloseTxid", "latePayout", "peerCkB64",
+  "refusedCloseTxid", "latePayout", "peerCkB64", "peerClose",
 ];
 
 /**
